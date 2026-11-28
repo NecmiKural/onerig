@@ -197,6 +197,19 @@ impl Git {
         })
     }
 
+    /// Returns `(root, is_git)`. Outside a git repository, falls back to `cwd`
+    /// (`is_git = false`) so plain project or document folders work without git.
+    pub fn workspace(&self, cwd: &Path) -> Result<(PathBuf, bool), GitError> {
+        match self.main_checkout(cwd) {
+            Ok(main) => Ok((main, true)),
+            Err(GitError::Preflight(_)) => {
+                let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+                Ok((root, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// A run needs a first commit to branch from and an identity to commit with.
     pub fn preflight(&self, main: &Path) -> Result<(), GitError> {
         if !self.check(main, &["rev-parse", "--verify", "--quiet", "HEAD"])? {

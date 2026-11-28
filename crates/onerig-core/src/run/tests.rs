@@ -784,3 +784,40 @@ fn after_a_quit_every_action_pauses_even_when_its_stop_is_cleared() {
     assert_eq!(paused(&first).reason, PauseReason::Interrupted);
     assert_eq!(paused(&second).reason, PauseReason::Interrupted);
 }
+
+#[test]
+fn plain_directory_without_git_executes_and_reviews_in_place() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "doc.md"), approve()],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let git = Git::new();
+    let stop = Halt::new();
+    let mut runner = FakeRunner::new(&f.script, stop.clone()).unwrap();
+    let mut records = Vec::new();
+    let mut sink = |record: &LogRecord| records.push(record.clone());
+    let env = Env {
+        git: &git,
+        runner: &mut runner,
+        clock: &|| 1_795_464_900_000,
+        pid: 1,
+        stop: &stop,
+        sink: &mut sink,
+        data_home: &f.data,
+    };
+
+    let finished = start(&f.config, &plain_dir, "write doc", env).unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("doc.md")).unwrap(),
+        "content\n"
+    );
+    assert!(records.iter().any(|r| matches!(
+        &r.entry,
+        LogEntry::State(StateEvent::Done { branch }) if branch.is_empty()
+    )));
+}

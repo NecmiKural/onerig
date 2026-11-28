@@ -39,6 +39,14 @@ impl Machine<'_> {
             self.fail("the run has no current task to review".to_string())?;
             return Ok(None);
         };
+        if self.state.branch.is_empty() {
+            return Ok(Some(prompt::reviewer_prompt(
+                &self.state.goal,
+                &task,
+                "(plain directory, no git)",
+                "(no git diff; inspect files directly in the workspace)",
+            )));
+        }
         match self.git.task_diff(&self.state.worktree, &base) {
             Ok(diff) => Ok(Some(prompt::reviewer_prompt(
                 &self.state.goal,
@@ -83,6 +91,11 @@ impl Machine<'_> {
         let (Some(task), Some(base)) = (self.task().cloned(), self.state.task_base.clone()) else {
             return self.fail("the run has no current task to commit".to_string());
         };
+        if self.state.branch.is_empty() {
+            self.state.approved = false;
+            remove_if_present(&handover_note(&self.state.worktree))?;
+            return self.next_task();
+        }
         let committed =
             self.git
                 .commit_task(&self.state.worktree, &self.state.branch, &base, &task.title);

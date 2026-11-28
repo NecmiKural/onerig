@@ -26,9 +26,17 @@ fn state_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
         StateEvent::Verdict { verdict, .. } => format!("{task} review       {}", word(verdict)),
         StateEvent::Commit { hash, title } => format!("{task} commit       {hash} {title}"),
         StateEvent::Paused { reason, message } => format!("paused    {}: {message}", word(reason)),
-        StateEvent::Done { branch } => format!("done      branch {branch}"),
+        StateEvent::Done { branch } => format_done("done", "done      branch", branch),
         StateEvent::Failed { message } => format!("failed    {message}"),
     })
+}
+
+pub(crate) fn format_done(empty: &str, prefix: &str, branch: &str) -> String {
+    if branch.is_empty() {
+        empty.into()
+    } else {
+        format!("{prefix} {branch}")
+    }
 }
 
 fn plan_text(tasks: usize) -> String {

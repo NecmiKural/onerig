@@ -6,15 +6,19 @@ use super::*;
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
         if self.state.task_base.is_none() {
-            match self.git.head(&self.state.worktree) {
-                Ok(head) => self.state.task_base = Some(head),
-                Err(error) => {
-                    return self.pause(
-                        PauseReason::GitError,
-                        Phase::Executing,
-                        error.to_string(),
-                        None,
-                    );
+            if self.state.branch.is_empty() {
+                self.state.task_base = Some(String::new());
+            } else {
+                match self.git.head(&self.state.worktree) {
+                    Ok(head) => self.state.task_base = Some(head),
+                    Err(error) => {
+                        return self.pause(
+                            PauseReason::GitError,
+                            Phase::Executing,
+                            error.to_string(),
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -160,9 +164,9 @@ impl Machine<'_> {
         else {
             return Err(GitError::Preflight("the run has no current task".into()));
         };
-        let diff = match state.last_end {
-            Some(_) => Some(self.git.task_diff(&state.worktree, base)?),
-            None => None,
+        let diff = match (state.last_end, state.branch.is_empty()) {
+            (Some(_), false) => Some(self.git.task_diff(&state.worktree, base)?),
+            _ => None,
         };
         let previous = state
             .last_end

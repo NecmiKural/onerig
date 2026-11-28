@@ -324,3 +324,56 @@ fn interactive_chat_without_a_terminal_exits_2() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn a_run_works_in_a_plain_directory_without_git() {
+    let plan = json!({
+        "lane": "plan",
+        "outcome": {
+            "type": "done",
+            "text": "",
+            "structured": {
+                "tasks": [{
+                    "id": "t1",
+                    "title": "Write note",
+                    "instructions": "Create note.txt",
+                    "acceptance": ["note.txt exists"]
+                }]
+            }
+        }
+    });
+    let work = json!({
+        "lane": "w1",
+        "writes": [["note.txt", "hello\n"]],
+        "outcome": { "type": "done", "text": "ok", "structured": null }
+    });
+    let approve = json!({
+        "lane": "review",
+        "outcome": {
+            "type": "done",
+            "text": "",
+            "structured": { "verdict": "approve", "summary": "Good." }
+        }
+    });
+    let world = world(vec![plan, work, approve]);
+    let plain_dir = world.root.join("plain-project");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let mut cmd = world.command(env!("CARGO_BIN_EXE_onerig"));
+    cmd.current_dir(&plain_dir)
+        .args(["run", "write note", "--plain", "--config"])
+        .arg(world.root.join("config.toml"));
+    let output = cmd.output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("note.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+}

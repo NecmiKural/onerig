@@ -85,7 +85,13 @@ impl LogFormatter {
                 message,
             ),
             StateEvent::Failed { message } => first_and_rest("onerig  failed", message),
-            StateEvent::Done { branch } => vec![format!("onerig  done: branch {branch}")],
+            StateEvent::Done { branch } => {
+                vec![crate::plain::format_done(
+                    "onerig  done",
+                    "onerig  done: branch",
+                    branch,
+                )]
+            }
             StateEvent::Phase { .. } => Vec::new(),
         }
     }

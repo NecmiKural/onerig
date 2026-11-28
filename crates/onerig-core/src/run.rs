@@ -100,20 +100,23 @@ pub fn start_with<'a>(
     new: NewRun<'_>,
     env: Env<'a>,
 ) -> Result<Finished, RunError> {
-    let main = env.git.main_checkout(cwd)?;
-    env.git.preflight(&main)?;
+    let (main, is_git) = env.git.workspace(cwd)?;
+    if is_git {
+        env.git.preflight(&main)?;
+    }
     let probes = probe_lanes(config, env.runner)?;
-    let (dir, lock, state) = create_run(&env, main, new.goal, new.base)?;
+    let (dir, lock, state) = create_run(&env, main, is_git, new.goal, new.base)?;
     let mut machine = Machine::new(config, env, dir, lock, state, probes, None);
     machine.note_run();
     machine.begin(new.plan)?;
     machine.finish()
 }
 
-/// Creates the run's directory, lock, branch and worktree.
+/// Creates the run's directory, lock, and (for git repos) branch and worktree.
 fn create_run(
     env: &Env<'_>,
     main: PathBuf,
+    is_git: bool,
     goal: &str,
     base: Option<&str>,
 ) -> Result<(RunDir, Lock, State), RunError> {
@@ -121,11 +124,16 @@ fn create_run(
     let run_id = crate::store::run_id(now, env.pid);
     let dir = RunDir::create(&main, &run_id)?;
     let lock = Lock::acquire(&dir)?;
-    env.git.ensure_excluded(&main)?;
-    let worktree = worktree_path(env.data_home, &main, &run_id);
-    let branch = format!("onerig/{run_id}");
-    env.git
-        .create_run_worktree(&main, &worktree, &branch, base.unwrap_or("HEAD"))?;
+    let (worktree, branch) = if is_git {
+        env.git.ensure_excluded(&main)?;
+        let worktree = worktree_path(env.data_home, &main, &run_id);
+        let branch = format!("onerig/{run_id}");
+        env.git
+            .create_run_worktree(&main, &worktree, &branch, base.unwrap_or("HEAD"))?;
+        (worktree, branch)
+    } else {
+        (main.clone(), String::new())
+    };
     let state = new_state(&run_id, goal, now, main, worktree, branch);
     Ok((dir, lock, state))
 }
@@ -157,7 +165,7 @@ fn open_run(
     cwd: &Path,
     run_id: Option<&str>,
 ) -> Result<(RunDir, Lock, State), RunError> {
-    let main = git.main_checkout(cwd)?;
+    let (main, _) = git.workspace(cwd)?;
     let run_id = given_or_latest(&main, run_id)?;
     let dir = RunDir::open(&main, &run_id)?;
     let lock = Lock::acquire(&dir)?;

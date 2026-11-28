@@ -633,9 +633,11 @@ pub fn new_session_id(pid: u32) -> String {
 
 pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<PathBuf> {
     let git = Git::new();
-    let main = git.main_checkout(cwd)?;
-    git.preflight(&main)?;
-    git.ensure_excluded(&main)?;
+    let (main, is_git) = git.workspace(cwd)?;
+    if is_git {
+        git.preflight(&main)?;
+        git.ensure_excluded(&main)?;
+    }
     Ok(main)
 }
 
