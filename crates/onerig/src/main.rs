@@ -284,17 +284,50 @@ fn config_path(given: Option<&Path>) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// `None` when there is no configuration file yet; an example is printed.
+/// `None` when there is no configuration file and none was created; at a
+/// terminal the owner is offered the example, otherwise it is printed.
 fn load_config(path: &Path) -> anyhow::Result<Option<Config>> {
     let allow_fake = std::env::var_os("ONERIG_TEST").is_some();
     match config::load(path, allow_fake) {
         Ok(config) => Ok(Some(config)),
         Err(error @ ConfigError::Missing(_)) => {
-            eprintln!("onerig: {error}\n\n{}", config::EXAMPLE);
+            eprintln!("onerig: {error}");
+            if offer_at_terminal(path)? {
+                return Ok(Some(config::load(path, allow_fake)?));
+            }
+            eprintln!("\n{}", config::EXAMPLE);
             Ok(None)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn offer_at_terminal(path: &Path) -> anyhow::Result<bool> {
+    let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    Ok(at_terminal && offer_example(path, &mut std::io::stdin().lock())?)
+}
+
+/// Asks whether to write the example configuration to `path`; true if it did.
+fn offer_example(path: &Path, input: &mut impl std::io::BufRead) -> anyhow::Result<bool> {
+    eprint!(
+        "Create it now from the example (Claude plans and reviews, DeepSeek and Antigravity work)? [Y/n] "
+    );
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if matches!(answer.trim().to_lowercase().as_str(), "n" | "no") {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    std::fs::write(path, config::EXAMPLE)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    eprintln!(
+        "onerig: wrote {}; edit it or use /model in chat",
+        path.display()
+    );
+    Ok(true)
 }
 
 fn warn_if_dirty(git: &Git, cwd: &Path) {
@@ -319,4 +352,27 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn the_example_is_written_unless_declined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+
+        assert!(!offer_example(&path, &mut Cursor::new("n\n")).unwrap());
+        assert!(!path.exists());
+
+        for answer in ["\n", "y\n", ""] {
+            let path = dir.path().join(format!("{}.toml", answer.len()));
+            assert!(offer_example(&path, &mut Cursor::new(answer)).unwrap());
+            assert!(config::load(&path, false).is_ok());
+        }
+        assert!(offer_example(&path, &mut Cursor::new("Y\n")).unwrap());
+        assert!(path.exists());
+    }
 }
