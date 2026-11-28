@@ -86,7 +86,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         bail!("--continue can only be used without a subcommand");
     }
     let cfg_path = config_path(cli.config.as_deref())?;
-    let Some(config) = load_config(&cfg_path)? else {
+    let Some(config) = load_config(&cfg_path, cli.config.is_none())? else {
         return Ok(ExitCode::from(2));
     };
     let stop = watch_signals()?;
@@ -285,26 +285,40 @@ fn config_path(given: Option<&Path>) -> anyhow::Result<PathBuf> {
 }
 
 /// `None` when there is no configuration file and none was created; at a
-/// terminal the owner is offered the example, otherwise it is printed.
-fn load_config(path: &Path) -> anyhow::Result<Option<Config>> {
+/// terminal the default path is created automatically, `--config` offers `[Y/n]`,
+/// and non-terminals print the example.
+fn load_config(path: &Path, is_default: bool) -> anyhow::Result<Option<Config>> {
     let allow_fake = std::env::var_os("ONERIG_TEST").is_some();
     match config::load(path, allow_fake) {
         Ok(config) => Ok(Some(config)),
         Err(error @ ConfigError::Missing(_)) => {
-            eprintln!("onerig: {error}");
-            if offer_at_terminal(path)? {
-                return Ok(Some(config::load(path, allow_fake)?));
-            }
-            eprintln!("\n{}", config::EXAMPLE);
-            Ok(None)
+            load_missing_config(path, &error, is_default, allow_fake, at_terminal())
         }
         Err(error) => Err(error.into()),
     }
 }
 
-fn offer_at_terminal(path: &Path) -> anyhow::Result<bool> {
-    let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    Ok(at_terminal && offer_example(path, &mut std::io::stdin().lock())?)
+fn load_missing_config(
+    path: &Path,
+    error: &ConfigError,
+    is_default: bool,
+    allow_fake: bool,
+    is_tty: bool,
+) -> anyhow::Result<Option<Config>> {
+    if is_default && is_tty {
+        write_example_config(path)?;
+        return Ok(Some(config::load(path, allow_fake)?));
+    }
+    eprintln!("onerig: {error}");
+    if is_tty && offer_example(path, &mut std::io::stdin().lock())? {
+        return Ok(Some(config::load(path, allow_fake)?));
+    }
+    eprintln!("\n{}", config::EXAMPLE);
+    Ok(None)
+}
+
+fn at_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// Asks whether to write the example configuration to `path`; true if it did.
@@ -317,6 +331,11 @@ fn offer_example(path: &Path, input: &mut impl std::io::BufRead) -> anyhow::Resu
     if matches!(answer.trim().to_lowercase().as_str(), "n" | "no") {
         return Ok(false);
     }
+    write_example_config(path)?;
+    Ok(true)
+}
+
+fn write_example_config(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
@@ -324,10 +343,10 @@ fn offer_example(path: &Path, input: &mut impl std::io::BufRead) -> anyhow::Resu
     std::fs::write(path, config::EXAMPLE)
         .with_context(|| format!("cannot write {}", path.display()))?;
     eprintln!(
-        "onerig: wrote {}; edit it or use /model in chat",
+        "onerig: created {} with defaults; edit it or use /model in chat",
         path.display()
     );
-    Ok(true)
+    Ok(())
 }
 
 fn warn_if_dirty(git: &Git, cwd: &Path) {
@@ -374,5 +393,20 @@ mod tests {
         }
         assert!(offer_example(&path, &mut Cursor::new("Y\n")).unwrap());
         assert!(path.exists());
+
+        let auto_path = dir.path().join("auto/config.toml");
+        let missing = ConfigError::Missing(auto_path.clone());
+        assert!(
+            load_missing_config(&auto_path, &missing, false, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!auto_path.exists());
+        assert!(
+            load_missing_config(&auto_path, &missing, true, false, true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(auto_path.exists());
     }
 }

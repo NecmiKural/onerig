@@ -99,8 +99,9 @@ cargo install onerig
 
 onerig needs git and the harness CLIs your lanes use (`claude`, `codex`,
 `agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
-(or `--config <file>`); when there is none, it offers to create one from an
-example at a terminal, and prints the example otherwise.
+(or `--config <file>`); when the default config is missing at a terminal, onerig
+creates it from the example automatically (`--config` offers `[Y/n]`, and
+non-terminals print the example).
 
 ## Commands
 
