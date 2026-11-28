@@ -181,7 +181,16 @@ impl Git {
 
     /// The repository's main checkout, from it or from any linked worktree.
     pub fn main_checkout(&self, cwd: &Path) -> Result<PathBuf, GitError> {
-        let listing = self.run(cwd, &["worktree", "list", "--porcelain"])?;
+        let listing = self
+            .run(cwd, &["worktree", "list", "--porcelain"])
+            .map_err(|err| match &err {
+                GitError::Failed { stderr, .. } if stderr.contains("not a git repository") => {
+                    GitError::Preflight(
+                        "not inside a git repository; `cd` into a project directory (or run `git init` and make a first commit) and try again".into(),
+                    )
+                }
+                _ => err,
+            })?;
         first_worktree(&listing).ok_or_else(|| GitError::Failed {
             command: command_line(cwd, &["worktree", "list", "--porcelain"]),
             stderr: "no worktree listed".into(),
@@ -595,5 +604,14 @@ mod tests {
 
         assert!(matches!(&error, GitError::Failed { command, stderr }
             if command.ends_with("rev-parse HEAD") && !stderr.is_empty()));
+    }
+
+    #[test]
+    fn main_checkout_outside_a_git_repo_explains_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Git::new().main_checkout(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, GitError::Preflight(msg) if msg.contains("not inside a git repository"))
+        );
     }
 }
