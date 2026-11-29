@@ -94,8 +94,10 @@ fn sort_lanes(config: &Config, data_home: &Path) -> anyhow::Result<Sorted> {
 pub fn lanes_in_roles(config: &Config) -> Vec<&String> {
     let roles = &config.roles;
     let mut names: Vec<&String> = Vec::new();
-    for name in [&roles.planner, &roles.reviewer]
-        .into_iter()
+    for name in roles
+        .planner
+        .iter()
+        .chain(&roles.reviewer)
         .chain(&roles.worker)
     {
         if !names.contains(&name) {

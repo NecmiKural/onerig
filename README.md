@@ -71,9 +71,12 @@ The file lives at `$XDG_CONFIG_HOME/onerig/config.toml`
 (`~/.config/onerig/config.toml` by default); `--config` points elsewhere.
 Any automatic lane (`claude`, `codex` with `provider = "deepseek"` or
 `"openai"`, or `agy` in `direct` mode) can fill any role (`planner`, `reviewer`,
-`worker`), and `worker` also accepts `agy` in `handover` mode. Both role
-assignments and the ordered `worker` fail-over chain can be edited in
-`config.toml` or interactively in chat with `/model`.
+`worker`), and `worker` also accepts `agy` in `handover` mode. Every role
+supports an ordered fail-over chain (editable in `config.toml` or `/model`):
+when a lane hits quota/rate limits, onerig moves to the next lane automatically.
+When run outside a git repository (for example, in a document or office project
+folder), onerig chats, plans, and works directly in that directory without
+creating branches.
 
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
 - **DeepSeek / OpenAI (`codex`)** runs through `codex exec` with its own

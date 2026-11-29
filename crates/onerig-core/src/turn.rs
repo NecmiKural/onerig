@@ -214,10 +214,33 @@ fn closing_rules(is_side_turn: bool) -> String {
     )
 }
 
-/// Runs one chat planner turn (retried once on invalid structured output or non-quota error).
+/// Runs one chat planner turn across `config.roles.planner` in fail-over order
+/// (retrying each lane once on invalid structured output or non-quota error).
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn(
     config: &Config,
+    runner: &mut dyn Runner,
+    stop: &Halt,
+    cwd: &Path,
+    raw_dir: &Path,
+    raw_seq: &mut u64,
+    input: &TurnPrompt<'_>,
+    on_event: &mut dyn FnMut(HarnessEvent),
+) -> TurnResult {
+    let mut last_err = "planner turn failed".to_string();
+    for lane in &config.roles.planner {
+        match run_turn_on_lane(lane, runner, stop, cwd, raw_dir, raw_seq, input, on_event) {
+            TurnResult::Answered(answer) => return TurnResult::Answered(answer),
+            TurnResult::Stopped => return TurnResult::Stopped,
+            TurnResult::Failed(msg) => last_err = msg,
+        }
+    }
+    TurnResult::Failed(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turn_on_lane(
+    lane: &str,
     runner: &mut dyn Runner,
     stop: &Halt,
     cwd: &Path,
@@ -232,7 +255,7 @@ pub fn run_turn(
             return TurnResult::Stopped;
         }
         let job = build_job(cwd, raw_dir, raw_seq, input, retry_error.as_deref());
-        let outcome = runner.run(&config.roles.planner, &job, &mut |_| {}, on_event);
+        let outcome = runner.run(lane, &job, &mut |_| {}, on_event);
         if stop.is_set() {
             return TurnResult::Stopped;
         }
@@ -675,5 +698,53 @@ mod tests {
         let proposal = prop.proposal.expect("proposal should be present");
         assert!(proposal.goal.contains("subtract"));
         assert_eq!(proposal.plan.tasks.len(), 1);
+    }
+
+    #[test]
+    fn run_turn_fails_over_to_next_planner_lane_on_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg();
+        config.roles.planner.push("deepseek".into());
+        let mut runner = Scripted {
+            outcomes: VecDeque::from([
+                Outcome::Failed {
+                    kind: FailureKind::Quota,
+                    message: "quota hit".into(),
+                    reset_at: None,
+                },
+                Outcome::Done {
+                    text: String::new(),
+                    structured: Some(
+                        json!({ "reply": "From backup planner.", "goal": "", "tasks": [] }),
+                    ),
+                },
+            ]),
+            prompts: Vec::new(),
+            raw_logs: Vec::new(),
+        };
+        let stop = Halt::new();
+        let mut seq = 1;
+        let res = run_turn(
+            &config,
+            &mut runner,
+            &stop,
+            dir.path(),
+            dir.path(),
+            &mut seq,
+            &TurnPrompt {
+                messages: &[],
+                waiting: None,
+                active_run: None,
+                retry_error: None,
+            },
+            &mut |_| {},
+        );
+        assert_eq!(
+            res,
+            TurnResult::Answered(TurnAnswer {
+                reply: "From backup planner.".into(),
+                proposal: None,
+            })
+        );
     }
 }

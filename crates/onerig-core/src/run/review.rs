@@ -11,9 +11,9 @@ impl Machine<'_> {
         let Some(prompt) = self.review_prompt()? else {
             return Ok(());
         };
-        let lane = self.config.roles.reviewer.clone();
+        let lanes = self.config.roles.reviewer.clone();
         match self.ask(
-            &lane,
+            &lanes,
             Role::Reviewer,
             &prompt,
             VERDICT_SCHEMA,

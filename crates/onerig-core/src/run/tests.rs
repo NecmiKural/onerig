@@ -821,3 +821,42 @@ fn plain_directory_without_git_executes_and_reviews_in_place() {
         LogEntry::State(StateEvent::Done { branch }) if branch.is_empty()
     )));
 }
+
+#[test]
+fn planner_and_reviewer_fail_over_when_the_first_lane_hits_quota() {
+    let mut backup_plan = plan(1);
+    backup_plan["lane"] = json!("w2");
+    let mut backup_approve = approve();
+    backup_approve["lane"] = json!("w2");
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            fail("plan", "quota"),
+            backup_plan,
+            work("w1", "a.txt"),
+            fail("review", "quota"),
+            backup_approve,
+        ],
+    );
+    let mut cfg = f.config.clone();
+    cfg.roles.planner.push("w2".into());
+    cfg.roles.reviewer.push("w2".into());
+    let git = Git::new();
+    let stop = Halt::new();
+    let mut runner = FakeRunner::new(&f.script, stop.clone()).unwrap();
+    let mut sink = |_: &LogRecord| {};
+    let env = Env {
+        git: &git,
+        runner: &mut runner,
+        clock: &|| 1_795_464_900_000,
+        pid: 1,
+        stop: &stop,
+        sink: &mut sink,
+        data_home: &f.data,
+    };
+
+    let finished = start(&cfg, &f.main, "failover", env).unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+}

@@ -133,7 +133,7 @@ fn blocked_by(
     }
 }
 
-fn is_exhausted(mark: LaneMark, now_ms: u64) -> bool {
+pub(crate) fn is_exhausted(mark: LaneMark, now_ms: u64) -> bool {
     mark.exhausted && mark.exhausted_until.is_none_or(|until| until > now_ms)
 }
 

@@ -7,7 +7,7 @@ use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::format::{LogFormatter, format_transcript_entry};
-use crate::chat::picker::{ModelPicker, PickerAction, lane_summary, worker_summary};
+use crate::chat::picker::{ModelPicker, PickerAction, role_chain_summary};
 use crate::lanes::lanes_in_roles;
 use crate::plain;
 
@@ -104,9 +104,15 @@ impl Chat {
             })
             .collect();
         self.role_summary = [
-            format!("plan: {}", lane_summary(config, &config.roles.planner)),
-            format!("rev : {}", lane_summary(config, &config.roles.reviewer)),
-            format!("work: {}", worker_summary(config)),
+            format!(
+                "plan: {}",
+                role_chain_summary(config, &config.roles.planner)
+            ),
+            format!(
+                "rev : {}",
+                role_chain_summary(config, &config.roles.reviewer)
+            ),
+            format!("work: {}", role_chain_summary(config, &config.roles.worker)),
         ];
         if let Some(picker) = &mut self.picker {
             picker.sync_config(config.clone());

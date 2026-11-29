@@ -112,7 +112,7 @@ impl Machine<'_> {
         )
     }
 
-    fn mark_exhausted(&mut self, lane: &str, until: Option<u64>) {
+    pub(super) fn mark_exhausted(&mut self, lane: &str, until: Option<u64>) {
         let mark = LaneMark {
             exhausted: true,
             exhausted_until: until,

@@ -3,9 +3,9 @@
 
 use onerig_core::adapter::agy;
 use onerig_core::catalog::{
-    LaneSpec, ProviderId, RoleSlot, add_worker_lane, any_agy_risk_accepted, default_models,
-    move_worker_lane, provider_of, providers_for_single_role, providers_for_worker,
-    remove_worker_lane, set_role_lane, set_worker_lane,
+    LaneSpec, ProviderId, RoleSlot, add_chain_lane, any_agy_risk_accepted, default_models,
+    move_chain_lane, provider_of, providers_for_single_role, providers_for_worker,
+    remove_chain_lane, role_lanes, set_chain_lane,
 };
 use onerig_core::config::{Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -25,10 +25,8 @@ pub struct PickerView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditTarget {
-    Planner,
-    Reviewer,
-    WorkerEdit(usize),
-    WorkerAdd,
+    Edit(RoleSlot, usize),
+    Add(RoleSlot),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +34,8 @@ enum Step {
     Roles {
         selected: usize,
     },
-    WorkerChain {
+    RoleChain {
+        slot: RoleSlot,
         selected: usize,
         notice: Option<String>,
     },
@@ -92,7 +91,7 @@ impl ModelPicker {
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         match self.step.clone() {
             Step::Roles { selected } => self.on_roles(key, selected),
-            Step::WorkerChain { selected, .. } => self.on_worker_chain(key, selected),
+            Step::RoleChain { slot, selected, .. } => self.on_role_chain(key, slot, selected),
             Step::ChooseProvider { target, selected } => {
                 self.on_choose_provider(key, target, selected)
             }
@@ -127,62 +126,67 @@ impl ModelPicker {
                 PickerAction::None
             }
             KeyCode::Enter => {
-                match selected {
-                    0 => self.open_provider(EditTarget::Planner),
-                    1 => self.open_provider(EditTarget::Reviewer),
-                    _ => {
-                        self.step = Step::WorkerChain {
-                            selected: 0,
-                            notice: None,
-                        };
-                    }
-                }
+                let slot = slot_for_row(selected);
+                self.step = Step::RoleChain {
+                    slot,
+                    selected: 0,
+                    notice: None,
+                };
                 PickerAction::None
             }
             _ => PickerAction::None,
         }
     }
 
-    fn on_worker_chain(&mut self, key: KeyEvent, selected: usize) -> PickerAction {
-        if let Some(action) = self.on_worker_nav_or_reorder(key, selected) {
+    fn on_role_chain(&mut self, key: KeyEvent, slot: RoleSlot, selected: usize) -> PickerAction {
+        if let Some(action) = self.on_chain_nav_or_reorder(key, slot, selected) {
             return action;
         }
-        let len = self.config.roles.worker.len();
+        let len = role_lanes(&self.config, slot).len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.step = Step::Roles { selected: 2 };
+                self.step = Step::Roles {
+                    selected: row_for_slot(slot),
+                };
                 PickerAction::None
             }
             KeyCode::Enter if len > 0 => {
-                self.open_provider(EditTarget::WorkerEdit(selected));
+                self.open_provider(EditTarget::Edit(slot, selected));
                 PickerAction::None
             }
             KeyCode::Char('a') => {
-                self.open_provider(EditTarget::WorkerAdd);
+                self.open_provider(EditTarget::Add(slot));
                 PickerAction::None
             }
-            KeyCode::Char('x') | KeyCode::Delete => self.delete_worker(selected),
+            KeyCode::Char('x') | KeyCode::Delete => self.delete_chain_lane(slot, selected),
             _ => PickerAction::None,
         }
     }
 
-    fn on_worker_nav_or_reorder(&mut self, key: KeyEvent, selected: usize) -> Option<PickerAction> {
-        let len = self.config.roles.worker.len();
+    fn on_chain_nav_or_reorder(
+        &mut self,
+        key: KeyEvent,
+        slot: RoleSlot,
+        selected: usize,
+    ) -> Option<PickerAction> {
+        let len = role_lanes(&self.config, slot).len();
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up if shift => Some(self.move_worker(selected, -1)),
-            KeyCode::Char('[') => Some(self.move_worker(selected, -1)),
-            KeyCode::Down if shift => Some(self.move_worker(selected, 1)),
-            KeyCode::Char(']') => Some(self.move_worker(selected, 1)),
+            KeyCode::Up if shift => Some(self.move_chain(slot, selected, -1)),
+            KeyCode::Char('[') => Some(self.move_chain(slot, selected, -1)),
+            KeyCode::Down if shift => Some(self.move_chain(slot, selected, 1)),
+            KeyCode::Char(']') => Some(self.move_chain(slot, selected, 1)),
             KeyCode::Up => {
-                self.step = Step::WorkerChain {
+                self.step = Step::RoleChain {
+                    slot,
                     selected: selected.saturating_sub(1),
                     notice: None,
                 };
                 Some(PickerAction::None)
             }
             KeyCode::Down => {
-                self.step = Step::WorkerChain {
+                self.step = Step::RoleChain {
+                    slot,
                     selected: (selected + 1).min(len.saturating_sub(1)),
                     notice: None,
                 };
@@ -192,39 +196,50 @@ impl ModelPicker {
         }
     }
 
-    fn move_worker(&mut self, selected: usize, delta: isize) -> PickerAction {
+    fn move_chain(&mut self, slot: RoleSlot, selected: usize, delta: isize) -> PickerAction {
         let mut next = self.config.clone();
-        if let Some(new_idx) = move_worker_lane(&mut next, selected, delta) {
+        if let Some(new_idx) = move_chain_lane(&mut next, slot, selected, delta) {
             self.config = next.clone();
-            self.step = Step::WorkerChain {
+            self.step = Step::RoleChain {
+                slot,
                 selected: new_idx,
                 notice: None,
             };
             return PickerAction::Apply(
                 next,
-                format!("worker order: {}", worker_summary(&self.config)),
+                format!(
+                    "{} order: {}",
+                    slot.label(),
+                    role_lanes(&self.config, slot).join(" → ")
+                ),
             );
         }
         PickerAction::None
     }
 
-    fn delete_worker(&mut self, selected: usize) -> PickerAction {
+    fn delete_chain_lane(&mut self, slot: RoleSlot, selected: usize) -> PickerAction {
         let mut next = self.config.clone();
-        match remove_worker_lane(&mut next, selected) {
+        match remove_chain_lane(&mut next, slot, selected) {
             Ok(()) => {
-                let new_sel = selected.min(next.roles.worker.len().saturating_sub(1));
+                let new_sel = selected.min(role_lanes(&next, slot).len().saturating_sub(1));
                 self.config = next.clone();
-                self.step = Step::WorkerChain {
+                self.step = Step::RoleChain {
+                    slot,
                     selected: new_sel,
                     notice: None,
                 };
                 PickerAction::Apply(
                     next,
-                    format!("worker order: {}", worker_summary(&self.config)),
+                    format!(
+                        "{} order: {}",
+                        slot.label(),
+                        role_lanes(&self.config, slot).join(" → ")
+                    ),
                 )
             }
             Err(msg) => {
-                self.step = Step::WorkerChain {
+                self.step = Step::RoleChain {
+                    slot,
                     selected,
                     notice: Some(msg.to_string()),
                 };
@@ -467,32 +482,29 @@ impl ModelPicker {
             accept_vendor_terms_risk: accept_risk,
         };
         let summary = match target {
-            EditTarget::Planner => {
-                set_role_lane(&mut next, RoleSlot::Planner, spec);
-                self.step = Step::Roles { selected: 0 };
-                format!("planner → {} ({model})", provider.label())
-            }
-            EditTarget::Reviewer => {
-                set_role_lane(&mut next, RoleSlot::Reviewer, spec);
-                self.step = Step::Roles { selected: 1 };
-                format!("reviewer → {} ({model})", provider.label())
-            }
-            EditTarget::WorkerEdit(idx) => {
-                set_worker_lane(&mut next, idx, spec);
-                self.step = Step::WorkerChain {
+            EditTarget::Edit(slot, idx) => {
+                set_chain_lane(&mut next, slot, idx, spec);
+                self.step = Step::RoleChain {
+                    slot,
                     selected: idx,
                     notice: None,
                 };
-                format!("worker[{}] → {} ({model})", idx + 1, provider.label())
+                format!(
+                    "{}[{}] → {} ({model})",
+                    slot.label(),
+                    idx + 1,
+                    provider.label()
+                )
             }
-            EditTarget::WorkerAdd => {
-                let name = add_worker_lane(&mut next, spec);
-                let idx = next.roles.worker.len().saturating_sub(1);
-                self.step = Step::WorkerChain {
+            EditTarget::Add(slot) => {
+                let name = add_chain_lane(&mut next, slot, spec);
+                let idx = role_lanes(&next, slot).len().saturating_sub(1);
+                self.step = Step::RoleChain {
+                    slot,
                     selected: idx,
                     notice: None,
                 };
-                format!("worker added: {name} ({model})")
+                format!("{} added: {name} ({model})", slot.label())
             }
         };
         self.config = next.clone();
@@ -501,14 +513,14 @@ impl ModelPicker {
 
     fn back_from_provider(&mut self, target: EditTarget) {
         self.step = match target {
-            EditTarget::Planner => Step::Roles { selected: 0 },
-            EditTarget::Reviewer => Step::Roles { selected: 1 },
-            EditTarget::WorkerEdit(idx) => Step::WorkerChain {
+            EditTarget::Edit(slot, idx) => Step::RoleChain {
+                slot,
                 selected: idx,
                 notice: None,
             },
-            EditTarget::WorkerAdd => Step::WorkerChain {
-                selected: self.config.roles.worker.len().saturating_sub(1),
+            EditTarget::Add(slot) => Step::RoleChain {
+                slot,
+                selected: role_lanes(&self.config, slot).len().saturating_sub(1),
                 notice: None,
             },
         };
@@ -516,10 +528,8 @@ impl ModelPicker {
 
     fn current_lane(&self, target: EditTarget) -> Option<&Lane> {
         let name = match target {
-            EditTarget::Planner => &self.config.roles.planner,
-            EditTarget::Reviewer => &self.config.roles.reviewer,
-            EditTarget::WorkerEdit(idx) => self.config.roles.worker.get(idx)?,
-            EditTarget::WorkerAdd => return None,
+            EditTarget::Edit(slot, idx) => role_lanes(&self.config, slot).get(idx)?,
+            EditTarget::Add(_) => return None,
         };
         self.config.lanes.get(name)
     }
@@ -539,9 +549,11 @@ impl ModelPicker {
     pub fn view(&self) -> PickerView {
         match &self.step {
             Step::Roles { selected } => self.view_roles(*selected),
-            Step::WorkerChain { selected, notice } => {
-                self.view_workers(*selected, notice.as_deref())
-            }
+            Step::RoleChain {
+                slot,
+                selected,
+                notice,
+            } => self.view_chain(*slot, *selected, notice.as_deref()),
             Step::ChooseProvider { target, selected } => self.view_providers(*target, *selected),
             Step::ChooseModel {
                 provider,
@@ -576,13 +588,16 @@ impl ModelPicker {
         let rows = [
             format!(
                 "planner : {}",
-                lane_summary(&self.config, &self.config.roles.planner)
+                role_chain_summary(&self.config, &self.config.roles.planner)
             ),
             format!(
                 "reviewer: {}",
-                lane_summary(&self.config, &self.config.roles.reviewer)
+                role_chain_summary(&self.config, &self.config.roles.reviewer)
             ),
-            format!("worker  : {}", worker_summary(&self.config)),
+            format!(
+                "worker  : {}",
+                role_chain_summary(&self.config, &self.config.roles.worker)
+            ),
         ];
         PickerView {
             title: " Models & Providers ".into(),
@@ -591,11 +606,8 @@ impl ModelPicker {
         }
     }
 
-    fn view_workers(&self, selected: usize, notice: Option<&str>) -> PickerView {
-        let mut lines: Vec<PickerLine> = self
-            .config
-            .roles
-            .worker
+    fn view_chain(&self, slot: RoleSlot, selected: usize, notice: Option<&str>) -> PickerView {
+        let mut lines: Vec<PickerLine> = role_lanes(&self.config, slot)
             .iter()
             .enumerate()
             .map(|(i, name)| PickerLine {
@@ -609,8 +621,13 @@ impl ModelPicker {
                 selected: false,
             });
         }
+        let title = match slot {
+            RoleSlot::Planner => " Planner Fail-Over Chain ",
+            RoleSlot::Reviewer => " Reviewer Fail-Over Chain ",
+            RoleSlot::Worker => " Worker Fail-Over Chain ",
+        };
         PickerView {
-            title: " Worker Fail-Over Chain ".into(),
+            title: title.into(),
             lines,
             footer: "Enter edit  a add  x remove  [/] reorder  Esc back".into(),
         }
@@ -701,19 +718,40 @@ fn to_picker_lines(rows: impl IntoIterator<Item = String>, selected: usize) -> V
         .collect()
 }
 
+fn slot_for_row(row: usize) -> RoleSlot {
+    match row {
+        0 => RoleSlot::Planner,
+        1 => RoleSlot::Reviewer,
+        _ => RoleSlot::Worker,
+    }
+}
+
+fn row_for_slot(slot: RoleSlot) -> usize {
+    match slot {
+        RoleSlot::Planner => 0,
+        RoleSlot::Reviewer => 1,
+        RoleSlot::Worker => 2,
+    }
+}
+
 fn providers_for(target: EditTarget) -> &'static [ProviderId] {
-    match target {
-        EditTarget::Planner | EditTarget::Reviewer => providers_for_single_role(),
-        EditTarget::WorkerEdit(_) | EditTarget::WorkerAdd => providers_for_worker(),
+    let slot = match target {
+        EditTarget::Edit(slot, _) | EditTarget::Add(slot) => slot,
+    };
+    match slot {
+        RoleSlot::Planner | RoleSlot::Reviewer => providers_for_single_role(),
+        RoleSlot::Worker => providers_for_worker(),
     }
 }
 
 fn target_label(target: EditTarget) -> &'static str {
     match target {
-        EditTarget::Planner => "planner",
-        EditTarget::Reviewer => "reviewer",
-        EditTarget::WorkerEdit(_) => "worker lane",
-        EditTarget::WorkerAdd => "new worker lane",
+        EditTarget::Edit(RoleSlot::Planner, _) => "planner lane",
+        EditTarget::Edit(RoleSlot::Reviewer, _) => "reviewer lane",
+        EditTarget::Edit(RoleSlot::Worker, _) => "worker lane",
+        EditTarget::Add(RoleSlot::Planner) => "new planner lane",
+        EditTarget::Add(RoleSlot::Reviewer) => "new reviewer lane",
+        EditTarget::Add(RoleSlot::Worker) => "new worker lane",
     }
 }
 
@@ -762,8 +800,12 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
     format!("{name} [{detail}]")
 }
 
-pub fn worker_summary(config: &Config) -> String {
-    config.roles.worker.join(" → ")
+pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
+    if lanes.len() == 1 {
+        lane_summary(config, &lanes[0])
+    } else {
+        lanes.join(" → ")
+    }
 }
 
 /// Fetches live models from `agy models` (never starts a model turn).
@@ -799,8 +841,10 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, Vec::new());
 
+        // Enter Planner chain, Enter index 0 -> ChooseProvider -> OpenAI (1) -> gpt-5.4 (0).
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
-        // Move to OpenAI (index 1), select it, then pick first model (gpt-5.4).
+        assert!(picker.view().title.contains("Planner Fail-Over"));
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter));
         let action = picker.handle_key(key(KeyCode::Enter));
@@ -810,13 +854,23 @@ mod tests {
         };
         assert!(summary.contains("OpenAI"));
         assert_eq!(
-            updated.lanes[&updated.roles.planner].provider,
+            updated.lanes[&updated.roles.planner[0]].provider,
             Some(CodexProvider::Openai)
         );
         assert_eq!(
-            updated.lanes[&updated.roles.planner].model.as_deref(),
+            updated.lanes[&updated.roles.planner[0]].model.as_deref(),
             Some("gpt-5.4")
         );
+
+        // Add backup DeepSeek planner lane in the planner chain.
+        picker.handle_key(key(KeyCode::Char('a')));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter));
+        let PickerAction::Apply(with_backup, _) = picker.handle_key(key(KeyCode::Enter)) else {
+            panic!("expected backup planner Apply");
+        };
+        assert_eq!(with_backup.roles.planner.len(), 2);
     }
 
     #[test]
@@ -872,8 +926,9 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, vec![("gemini-4-neon-high".into(), "Neon".into())]);
 
-        // Reviewer (row 1) -> AgyDirect (row 3) -> live model 0 -> ConfirmRisk.
+        // Reviewer (row 1) -> chain item 0 -> AgyDirect (row 3) -> live model 0 -> ConfirmRisk.
         picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         for _ in 0..3 {
             picker.handle_key(key(KeyCode::Down));
@@ -885,7 +940,7 @@ mod tests {
         let PickerAction::Apply(updated, _) = picker.handle_key(key(KeyCode::Char('y'))) else {
             panic!("expected Apply on y");
         };
-        assert!(updated.lanes[&updated.roles.reviewer].accept_vendor_terms_risk);
+        assert!(updated.lanes[&updated.roles.reviewer[0]].accept_vendor_terms_risk);
     }
 
     #[test]
@@ -912,7 +967,8 @@ mod tests {
         assert_eq!(lane_summary(&cfg, "missing"), "missing");
 
         let mut picker = ModelPicker::new(cfg, Vec::new());
-        // Planner -> Claude -> move to [Custom model...], test Esc back and custom entry.
+        // Planner -> chain 0 -> Claude -> move to [Custom model...], test Esc back and custom entry.
+        picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         assert!(picker.view().footer.contains("effort:"));
@@ -931,11 +987,11 @@ mod tests {
             panic!("expected custom Apply");
         };
         assert_eq!(
-            saved.lanes[&saved.roles.planner].model.as_deref(),
+            saved.lanes[&saved.roles.planner[0]].model.as_deref(),
             Some("m1")
         );
 
-        // Back from Custom -> ChooseModel -> ChooseProvider -> Roles.
+        // Back from Custom -> ChooseModel -> ChooseProvider -> RoleChain -> Roles.
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         for _ in 0..5 {
@@ -944,11 +1000,13 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Esc));
         picker.handle_key(key(KeyCode::Esc));
-        assert!(picker.view().title.contains("Provider for planner"));
+        assert!(picker.view().title.contains("Provider for planner lane"));
+        picker.handle_key(key(KeyCode::Esc));
+        assert!(picker.view().title.contains("Planner Fail-Over"));
         picker.handle_key(key(KeyCode::Esc));
         assert!(picker.view().title.contains("Models & Providers"));
 
-        // Worker edit & ConfirmRisk cancel ('n') & WorkerChain Esc.
+        // Worker edit & ConfirmRisk cancel ('n') & RoleChain Esc.
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter));
@@ -997,8 +1055,26 @@ mod tests {
             PickerAction::Close
         );
 
+        assert_eq!(
+            target_label(EditTarget::Edit(RoleSlot::Reviewer, 0)),
+            "reviewer lane"
+        );
+        assert_eq!(
+            target_label(EditTarget::Add(RoleSlot::Planner)),
+            "new planner lane"
+        );
+        assert_eq!(
+            target_label(EditTarget::Add(RoleSlot::Reviewer)),
+            "new reviewer lane"
+        );
+        assert_eq!(
+            target_label(EditTarget::Add(RoleSlot::Worker)),
+            "new worker lane"
+        );
+
         // Model list cursor Tab/Up/Down on Claude.
         let mut m = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Down));

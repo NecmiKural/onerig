@@ -8,6 +8,17 @@ use crate::config::{CodexProvider, Config, Effort, HarnessKind, Lane, Mode};
 pub enum RoleSlot {
     Planner,
     Reviewer,
+    Worker,
+}
+
+impl RoleSlot {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoleSlot::Planner => "planner",
+            RoleSlot::Reviewer => "reviewer",
+            RoleSlot::Worker => "worker",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,35 +169,29 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
     }
 }
 
-/// Updates `planner` or `reviewer` to `spec`, forking a new lane name if shared.
-pub fn set_role_lane(config: &mut Config, slot: RoleSlot, spec: LaneSpec) {
-    let current = role_name(config, slot).to_string();
-    let default_name = match slot {
-        RoleSlot::Planner => "plan",
-        RoleSlot::Reviewer => "review",
-    };
-    let target = if !used_outside_slot(config, slot, &current) {
-        current
-    } else {
-        allocate_lane_name(config, default_name)
-    };
-    let bin = preserved_bin(config.lanes.get(&target), spec.provider);
-    config
-        .lanes
-        .insert(target.clone(), lane_from_spec(&spec, bin));
+/// Returns the ordered lane chain for `slot`.
+pub fn role_lanes(config: &Config, slot: RoleSlot) -> &[String] {
     match slot {
-        RoleSlot::Planner => config.roles.planner = target,
-        RoleSlot::Reviewer => config.roles.reviewer = target,
+        RoleSlot::Planner => &config.roles.planner,
+        RoleSlot::Reviewer => &config.roles.reviewer,
+        RoleSlot::Worker => &config.roles.worker,
     }
 }
 
-/// Updates `roles.worker[index]` to `spec`, forking if shared with planner/reviewer.
-pub fn set_worker_lane(config: &mut Config, index: usize, spec: LaneSpec) {
-    let Some(current) = config.roles.worker.get(index).cloned() else {
+fn role_lanes_mut(config: &mut Config, slot: RoleSlot) -> &mut Vec<String> {
+    match slot {
+        RoleSlot::Planner => &mut config.roles.planner,
+        RoleSlot::Reviewer => &mut config.roles.reviewer,
+        RoleSlot::Worker => &mut config.roles.worker,
+    }
+}
+
+/// Updates lane `index` in `slot`, forking a new lane name if shared elsewhere.
+pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: LaneSpec) {
+    let Some(current) = role_lanes(config, slot).get(index).cloned() else {
         return;
     };
-    let shared_with_single = current == config.roles.planner || current == config.roles.reviewer;
-    let target = if shared_with_single {
+    let target = if used_outside(config, slot, index, &current) {
         allocate_lane_name(config, spec.provider.base_lane_name())
     } else {
         current
@@ -195,44 +200,53 @@ pub fn set_worker_lane(config: &mut Config, index: usize, spec: LaneSpec) {
     config
         .lanes
         .insert(target.clone(), lane_from_spec(&spec, bin));
-    config.roles.worker[index] = target;
+    role_lanes_mut(config, slot)[index] = target;
 }
 
-/// Appends a new lane built from `spec` to `roles.worker` and returns its name.
-pub fn add_worker_lane(config: &mut Config, spec: LaneSpec) -> String {
+/// Appends a new lane built from `spec` to `slot` and returns its name.
+pub fn add_chain_lane(config: &mut Config, slot: RoleSlot, spec: LaneSpec) -> String {
     let name = allocate_lane_name(config, spec.provider.base_lane_name());
     config
         .lanes
         .insert(name.clone(), lane_from_spec(&spec, None));
-    config.roles.worker.push(name.clone());
+    role_lanes_mut(config, slot).push(name.clone());
     name
 }
 
-/// Removes `roles.worker[index]` unless doing so leaves zero active worker lanes.
-pub fn remove_worker_lane(config: &mut Config, index: usize) -> Result<(), &'static str> {
-    if index >= config.roles.worker.len() {
-        return Err("worker lane index out of range");
+/// Removes lane `index` from `slot` unless doing so leaves zero active lanes.
+pub fn remove_chain_lane(
+    config: &mut Config,
+    slot: RoleSlot,
+    index: usize,
+) -> Result<(), &'static str> {
+    let lanes = role_lanes(config, slot);
+    if index >= lanes.len() {
+        return Err("lane index out of range");
     }
-    let has_other_active = config
-        .roles
-        .worker
+    let has_other_active = lanes
         .iter()
         .enumerate()
         .any(|(i, name)| i != index && !config.lanes[name].is_off());
     if !has_other_active {
-        return Err("at least one active worker lane must remain");
+        return Err("at least one active lane must remain");
     }
-    config.roles.worker.remove(index);
+    role_lanes_mut(config, slot).remove(index);
     Ok(())
 }
 
-/// Moves `roles.worker[index]` by `delta` (-1 or +1) and returns the new index.
-pub fn move_worker_lane(config: &mut Config, index: usize, delta: isize) -> Option<usize> {
+/// Moves lane `index` in `slot` by `delta` (-1 or +1) and returns the new index.
+pub fn move_chain_lane(
+    config: &mut Config,
+    slot: RoleSlot,
+    index: usize,
+    delta: isize,
+) -> Option<usize> {
+    let lanes = role_lanes_mut(config, slot);
     let target = index.checked_add_signed(delta)?;
-    if target >= config.roles.worker.len() || target == index {
+    if target >= lanes.len() || target == index {
         return None;
     }
-    config.roles.worker.swap(index, target);
+    lanes.swap(index, target);
     Some(target)
 }
 
@@ -244,19 +258,15 @@ pub fn any_agy_risk_accepted(config: &Config) -> bool {
         .any(|lane| lane.harness == HarnessKind::Agy && lane.accept_vendor_terms_risk)
 }
 
-fn role_name(config: &Config, slot: RoleSlot) -> &str {
-    match slot {
-        RoleSlot::Planner => &config.roles.planner,
-        RoleSlot::Reviewer => &config.roles.reviewer,
-    }
-}
-
-fn used_outside_slot(config: &Config, slot: RoleSlot, name: &str) -> bool {
-    let in_other_single = match slot {
-        RoleSlot::Planner => config.roles.reviewer == name,
-        RoleSlot::Reviewer => config.roles.planner == name,
-    };
-    in_other_single || config.roles.worker.iter().any(|w| w == name)
+fn used_outside(config: &Config, slot: RoleSlot, index: usize, name: &str) -> bool {
+    [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker]
+        .into_iter()
+        .any(|s| {
+            role_lanes(config, s)
+                .iter()
+                .enumerate()
+                .any(|(i, n)| (s != slot || i != index) && n == name)
+        })
 }
 
 fn preserved_bin(existing: Option<&Lane>, provider: ProviderId) -> Option<&str> {
@@ -301,11 +311,12 @@ mod tests {
     #[test]
     fn role_editors_keep_roles_isolated_and_round_trip_through_toml() {
         let mut config = base_config();
-        config.roles.reviewer = "plan".into();
+        config.roles.reviewer = vec!["plan".into()];
 
-        set_role_lane(
+        set_chain_lane(
             &mut config,
             RoleSlot::Reviewer,
+            0,
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
@@ -314,10 +325,10 @@ mod tests {
             },
         );
 
-        assert_eq!(config.roles.planner, "plan");
-        assert_ne!(config.roles.reviewer, "plan");
+        assert_eq!(config.roles.planner, ["plan"]);
+        assert_ne!(config.roles.reviewer, ["plan"]);
         assert_eq!(
-            config.lanes[&config.roles.reviewer].provider,
+            config.lanes[&config.roles.reviewer[0]].provider,
             Some(CodexProvider::Openai)
         );
         let reparsed = parse(&to_toml(&config), false).unwrap();
@@ -325,11 +336,31 @@ mod tests {
     }
 
     #[test]
-    fn worker_chain_supports_add_edit_move_and_guards_last_active_remove() {
+    fn role_chains_support_add_edit_move_and_guard_last_active_remove() {
         let mut config = base_config();
 
-        let added = add_worker_lane(
+        let backup_plan = add_chain_lane(
             &mut config,
+            RoleSlot::Planner,
+            LaneSpec {
+                provider: ProviderId::CodexOpenai,
+                model: "gpt-5.4".into(),
+                effort: Effort::Medium,
+                accept_vendor_terms_risk: false,
+            },
+        );
+        assert_eq!(config.roles.planner, ["plan", backup_plan.as_str()]);
+        assert_eq!(
+            move_chain_lane(&mut config, RoleSlot::Planner, 1, -1),
+            Some(0)
+        );
+        assert_eq!(config.roles.planner, [backup_plan.as_str(), "plan"]);
+        assert!(remove_chain_lane(&mut config, RoleSlot::Planner, 0).is_ok());
+        assert!(remove_chain_lane(&mut config, RoleSlot::Planner, 0).is_err());
+
+        let added = add_chain_lane(
+            &mut config,
+            RoleSlot::Worker,
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "sonnet".into(),
@@ -339,12 +370,16 @@ mod tests {
         );
         assert_eq!(config.roles.worker, ["gemini", "deepseek", added.as_str()]);
 
-        assert_eq!(move_worker_lane(&mut config, 2, -1), Some(1));
+        assert_eq!(
+            move_chain_lane(&mut config, RoleSlot::Worker, 2, -1),
+            Some(1)
+        );
         assert_eq!(config.roles.worker, ["gemini", added.as_str(), "deepseek"]);
-        assert_eq!(move_worker_lane(&mut config, 0, -1), None);
+        assert_eq!(move_chain_lane(&mut config, RoleSlot::Worker, 0, -1), None);
 
-        set_worker_lane(
+        set_chain_lane(
             &mut config,
+            RoleSlot::Worker,
             0,
             LaneSpec {
                 provider: ProviderId::AgyDirect,
@@ -358,10 +393,10 @@ mod tests {
             Some("Claude and GPT models")
         );
 
-        assert!(remove_worker_lane(&mut config, 99).is_err());
-        assert!(remove_worker_lane(&mut config, 2).is_ok());
-        assert!(remove_worker_lane(&mut config, 1).is_ok());
-        assert!(remove_worker_lane(&mut config, 0).is_err());
+        assert!(remove_chain_lane(&mut config, RoleSlot::Worker, 99).is_err());
+        assert!(remove_chain_lane(&mut config, RoleSlot::Worker, 2).is_ok());
+        assert!(remove_chain_lane(&mut config, RoleSlot::Worker, 1).is_ok());
+        assert!(remove_chain_lane(&mut config, RoleSlot::Worker, 0).is_err());
         assert!(parse(&to_toml(&config), false).is_ok());
     }
 
@@ -373,8 +408,9 @@ mod tests {
         config.roles.worker.push("review".into());
 
         // Shared with planner -> forks instead of overwriting `plan`.
-        set_worker_lane(
+        set_chain_lane(
             &mut config,
+            RoleSlot::Worker,
             2,
             LaneSpec {
                 provider: ProviderId::CodexDeepseek,
@@ -389,8 +425,9 @@ mod tests {
         assert_eq!(config.roles.worker[2], "deepseek-2");
 
         // Shared with reviewer -> forks too.
-        set_worker_lane(
+        set_chain_lane(
             &mut config,
+            RoleSlot::Worker,
             3,
             LaneSpec {
                 provider: ProviderId::Claude,
@@ -403,9 +440,10 @@ mod tests {
 
         // Same provider on non-shared planner preserves custom bin; switching resets it.
         config.roles.worker.retain(|w| w != "plan");
-        set_role_lane(
+        set_chain_lane(
             &mut config,
             RoleSlot::Planner,
+            0,
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "sonnet".into(),
@@ -413,10 +451,11 @@ mod tests {
                 accept_vendor_terms_risk: false,
             },
         );
-        assert_eq!(config.lanes[&config.roles.planner].bin, "/opt/claude");
-        set_role_lane(
+        assert_eq!(config.lanes[&config.roles.planner[0]].bin, "/opt/claude");
+        set_chain_lane(
             &mut config,
             RoleSlot::Planner,
+            0,
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
@@ -424,15 +463,21 @@ mod tests {
                 accept_vendor_terms_risk: false,
             },
         );
-        assert_eq!(config.lanes[&config.roles.planner].bin, "codex");
+        assert_eq!(config.lanes[&config.roles.planner[0]].bin, "codex");
 
         let last = config.roles.worker.len() - 1;
-        assert_eq!(move_worker_lane(&mut config, last, 1), None);
-        assert_eq!(move_worker_lane(&mut config, 0, 0), None);
+        assert_eq!(
+            move_chain_lane(&mut config, RoleSlot::Worker, last, 1),
+            None
+        );
+        assert_eq!(move_chain_lane(&mut config, RoleSlot::Worker, 0, 0), None);
     }
 
     #[test]
     fn catalog_lists_labels_models_and_detects_provider_and_risk() {
+        assert_eq!(RoleSlot::Planner.label(), "planner");
+        assert_eq!(RoleSlot::Reviewer.label(), "reviewer");
+        assert_eq!(RoleSlot::Worker.label(), "worker");
         assert!(!providers_for_single_role().contains(&ProviderId::AgyHandover));
         assert!(providers_for_worker().contains(&ProviderId::AgyHandover));
         for &provider in providers_for_worker() {
@@ -452,9 +497,10 @@ mod tests {
 
         let mut config = base_config();
         assert!(!any_agy_risk_accepted(&config));
-        set_role_lane(
+        set_chain_lane(
             &mut config,
             RoleSlot::Planner,
+            0,
             LaneSpec {
                 provider: ProviderId::AgyDirect,
                 model: "gemini-4-carbon-high".into(),
@@ -463,6 +509,6 @@ mod tests {
             },
         );
         assert!(any_agy_risk_accepted(&config));
-        assert_eq!(config.roles.planner, "plan");
+        assert_eq!(config.roles.planner, ["plan"]);
     }
 }

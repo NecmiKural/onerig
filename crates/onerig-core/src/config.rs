@@ -30,11 +30,11 @@ pub struct PolicySettings {
     pub min_remaining: f64,
 }
 
-/// Lane names per role. Planner and reviewer have exactly one lane each.
+/// Ordered lane names per role (fail-over order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roles {
-    pub planner: String,
-    pub reviewer: String,
+    pub planner: Vec<String>,
+    pub reviewer: Vec<String>,
     pub worker: Vec<String>,
 }
 
@@ -478,8 +478,8 @@ fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
 
 fn roles_from(raw: &RawRoles, lanes: &BTreeMap<String, Lane>) -> Result<Roles, ConfigError> {
     Ok(Roles {
-        planner: single_lane("roles.planner", &raw.planner, lanes)?,
-        reviewer: single_lane("roles.reviewer", &raw.reviewer, lanes)?,
+        planner: auto_role_lanes("roles.planner", &raw.planner, lanes)?,
+        reviewer: auto_role_lanes("roles.reviewer", &raw.reviewer, lanes)?,
         worker: worker_lanes(&raw.worker, lanes)?,
     })
 }
@@ -494,24 +494,41 @@ fn existing<'a>(
         .ok_or_else(|| invalid(key, format!("there is no lane named {name}")))
 }
 
-fn single_lane(
+fn distinct_lanes(
     key: &str,
     names: &[String],
     lanes: &BTreeMap<String, Lane>,
-) -> Result<String, ConfigError> {
-    let [name] = names else {
-        return Err(invalid(key, "name exactly one lane"));
-    };
-    let lane = existing(key, name, lanes)?;
-    if lane.is_off() || lane.is_manual() {
-        return Err(invalid(
-            key,
-            format!(
-                "lane {name} is manual or off; planner and reviewer lanes must run automatically"
-            ),
-        ));
+) -> Result<(), ConfigError> {
+    if names.is_empty() {
+        return Err(invalid(key, "name at least one lane"));
     }
-    Ok(name.clone())
+    for (index, name) in names.iter().enumerate() {
+        if names[..index].contains(name) {
+            return Err(invalid(key, format!("lane {name} is named twice")));
+        }
+        let _ = existing(key, name, lanes)?;
+    }
+    Ok(())
+}
+
+fn auto_role_lanes(
+    key: &str,
+    names: &[String],
+    lanes: &BTreeMap<String, Lane>,
+) -> Result<Vec<String>, ConfigError> {
+    distinct_lanes(key, names, lanes)?;
+    for name in names {
+        let lane = &lanes[name];
+        if lane.is_off() || lane.is_manual() {
+            return Err(invalid(
+                key,
+                format!(
+                    "lane {name} is manual or off; planner and reviewer lanes must run automatically"
+                ),
+            ));
+        }
+    }
+    Ok(names.to_vec())
 }
 
 fn worker_lanes(
@@ -519,15 +536,7 @@ fn worker_lanes(
     lanes: &BTreeMap<String, Lane>,
 ) -> Result<Vec<String>, ConfigError> {
     const KEY: &str = "roles.worker";
-    if names.is_empty() {
-        return Err(invalid(KEY, "name at least one lane"));
-    }
-    for (index, name) in names.iter().enumerate() {
-        if names[..index].contains(name) {
-            return Err(invalid(KEY, format!("lane {name} is named twice")));
-        }
-        let _ = existing(KEY, name, lanes)?;
-    }
+    distinct_lanes(KEY, names, lanes)?;
     if names.iter().all(|name| lanes[name].is_off()) {
         return Err(invalid(KEY, "at least one worker lane must not be off"));
     }
@@ -546,8 +555,8 @@ pub fn to_toml(config: &Config) -> String {
             min_remaining: config.policy.min_remaining,
         },
         roles: OutRoles {
-            planner: [&config.roles.planner],
-            reviewer: [&config.roles.reviewer],
+            planner: &config.roles.planner,
+            reviewer: &config.roles.reviewer,
             worker: &config.roles.worker,
         },
         lanes: config
@@ -593,8 +602,8 @@ struct OutPolicy {
 
 #[derive(Serialize)]
 struct OutRoles<'a> {
-    planner: [&'a String; 1],
-    reviewer: [&'a String; 1],
+    planner: &'a [String],
+    reviewer: &'a [String],
     worker: &'a [String],
 }
 
@@ -723,7 +732,7 @@ model = "deepseek-flash"
         assert_eq!(config.policy.min_remaining, 0.05);
         assert_eq!(config.lanes["deepseek"].bin, "codex");
         assert_eq!(config.lanes["plan"].effort, Effort::Medium);
-        assert_eq!(config.roles.planner, "plan");
+        assert_eq!(config.roles.planner, ["plan"]);
     }
 
     #[test]
@@ -927,7 +936,9 @@ script = "s.json"
     }
 
     #[test]
-    fn planner_and_reviewer_accept_any_automatic_lane_and_reject_manual_or_off() {
+    fn planner_and_reviewer_accept_automatic_chains_and_reject_manual_or_off() {
+        let empty = BASE.replace(r#"planner = ["plan"]"#, "planner = []");
+        let dup = BASE.replace(r#"planner = ["plan"]"#, r#"planner = ["plan", "plan"]"#);
         let two = BASE.replace(r#"planner = ["plan"]"#, r#"planner = ["plan", "review"]"#);
         let unknown = BASE.replace(r#"reviewer = ["review"]"#, r#"reviewer = ["nobody"]"#);
         let worker_as_reviewer =
@@ -940,17 +951,22 @@ script = "s.json"
             with_gemini("mode = \"direct\"\nquota_group = \"G\"\naccept_vendor_terms_risk = true")
                 .replace(r#"planner = ["plan"]"#, r#"planner = ["gemini"]"#);
 
-        assert_eq!(invalid_key(&two), "roles.planner");
+        assert_eq!(invalid_key(&empty), "roles.planner");
+        assert_eq!(invalid_key(&dup), "roles.planner");
+        assert_eq!(
+            parse(&two, false).unwrap().roles.planner,
+            ["plan", "review"]
+        );
         assert_eq!(invalid_key(&unknown), "roles.reviewer");
         assert_eq!(
             parse(&worker_as_reviewer, false).unwrap().roles.reviewer,
-            "deepseek"
+            ["deepseek"]
         );
         assert_eq!(invalid_key(&manual_planner), "roles.planner");
         assert_eq!(invalid_key(&off_reviewer), "roles.reviewer");
         assert_eq!(
             parse(&direct_agy_planner, false).unwrap().roles.planner,
-            "gemini"
+            ["gemini"]
         );
     }
 

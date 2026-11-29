@@ -19,11 +19,14 @@ use crate::runner::{
 const MIN_VERSION: (u64, u64) = (0, 164);
 const KEY_VARIABLE: &str = "DEEPSEEK_API_KEY";
 
-const QUOTA_SIGNS: [&str; 4] = [
+const QUOTA_SIGNS: [&str; 7] = [
     "status 402",
+    "status 429",
     "insufficient balance",
     "usage_limit_exceeded",
     "usage limit",
+    "rate_limit_exceeded",
+    "rate limit",
 ];
 const AUTH_SIGNS: [&str; 4] = ["status 401", "status 403", "unauthorized", "api key"];
 
@@ -419,15 +422,27 @@ mod tests {
         let balance = json!({ "type": "turn.failed", "error": { "message":
             "unexpected status 402 Payment Required: Insufficient Balance" } })
         .to_string();
+        let rate_limit = json!({ "type": "turn.failed", "error": { "message":
+            "unexpected status 429 Too Many Requests: rate_limit_exceeded" } })
+        .to_string();
         let overloaded =
             json!({ "type": "error", "message": "unexpected status 503 Service Unavailable" })
                 .to_string();
 
         let quota = codex().outcome(&job(), &output(&balance, Some(1)));
+        let chatgpt_quota = codex_with(CodexProvider::Openai, "gpt-5.4")
+            .outcome(&job(), &output(&rate_limit, Some(1)));
         let unknown = codex().outcome(&job(), &output(&overloaded, Some(1)));
 
         assert!(matches!(
             quota,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            chatgpt_quota,
             Outcome::Failed {
                 kind: FailureKind::Quota,
                 ..

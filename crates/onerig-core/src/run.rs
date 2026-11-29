@@ -238,26 +238,19 @@ fn prepare_resume(state: &mut State) {
     state.attempts_used = 0;
 }
 
-/// Planner and reviewer must be usable, or the run cannot start; a worker
-/// lane that fails its probe is only unavailable. Manual and off lanes are
-/// never probed.
+/// At least one planner lane and one reviewer lane must pass preflight; a
+/// worker lane that fails its probe is only unavailable. Manual and off lanes
+/// are never probed.
 fn probe_lanes(config: &Config, runner: &mut dyn Runner) -> Result<Probes, RunError> {
     let mut probes = Probes::default();
     let mut seen = HashSet::new();
-    for lane in [&config.roles.planner, &config.roles.reviewer] {
-        if !seen.insert(lane.clone()) {
-            continue;
-        }
-        let result = runner.preflight(lane);
-        if let Err(error) = &result {
-            return Err(RunError::Probe {
-                lane: lane.clone(),
-                message: error.to_string(),
-            });
-        }
-        probes.results.push((lane.clone(), result));
-    }
-    for name in &config.roles.worker {
+    for name in config
+        .roles
+        .planner
+        .iter()
+        .chain(&config.roles.reviewer)
+        .chain(&config.roles.worker)
+    {
         if !seen.insert(name.clone()) {
             continue;
         }
@@ -271,7 +264,25 @@ fn probe_lanes(config: &Config, runner: &mut dyn Runner) -> Result<Probes, RunEr
         }
         probes.results.push((name.clone(), result));
     }
+    require_usable_role(&config.roles.planner, &probes)?;
+    require_usable_role(&config.roles.reviewer, &probes)?;
     Ok(probes)
+}
+
+fn require_usable_role(lanes: &[String], probes: &Probes) -> Result<(), RunError> {
+    if lanes.iter().any(|name| !probes.failed.contains_key(name)) {
+        return Ok(());
+    }
+    let first = &lanes[0];
+    let message = probes
+        .failed
+        .get(first)
+        .cloned()
+        .unwrap_or_else(|| "no usable lane".to_string());
+    Err(RunError::Probe {
+        lane: first.clone(),
+        message,
+    })
 }
 
 #[derive(Default)]
@@ -499,9 +510,9 @@ impl<'a> Machine<'a> {
     // ---- planning
 
     fn plan(&mut self) -> Result<(), RunError> {
-        let lane = self.config.roles.planner.clone();
+        let lanes = self.config.roles.planner.clone();
         let prompt = prompt::planner_prompt(&self.state.goal);
-        match self.ask(&lane, Role::Planner, &prompt, PLAN_SCHEMA, parse_plan)? {
+        match self.ask(&lanes, Role::Planner, &prompt, PLAN_SCHEMA, parse_plan)? {
             Asked::Answer(plan) => self.accept_plan(plan),
             Asked::Pause(reason, message, until) => {
                 self.pause(reason, Phase::Planning, message, until)
@@ -546,8 +557,55 @@ impl<'a> Machine<'a> {
         self.save()
     }
 
-    /// Runs a planner or reviewer job, retried once, and parses its answer.
+    /// Runs a planner or reviewer job across `lanes` in fail-over order.
     fn ask<T>(
+        &mut self,
+        lanes: &[String],
+        role: Role,
+        prompt: &str,
+        schema: &'static str,
+        parse: fn(&serde_json::Value) -> Result<T, FormatError>,
+    ) -> Result<Asked<T>, RunError> {
+        let mut last_pause = None;
+        let mut last_failed = None;
+        for lane in lanes {
+            if !self.role_lane_usable(lane) {
+                continue;
+            }
+            match self.ask_one(lane, role, prompt, schema, parse)? {
+                Asked::Answer(answer) => return Ok(Asked::Answer(answer)),
+                Asked::Stopped => return Ok(Asked::Stopped),
+                Asked::Pause(reason, message, until) => {
+                    self.record_role_pause(lane, reason, until);
+                    last_pause = Some((reason, message, until));
+                }
+                Asked::Failed(problem) => last_failed = Some(problem),
+            }
+        }
+        Ok(finish_unanswered(last_pause, last_failed))
+    }
+
+    fn record_role_pause(&mut self, lane: &str, reason: PauseReason, until: Option<u64>) {
+        if reason == PauseReason::Quota {
+            self.mark_exhausted(lane, until);
+        }
+    }
+
+    fn role_lane_usable(&self, lane: &str) -> bool {
+        if self.probes.failed.contains_key(lane) {
+            return false;
+        }
+        let now = self.now();
+        !self
+            .state
+            .lanes
+            .get(lane)
+            .copied()
+            .is_some_and(|mark| policy::is_exhausted(mark, now))
+    }
+
+    /// Runs a planner or reviewer job on one lane, retried once.
+    fn ask_one<T>(
         &mut self,
         lane: &str,
         role: Role,
@@ -674,6 +732,16 @@ impl<'a> Machine<'a> {
             Ok(prompt) => self.write_handover(next, &prompt).map(|()| true),
             Err(_) => Ok(false),
         }
+    }
+}
+
+fn finish_unanswered<T>(
+    last_pause: Option<(PauseReason, String, Option<u64>)>,
+    last_failed: Option<String>,
+) -> Asked<T> {
+    match last_pause {
+        Some((reason, message, until)) => Asked::Pause(reason, message, until),
+        None => Asked::Failed(last_failed.unwrap_or_else(|| "no usable lane".to_string())),
     }
 }
 
