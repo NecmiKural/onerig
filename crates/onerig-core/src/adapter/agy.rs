@@ -9,8 +9,16 @@
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, classify_error_text, exit_message, extract_json_object, json_lines,
-    prepend_role,
+    Adapter, Output, Spawn, TagParser, classify_error_text, exit_message, extract_json_object,
+    json_lines, prepend_role,
+};
+
+const PARSER: TagParser = TagParser {
+    tag_key: "event",
+    start_tag: "init",
+    step_tag: "step_update",
+    step_payload_key: "step_update",
+    parse_step: finished_tool,
 };
 use crate::config::Lane;
 use crate::runner::{
@@ -175,17 +183,7 @@ impl Adapter for Agy {
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
-        let event = match value["event"].as_str() {
-            Some("init") => Some(HarnessEvent::Started {
-                model: Some(self.model.clone()),
-            }),
-            Some("step_update") => finished_tool(&value["step_update"]),
-            _ => None,
-        };
-        event.into_iter().collect()
+        PARSER.parse(&self.model, line)
     }
 
     fn outcome(&self, job: &Job, output: &Output) -> Outcome {
@@ -346,6 +344,7 @@ mod tests {
             provider: None,
             model: Some("gemini-4-hydrogen-medium".into()),
             effort: Effort::Medium,
+            ultracode: false,
             mode: Mode::Direct,
             quota_group: Some(group.into()),
             accept_vendor_terms_risk: true,

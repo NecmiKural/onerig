@@ -36,6 +36,7 @@ pub struct Claude {
     bin: String,
     model: String,
     effort: Effort,
+    ultracode: bool,
 }
 
 impl Claude {
@@ -44,6 +45,7 @@ impl Claude {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             effort: lane.effort,
+            ultracode: lane.ultracode,
         }
     }
 
@@ -54,14 +56,6 @@ impl Claude {
             env_remove: REMOVED_ENV.iter().map(|v| v.to_string()).collect(),
             ..Spawn::default()
         }
-    }
-}
-
-fn effort_word(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
     }
 }
 
@@ -109,13 +103,18 @@ impl Adapter for Claude {
     }
 
     fn spawn(&self, job: &Job) -> Spawn {
+        let effort = if self.ultracode {
+            "ultracode"
+        } else {
+            self.effort.as_str()
+        };
         let mut args = vec![
             "-p",
             "--safe-mode",
             "--model",
             &self.model,
             "--effort",
-            effort_word(self.effort),
+            effort,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -280,11 +279,39 @@ mod tests {
             provider: None,
             model: Some("sonnet".into()),
             effort: Effort::Low,
+            ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
         })
+    }
+
+    #[test]
+    fn effort_xhigh_max_and_ultracode_pass_expected_flags() {
+        let lane = |effort, ultracode| Lane {
+            harness: HarnessKind::Claude,
+            bin: "claude".into(),
+            provider: None,
+            model: Some("opus".into()),
+            effort,
+            ultracode,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        };
+        let xhigh = Claude::new(&lane(Effort::Xhigh, false)).spawn(&job(Role::Planner, None));
+        let max = Claude::new(&lane(Effort::Max, false)).spawn(&job(Role::Planner, None));
+        let ultra = Claude::new(&lane(Effort::Medium, true)).spawn(&job(Role::Planner, None));
+        assert!(xhigh.args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        assert!(max.args.windows(2).any(|w| w == ["--effort", "max"]));
+        assert!(
+            ultra
+                .args
+                .windows(2)
+                .any(|w| w == ["--effort", "ultracode"])
+        );
     }
 
     fn job(role: Role, schema: Option<&'static str>) -> Job {

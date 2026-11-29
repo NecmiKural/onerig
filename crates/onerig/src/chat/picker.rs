@@ -47,6 +47,7 @@ enum Step {
         target: EditTarget,
         provider: ProviderId,
         effort: Effort,
+        ultracode: bool,
         selected: usize,
         custom: Option<String>,
     },
@@ -99,9 +100,10 @@ impl ModelPicker {
                 target,
                 provider,
                 effort,
+                ultracode,
                 selected,
                 custom,
-            } => self.on_choose_model(key, target, provider, effort, selected, custom),
+            } => self.on_choose_model(key, target, provider, effort, ultracode, selected, custom),
             Step::ConfirmRisk {
                 target,
                 model,
@@ -286,9 +288,9 @@ impl ModelPicker {
             KeyCode::Enter => {
                 let provider = list[selected];
                 let current_lane = self.current_lane(target);
-                let effort = current_lane
-                    .filter(|l| l.harness == HarnessKind::Claude)
-                    .map_or(Effort::Medium, |l| l.effort);
+                let claude_lane = current_lane.filter(|l| l.harness == HarnessKind::Claude);
+                let effort = claude_lane.map_or(Effort::Medium, |l| l.effort);
+                let ultracode = claude_lane.is_some_and(|l| l.ultracode);
                 let models = self.models_for(provider);
                 let model_sel = current_lane
                     .and_then(|l| l.model.as_deref())
@@ -298,6 +300,7 @@ impl ModelPicker {
                     target,
                     provider,
                     effort,
+                    ultracode,
                     selected: model_sel,
                     custom: None,
                 };
@@ -307,32 +310,36 @@ impl ModelPicker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_choose_model(
         &mut self,
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
         effort: Effort,
+        ultracode: bool,
         selected: usize,
         custom: Option<String>,
     ) -> PickerAction {
         if let Some(buf) = custom {
-            return self.on_custom_model(key, target, provider, effort, selected, buf);
+            return self.on_custom_model(key, target, provider, effort, ultracode, selected, buf);
         }
         if key.code == KeyCode::Enter {
-            return self.confirm_model_row(target, provider, effort, selected);
+            return self.confirm_model_row(target, provider, effort, ultracode, selected);
         }
         if key.code == KeyCode::Esc {
             self.open_provider(target);
             return PickerAction::None;
         }
         let max_idx = self.models_for(provider).len();
-        let (next_effort_val, next_sel) =
-            step_model_cursor(key.code, provider, effort, selected, max_idx);
+        let (next_provider, next_effort_val, next_ultra, next_sel) = step_model_options(
+            key.code, target, provider, effort, ultracode, selected, max_idx,
+        );
         self.step = Step::ChooseModel {
             target,
-            provider,
+            provider: next_provider,
             effort: next_effort_val,
+            ultracode: next_ultra,
             selected: next_sel,
             custom: None,
         };
@@ -344,6 +351,7 @@ impl ModelPicker {
         target: EditTarget,
         provider: ProviderId,
         effort: Effort,
+        ultracode: bool,
         selected: usize,
     ) -> PickerAction {
         let models = self.models_for(provider);
@@ -352,20 +360,29 @@ impl ModelPicker {
                 target,
                 provider,
                 effort,
+                ultracode,
                 selected,
                 custom: Some(String::new()),
             };
             return PickerAction::None;
         }
-        self.commit_selection(target, provider, models[selected].0.clone(), effort)
+        self.commit_selection(
+            target,
+            provider,
+            models[selected].0.clone(),
+            effort,
+            ultracode,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_custom_model(
         &mut self,
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
         effort: Effort,
+        ultracode: bool,
         selected: usize,
         mut buf: String,
     ) -> PickerAction {
@@ -375,6 +392,7 @@ impl ModelPicker {
                     target,
                     provider,
                     effort,
+                    ultracode,
                     selected,
                     custom: None,
                 };
@@ -385,7 +403,7 @@ impl ModelPicker {
                 if model.is_empty() {
                     return PickerAction::None;
                 }
-                self.commit_selection(target, provider, model, effort)
+                self.commit_selection(target, provider, model, effort, ultracode)
             }
             KeyCode::Backspace => {
                 buf.pop();
@@ -393,6 +411,7 @@ impl ModelPicker {
                     target,
                     provider,
                     effort,
+                    ultracode,
                     selected,
                     custom: Some(buf),
                 };
@@ -404,6 +423,7 @@ impl ModelPicker {
                     target,
                     provider,
                     effort,
+                    ultracode,
                     selected,
                     custom: Some(buf),
                 };
@@ -426,6 +446,7 @@ impl ModelPicker {
                 ProviderId::AgyDirect,
                 model.to_string(),
                 effort,
+                false,
                 true,
             ),
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -433,6 +454,7 @@ impl ModelPicker {
                     target,
                     provider: ProviderId::AgyDirect,
                     effort,
+                    ultracode: false,
                     selected: 0,
                     custom: None,
                 };
@@ -448,6 +470,7 @@ impl ModelPicker {
         provider: ProviderId,
         model: String,
         effort: Effort,
+        ultracode: bool,
     ) -> PickerAction {
         if provider == ProviderId::AgyDirect && !any_agy_risk_accepted(&self.config) {
             self.step = Step::ConfirmRisk {
@@ -462,6 +485,7 @@ impl ModelPicker {
             provider,
             model,
             effort,
+            ultracode,
             provider == ProviderId::AgyDirect,
         )
     }
@@ -472,6 +496,7 @@ impl ModelPicker {
         provider: ProviderId,
         model: String,
         effort: Effort,
+        ultracode: bool,
         accept_risk: bool,
     ) -> PickerAction {
         let mut next = self.config.clone();
@@ -479,6 +504,7 @@ impl ModelPicker {
             provider,
             model: model.clone(),
             effort,
+            ultracode,
             accept_vendor_terms_risk: accept_risk,
         };
         let summary = match target {
@@ -556,12 +582,20 @@ impl ModelPicker {
             } => self.view_chain(*slot, *selected, notice.as_deref()),
             Step::ChooseProvider { target, selected } => self.view_providers(*target, *selected),
             Step::ChooseModel {
+                target,
                 provider,
                 effort,
+                ultracode,
                 selected,
                 custom,
-                ..
-            } => self.view_models(*provider, *effort, *selected, custom.as_deref()),
+            } => self.view_models(
+                *target,
+                *provider,
+                *effort,
+                *ultracode,
+                *selected,
+                custom.as_deref(),
+            ),
             Step::ConfirmRisk { model, .. } => PickerView {
                 title: " Accept Antigravity Terms Risk? ".into(),
                 lines: vec![
@@ -644,8 +678,10 @@ impl ModelPicker {
 
     fn view_models(
         &self,
+        target: EditTarget,
         provider: ProviderId,
         effort: Effort,
+        ultracode: bool,
         selected: usize,
         custom: Option<&str>,
     ) -> PickerView {
@@ -659,7 +695,7 @@ impl ModelPicker {
         PickerView {
             title: format!(" Model — {} ", provider.label()),
             lines,
-            footer: model_footer(provider, effort, custom.is_some()),
+            footer: model_footer(target, provider, effort, ultracode, custom.is_some()),
         }
     }
 
@@ -680,32 +716,75 @@ impl ModelPicker {
     }
 }
 
-fn step_model_cursor(
+fn step_model_options(
     code: KeyCode,
+    target: EditTarget,
     provider: ProviderId,
     effort: Effort,
+    ultracode: bool,
     selected: usize,
     max_idx: usize,
-) -> (Effort, usize) {
+) -> (ProviderId, Effort, bool, usize) {
     match code {
-        KeyCode::Tab if provider == ProviderId::Claude => (next_effort(effort), selected),
-        KeyCode::Up => (effort, selected.saturating_sub(1)),
-        KeyCode::Down => (effort, (selected + 1).min(max_idx)),
-        _ => (effort, selected),
+        KeyCode::Tab if provider == ProviderId::Claude => {
+            (provider, next_effort(effort), ultracode, selected)
+        }
+        KeyCode::Char('u') if provider == ProviderId::Claude => {
+            (provider, effort, !ultracode, selected)
+        }
+        KeyCode::Tab if is_worker_target(target) => {
+            (toggle_agy_mode(provider), effort, ultracode, selected)
+        }
+        KeyCode::Up => (provider, effort, ultracode, selected.saturating_sub(1)),
+        KeyCode::Down => (provider, effort, ultracode, (selected + 1).min(max_idx)),
+        _ => (provider, effort, ultracode, selected),
     }
 }
 
-fn model_footer(provider: ProviderId, effort: Effort, custom: bool) -> String {
+fn is_worker_target(target: EditTarget) -> bool {
+    matches!(
+        target,
+        EditTarget::Edit(RoleSlot::Worker, _) | EditTarget::Add(RoleSlot::Worker)
+    )
+}
+
+fn toggle_agy_mode(provider: ProviderId) -> ProviderId {
+    match provider {
+        ProviderId::AgyHandover => ProviderId::AgyDirect,
+        ProviderId::AgyDirect => ProviderId::AgyHandover,
+        other => other,
+    }
+}
+
+fn model_footer(
+    target: EditTarget,
+    provider: ProviderId,
+    effort: Effort,
+    ultracode: bool,
+    custom: bool,
+) -> String {
     if custom {
         return "Type model name, Enter save, Esc back".into();
     }
-    if provider == ProviderId::Claude {
-        return format!(
-            "effort: {} (Tab cycle)  Enter save  Esc back",
-            effort_word(effort)
-        );
+    match provider {
+        ProviderId::Claude => {
+            let ultra = if ultracode { "on" } else { "off" };
+            format!(
+                "effort: {} (Tab)  ultracode: {ultra} (u)  Enter save  Esc back",
+                effort.as_str()
+            )
+        }
+        ProviderId::AgyDirect | ProviderId::AgyHandover if is_worker_target(target) => {
+            let mode = if provider == ProviderId::AgyDirect {
+                "direct"
+            } else {
+                "handover"
+            };
+            format!("mode: {mode} (Tab switch)  Enter save  Esc back")
+        }
+        ProviderId::AgyDirect => "mode: direct (auto required)  Enter save  Esc back".into(),
+        _ => "Enter save  Esc back".into(),
     }
-    "Enter save  Esc back".into()
 }
 
 fn to_picker_lines(rows: impl IntoIterator<Item = String>, selected: usize) -> Vec<PickerLine> {
@@ -759,15 +838,9 @@ fn next_effort(effort: Effort) -> Effort {
     match effort {
         Effort::Low => Effort::Medium,
         Effort::Medium => Effort::High,
-        Effort::High => Effort::Low,
-    }
-}
-
-fn effort_word(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
+        Effort::High => Effort::Xhigh,
+        Effort::Xhigh => Effort::Max,
+        Effort::Max => Effort::Low,
     }
 }
 
@@ -777,7 +850,10 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
     };
     let model = lane.model.as_deref().unwrap_or("fake");
     let detail = match lane.harness {
-        HarnessKind::Claude => format!("claude · {model} ({})", effort_word(lane.effort)),
+        HarnessKind::Claude if lane.ultracode => {
+            format!("claude · {model} ({}, ultracode)", lane.effort.as_str())
+        }
+        HarnessKind::Claude => format!("claude · {model} ({})", lane.effort.as_str()),
         HarnessKind::Codex => {
             let prov = lane.provider.map_or("deepseek", |p| match p {
                 onerig_core::config::CodexProvider::Deepseek => "deepseek",
@@ -953,6 +1029,7 @@ mod tests {
                 mode: onerig_core::config::Mode::Off,
                 model: Some("m".into()),
                 effort: Effort::Medium,
+                ultracode: false,
                 provider: None,
                 quota_group: None,
                 accept_vendor_terms_risk: false,
@@ -972,7 +1049,7 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         assert!(picker.view().footer.contains("effort:"));
-        for _ in 0..5 {
+        for _ in 0..6 {
             picker.handle_key(key(KeyCode::Down));
         }
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
@@ -994,7 +1071,7 @@ mod tests {
         // Back from Custom -> ChooseModel -> ChooseProvider -> RoleChain -> Roles.
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
-        for _ in 0..5 {
+        for _ in 0..6 {
             picker.handle_key(key(KeyCode::Down));
         }
         picker.handle_key(key(KeyCode::Enter));
@@ -1072,14 +1149,36 @@ mod tests {
             "new worker lane"
         );
 
-        // Model list cursor Tab/Up/Down on Claude.
+        // Model list cursor Tab/Up/Down/u on Claude (xhigh, max, ultracode) and Tab mode switch on Agy worker.
         let mut m = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Down));
         m.handle_key(key(KeyCode::Up));
-        m.handle_key(key(KeyCode::Tab));
-        assert!(m.view().footer.contains("high"));
+        m.handle_key(key(KeyCode::Tab)); // High
+        m.handle_key(key(KeyCode::Tab)); // Xhigh
+        assert!(m.view().footer.contains("xhigh"));
+        m.handle_key(key(KeyCode::Char('u'))); // ultracode on
+        assert!(m.view().footer.contains("ultracode: on"));
+        let PickerAction::Apply(claude_saved, _) = m.handle_key(key(KeyCode::Enter)) else {
+            panic!("expected Claude Apply");
+        };
+        assert_eq!(claude_saved.lanes["plan"].effort, Effort::Xhigh);
+        assert!(claude_saved.lanes["plan"].ultracode);
+        assert!(lane_summary(&claude_saved, "plan").contains("ultracode"));
+
+        // Agy worker handover <-> direct toggle with Tab.
+        let mut w = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        w.handle_key(key(KeyCode::Down));
+        w.handle_key(key(KeyCode::Down));
+        w.handle_key(key(KeyCode::Enter)); // Worker chain -> gemini (handover)
+        w.handle_key(key(KeyCode::Enter)); // Provider
+        w.handle_key(key(KeyCode::Enter)); // Model (AgyHandover)
+        assert!(w.view().footer.contains("mode: handover"));
+        w.handle_key(key(KeyCode::Tab));
+        assert!(w.view().footer.contains("mode: direct"));
+        w.handle_key(key(KeyCode::Enter));
+        assert!(w.view().title.contains("Risk"));
     }
 }

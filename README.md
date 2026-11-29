@@ -122,8 +122,10 @@ Inside interactive chat:
 - `/go` approves a waiting plan (or resumes a paused run).
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
-- `/model` opens the modal picker for role providers, models, Claude effort,
-  and the ordered worker fail-over chain (saved to `config.toml`).
+- `/model` opens the modal picker for role providers, models, Claude
+  thinking depth (`low`..`max` + `ultracode`), Antigravity mode (`handover` /
+  `direct`), and ordered fail-over chains (saved to `config.toml`).
+- Typing `/` opens an interactive command menu (`Tab` fills, `Enter` runs).
 - `/stop` (or `Ctrl-C`) stops the current action; `/quit` (or `Ctrl-D`) exits.
 
 In a terminal, `run` and `resume` show a live screen with the tasks, the lanes

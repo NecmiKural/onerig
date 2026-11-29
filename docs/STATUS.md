@@ -1,12 +1,17 @@
 # Status: where the work stands
 
-Last updated 2026-11-25, at commit `f43234b`. Update this file in the same
+Last updated 2026-11-29 (for v0.2.3). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.1.1 is on crates.io (`onerig`, `onerig-core`). 0.1.0 is yanked:
-  it pointed to a commit that was rewritten.
+- onerig 0.2.2 is on crates.io (`onerig`, `onerig-core`); preparing `0.2.3`.
+  Includes non-git directory support (works in plain folders as well as git
+  worktrees), unified ordered failover chains for all roles (`planner`,
+  `reviewer`, `worker`), OpenAI + DeepSeek providers in Codex, the chat screen
+  with `/model` picker, Claude thinking levels (`low`..`max`) and `ultracode`,
+  Antigravity `handover`/`direct` mode toggle, `/` command autocomplete,
+  terminal resize redraw, and the Ouroboros startup banner.
 - Build steps 0 to 5 of `docs/designs/design_draft.md`: plan with Claude
   Code, work with DeepSeek through Codex or with `agy` (manual hand-over by
   default, `direct` opt-in), review with Claude Code, commit; pause and

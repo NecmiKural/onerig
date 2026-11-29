@@ -7,8 +7,16 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, classify_error_text, exit_message, extract_json_object, json_lines,
-    prepend_role,
+    Adapter, Output, Spawn, TagParser, classify_error_text, exit_message, extract_json_object,
+    json_lines, prepend_role,
+};
+
+const PARSER: TagParser = TagParser {
+    tag_key: "type",
+    start_tag: "thread.started",
+    step_tag: "item.completed",
+    step_payload_key: "item",
+    parse_step: item_event,
 };
 use crate::config::{CodexProvider, Lane};
 use crate::runner::{
@@ -179,17 +187,7 @@ impl Adapter for Codex {
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
-        let event = match value["type"].as_str() {
-            Some("thread.started") => Some(HarnessEvent::Started {
-                model: Some(self.model.clone()),
-            }),
-            Some("item.completed") => item_event(&value["item"]),
-            _ => None,
-        };
-        event.into_iter().collect()
+        PARSER.parse(&self.model, line)
     }
 
     fn outcome(&self, job: &Job, output: &Output) -> Outcome {
@@ -318,6 +316,7 @@ mod tests {
             provider: Some(provider),
             model: Some(model.into()),
             effort: Effort::Medium,
+            ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
             accept_vendor_terms_risk: false,

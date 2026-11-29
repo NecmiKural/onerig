@@ -657,6 +657,7 @@ mod tests {
             provider: None,
             model: Some("sonnet".into()),
             effort: Effort::Low,
+            ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
             accept_vendor_terms_risk: false,

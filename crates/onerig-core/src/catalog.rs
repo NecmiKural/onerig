@@ -56,6 +56,7 @@ pub struct LaneSpec {
     pub provider: ProviderId,
     pub model: String,
     pub effort: Effort,
+    pub ultracode: bool,
     pub accept_vendor_terms_risk: bool,
 }
 
@@ -74,10 +75,11 @@ const WORKER_PROVIDERS: [ProviderId; 5] = [
     ProviderId::AgyHandover,
 ];
 
-const CLAUDE_MODELS: [&str; 5] = [
+const CLAUDE_MODELS: [&str; 6] = [
     "opus",
     "sonnet",
     "haiku",
+    "fable",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
 ];
@@ -160,6 +162,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         provider,
         model: Some(spec.model.clone()),
         effort: spec.effort,
+        ultracode: harness == HarnessKind::Claude && spec.ultracode,
         mode,
         quota_group,
         accept_vendor_terms_risk: harness == HarnessKind::Agy
@@ -321,6 +324,7 @@ mod tests {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
                 effort: Effort::Medium,
+                ultracode: false,
                 accept_vendor_terms_risk: false,
             },
         );
@@ -338,16 +342,18 @@ mod tests {
     #[test]
     fn role_chains_support_add_edit_move_and_guard_last_active_remove() {
         let mut config = base_config();
+        let spec = |provider, model: &str, effort, accept| LaneSpec {
+            provider,
+            model: model.into(),
+            effort,
+            ultracode: false,
+            accept_vendor_terms_risk: accept,
+        };
 
         let backup_plan = add_chain_lane(
             &mut config,
             RoleSlot::Planner,
-            LaneSpec {
-                provider: ProviderId::CodexOpenai,
-                model: "gpt-5.4".into(),
-                effort: Effort::Medium,
-                accept_vendor_terms_risk: false,
-            },
+            spec(ProviderId::CodexOpenai, "gpt-5.4", Effort::Medium, false),
         );
         assert_eq!(config.roles.planner, ["plan", backup_plan.as_str()]);
         assert_eq!(
@@ -361,12 +367,7 @@ mod tests {
         let added = add_chain_lane(
             &mut config,
             RoleSlot::Worker,
-            LaneSpec {
-                provider: ProviderId::Claude,
-                model: "sonnet".into(),
-                effort: Effort::High,
-                accept_vendor_terms_risk: false,
-            },
+            spec(ProviderId::Claude, "sonnet", Effort::High, false),
         );
         assert_eq!(config.roles.worker, ["gemini", "deepseek", added.as_str()]);
 
@@ -381,12 +382,12 @@ mod tests {
             &mut config,
             RoleSlot::Worker,
             0,
-            LaneSpec {
-                provider: ProviderId::AgyDirect,
-                model: "claude-sonnet-5-5-medium".into(),
-                effort: Effort::Medium,
-                accept_vendor_terms_risk: true,
-            },
+            spec(
+                ProviderId::AgyDirect,
+                "claude-sonnet-5-5-medium",
+                Effort::Medium,
+                true,
+            ),
         );
         assert_eq!(
             config.lanes[&config.roles.worker[0]].quota_group.as_deref(),
@@ -416,6 +417,7 @@ mod tests {
                 provider: ProviderId::CodexDeepseek,
                 model: "deepseek-chat".into(),
                 effort: Effort::Medium,
+                ultracode: false,
                 accept_vendor_terms_risk: false,
             },
         );
@@ -433,6 +435,7 @@ mod tests {
                 provider: ProviderId::Claude,
                 model: "haiku".into(),
                 effort: Effort::Low,
+                ultracode: false,
                 accept_vendor_terms_risk: false,
             },
         );
@@ -447,11 +450,13 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "sonnet".into(),
-                effort: Effort::High,
+                effort: Effort::Xhigh,
+                ultracode: true,
                 accept_vendor_terms_risk: false,
             },
         );
         assert_eq!(config.lanes[&config.roles.planner[0]].bin, "/opt/claude");
+        assert!(config.lanes[&config.roles.planner[0]].ultracode);
         set_chain_lane(
             &mut config,
             RoleSlot::Planner,
@@ -460,6 +465,7 @@ mod tests {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
                 effort: Effort::Medium,
+                ultracode: false,
                 accept_vendor_terms_risk: false,
             },
         );
@@ -488,6 +494,7 @@ mod tests {
                     provider,
                     model: default_models(provider)[0].into(),
                     effort: Effort::Medium,
+                    ultracode: false,
                     accept_vendor_terms_risk: provider == ProviderId::AgyDirect,
                 },
                 None,
@@ -505,10 +512,29 @@ mod tests {
                 provider: ProviderId::AgyDirect,
                 model: "gemini-4-carbon-high".into(),
                 effort: Effort::Medium,
+                ultracode: false,
                 accept_vendor_terms_risk: true,
             },
         );
         assert!(any_agy_risk_accepted(&config));
         assert_eq!(config.roles.planner, ["plan"]);
+
+        // Out-of-bounds index at `len` must error, and non-direct lanes ignore risk flag.
+        let oob = config.roles.worker.len();
+        assert_eq!(
+            remove_chain_lane(&mut config, RoleSlot::Worker, oob),
+            Err("lane index out of range")
+        );
+        let handover_with_risk = lane_from_spec(
+            &LaneSpec {
+                provider: ProviderId::AgyHandover,
+                model: "gemini-4-carbon-high".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: true,
+            },
+            None,
+        );
+        assert!(!handover_with_risk.accept_vendor_terms_risk);
     }
 }

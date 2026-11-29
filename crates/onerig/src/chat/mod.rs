@@ -171,13 +171,17 @@ impl App {
         ev: Option<Event>,
     ) -> anyhow::Result<bool> {
         let mut dirty = self.drain_bg();
-        let quit = match ev.and_then(next_key_press) {
-            Some(key) => {
+        let quit = match ev.map(classify_event).unwrap_or(TerminalEvent::Ignore) {
+            TerminalEvent::Key(key) => {
                 dirty = true;
                 let action = self.chat.handle_key(key, &self.config);
                 self.handle_action(action)?
             }
-            None => false,
+            TerminalEvent::Resize => {
+                dirty = true;
+                false
+            }
+            TerminalEvent::Ignore => false,
         };
         if dirty {
             let _ = terminal.draw(|frame| render::render(&self.chat, frame));
@@ -602,10 +606,18 @@ fn read_next_event() -> anyhow::Result<Event> {
     Ok(event::read()?)
 }
 
-fn next_key_press(ev: Event) -> Option<ratatui::crossterm::event::KeyEvent> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalEvent {
+    Key(ratatui::crossterm::event::KeyEvent),
+    Resize,
+    Ignore,
+}
+
+fn classify_event(ev: Event) -> TerminalEvent {
     match ev {
-        Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
-        _ => None,
+        Event::Key(key) if key.kind == KeyEventKind::Press => TerminalEvent::Key(key),
+        Event::Resize(_, _) => TerminalEvent::Resize,
+        _ => TerminalEvent::Ignore,
     }
 }
 
@@ -967,6 +979,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut events = std::collections::VecDeque::from([
             Some(Event::FocusGained),
+            Some(Event::Resize(100, 30)),
             Some(Event::Key(quit_key)),
         ]);
         h.app
@@ -977,6 +990,7 @@ mod tests {
         assert!(panic_text(Box::new("str err")).contains("str err"));
         assert!(panic_text(Box::new(String::from("owned err"))).contains("owned err"));
         assert_eq!(panic_text(Box::new(42usize)), "worker thread panicked");
-        assert!(next_key_press(Event::FocusGained).is_none());
+        assert_eq!(classify_event(Event::FocusGained), TerminalEvent::Ignore);
+        assert_eq!(classify_event(Event::Resize(80, 24)), TerminalEvent::Resize);
     }
 }

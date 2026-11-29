@@ -82,6 +82,15 @@ pub enum Effort {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        const NAMES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        NAMES[self as usize]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +103,7 @@ pub struct Lane {
     /// Required for every harness except `Fake`.
     pub model: Option<String>,
     pub effort: Effort,
+    pub ultracode: bool,
     pub mode: Mode,
     pub quota_group: Option<String>,
     pub accept_vendor_terms_risk: bool,
@@ -267,6 +277,7 @@ struct RawLane {
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    ultracode: Option<bool>,
     mode: Option<String>,
     quota_group: Option<String>,
     accept_vendor_terms_risk: Option<bool>,
@@ -345,6 +356,7 @@ fn build_lane(
             harness != HarnessKind::Fake,
         )?,
         effort: effort_of(name, raw)?,
+        ultracode: raw.ultracode.unwrap_or(false),
         mode,
         quota_group: raw.quota_group.clone(),
         accept_vendor_terms_risk: raw.accept_vendor_terms_risk.unwrap_or(false),
@@ -374,10 +386,11 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
     use HarnessKind::{Agy, Claude, Codex, Fake};
-    let rules: [(&str, bool, &[HarnessKind]); 7] = [
+    let rules: [(&str, bool, &[HarnessKind]); 8] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         ("model", raw.model.is_some(), &[Claude, Agy, Codex]),
         ("effort", raw.effort.is_some(), &[Claude]),
+        ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
         ("quota_group", raw.quota_group.is_some(), &[Agy]),
         (
@@ -469,9 +482,11 @@ fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
         "low" => Ok(Effort::Low),
         "medium" => Ok(Effort::Medium),
         "high" => Ok(Effort::High),
+        "xhigh" => Ok(Effort::Xhigh),
+        "max" => Ok(Effort::Max),
         _ => Err(invalid(
             format!("lanes.{name}.effort"),
-            "use low, medium or high",
+            "use low, medium, high, xhigh or max",
         )),
     }
 }
@@ -619,6 +634,8 @@ struct OutLane<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ultracode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_group: Option<&'a str>,
@@ -639,6 +656,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             .then_some(lane.model.as_deref())
             .flatten(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
+        ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
         mode: is(HarnessKind::Agy).then_some(lane.mode),
         quota_group: is(HarnessKind::Agy)
             .then_some(lane.quota_group.as_deref())
@@ -830,6 +848,10 @@ model = "deepseek-flash"
             invalid_key(&with("effort = \"low\"")),
             "lanes.deepseek.effort"
         );
+        assert_eq!(
+            invalid_key(&with("ultracode = true")),
+            "lanes.deepseek.ultracode"
+        );
         assert_eq!(invalid_key(&with("mode = \"off\"")), "lanes.deepseek.mode");
         assert_eq!(
             invalid_key(&with("quota_group = \"g\"")),
@@ -859,14 +881,22 @@ model = "deepseek-flash"
     }
 
     #[test]
-    fn effort_must_be_low_medium_or_high() {
-        let text = BASE.replacen(
+    fn effort_must_be_a_known_level() {
+        let bad = BASE.replacen(
             "model = \"sonnet\"",
-            "model = \"sonnet\"\neffort = \"max\"",
+            "model = \"sonnet\"\neffort = \"extreme\"",
             1,
         );
+        assert_eq!(invalid_key(&bad), "lanes.plan.effort");
 
-        assert_eq!(invalid_key(&text), "lanes.plan.effort");
+        let ok = BASE.replacen(
+            "model = \"sonnet\"",
+            "model = \"sonnet\"\neffort = \"xhigh\"\nultracode = true",
+            1,
+        );
+        let cfg = parse(&ok, false).unwrap();
+        assert_eq!(cfg.lanes["plan"].effort, Effort::Xhigh);
+        assert!(cfg.lanes["plan"].ultracode);
     }
 
     #[test]
@@ -1020,6 +1050,7 @@ script = "s.json"
             provider: Some(CodexProvider::Openai),
             model: Some("gpt-5.4".into()),
             effort: Effort::Medium,
+            ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
             accept_vendor_terms_risk: false,
@@ -1028,10 +1059,14 @@ script = "s.json"
         config.lanes.insert("openai".into(), openai_lane);
         config.roles.worker.push("openai".into());
 
+        config.lanes.get_mut("plan").unwrap().effort = Effort::Xhigh;
+        config.lanes.get_mut("plan").unwrap().ultracode = true;
+        config.lanes.get_mut("review").unwrap().effort = Effort::Max;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
         save(&path, &config).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ultracode = true"));
         assert!(text.contains("idle_timeout = \"1h\""));
         assert!(text.contains("job_timeout = \"61s\""));
         assert!(!text.contains("bin = \"codex\""));

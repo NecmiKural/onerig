@@ -13,6 +13,47 @@ use crate::plain;
 
 const MAX_CHAT_LINES: usize = 2_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub takes_arg: bool,
+}
+
+const SLASH_COMMANDS: [SlashCommand; 5] = [
+    SlashCommand {
+        name: "/go",
+        usage: "/go",
+        description: "approve waiting plan or resume paused run",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/model",
+        usage: "/model",
+        description: "configure roles, providers, thinking & worker chains",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/btw",
+        usage: "/btw <question>",
+        description: "ask planner a side question while running",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/stop",
+        usage: "/stop",
+        description: "stop the active planner or worker run",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/quit",
+        usage: "/quit",
+        description: "exit onerig chat",
+        takes_arg: false,
+    },
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelLane {
     pub name: String,
@@ -58,6 +99,7 @@ pub struct Chat {
     pub role_summary: [String; 3],
     pub picker: Option<ModelPicker>,
     pub agy_models: Vec<(String, String)>,
+    pub slash_selected: usize,
 }
 
 impl Chat {
@@ -77,9 +119,23 @@ impl Chat {
             role_summary: [String::new(), String::new(), String::new()],
             picker: None,
             agy_models: Vec::new(),
+            slash_selected: 0,
         };
         chat.refresh_config(config);
         chat
+    }
+
+    pub fn slash_matches(&self) -> Vec<&'static SlashCommand> {
+        if self.picker.is_some()
+            || !self.input.starts_with('/')
+            || self.input.contains(char::is_whitespace)
+        {
+            return Vec::new();
+        }
+        SLASH_COMMANDS
+            .iter()
+            .filter(|cmd| cmd.name.starts_with(self.input.as_str()))
+            .collect()
     }
 
     pub fn refresh_config(&mut self, config: &Config) {
@@ -260,6 +316,9 @@ impl Chat {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
+        if let Some(action) = self.handle_slash_key(key, config) {
+            return action;
+        }
         if let Some(action) = self.handle_shortcut_key(key) {
             return action;
         }
@@ -270,6 +329,52 @@ impl Chat {
                 CommandAction::None
             }
         }
+    }
+
+    fn handle_slash_key(&mut self, key: KeyEvent, config: &Config) -> Option<CommandAction> {
+        let matches = self.slash_matches();
+        if matches.is_empty() {
+            return None;
+        }
+        let idx = self.slash_selected.min(matches.len() - 1);
+        match key.code {
+            KeyCode::Up => {
+                self.slash_selected = idx.saturating_sub(1);
+                Some(CommandAction::None)
+            }
+            KeyCode::Down => {
+                self.slash_selected = (idx + 1).min(matches.len() - 1);
+                Some(CommandAction::None)
+            }
+            KeyCode::Esc => {
+                self.clear_input();
+                Some(CommandAction::None)
+            }
+            KeyCode::Tab => {
+                self.fill_slash_command(matches[idx]);
+                Some(CommandAction::None)
+            }
+            KeyCode::Enter => Some(self.activate_slash_command(matches[idx], config)),
+            _ => None,
+        }
+    }
+
+    fn fill_slash_command(&mut self, cmd: &SlashCommand) {
+        self.input = if cmd.takes_arg {
+            format!("{} ", cmd.name)
+        } else {
+            cmd.name.to_string()
+        };
+        self.cursor = self.input.chars().count();
+        self.slash_selected = 0;
+    }
+
+    fn activate_slash_command(&mut self, cmd: &SlashCommand, config: &Config) -> CommandAction {
+        self.fill_slash_command(cmd);
+        if cmd.takes_arg {
+            return CommandAction::None;
+        }
+        self.submit(config)
     }
 
     fn handle_picker_key(&mut self, key: KeyEvent) -> CommandAction {
@@ -330,6 +435,7 @@ impl Chat {
             }
             _ => {}
         }
+        self.slash_selected = 0;
     }
 
     fn delete_char(&mut self, backward: bool) {
@@ -436,6 +542,7 @@ impl Chat {
         self.cursor = 0;
         self.history_pos = None;
         self.scroll_from_bottom = 0;
+        self.slash_selected = 0;
     }
 
     fn record_history(&mut self, entry: &str) {
@@ -674,5 +781,46 @@ mod tests {
             &mut fmt,
         );
         assert!(chat.active_run_snapshot().is_none());
+    }
+
+    #[test]
+    fn slash_menu_filters_navigates_completes_and_executes() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        chat.handle_key(key(KeyCode::Char('/')), &cfg);
+        assert_eq!(chat.slash_matches().len(), SLASH_COMMANDS.len());
+
+        // Move Down -> /model (index 1), Enter runs OpenModelPicker immediately.
+        chat.handle_key(key(KeyCode::Down), &cfg);
+        assert_eq!(chat.slash_selected, 1);
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter), &cfg),
+            CommandAction::OpenModelPicker
+        );
+
+        // Filter "/b" -> /btw, Tab completes with trailing space, then Enter works.
+        chat.handle_key(key(KeyCode::Char('/')), &cfg);
+        chat.handle_key(key(KeyCode::Char('b')), &cfg);
+        assert_eq!(chat.slash_matches().len(), 1);
+        chat.handle_key(key(KeyCode::Tab), &cfg);
+        assert_eq!(chat.input, "/btw ");
+        assert!(chat.slash_matches().is_empty());
+
+        // Esc dismisses slash menu; Enter on "/b" fills "/btw " without submitting.
+        chat.clear_input();
+        chat.handle_key(key(KeyCode::Char('/')), &cfg);
+        chat.handle_key(key(KeyCode::Char('b')), &cfg);
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter), &cfg),
+            CommandAction::None
+        );
+        assert_eq!(chat.input, "/btw ");
+        chat.clear_input();
+        chat.handle_key(key(KeyCode::Char('/')), &cfg);
+        chat.handle_key(key(KeyCode::Up), &cfg);
+        chat.handle_key(key(KeyCode::Esc), &cfg);
+        assert!(chat.input.is_empty());
     }
 }

@@ -33,6 +33,30 @@ pub(crate) fn json_lines(stdout: &[String]) -> Vec<Value> {
         .collect()
 }
 
+pub(crate) struct TagParser {
+    pub tag_key: &'static str,
+    pub start_tag: &'static str,
+    pub step_tag: &'static str,
+    pub step_payload_key: &'static str,
+    pub parse_step: fn(&Value) -> Option<HarnessEvent>,
+}
+
+impl TagParser {
+    pub fn parse(&self, model: &str, line: &str) -> Vec<HarnessEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let event = match value[self.tag_key].as_str() {
+            Some(tag) if tag == self.start_tag => Some(HarnessEvent::Started {
+                model: Some(model.to_string()),
+            }),
+            Some(tag) if tag == self.step_tag => (self.parse_step)(&value[self.step_payload_key]),
+            _ => None,
+        };
+        event.into_iter().collect()
+    }
+}
+
 pub(crate) fn exit_message(prefix: &str, output: &Output) -> String {
     let exit = output
         .exit_code

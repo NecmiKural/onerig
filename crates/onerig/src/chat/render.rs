@@ -3,27 +3,36 @@
 use onerig_core::turn::TaskMark;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::chat::picker::ModelPicker;
-use crate::chat::state::Chat;
+use crate::chat::state::{Chat, SlashCommand};
 
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
 
+const OUROBOROS: [&str; 5] = [
+    "  ╭──────╮ ",
+    "╭─╯╭────╮╰╮",
+    "│  │    ◈▸│",
+    "╰─╮╰────╯╭╯",
+    "  ╰──────╯ ",
+];
+
 pub fn render(chat: &Chat, frame: &mut Frame) {
+    let full = frame.area();
     let [title, body, input, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(3),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(full);
 
     render_title(chat, frame, title);
-    if body.width >= MIN_PANEL_COLS {
+    if body.width >= MIN_PANEL_COLS && body.height >= 8 {
         let [left, right] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(PANEL_WIDTH)]).areas(body);
         render_conversation(chat, frame, left);
@@ -35,7 +44,9 @@ pub fn render(chat: &Chat, frame: &mut Frame) {
     render_footer(chat, frame, footer);
 
     if let Some(picker) = &chat.picker {
-        render_picker(picker, frame, frame.area());
+        render_picker(picker, frame, full);
+    } else {
+        render_slash_popup(chat, frame, input, full);
     }
 }
 
@@ -46,7 +57,7 @@ fn render_title(chat: &Chat, frame: &mut Frame, area: Rect) {
         (None, true) => " [btw]".to_string(),
         (None, false) => String::new(),
     };
-    let text = format!(" onerig chat{status}");
+    let text = format!(" ◈ onerig v{}{status}", env!("CARGO_PKG_VERSION"));
     frame.render_widget(Paragraph::new(text), area);
 }
 
@@ -54,22 +65,69 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
     let block = Block::bordered().title(" Conversation ");
     let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let mut wrapped: Vec<String> = Vec::new();
+    let mut wrapped: Vec<Line<'static>> = welcome_banner(chat, inner_width);
     for line in &chat.lines {
-        wrapped.extend(wrap_text(line, inner_width));
+        wrapped.extend(wrap_text(line, inner_width).into_iter().map(Line::from));
     }
     let total = wrapped.len();
     let end = total.saturating_sub(chat.scroll_from_bottom);
     let start = end.saturating_sub(inner_height);
-    let visible: Vec<Line<'_>> = wrapped[start..end]
+    frame.render_widget(
+        Paragraph::new(wrapped[start..end].to_vec()).block(block),
+        area,
+    );
+}
+
+fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
+    let ver = env!("CARGO_PKG_VERSION");
+    if width < 54 {
+        return vec![
+            Line::styled(
+                format!("◈▸ o n e r i g  v{ver}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                "type / for commands · /model",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Line::from(""),
+        ];
+    }
+    let info = [
+        format!("  o n e r i g  v{ver}"),
+        "  one rig for every agent harness".into(),
+        format!("  {}", chat.role_summary[0]),
+        format!("  {}", chat.role_summary[2]),
+        "  type / for commands · /model to configure".into(),
+    ];
+    let ring_style = Style::default().fg(Color::Cyan);
+    let mut lines: Vec<Line<'static>> = OUROBOROS
         .iter()
-        .map(|l| Line::from(l.as_str()))
+        .zip(info)
+        .enumerate()
+        .map(|(i, (ring, text))| {
+            let info_style = if i == 0 {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else if i == 1 || i == 4 {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(*ring, ring_style),
+                Span::styled(text, info_style),
+            ])
+        })
         .collect();
-    frame.render_widget(Paragraph::new(visible).block(block), area);
+    lines.push(Line::from(""));
+    lines
 }
 
 fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let lanes_len = u16::try_from(chat.lanes.len() + chat.role_summary.len() + 3).unwrap_or(10);
+    let desired = u16::try_from(chat.lanes.len() + chat.role_summary.len() + 3).unwrap_or(10);
+    let lanes_len = desired.min(area.height.saturating_sub(4));
     let [tasks_area, lanes_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(lanes_len)]).areas(area);
 
@@ -157,12 +215,16 @@ fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
 }
 
 fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
     let view = picker.view();
-    let width = area.width.saturating_sub(6).clamp(32, 74);
+    let max_w = area.width.min(74);
+    let width = area.width.saturating_sub(6).clamp(12, max_w);
+    let max_h = area.height.saturating_sub(2).max(5);
     let height = u16::try_from(view.lines.len() + 4)
         .unwrap_or(14)
-        .min(area.height.saturating_sub(2))
-        .max(7);
+        .clamp(5, max_h);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -191,6 +253,46 @@ fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
         .block(Block::bordered().title(view.title))
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
+}
+
+fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
+    let matches = chat.slash_matches();
+    if matches.is_empty() || input.y <= full.y + 3 || full.width < 20 {
+        return;
+    }
+    let selected = chat.slash_selected.min(matches.len() - 1);
+    let max_h = input.y.saturating_sub(full.y);
+    let height = u16::try_from(matches.len() + 2).unwrap_or(7).min(max_h);
+    let width = full.width.saturating_sub(4).clamp(20, 68);
+    let popup = Rect {
+        x: full.x + 1,
+        y: input.y.saturating_sub(height),
+        width: width.min(full.width.saturating_sub(1)),
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let lines = slash_popup_lines(&matches, selected);
+    let block = Block::bordered().title(" Commands (Tab fill · Enter run) ");
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn slash_popup_lines<'a>(matches: &[&'static SlashCommand], selected: usize) -> Vec<Line<'a>> {
+    matches
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            let prefix = if i == selected { " ▸ " } else { "   " };
+            let style = if i == selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::styled(
+                format!("{prefix}{:<16} {}", cmd.usage, cmd.description),
+                style,
+            )
+        })
+        .collect()
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -284,5 +386,29 @@ mod tests {
 
         assert!(view.contains("Models & Providers"));
         assert!(view.contains("opus"));
+    }
+
+    #[test]
+    fn renders_ouroboros_banner_slash_popup_and_adapts_on_resize() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+
+        let startup_wide = screen_text(&chat, 100, 24);
+        assert!(startup_wide.contains("◈▸"));
+        assert!(startup_wide.contains("o n e r i g"));
+
+        chat.input = "/".into();
+        chat.cursor = 1;
+        let with_slash = screen_text(&chat, 100, 24);
+        assert!(with_slash.contains("Commands"));
+        assert!(with_slash.contains("/model"));
+        assert!(with_slash.contains("/btw <question>"));
+
+        // Narrow & tiny resize never panics and stays responsive.
+        let narrow = screen_text(&chat, 48, 14);
+        assert!(narrow.contains("o n e r i g"));
+        chat.open_picker(&cfg);
+        let tiny_picker = screen_text(&chat, 24, 9);
+        assert!(tiny_picker.contains("Models"));
     }
 }
