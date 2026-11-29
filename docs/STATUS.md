@@ -5,7 +5,7 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.2.2 is on crates.io (`onerig`, `onerig-core`); preparing `0.2.3`.
+- onerig 0.2.3 is on crates.io (`onerig`, `onerig-core`).
   Includes non-git directory support (works in plain folders as well as git
   worktrees), unified ordered failover chains for all roles (`planner`,
   `reviewer`, `worker`), OpenAI + DeepSeek providers in Codex, the chat screen
@@ -33,6 +33,12 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 10 | Native Windows support (design section 10a) | **next** |
 | 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | to do |
 | 12 | copass reads `from_owner` (in the copass repository) | to do |
+| 13 | Multi-account isolation per provider (`profile` / isolated home directories so multiple accounts of the same harness can sit in one failover chain without signing out) | to do |
+| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` beyond `agy` to local Claude/Codex usage windows where observable, warning before 429s) | to do |
+| 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with the hand-over context or `copass` handoff instead of manual copy/paste) | to do |
+| 16 | Plain-Markdown project memory (`.onerig/memory.md`, human-readable and editable across sessions without a database or daemon) | to do |
+
+Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
 ## Next: step 10, concretely
 

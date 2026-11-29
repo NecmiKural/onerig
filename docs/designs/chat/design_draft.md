@@ -433,6 +433,12 @@ Also needed on Windows:
 | 10 | Windows (section 10a). | CI is green on Windows; on the owner's Windows computer `onerig doctor` probes the lanes and one fake-lane run ends done. | no (owner's machine) |
 | 11 | `pi` adapter and the M365 lane. | One real task through the proxy, run by the owner on Windows, captured as a fixture. Needs the owner's pi, proxy and sign-in, and an explicit go-ahead. | yes |
 | 12 | copass reads `from_owner` (copass repository). | copass test with an owner task passes. | no |
+| 13 | Multi-account isolation per provider (`profile` / isolated home directories per lane). | Two accounts of the same harness sit in one failover chain without signing out; tests verify isolated env/home resolution and failover. | no |
+| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
+| 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with hand-over context or `copass` handoff). | Single command/shortcut launches the harness in the task worktree with hand-over context attached without copy/paste; terminal restore test passes. | no |
+| 16 | Plain-Markdown project memory (`.onerig/memory.md`). | Memory file is read into planner context and editable directly by the owner without a database or daemon; round-trip tests pass. | no |
+
+Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
 ## 14. Changes across drafts
 
