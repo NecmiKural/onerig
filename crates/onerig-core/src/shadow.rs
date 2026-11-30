@@ -1,7 +1,6 @@
 //! A private history for a folder that is not a git repository, kept out of
 //! the folder under the data home.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::store::{Lock, LockError};
@@ -34,6 +33,16 @@ pub enum ShadowError {
     Io(String),
 }
 
+/// 64-bit FNV-1a, stable across Rust versions and processes.
+pub fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// `<data home>/onerig/shadow/<folder name, or root>-<8 hex digits>`; the hash
 /// of the path keeps two folders with the same name apart.
 pub fn history_dir(data_home: &Path, folder: &Path) -> PathBuf {
@@ -41,9 +50,10 @@ pub fn history_dir(data_home: &Path, folder: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "root".to_string());
-    let mut hasher = DefaultHasher::new();
-    folder.hash(&mut hasher);
-    let hash = format!("{:016x}", hasher.finish());
+    let hash = format!(
+        "{:016x}",
+        stable_hash(folder.as_os_str().as_encoded_bytes())
+    );
     data_home
         .join("onerig")
         .join("shadow")
@@ -117,13 +127,18 @@ impl Shadow {
         Ok(())
     }
 
-    /// Commits the whole folder as `message` on `branch` and returns the hash.
-    pub fn snapshot(&self, branch: &str, message: &str) -> Result<String, ShadowError> {
+    /// Stages the whole folder and refuses nested repositories.
+    pub fn stage(&self) -> Result<(), ShadowError> {
         self.git.run(&self.folder, &["add", "-A"])?;
         let nested = self.nested_repositories()?;
-        if !nested.is_empty() {
-            return Err(ShadowError::Nested(nested.join(", ")));
+        if nested.is_empty() {
+            return Ok(());
         }
+        Err(ShadowError::Nested(nested.join(", ")))
+    }
+
+    /// Commits the staged folder as `message` on `branch` and returns the hash.
+    pub fn commit_on(&self, branch: &str, message: &str) -> Result<String, ShadowError> {
         self.move_head_to(branch)?;
         self.git.run(
             &self.folder,
@@ -131,6 +146,12 @@ impl Shadow {
         )?;
         let head = self.git.run(&self.folder, &["rev-parse", "HEAD"])?;
         Ok(head.trim().to_string())
+    }
+
+    /// Stages and commits the whole folder as `message` on `branch`.
+    pub fn snapshot(&self, branch: &str, message: &str) -> Result<String, ShadowError> {
+        self.stage()?;
+        self.commit_on(branch, message)
     }
 
     fn initialize(&self) -> Result<(), ShadowError> {
@@ -249,6 +270,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn stable_hash_is_64_bit_fnv1a() {
+        assert_eq!(stable_hash(b""), 0xcbf29ce484222325);
+        assert_eq!(stable_hash(b"a"), 0xaf63dc4c8601ec8c);
     }
 
     #[test]

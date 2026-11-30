@@ -28,6 +28,12 @@ pub struct State {
     pub repo: PathBuf,
     pub worktree: PathBuf,
     pub branch: String,
+    /// The plain-folder history branch `onerig/<run id>`; empty for a git run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shadow_branch: String,
+    /// The plain-folder start snapshot's hash; empty for a git run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shadow_start: String,
     pub phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Paused>,
@@ -701,6 +707,8 @@ mod tests {
             repo: "/r".into(),
             worktree: "/w".into(),
             branch: format!("onerig/{run_id}"),
+            shadow_branch: String::new(),
+            shadow_start: String::new(),
             phase,
             paused: None,
             task_index: None,

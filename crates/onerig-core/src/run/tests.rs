@@ -92,6 +92,26 @@ impl Fixture {
         (result, records)
     }
 
+    /// Runs a call outside git, as a plain folder does.
+    fn go_plain(&self, call: Call<'_>, cwd: &Path) -> Ran {
+        let git = Git::new();
+        let stop = Halt::new();
+        let mut runner = FakeRunner::new(&self.script, stop.clone()).unwrap();
+        let mut records = Vec::new();
+        let clock = || NOW;
+        let env = Env {
+            git: &git,
+            runner: &mut runner,
+            clock: &clock,
+            pid: 1,
+            stop: &stop,
+            sink: &mut |record| records.push(record.clone()),
+            data_home: &self.data,
+        };
+        let result = self.call(call, cwd, env);
+        (result, records)
+    }
+
     fn call<'a>(&'a self, call: Call<'_>, cwd: &Path, env: Env<'a>) -> Result<Finished, RunError> {
         match call {
             Call::Start => start(&self.config, cwd, "the goal", env),
@@ -826,32 +846,142 @@ fn plain_directory_without_git_executes_and_reviews_in_place() {
     );
     let plain_dir = f._tmp.path().join("plain-docs");
     std::fs::create_dir_all(&plain_dir).unwrap();
-    let git = Git::new();
-    let stop = Halt::new();
-    let mut runner = FakeRunner::new(&f.script, stop.clone()).unwrap();
-    let mut records = Vec::new();
-    let mut sink = |record: &LogRecord| records.push(record.clone());
-    let env = Env {
-        git: &git,
-        runner: &mut runner,
-        clock: &|| 1_795_464_900_000,
-        pid: 1,
-        stop: &stop,
-        sink: &mut sink,
-        data_home: &f.data,
-    };
 
-    let finished = start(&f.config, &plain_dir, "write doc", env).unwrap();
+    let (result, records) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+    let plain = plain_dir.canonicalize().unwrap();
+    let branch = format!("onerig/{}", finished.run_id);
 
     assert_eq!(finished.exit, Exit::Done);
     assert_eq!(
         std::fs::read_to_string(plain_dir.join("doc.md")).unwrap(),
         "content\n"
     );
+    assert_eq!(finished.state.shadow_branch, branch);
+    assert!(!finished.state.shadow_start.is_empty());
+    assert!(finished.state.branch.is_empty());
+    let shadow = Shadow::open(&f.data, &plain).unwrap();
+    let subjects: Vec<String> = shadow
+        .git
+        .must(&plain, &["log", "--format=%s", &branch])
+        .lines()
+        .rev()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            format!("before run {}", finished.run_id),
+            "Task 1".to_string()
+        ]
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(&r.entry, LogEntry::State(StateEvent::Commit { .. })))
+    );
     assert!(records.iter().any(|r| matches!(
         &r.entry,
         LogEntry::State(StateEvent::Done { branch }) if branch.is_empty()
     )));
+}
+
+#[test]
+fn a_plain_folder_with_a_nested_repository_is_refused_before_the_run_directory_exists() {
+    let f = fixture(r#"["w1"]"#, 5, vec![plan(1)]);
+    let plain_dir = f._tmp.path().join("plain-docs");
+    let nested = plain_dir.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    f.git.must(&nested, &["init", "-q"]);
+    f.git.must(&nested, &["config", "user.name", "Test"]);
+    f.git
+        .must(&nested, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(nested.join("inner.txt"), "inner\n").unwrap();
+    f.git.must(&nested, &["add", "inner.txt"]);
+    f.git.must(&nested, &["commit", "-q", "-m", "inner"]);
+
+    let (result, _) = f.go_plain(Call::Start, &plain_dir);
+
+    assert!(
+        matches!(
+            result,
+            Err(RunError::Shadow(crate::shadow::ShadowError::Nested(ref paths))) if paths == "sub"
+        ),
+        "{result:?}"
+    );
+    assert!(!plain_dir.join(".onerig/runs").exists());
+}
+
+#[test]
+fn a_plain_run_pauses_then_resumes_with_the_task_commit_in_its_shadow_branch() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            fail("w1", "quota"),
+            work("w1", "doc.md"),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (first, _) = f.go_plain(Call::Start, &plain_dir);
+    let first = first.unwrap();
+    let (second, _) = f.go_plain(Call::Resume(None), &plain_dir);
+    let second = second.unwrap();
+    let plain = plain_dir.canonicalize().unwrap();
+
+    assert_eq!(first.exit, Exit::Paused);
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+    assert_eq!(second.exit, Exit::Done);
+    let shadow = Shadow::open(&f.data, &plain).unwrap();
+    let log = shadow
+        .git
+        .must(&plain, &["log", "--format=%s", &second.state.shadow_branch]);
+    assert!(log.lines().any(|subject| subject == "Task 1"), "{log}");
+}
+
+#[test]
+fn a_plain_run_from_before_the_history_resumes_in_place_without_snapshots() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            fail("w1", "quota"),
+            work("w1", "doc.md"),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (first, _) = f.go_plain(Call::Start, &plain_dir);
+    let first = first.unwrap();
+    assert_eq!(first.exit, Exit::Paused);
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+
+    let dir = RunDir::open(&plain_dir, &first.run_id).unwrap();
+    let mut state = dir.read_state().unwrap();
+    state.shadow_branch = String::new();
+    state.shadow_start = String::new();
+    dir.write_state(&state).unwrap();
+
+    let (second, records) = f.go_plain(Call::Resume(None), &plain_dir);
+    let second = second.unwrap();
+
+    assert_eq!(second.exit, Exit::Done);
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("doc.md")).unwrap(),
+        "content\n"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(&r.entry, LogEntry::State(StateEvent::Commit { .. })))
+    );
 }
 
 #[test]

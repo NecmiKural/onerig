@@ -14,6 +14,7 @@ use crate::plan::{
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
 use crate::prompt::{self, Previous, WorkerPrompt};
 use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, Runner};
+use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
     LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
     PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError,
@@ -56,6 +57,8 @@ pub struct Finished {
 pub enum RunError {
     #[error(transparent)]
     Git(#[from] GitError),
+    #[error(transparent)]
+    Shadow(#[from] crate::shadow::ShadowError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -105,12 +108,24 @@ pub fn start_with<'a>(
         env.git.preflight(&main)?;
     }
     let probes = probe_lanes(config, env.runner)?;
-    let (dir, lock, state) = create_run(&env, main, is_git, new.goal, new.base)?;
-    let mut machine = Machine::new(config, env, dir, lock, state, probes, None);
+    let (dir, lock, state, git, folder_lock) = create_run(&env, main, is_git, new.goal, new.base)?;
+    let mut machine = Machine::new(
+        config,
+        env,
+        dir,
+        lock,
+        state,
+        probes,
+        None,
+        git,
+        folder_lock,
+    );
     machine.note_run();
     machine.begin(new.plan)?;
     machine.finish()
 }
+
+type CreatedRun = (RunDir, Lock, State, Git, Option<Lock>);
 
 /// Creates the run's directory, lock, and (for git repos) branch and worktree.
 fn create_run(
@@ -119,23 +134,61 @@ fn create_run(
     is_git: bool,
     goal: &str,
     base: Option<&str>,
-) -> Result<(RunDir, Lock, State), RunError> {
+) -> Result<CreatedRun, RunError> {
     let now = (env.clock)();
     let run_id = crate::store::run_id(now, env.pid);
-    let dir = RunDir::create(&main, &run_id)?;
+    if is_git {
+        return create_git_run(env, main, goal, base, now, &run_id);
+    }
+    create_plain_run(env, main, goal, now, &run_id)
+}
+
+fn create_git_run(
+    env: &Env<'_>,
+    main: PathBuf,
+    goal: &str,
+    base: Option<&str>,
+    now: u64,
+    run_id: &str,
+) -> Result<CreatedRun, RunError> {
+    let dir = RunDir::create(&main, run_id)?;
     let lock = Lock::acquire(&dir)?;
-    let (worktree, branch) = if is_git {
-        env.git.ensure_excluded(&main)?;
-        let worktree = worktree_path(env.data_home, &main, &run_id);
-        let branch = format!("onerig/{run_id}");
-        env.git
-            .create_run_worktree(&main, &worktree, &branch, base.unwrap_or("HEAD"))?;
-        (worktree, branch)
-    } else {
-        (main.clone(), String::new())
-    };
-    let state = new_state(&run_id, goal, now, main, worktree, branch);
-    Ok((dir, lock, state))
+    env.git.ensure_excluded(&main)?;
+    let worktree = worktree_path(env.data_home, &main, run_id);
+    let branch = format!("onerig/{run_id}");
+    env.git
+        .create_run_worktree(&main, &worktree, &branch, base.unwrap_or("HEAD"))?;
+    let state = new_state(run_id, goal, now, main, worktree, branch);
+    Ok((dir, lock, state, env.git.clone(), None))
+}
+
+fn create_plain_run(
+    env: &Env<'_>,
+    main: PathBuf,
+    goal: &str,
+    now: u64,
+    run_id: &str,
+) -> Result<CreatedRun, RunError> {
+    let (shadow, folder_lock) = prepare_plain(env, &main)?;
+    let branch = format!("onerig/{run_id}");
+    let start = shadow.commit_on(&branch, &format!("before run {run_id}"))?;
+    let dir = RunDir::create(&main, run_id)?;
+    let lock = Lock::acquire(&dir)?;
+    let mut state = new_state(run_id, goal, now, main.clone(), main, String::new());
+    state.shadow_branch = branch;
+    state.shadow_start = start;
+    Ok((dir, lock, state, shadow.git, Some(folder_lock)))
+}
+
+/// Refuses the wrong place, opens and locks the history, checks its size, and
+/// stages the folder before the run directory exists.
+fn prepare_plain(env: &Env<'_>, main: &Path) -> Result<(Shadow, Lock), RunError> {
+    crate::shadow::refuse_wrong_place(main, std::env::home_dir().as_deref())?;
+    let shadow = Shadow::open(env.data_home, main)?;
+    let lock = shadow.lock()?;
+    shadow.check_size(MAX_FILES, MAX_BYTES)?;
+    shadow.stage()?;
+    Ok((shadow, lock))
 }
 
 /// Continues the given run, or the latest one that has not finished.
@@ -146,10 +199,21 @@ pub fn resume<'a>(
     env: Env<'a>,
 ) -> Result<Finished, RunError> {
     let (dir, lock, mut state) = open_run(env.git, cwd, run_id)?;
+    let (git, folder_lock) = resume_git(&env, &state)?;
     let probes = probe_lanes(config, env.runner)?;
     let plan = state.task_index.map(|_| dir.read_plan()).transpose()?;
     prepare_resume(&mut state);
-    let mut machine = Machine::new(config, env, dir, lock, state, probes, plan);
+    let mut machine = Machine::new(
+        config,
+        env,
+        dir,
+        lock,
+        state,
+        probes,
+        plan,
+        git,
+        folder_lock,
+    );
     machine.note_run();
     machine.note_plan();
     machine.note(LogEntry::State(StateEvent::Phase {
@@ -157,6 +221,17 @@ pub fn resume<'a>(
     }));
     machine.save()?;
     machine.finish()
+}
+
+/// A plain run reopens its shadow history and takes the folder lock again; a
+/// git run keeps using the repository's git.
+fn resume_git(env: &Env<'_>, state: &State) -> Result<(Git, Option<Lock>), RunError> {
+    if state.shadow_branch.is_empty() {
+        return Ok((env.git.clone(), None));
+    }
+    let shadow = Shadow::open(env.data_home, &state.worktree)?;
+    let lock = shadow.lock()?;
+    Ok((shadow.git, Some(lock)))
 }
 
 /// Finds the run, takes its lock and reads its state.
@@ -199,6 +274,8 @@ fn new_state(
         repo,
         worktree,
         branch,
+        shadow_branch: String::new(),
+        shadow_start: String::new(),
         phase: Phase::Planning,
         paused: None,
         task_index: None,
@@ -367,19 +444,24 @@ fn classify<T>(
 
 struct Machine<'a> {
     config: &'a Config,
-    git: &'a Git,
+    git: Git,
     runner: &'a mut dyn Runner,
     stop: &'a Halt,
     clock: &'a dyn Fn() -> u64,
     log: Log<'a>,
     /// Held for the whole run; records the running harness's process group.
     lock: Lock,
+    /// Held for the whole run of a plain folder; stops a second run or undo.
+    _folder_lock: Option<Lock>,
     probes: Probes,
     plan: Option<Plan>,
     state: State,
 }
 
 impl<'a> Machine<'a> {
+    // The machine needs every piece of the run's world; grouping them would
+    // only move the same list into a struct.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: &'a Config,
         env: Env<'a>,
@@ -388,10 +470,12 @@ impl<'a> Machine<'a> {
         state: State,
         probes: Probes,
         plan: Option<Plan>,
+        git: Git,
+        folder_lock: Option<Lock>,
     ) -> Machine<'a> {
         let mut machine = Machine {
             config,
-            git: env.git,
+            git,
             runner: env.runner,
             stop: env.stop,
             clock: env.clock,
@@ -402,6 +486,7 @@ impl<'a> Machine<'a> {
                 error: None,
             },
             lock,
+            _folder_lock: folder_lock,
             probes,
             plan,
             state,
@@ -505,6 +590,17 @@ impl<'a> Machine<'a> {
     fn task(&self) -> Option<&Task> {
         let index = self.state.task_index?;
         self.plan.as_ref()?.tasks.get(index.checked_sub(1)?)
+    }
+
+    /// The branch the run commits to: the git branch, else the shadow branch.
+    fn tracked_branch(&self) -> Option<&str> {
+        if !self.state.branch.is_empty() {
+            Some(&self.state.branch)
+        } else if !self.state.shadow_branch.is_empty() {
+            Some(&self.state.shadow_branch)
+        } else {
+            None
+        }
     }
 
     // ---- planning

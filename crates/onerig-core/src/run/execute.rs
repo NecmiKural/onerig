@@ -6,9 +6,8 @@ use super::*;
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
         if self.state.task_base.is_none() {
-            if self.state.branch.is_empty() {
-                self.state.task_base = Some(String::new());
-            } else {
+            let tracked = self.tracked_branch().is_some();
+            if tracked {
                 match self.git.head(&self.state.worktree) {
                     Ok(head) => self.state.task_base = Some(head),
                     Err(error) => {
@@ -20,6 +19,8 @@ impl Machine<'_> {
                         );
                     }
                 }
+            } else {
+                self.state.task_base = Some(String::new());
             }
         }
         if policy::budget_exhausted(self.state.attempts_used, self.config.run.max_attempts) {
@@ -181,8 +182,8 @@ impl Machine<'_> {
         else {
             return Err(GitError::Preflight("the run has no current task".into()));
         };
-        let diff = match (state.last_end, state.branch.is_empty()) {
-            (Some(_), false) => Some(self.git.task_diff(&state.worktree, base)?),
+        let diff = match (state.last_end, self.tracked_branch()) {
+            (Some(_), Some(_)) => Some(self.git.task_diff(&state.worktree, base)?),
             _ => None,
         };
         let previous = state

@@ -39,20 +39,12 @@ impl Machine<'_> {
             self.fail("the run has no current task to review".to_string())?;
             return Ok(None);
         };
-        if self.state.branch.is_empty() {
-            return Ok(Some(prompt::reviewer_prompt(
+        match self.review_changes(&base) {
+            Ok((stat, diff)) => Ok(Some(prompt::reviewer_prompt(
                 &self.state.goal,
                 &task,
-                "(plain directory, no git)",
-                "(no git diff; inspect files directly in the workspace)",
-            )));
-        }
-        match self.git.task_diff(&self.state.worktree, &base) {
-            Ok(diff) => Ok(Some(prompt::reviewer_prompt(
-                &self.state.goal,
-                &task,
-                &diff.stat,
-                &diff.diff,
+                &stat,
+                &diff,
             ))),
             Err(error) => {
                 self.pause(
@@ -64,6 +56,19 @@ impl Machine<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// The change the reviewer sees: a fixed note for a plain folder, the
+    /// task diff in a repository.
+    fn review_changes(&self, base: &str) -> Result<(String, String), GitError> {
+        if self.tracked_branch().is_none() {
+            return Ok((
+                "(plain directory, no git)".to_string(),
+                "(no git diff; inspect files directly in the workspace)".to_string(),
+            ));
+        }
+        let diff = self.git.task_diff(&self.state.worktree, base)?;
+        Ok((diff.stat, diff.diff))
     }
 
     fn apply_verdict(&mut self, verdict: Verdict) -> Result<(), RunError> {
@@ -91,14 +96,14 @@ impl Machine<'_> {
         let (Some(task), Some(base)) = (self.task().cloned(), self.state.task_base.clone()) else {
             return self.fail("the run has no current task to commit".to_string());
         };
-        if self.state.branch.is_empty() {
+        let Some(branch) = self.tracked_branch().map(str::to_string) else {
             self.state.approved = false;
             remove_if_present(&handover_note(&self.state.worktree))?;
             return self.next_task();
-        }
-        let committed =
-            self.git
-                .commit_task(&self.state.worktree, &self.state.branch, &base, &task.title);
+        };
+        let committed = self
+            .git
+            .commit_task(&self.state.worktree, &branch, &base, &task.title);
         match committed {
             Err(error) => self.pause(
                 PauseReason::GitError,
@@ -107,7 +112,9 @@ impl Machine<'_> {
                 None,
             ),
             Ok(committed) => {
-                if let Committed::Commit(hash) = committed {
+                if !self.state.branch.is_empty()
+                    && let Committed::Commit(hash) = committed
+                {
                     self.note(LogEntry::State(StateEvent::Commit {
                         hash,
                         title: task.title,

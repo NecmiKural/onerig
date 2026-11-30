@@ -297,6 +297,8 @@ mod tests {
             repo: repo.path().to_path_buf(),
             worktree,
             branch: format!("onerig/{id}"),
+            shadow_branch: String::new(),
+            shadow_start: String::new(),
             phase,
             paused: None,
             task_index: None,
