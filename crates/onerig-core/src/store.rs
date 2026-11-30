@@ -103,6 +103,8 @@ pub enum LastEnd {
     Failed,
     Interrupted,
     Revise,
+    /// The project's own check before review failed.
+    Check,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -159,6 +161,13 @@ pub enum StateEvent {
         verdict: VerdictKind,
         summary: String,
         issues: Vec<Issue>,
+    },
+    /// The project's own check, run after a worker attempt and before review.
+    Check {
+        command: String,
+        passed: bool,
+        exit_code: Option<i32>,
+        tail: String,
     },
     Commit {
         hash: String,

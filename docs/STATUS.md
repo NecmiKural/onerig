@@ -1,6 +1,6 @@
 # Status: where the work stands
 
-Last updated 2026-11-30 (v0.2.4 plus the worker guard, unreleased). Update this file in the same
+Last updated 2026-11-30 (v0.2.4 plus steps 10, 11, 17, 19 and 20, unreleased). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
@@ -43,7 +43,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | done |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c` continuation when revising on the same lane instead of starting cold) | to do |
 | 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | done |
-| 20 | A check before review: `[run] check` runs the project's tests after each worker attempt, before the reviewer (design 11b) | **next** |
+| 20 | A check before review: `[run] check` runs the project's tests after each worker attempt, before the reviewer (design 11b) | done |
 | 21 | Generic `command` harness for any stdin-to-stdout CLI | to do |
 | 22 | Configuration revisions with one-step revert in `/model` | to do |
 

@@ -52,6 +52,9 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         }
         lines.push(line);
     }
+    if let Some(command) = &config.run.check {
+        lines.push(format!("  check: {command}"));
+    }
     lines
 }
 
@@ -60,6 +63,9 @@ mod tests {
     use super::*;
 
     const BASE: &str = r#"
+[run]
+check = "cargo test"
+
 [roles]
 planner = ["plan"]
 reviewer = ["review"]
@@ -146,6 +152,7 @@ accept_vendor_terms_risk = true
                 "  lane gemini: agy (bin agy) - accepts vendor terms risk",
                 "  lane plan: claude (bin claude)",
                 "  lane review: claude (bin claude)",
+                "  check: cargo test",
             ]
         );
     }

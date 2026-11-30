@@ -45,6 +45,7 @@ pub fn reason_text(end: LastEnd) -> &'static str {
         LastEnd::Failed => "failed",
         LastEnd::Interrupted => "interrupted",
         LastEnd::Revise => "review asked for changes",
+        LastEnd::Check => "check failed",
     }
 }
 
@@ -417,6 +418,7 @@ Do not run git commit.
             LastEnd::Failed,
             LastEnd::Interrupted,
             LastEnd::Revise,
+            LastEnd::Check,
         ]
         .map(reason_text);
 
@@ -427,7 +429,8 @@ Do not run git commit.
                 "timed out",
                 "failed",
                 "interrupted",
-                "review asked for changes"
+                "review asked for changes",
+                "check failed"
             ]
         );
     }

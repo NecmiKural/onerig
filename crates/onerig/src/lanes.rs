@@ -58,10 +58,18 @@ impl Lanes {
             idle: config.run.idle_timeout,
             total: config.run.job_timeout,
         };
+        let keep_raw = std::env::var("ONERIG_KEEP_RAW_LOGS").is_ok_and(|value| value == "1");
         Ok(Lanes {
             scripted,
             scripted_lanes,
-            harness: HarnessRunner::new(adapters, limits, stop.clone(), cwd.to_path_buf(), guard),
+            harness: HarnessRunner::new(
+                adapters,
+                limits,
+                stop.clone(),
+                cwd.to_path_buf(),
+                guard,
+                keep_raw,
+            ),
             guard_warning,
         })
     }

@@ -28,6 +28,37 @@ struct Fixture {
 /// A repository with one commit, fake lanes plan, review, w1 and w2, a manual
 /// agy lane gemini, and the given worker chain and script steps.
 fn fixture(workers: &str, max_attempts: u32, steps: Vec<Value>) -> Fixture {
+    fixture_with_check(workers, max_attempts, None, steps)
+}
+
+/// `fixture` with an optional `[run] check`.
+fn fixture_with_check(
+    workers: &str,
+    max_attempts: u32,
+    check: Option<&str>,
+    steps: Vec<Value>,
+) -> Fixture {
+    fixture_with_settings(workers, max_attempts, None, check, steps)
+}
+
+/// `fixture` with an optional `[run] check` and `[run] job_timeout`.
+fn fixture_with_timeout(
+    workers: &str,
+    max_attempts: u32,
+    job_timeout: &str,
+    check: Option<&str>,
+    steps: Vec<Value>,
+) -> Fixture {
+    fixture_with_settings(workers, max_attempts, Some(job_timeout), check, steps)
+}
+
+fn fixture_with_settings(
+    workers: &str,
+    max_attempts: u32,
+    job_timeout: Option<&str>,
+    check: Option<&str>,
+    steps: Vec<Value>,
+) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = crate::worktree::canonical(tmp.path()).unwrap();
     let main = root.join("shop");
@@ -47,9 +78,16 @@ fn fixture(workers: &str, max_attempts: u32, steps: Vec<Value>) -> Fixture {
             script.display()
         )
     };
+    let check = check
+        .map(|command| format!("check = '{command}'\n"))
+        .unwrap_or_default();
+    let timeout = job_timeout
+        .map(|value| format!("job_timeout = \"{value}\"\n"))
+        .unwrap_or_default();
     let text = format!(
-        "[run]\nmax_attempts = {max_attempts}\n\n[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\n\
-         worker = {workers}\n\n{}{}{}{}[lanes.gemini]\nharness = \"agy\"\nmodel = \"m\"\n",
+        "[run]\nmax_attempts = {max_attempts}\n{timeout}{check}\n[roles]\nplanner = [\"plan\"]\n\
+         reviewer = [\"review\"]\nworker = {workers}\n\n{}{}{}{}[lanes.gemini]\nharness = \"agy\"\n\
+         model = \"m\"\n",
         fake("plan"),
         fake("review"),
         fake("w1"),
@@ -435,6 +473,118 @@ fn the_attempt_budget_pauses_a_task_that_is_never_approved() {
 
     assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
     assert_eq!(finished.state.attempts_used, 2);
+}
+
+/// The check records in the order they were written.
+fn checks(records: &[LogRecord]) -> Vec<(&str, bool, Option<i32>)> {
+    records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::State(StateEvent::Check {
+                command,
+                passed,
+                exit_code,
+                ..
+            }) => Some((command.as_str(), *passed, *exit_code)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_passing_check_runs_before_review_and_the_task_is_approved() {
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        5,
+        Some("exit 0"),
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(checks(&records), [("exit 0", true, Some(0))]);
+    assert!(records.iter().any(|record| matches!(
+        &record.entry,
+        LogEntry::State(StateEvent::Verdict {
+            verdict: VerdictKind::Approve,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn a_failing_check_sends_the_task_back_without_a_review_and_exhausts_the_attempts() {
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        2,
+        Some("exit 3"),
+        vec![plan(1), work("w1", "a.txt"), work("w1", "b.txt")],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(&record.entry, LogEntry::State(StateEvent::Verdict { .. })))
+    );
+    let handover = f.handover(&finished, 1, 2);
+    assert!(handover.contains("(check)"));
+    assert!(handover.contains("exit 3"));
+    assert!(handover.contains("(check failed)"));
+    assert_eq!(
+        checks(&records),
+        [("exit 3", false, Some(3)), ("exit 3", false, Some(3))]
+    );
+}
+
+#[test]
+fn a_failing_check_note_carries_the_command_output() {
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        1,
+        Some("echo boom && exit 3"),
+        vec![plan(1), work("w1", "a.txt")],
+    );
+
+    let (result, _records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    let issue = &finished.state.issues[0];
+    assert_eq!(issue.file, "(check)");
+    assert!(issue.note.contains("boom"), "{}", issue.note);
+}
+
+#[test]
+fn a_check_that_runs_past_the_job_timeout_is_recorded_as_timed_out() {
+    let command = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 > NUL"
+    } else {
+        "sleep 5"
+    };
+    let f = fixture_with_timeout(
+        r#"["w1"]"#,
+        2,
+        "1s",
+        Some(command),
+        vec![plan(1), work("w1", "a.txt"), work("w1", "b.txt")],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    assert_eq!(
+        checks(&records),
+        [(command, false, None), (command, false, None)]
+    );
+    let handover = f.handover(&finished, 1, 2);
+    assert!(handover.contains("timed out after 1s"), "{handover}");
 }
 
 #[test]

@@ -22,17 +22,37 @@ pub fn line(record: &LogRecord) -> Option<String> {
 }
 
 fn state_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
+    match event {
+        StateEvent::Phase { .. } => None,
+        StateEvent::Run { run_id, goal, .. } => Some(format!("run       {run_id}: {goal}")),
+        StateEvent::Plan { tasks, .. } => Some(plan_text(*tasks)),
+        StateEvent::Paused { reason, message } => {
+            Some(format!("paused    {}: {message}", word(reason)))
+        }
+        StateEvent::Done { branch } => Some(format_done("done", "done      branch", branch)),
+        StateEvent::Failed { message } => Some(format!("failed    {message}")),
+        StateEvent::Verdict { .. } | StateEvent::Check { .. } | StateEvent::Commit { .. } => {
+            task_line(record, event)
+        }
+    }
+}
+
+/// The state events that name the task they belong to, `None` for any other.
+fn task_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
     let task = record.task.map(|n| format!("t{n}")).unwrap_or_default();
-    Some(match event {
-        StateEvent::Phase { .. } => return None,
-        StateEvent::Run { run_id, goal, .. } => format!("run       {run_id}: {goal}"),
-        StateEvent::Plan { tasks, .. } => plan_text(*tasks),
-        StateEvent::Verdict { verdict, .. } => format!("{task} review       {}", word(verdict)),
-        StateEvent::Commit { hash, title } => format!("{task} commit       {hash} {title}"),
-        StateEvent::Paused { reason, message } => format!("paused    {}: {message}", word(reason)),
-        StateEvent::Done { branch } => format_done("done", "done      branch", branch),
-        StateEvent::Failed { message } => format!("failed    {message}"),
-    })
+    match event {
+        StateEvent::Verdict { verdict, .. } => {
+            Some(format!("{task} review       {}", word(verdict)))
+        }
+        StateEvent::Check {
+            command,
+            passed,
+            exit_code,
+            ..
+        } => Some(check_text(&task, command, *passed, *exit_code)),
+        StateEvent::Commit { hash, title } => Some(format!("{task} commit       {hash} {title}")),
+        _ => None,
+    }
 }
 
 pub(crate) fn format_done(empty: &str, prefix: &str, branch: &str) -> String {
@@ -46,6 +66,22 @@ pub(crate) fn format_done(empty: &str, prefix: &str, branch: &str) -> String {
 fn plan_text(tasks: usize) -> String {
     let noun = if tasks == 1 { "task" } else { "tasks" };
     format!("plan      {tasks} {noun}")
+}
+
+fn check_text(task: &str, command: &str, passed: bool, exit_code: Option<i32>) -> String {
+    let head = if task.is_empty() {
+        String::new()
+    } else {
+        format!("{task} ")
+    };
+    let status = if passed {
+        "passed".to_string()
+    } else if let Some(code) = exit_code {
+        format!("failed (exit {code})")
+    } else {
+        "failed (timed out)".to_string()
+    };
+    format!("{head}check        {status}: {command}")
 }
 
 fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
@@ -273,6 +309,42 @@ mod tests {
         assert_eq!(
             line(&failed).unwrap(),
             "20:15:01 failed    the planner failed twice"
+        );
+    }
+
+    #[test]
+    fn a_check_line_says_passed_failed_or_timed_out() {
+        assert_eq!(
+            check_text("t1", "cargo test", true, Some(0)),
+            "t1 check        passed: cargo test"
+        );
+        assert_eq!(
+            check_text("t1", "cargo test", false, Some(3)),
+            "t1 check        failed (exit 3): cargo test"
+        );
+        assert_eq!(
+            check_text("t1", "cargo test", false, None),
+            "t1 check        failed (timed out): cargo test"
+        );
+    }
+
+    #[test]
+    fn a_check_record_reaches_the_line_with_its_task() {
+        let check = record(
+            Some(2),
+            None,
+            None,
+            LogEntry::State(StateEvent::Check {
+                command: "make".into(),
+                passed: false,
+                exit_code: None,
+                tail: String::new(),
+            }),
+        );
+
+        assert_eq!(
+            line(&check).unwrap(),
+            "20:15:01 t2 check        failed (timed out): make"
         );
     }
 

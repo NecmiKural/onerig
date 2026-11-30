@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::halt::Halt;
 use crate::plan::{
-    FormatError, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
+    FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
     parse_verdict,
 };
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
@@ -865,6 +865,7 @@ fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+mod check;
 mod execute;
 mod review;
 #[cfg(test)]

@@ -78,6 +78,14 @@ When run outside a git repository (for example, in a document or office project
 folder), onerig chats, plans, and works directly in that directory without
 creating branches.
 
+### A check before review
+
+Set `[run] check` to your project's test command, for example
+`check = "cargo test"`. It runs after each worker attempt and before the
+reviewer; a failing check sends the task back to the worker with its output and
+costs no review. Set it in the project's own `.onerig/config.toml`: a check in
+the global configuration runs in every project.
+
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
 - **DeepSeek / OpenAI (`codex`)** runs through `codex exec` with its own
   `CODEX_HOME`, so your `~/.codex` and its login are left alone (`provider = "deepseek"`

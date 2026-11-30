@@ -120,7 +120,10 @@ impl Screen {
             StateEvent::Paused { .. } | StateEvent::Failed { .. } => {
                 self.ending = plain::line(record)
             }
-            StateEvent::Phase { .. } | StateEvent::Verdict { .. } | StateEvent::Commit { .. } => {}
+            StateEvent::Phase { .. }
+            | StateEvent::Verdict { .. }
+            | StateEvent::Commit { .. }
+            | StateEvent::Check { .. } => {}
         }
     }
 

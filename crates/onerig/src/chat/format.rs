@@ -84,17 +84,14 @@ impl LogFormatter {
                 verdict, summary, ..
             } => vec![format_verdict(*verdict, summary)],
             StateEvent::Commit { hash, title } => vec![format!("onerig  commit {hash} {title}")],
-            StateEvent::Paused { reason, message } => first_and_rest(
-                &format!("onerig  paused ({})", pause_reason_word(*reason)),
-                message,
-            ),
-            StateEvent::Failed { message } => first_and_rest("onerig  failed", message),
-            StateEvent::Done { branch } => {
-                vec![crate::plain::format_done(
-                    "onerig  done",
-                    "onerig  done: branch",
-                    branch,
-                )]
+            StateEvent::Check {
+                command,
+                passed,
+                exit_code,
+                ..
+            } => vec![format_check(command, *passed, *exit_code)],
+            StateEvent::Paused { .. } | StateEvent::Failed { .. } | StateEvent::Done { .. } => {
+                format_end(event)
             }
             StateEvent::Phase { .. } => Vec::new(),
         }
@@ -140,12 +137,40 @@ impl LogFormatter {
     }
 }
 
+/// The lines a run's end leaves: paused, failed or done.
+fn format_end(event: &StateEvent) -> Vec<String> {
+    match event {
+        StateEvent::Paused { reason, message } => first_and_rest(
+            &format!("onerig  paused ({})", pause_reason_word(*reason)),
+            message,
+        ),
+        StateEvent::Failed { message } => first_and_rest("onerig  failed", message),
+        StateEvent::Done { branch } => vec![crate::plain::format_done(
+            "onerig  done",
+            "onerig  done: branch",
+            branch,
+        )],
+        _ => Vec::new(),
+    }
+}
+
 fn format_verdict(verdict: VerdictKind, summary: &str) -> String {
     let word = match verdict {
         VerdictKind::Approve => "approve",
         VerdictKind::Revise => "revise",
     };
     format!("reviewer → owner  {word}: {summary}")
+}
+
+fn format_check(command: &str, passed: bool, exit_code: Option<i32>) -> String {
+    let status = if passed {
+        "passed".to_string()
+    } else if let Some(code) = exit_code {
+        format!("failed (exit {code})")
+    } else {
+        "failed (timed out)".to_string()
+    };
+    format!("onerig  check {status}: {command}")
 }
 
 fn first_and_rest(prefix: &str, message: &str) -> Vec<String> {
@@ -348,5 +373,40 @@ mod tests {
             )),
             ["onerig  gemini hand-over → /tmp/h.md"]
         );
+    }
+
+    #[test]
+    fn a_check_line_says_passed_failed_or_timed_out() {
+        assert_eq!(
+            format_check("cargo test", true, Some(0)),
+            "onerig  check passed: cargo test"
+        );
+        assert_eq!(
+            format_check("cargo test", false, Some(3)),
+            "onerig  check failed (exit 3): cargo test"
+        );
+        assert_eq!(
+            format_check("cargo test", false, None),
+            "onerig  check failed (timed out): cargo test"
+        );
+    }
+
+    #[test]
+    fn a_check_record_is_formatted_through_its_state_arm() {
+        let mut fmt = LogFormatter::default();
+        let record = LogRecord {
+            ts: 1,
+            task: Some(1),
+            attempt: Some(1),
+            lane: None,
+            entry: LogEntry::State(StateEvent::Check {
+                command: "make".into(),
+                passed: false,
+                exit_code: Some(2),
+                tail: String::new(),
+            }),
+        };
+
+        assert_eq!(fmt.format(&record), ["onerig  check failed (exit 2): make"]);
     }
 }

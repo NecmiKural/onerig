@@ -22,6 +22,8 @@ pub struct HarnessRunner {
     probe_cwd: PathBuf,
     /// The guard scripts' directory, put on a worker job's `PATH`.
     guard: Option<PathBuf>,
+    /// Keep every job's raw output, not only a failed one's.
+    keep_raw: bool,
 }
 
 impl HarnessRunner {
@@ -31,6 +33,7 @@ impl HarnessRunner {
         stop: Halt,
         probe_cwd: PathBuf,
         guard: Option<PathBuf>,
+        keep_raw: bool,
     ) -> HarnessRunner {
         HarnessRunner {
             adapters,
@@ -38,6 +41,7 @@ impl HarnessRunner {
             stop,
             probe_cwd,
             guard,
+            keep_raw,
         }
     }
 
@@ -110,8 +114,11 @@ impl Runner for HarnessRunner {
             },
         );
         let (outcome, output) = judge(adapter.as_ref(), job, ended, self.limits);
-        if let (Outcome::Failed { .. }, Some(output)) = (&outcome, &output) {
-            // The raw output only helps a person diagnose the failure; not
+        let failed = matches!(&outcome, Outcome::Failed { .. });
+        if let Some(output) = &output
+            && (failed || self.keep_raw)
+        {
+            // The raw output only helps a person diagnose the job; not
             // being able to keep it changes nothing about the run.
             let _ = write_raw_log(&job.raw_log, output);
         }
@@ -278,9 +285,20 @@ mod tests {
     }
 
     fn runner(adapter: Shell, limits: Limits) -> HarnessRunner {
+        runner_with(adapter, limits, false)
+    }
+
+    fn runner_with(adapter: Shell, limits: Limits, keep_raw: bool) -> HarnessRunner {
         let adapters: BTreeMap<String, Box<dyn Adapter>> =
             BTreeMap::from([("lane".to_string(), Box::new(adapter) as Box<dyn Adapter>)]);
-        HarnessRunner::new(adapters, limits, Halt::new(), std::env::temp_dir(), None)
+        HarnessRunner::new(
+            adapters,
+            limits,
+            Halt::new(),
+            std::env::temp_dir(),
+            None,
+            keep_raw,
+        )
     }
 
     fn shell(script: &'static str) -> Shell {
@@ -355,6 +373,40 @@ mod tests {
             raw,
             "exit code: 4\n--- stdout ---\nout\n--- stderr (tail) ---\nerr\n"
         );
+    }
+
+    #[test]
+    fn keep_raw_writes_the_output_of_a_successful_job() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let outcome = runner_with(shell("echo out; echo err >&2"), ROOMY, true).run(
+            "lane",
+            &job(dir.path()),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        let raw = std::fs::read_to_string(dir.path().join("raw-1.log")).unwrap();
+        assert_eq!(
+            raw,
+            "exit code: 0\n--- stdout ---\nout\n--- stderr (tail) ---\nerr\n"
+        );
+    }
+
+    #[test]
+    fn without_keep_raw_a_successful_job_writes_no_raw_output() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let outcome = runner_with(shell("echo out"), ROOMY, false).run(
+            "lane",
+            &job(dir.path()),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        assert!(!dir.path().join("raw-1.log").exists());
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct RunSettings {
     pub max_attempts: u32,
     pub idle_timeout: Duration,
     pub job_timeout: Duration,
+    /// A command run after each worker attempt and before the reviewer.
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +262,7 @@ struct RawRun {
     max_attempts: Option<i64>,
     idle_timeout: Option<String>,
     job_timeout: Option<String>,
+    check: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -301,7 +304,18 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         max_attempts: max_attempts as u32,
         idle_timeout: duration_setting("run.idle_timeout", raw.idle_timeout.as_deref(), 300)?,
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
+        check: check_setting(raw.check.as_deref())?,
     })
+}
+
+fn check_setting(command: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let Some(command) = command else {
+        return Ok(None);
+    };
+    if command.trim().is_empty() {
+        return Err(invalid("run.check", "use a command that is not empty"));
+    }
+    Ok(Some(command.to_string()))
 }
 
 fn duration_setting(
@@ -611,6 +625,7 @@ pub fn to_toml(config: &Config) -> String {
             max_attempts: config.run.max_attempts,
             idle_timeout: format_duration(config.run.idle_timeout),
             job_timeout: format_duration(config.run.job_timeout),
+            check: config.run.check.clone(),
         },
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -654,6 +669,8 @@ struct OutRun {
     max_attempts: u32,
     idle_timeout: String,
     job_timeout: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -720,7 +737,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
     }
 }
 
-fn format_duration(duration: Duration) -> String {
+pub(crate) fn format_duration(duration: Duration) -> String {
     let secs = duration.as_secs();
     if secs >= 3600 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
@@ -809,6 +826,7 @@ model = "deepseek-flash"
         assert_eq!(config.run.max_attempts, 5);
         assert_eq!(config.run.idle_timeout, Duration::from_secs(300));
         assert_eq!(config.run.job_timeout, Duration::from_secs(1800));
+        assert_eq!(config.run.check, None);
         assert_eq!(config.policy.min_remaining, 0.05);
         assert_eq!(config.lanes["deepseek"].bin, "codex");
         assert_eq!(config.lanes["plan"].effort, Effort::Medium);
@@ -1102,10 +1120,20 @@ script = "s.json"
     }
 
     #[test]
+    fn an_empty_check_is_a_configuration_error() {
+        for command in ["", "   ", "\t\n"] {
+            let error = parse(&with(&format!("\n[run]\ncheck = {command:?}")), false).unwrap_err();
+
+            assert!(error.to_string().starts_with("run.check:"), "{error}");
+        }
+    }
+
+    #[test]
     fn to_toml_and_save_round_trip_every_harness_cleanly() {
         let mut config = parse(EXAMPLE, false).unwrap();
         config.run.idle_timeout = Duration::from_secs(3600);
         config.run.job_timeout = Duration::from_secs(61);
+        config.run.check = Some("cargo test".into());
         let openai_lane = Lane {
             harness: HarnessKind::Codex,
             bin: "/usr/local/bin/codex".into(),
@@ -1147,6 +1175,7 @@ script = "s.json"
         assert!(text.contains("ultracode = true"));
         assert!(text.contains("idle_timeout = \"1h\""));
         assert!(text.contains("job_timeout = \"61s\""));
+        assert!(text.contains("check = \"cargo test\""));
         assert!(!text.contains("bin = \"codex\""));
         let reloaded = load(&path, false).unwrap();
 

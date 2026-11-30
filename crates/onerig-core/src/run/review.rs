@@ -1,6 +1,7 @@
 //! Reviewing: asking the reviewer, applying the verdict and committing the
 //! task.
 
+use super::check::CheckEnd;
 use super::*;
 
 impl Machine<'_> {
@@ -8,14 +9,37 @@ impl Machine<'_> {
         if self.state.approved {
             return self.commit();
         }
+        if !matches!(self.check_before_review()?, Some(true)) {
+            return Ok(());
+        }
         let Some(prompt) = self.review_prompt()? else {
             return Ok(());
         };
+        self.ask_reviewer(&prompt)
+    }
+
+    /// `Some(true)` to go on to the reviewer, `Some(false)` when a failed
+    /// check sent the task back, `None` when the run paused or stopped.
+    fn check_before_review(&mut self) -> Result<Option<bool>, RunError> {
+        let Some(command) = self.config.run.check.clone() else {
+            return Ok(Some(true));
+        };
+        match self.run_check(&command)? {
+            Some(end) if !end.passed => {
+                self.revise_after_check(end)?;
+                Ok(Some(false))
+            }
+            Some(_) => Ok(Some(true)),
+            None => Ok(None),
+        }
+    }
+
+    fn ask_reviewer(&mut self, prompt: &str) -> Result<(), RunError> {
         let lanes = self.config.roles.reviewer.clone();
         match self.ask(
             &lanes,
             Role::Reviewer,
-            &prompt,
+            prompt,
             VERDICT_SCHEMA,
             parse_verdict,
         )? {
@@ -83,13 +107,25 @@ impl Machine<'_> {
                 self.save()?;
                 self.commit()
             }
-            VerdictKind::Revise => {
-                self.state.issues = verdict.issues;
-                self.state.last_end = Some(LastEnd::Revise);
-                self.set_phase(Phase::Executing);
-                self.save()
-            }
+            VerdictKind::Revise => self.revise(verdict.issues, LastEnd::Revise),
         }
+    }
+
+    /// The path a `revise` verdict and a failed check share: the issues go to
+    /// the next attempt on the same task.
+    fn revise(&mut self, issues: Vec<Issue>, end: LastEnd) -> Result<(), RunError> {
+        self.state.issues = issues;
+        self.state.last_end = Some(end);
+        self.set_phase(Phase::Executing);
+        self.save()
+    }
+
+    fn revise_after_check(&mut self, end: CheckEnd) -> Result<(), RunError> {
+        let issues = vec![Issue {
+            file: "(check)".to_string(),
+            note: end.note,
+        }];
+        self.revise(issues, LastEnd::Check)
     }
 
     fn commit(&mut self) -> Result<(), RunError> {

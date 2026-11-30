@@ -256,6 +256,7 @@ impl Chat {
             StateEvent::Phase { .. }
             | StateEvent::Verdict { .. }
             | StateEvent::Commit { .. }
+            | StateEvent::Check { .. }
             | StateEvent::Paused { .. }
             | StateEvent::Failed { .. } => {}
         }
