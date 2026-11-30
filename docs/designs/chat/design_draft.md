@@ -361,7 +361,7 @@ worker = ["gemini", "m365", "deepseek"]
 runs m365-copilot-proxy and signs in to it; onerig starts neither and never
 sees the account's credentials.
 
-### 10.2 Call **[unobserved]**
+### 10.2 Call **[observed once on Windows, 2026-11-30: `tests/fixtures/pi/task.jsonl`]**
 
 onerig writes `<data home>/onerig/pi/<lane>/models.json` with one provider
 named `onerig`: `baseUrl`, `"api": "openai-completions"`, `"apiKey":
@@ -371,18 +371,37 @@ lane's model. Then:
 
 ```text
 PI_CODING_AGENT_DIR=<data home>/onerig/pi/<lane>
-pi --mode json --no-session --provider onerig --model <model>
-   --tools read,grep,find,ls,edit,write @<prompt file>
+pi --mode json --no-session --no-skills --no-extensions --no-mcp
+   --no-prompt-templates --no-context-files --no-approve
+   --provider onerig --model <model> --tools read,grep,find,ls,edit,write
+   "Follow the onerig task above."        # the prompt itself on stdin
 ```
 
-The prompt is written to a file in the run directory and passed as
-`@<file>`, which keeps the command line short on Windows (section 10a).
+- The prompt goes on stdin, which pi prepends to the first message; the
+  command line stays short on Windows without a prompt file.
+- The `--no-*` flags keep the worker to onerig's prompt. The first live run
+  showed pi loading the owner's global skills and `AGENTS.md`/`CLAUDE.md`
+  despite `PI_CODING_AGENT_DIR`, which both leaked the owner's setup into the
+  request and pulled the model toward unrelated instructions; `--no-approve`
+  also ignores a cloned project's trust-gated pi files. These flags come from
+  pi's documentation **[unobserved with pi 1.5.0]**.
+- Observed stream: `session`, `agent_start`, `turn_start`,
+  `message_start`/`message_end` for the system, user and assistant messages,
+  `message_update` deltas (thinking and text), `turn_end`, `agent_end` (the
+  whole conversation again, with `toolsAdded`), `agent_settled`. The
+  assistant's `message_end` has `stopReason`, `rawStopReason`, `durationMs`
+  and `responseId`. Only the assistant's `message_start` reports the lane as
+  started.
+- When the upstream model's quota is spent, the proxy may answer in plain
+  text with `stopReason: "stop"` and zero usage instead of failing; the job
+  then ends `Done` with no change, and the reviewer sends it back.
 
 - Tools: the lean file set the proxy recommends, without `bash`. Whether
   adding `bash` helps (the proxy's "shell-routing") is decided by the live
   task in step 11, not by a setting.
 - `parse`: `tool_execution_end` → a tool line (name; `path` or `command`
-  from its args). The assistant's first `message_start` → started.
+  from its args) **[unobserved: the first run made no tool call]**. The
+  assistant's `message_start` → started.
 - `outcome`: `Done` when the exit code is 0 and the last assistant
   `message_end` has `stopReason: "stop"`. `error` or `aborted`: classified by
   `errorMessage` — `PerUserThrottled` and the usual quota signs are `Quota`

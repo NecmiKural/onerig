@@ -45,7 +45,18 @@ const WORKER_DISALLOWED: [&str; 4] = [
 
 fn tool_args(role: Role) -> Vec<&'static str> {
     match role {
-        Role::Planner | Role::Reviewer => vec!["--tools", "Read", "Glob", "Grep"],
+        // dontAsk denies whatever is not pre-approved; some Claude Code versions
+        // deny even read-only tools, so they are approved explicitly.
+        Role::Planner | Role::Reviewer => vec![
+            "--tools",
+            "Read",
+            "Glob",
+            "Grep",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+        ],
         Role::Worker => vec![
             "--tools",
             "Read",
@@ -393,7 +404,12 @@ mod tests {
         assert!(args.starts_with("-p --safe-mode --model sonnet --effort low --output-format stream-json --verbose --json-schema "));
         assert!(args.contains("--permission-mode dontAsk --no-session-persistence --append-system-prompt You are the planner"));
         assert!(args.contains("never delegate to subagents"));
-        assert!(args.ends_with("--tools Read Glob Grep --disallowedTools AskUserQuestion Agent"));
+        // dontAsk denies whatever is not pre-approved, read-only tools included
+        // in some Claude Code versions, so the planner's tools are allowed too.
+        assert!(args.ends_with(
+            "--tools Read Glob Grep --allowedTools Read Glob Grep \
+             --disallowedTools AskUserQuestion Agent"
+        ));
         assert_eq!(spawn.stdin.as_deref(), Some("the prompt"));
         assert_eq!(
             spawn.env_remove,

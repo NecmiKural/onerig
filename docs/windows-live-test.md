@@ -45,9 +45,14 @@ curl.exe -s http://127.0.0.1:4141/v1/models
   recommended tool-calling model), otherwise ask the owner.
 - onerig also needs a planner and reviewer that is installed and signed in.
   Check, reading only yes/no status, never account details:
-  `claude --version` and `claude auth status --json` (look only at
-  `loggedIn`), or `codex --version` and `codex login status`. If none is
-  ready, stop and ask the owner which to use.
+  `claude --version` and
+  `(claude auth status --json | ConvertFrom-Json).loggedIn`, which prints
+  only `True` or `False` (the plain command prints account details), or
+  `codex --version` and `codex login status`. If none is ready, stop and
+  ask the owner which to use.
+- `pi --help` should list `--no-skills`, `--no-extensions`, `--no-mcp`,
+  `--no-prompt-templates`, `--no-context-files` and `--no-approve`, which
+  onerig passes; report any that are missing (a newer pi may be needed).
 - If Rust is missing, tell the owner the install (`winget install
   Rustlang.Rustup`, plus Visual Studio Build Tools with the C++ workload)
   and wait for a yes.
@@ -143,14 +148,19 @@ review, a commit, `done`. Report the whole output and the exit code.
   `ONERIG_KEEP_RAW_LOGS=1` every job left a `raw-<n>.log`; the pi job's log
   holds JSON lines with `"type":"message_start"`, `"tool_execution_end"` and
   so on.
-- Make a sanitized copy of only those JSON lines: replace the worktree path
-  with `/work`, the user profile path with `/home/user`, and remove anything
-  that names the owner, their email, their tenant or their organization.
-  Search the result for the Windows user name, `@`, `tenant` and `onmicrosoft`
-  before keeping it.
-- Save it as `crates/onerig-core/tests/fixtures/pi/task.jsonl` in the clone
-  and add one row for it to `crates/onerig-core/tests/fixtures/README.md`
-  (the command, pi's version, the model).
+- Make a sanitized copy of only those JSON lines, the way the existing
+  `crates/onerig-core/tests/fixtures/pi/task.jsonl` is made: keep every
+  event and field, but replace the system message's `content` and every
+  `sections` value except `tools` and `cwd` with placeholders, the user
+  message's `content` with `<the onerig task prompt>`, and thinking text
+  with `<thinking>` (also inside `agent_end.messages`). Replace the worktree
+  path with `/work` and the user profile path with `/home/user`. Search the
+  result for the Windows user name, `@`, `tenant`, `onmicrosoft` and the
+  names of the owner's own tools and skills before keeping it.
+- Replace `crates/onerig-core/tests/fixtures/pi/task.jsonl` with it only if
+  the new capture has at least one `tool_execution_end`; otherwise report
+  that the model again answered without tools. Update the `pi/task.jsonl`
+  row in `crates/onerig-core/tests/fixtures/README.md`.
 - If `gh auth status` works and the owner agrees: create a branch
   `pi-live-fixture`, commit only those two files with the message
   `test: capture a live pi task through m365-copilot-proxy`, push the

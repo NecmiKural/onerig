@@ -116,10 +116,19 @@ impl Adapter for Pi {
     fn spawn(&self, job: &Job) -> Spawn {
         // Planner and reviewer jobs never reach pi; should one, it gets the
         // same call.
+        // A worker sees only onerig's prompt: none of the owner's skills,
+        // extensions, MCP servers, templates or AGENTS.md files, and no
+        // trust-gated files of a cloned project.
         let args = [
             "--mode",
             "json",
             "--no-session",
+            "--no-skills",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-approve",
             "--provider",
             PROVIDER,
             "--model",
@@ -309,6 +318,12 @@ mod tests {
                 "--mode",
                 "json",
                 "--no-session",
+                "--no-skills",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--no-approve",
                 "--provider",
                 "onerig",
                 "--model",
@@ -498,6 +513,28 @@ mod tests {
         assert!(matches!(pi().outcome(&job(), &out(&length, Some(1))),
             Outcome::Failed { kind: FailureKind::Unknown, message, .. }
             if message == "pi ended with stopReason length"));
+    }
+
+    const LIVE: &str = include_str!("../../tests/fixtures/pi/task.jsonl");
+
+    #[test]
+    fn the_captured_stream_starts_once_and_ends_with_the_assistants_text() {
+        let pi = pi();
+
+        let events: Vec<HarnessEvent> = LIVE.lines().flat_map(|line| pi.parse(line)).collect();
+        let outcome = pi.outcome(&job(), &text_out(LIVE, Some(0)));
+
+        // Only the assistant's message_start counts, not the system's or the user's.
+        assert_eq!(
+            events,
+            [HarnessEvent::Started {
+                model: Some("gpt-5.5-think-deeper".into())
+            }]
+        );
+        assert!(
+            matches!(&outcome, Outcome::Done { text, .. } if text.starts_with("I can’t modify")),
+            "{outcome:?}"
+        );
     }
 
     #[test]
