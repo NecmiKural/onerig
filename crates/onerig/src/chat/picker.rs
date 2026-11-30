@@ -863,27 +863,30 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
             format!("claude · {model} ({}, ultracode)", lane.effort.as_str())
         }
         HarnessKind::Claude => format!("claude · {model} ({})", lane.effort.as_str()),
-        HarnessKind::Codex => {
-            let prov = lane.provider.map_or("deepseek", |p| match p {
-                onerig_core::config::CodexProvider::Deepseek => "deepseek",
-                onerig_core::config::CodexProvider::Openai => "openai",
-            });
-            format!("codex/{prov} · {model}")
-        }
-        HarnessKind::Agy => format!(
-            "agy/{} · {model}",
-            if lane.is_manual() {
-                "handover"
-            } else if lane.is_off() {
-                "off"
-            } else {
-                "direct"
-            }
-        ),
+        HarnessKind::Codex => format!("codex/{} · {model}", codex_provider(lane)),
+        HarnessKind::Agy => format!("agy/{} · {model}", agy_mode(lane)),
         HarnessKind::OpenCode => format!("opencode · {model}"),
+        HarnessKind::Pi => format!("pi · {model}"),
         HarnessKind::Fake => "fake".to_string(),
     };
     format!("{name} [{detail}]")
+}
+
+fn codex_provider(lane: &onerig_core::config::Lane) -> &'static str {
+    match lane.provider {
+        Some(onerig_core::config::CodexProvider::Openai) => "openai",
+        Some(onerig_core::config::CodexProvider::Deepseek) | None => "deepseek",
+    }
+}
+
+fn agy_mode(lane: &onerig_core::config::Lane) -> &'static str {
+    if lane.is_manual() {
+        "handover"
+    } else if lane.is_off() {
+        "off"
+    } else {
+        "direct"
+    }
 }
 
 pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
@@ -1056,6 +1059,7 @@ mod tests {
                 harness: HarnessKind::Agy,
                 mode: onerig_core::config::Mode::Off,
                 model: Some("m".into()),
+                base_url: None,
                 effort: Effort::Medium,
                 ultracode: false,
                 provider: None,

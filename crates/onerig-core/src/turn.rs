@@ -656,6 +656,7 @@ mod tests {
             bin: "claude".into(),
             provider: None,
             model: Some("sonnet".into()),
+            base_url: None,
             effort: Effort::Low,
             ultracode: false,
             mode: Mode::Direct,

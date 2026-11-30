@@ -89,6 +89,22 @@ creating branches.
 - **Antigravity (`agy`)** is a manual lane by default: onerig writes the
   hand-over, pauses and tells you how to continue in `agy`, then reviews what
   you did after `/go` or `onerig resume`.
+- **pi (`pi`)** drives the [pi](https://pi.dev/) coding agent against any
+  OpenAI-compatible endpoint, such as
+  [m365-copilot-proxy](https://github.com/cramt/m365-copilot-proxy) for
+  Microsoft 365 Copilot. It is a worker only, with file tools and no shell:
+
+  ```toml
+  [lanes.m365]
+  harness = "pi"
+  model = "gpt-5.5-think-deeper"
+  base_url = "http://127.0.0.1:4141/v1"
+  accept_vendor_terms_risk = true
+  ```
+
+  onerig neither starts the proxy nor sees its sign-in. Routing work through a
+  work account's Copilot with an unofficial proxy may be against your
+  employer's policy or Microsoft's terms, hence the explicit flag.
 
 ### A warning about `agy` in `direct` mode
 

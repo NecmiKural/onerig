@@ -308,6 +308,7 @@ mod tests {
             bin: "codex".into(),
             provider: Some(provider),
             model: Some(model.into()),
+            base_url: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,

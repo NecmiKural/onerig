@@ -1,0 +1,514 @@
+//! The `pi` CLI against an OpenAI-compatible proxy, as a worker (design
+//! sections 10.1 and 10.2). pi's behaviour is documented but not yet observed
+//! on this machine, so every test below is built from JSON lines by hand.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Adapter, Output, Spawn, classify_error_text, json_lines};
+use crate::config::Lane;
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport};
+
+const QUOTA_SIGNS: [&str; 5] = ["peruserthrottled", "throttl", "quota", "rate limit", "429"];
+const AUTH_SIGNS: [&str; 5] = ["401", "403", "unauthorized", "sign in", "login"];
+const PROVIDER: &str = "onerig";
+const TOOLS: &str = "read,grep,find,ls,edit,write";
+const FINAL_MESSAGE: &str = "Follow the onerig task above.";
+const HOME_VARIABLE: &str = "PI_CODING_AGENT_DIR";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pi {
+    bin: String,
+    model: String,
+    base_url: String,
+    /// The lane's own pi agent directory, holding `models.json`.
+    home: PathBuf,
+}
+
+impl Pi {
+    /// `data_home` is onerig's data directory; the lane's pi home goes below it.
+    pub fn new(name: &str, lane: &Lane, data_home: &Path) -> Pi {
+        Pi {
+            bin: lane.bin.clone(),
+            model: lane.model.clone().unwrap_or_default(),
+            base_url: lane.base_url.clone().unwrap_or_default(),
+            home: data_home.join("onerig").join("pi").join(name),
+        }
+    }
+
+    /// One provider named `onerig` that points pi at the lane's proxy.
+    fn models_json(&self) -> String {
+        json!({
+            "providers": {
+                "onerig": {
+                    "baseUrl": self.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "not-needed",
+                    "compat": {
+                        "supportsDeveloperRole": false,
+                        "supportsReasoningEffort": false,
+                        "supportsUsageInStreaming": false,
+                    },
+                    "models": [{ "id": self.model, "name": format!("{} through onerig", self.model) }],
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn models_file(&self) -> (PathBuf, String) {
+        (self.home.join("models.json"), self.models_json())
+    }
+
+    fn command(&self, args: Vec<String>) -> Spawn {
+        Spawn {
+            program: self.bin.as_str().into(),
+            args,
+            env_set: vec![(HOME_VARIABLE.to_string(), self.home.display().to_string())],
+            files: vec![self.models_file()],
+            ..Spawn::default()
+        }
+    }
+}
+
+impl Adapter for Pi {
+    fn probe_spawns(&self) -> Vec<Spawn> {
+        vec![
+            self.command(vec!["--version".to_string()]),
+            self.command(vec!["--list-models".to_string(), PROVIDER.to_string()]),
+        ]
+    }
+
+    fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
+        let [version, models] = outputs else {
+            return Err(ProbeError::Unsupported(
+                "unexpected probe outputs".to_string(),
+            ));
+        };
+        if version.exit_code != Some(0) {
+            return Err(ProbeError::Unsupported(format!(
+                "`{} --version` failed",
+                self.bin
+            )));
+        }
+        let listed = models.exit_code == Some(0)
+            && models.stdout.iter().any(|line| line.contains(&self.model));
+        if !listed {
+            return Err(ProbeError::Unsupported(format!(
+                "model {} is not listed by pi for {}",
+                self.model, self.base_url
+            )));
+        }
+        Ok(Probe {
+            version: first_line(&version.stdout),
+        })
+    }
+
+    fn quota_spawn(&self) -> Option<Spawn> {
+        None
+    }
+
+    fn quota_result(&self, _output: &Output) -> Option<QuotaReport> {
+        None
+    }
+
+    fn spawn(&self, job: &Job) -> Spawn {
+        // Planner and reviewer jobs never reach pi; should one, it gets the
+        // same call.
+        let args = [
+            "--mode",
+            "json",
+            "--no-session",
+            "--provider",
+            PROVIDER,
+            "--model",
+            &self.model,
+            "--tools",
+            TOOLS,
+            FINAL_MESSAGE,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        Spawn {
+            stdin: Some(job.prompt.clone()),
+            ..self.command(args)
+        }
+    }
+
+    fn parse(&self, line: &str) -> Vec<HarnessEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let event = match value["type"].as_str() {
+            Some("tool_execution_end") => Some(HarnessEvent::Tool {
+                name: value["toolName"].as_str().unwrap_or_default().to_string(),
+                detail: tool_detail(&value["args"]),
+            }),
+            Some("message_start") if value["message"]["role"] == "assistant" => {
+                Some(HarnessEvent::Started {
+                    model: Some(self.model.clone()),
+                })
+            }
+            _ => None,
+        };
+        event.into_iter().collect()
+    }
+
+    fn outcome(&self, _job: &Job, output: &Output) -> Outcome {
+        let lines = json_lines(&output.stdout);
+        let Some(answer) = last_assistant_message(&lines) else {
+            return classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, unanswered(output));
+        };
+        if output.exit_code == Some(0) && answer["stopReason"] == "stop" {
+            return Outcome::Done {
+                text: text_blocks(answer),
+                structured: None,
+            };
+        }
+        let message = answer["errorMessage"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "pi ended with stopReason {}",
+                    answer["stopReason"].as_str().unwrap_or("an unknown reason")
+                )
+            });
+        classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message)
+    }
+}
+
+fn first_line(stdout: &[String]) -> String {
+    stdout
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn tool_detail(args: &Value) -> String {
+    ["path", "command", "pattern"]
+        .iter()
+        .find_map(|key| args[*key].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn last_assistant_message(lines: &[Value]) -> Option<&Value> {
+    lines
+        .iter()
+        .rev()
+        .find(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+        .map(|v| &v["message"])
+}
+
+fn text_blocks(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect()
+}
+
+fn unanswered(output: &Output) -> String {
+    let exit = output
+        .exit_code
+        .map_or("a signal".to_string(), |code| code.to_string());
+    let tail = output.stderr_tail.trim();
+    if tail.is_empty() {
+        format!("pi ended without an answer and exit code {exit}")
+    } else {
+        format!("pi ended without an answer and exit code {exit}: {tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Effort, HarnessKind, Lane, Mode};
+    use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, Role};
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+
+    const HOME: &str = "/data/onerig/pi/m365";
+
+    fn lane() -> Lane {
+        Lane {
+            harness: HarnessKind::Pi,
+            bin: "pi".into(),
+            provider: None,
+            model: Some("gpt-5.5-think-deeper".into()),
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: true,
+            script: None,
+            base_url: Some("http://127.0.0.1:4143/v1".into()),
+        }
+    }
+
+    fn pi() -> Pi {
+        Pi::new("m365", &lane(), Path::new("/data"))
+    }
+
+    fn job() -> Job {
+        Job {
+            role: Role::Worker,
+            prompt: "the task".into(),
+            cwd: "/w".into(),
+            run_dir: "/r".into(),
+            raw_log: "/r/raw-1.log".into(),
+            schema: None,
+        }
+    }
+
+    fn out(lines: &[Value], exit_code: Option<i32>) -> Output {
+        Output {
+            exit_code,
+            stdout: lines.iter().map(Value::to_string).collect(),
+            stderr_tail: String::new(),
+        }
+    }
+
+    fn text_out(text: &str, exit_code: Option<i32>) -> Output {
+        Output {
+            exit_code,
+            stdout: text.lines().map(str::to_string).collect(),
+            stderr_tail: String::new(),
+        }
+    }
+
+    fn assistant_end(stop_reason: &str, error: Option<&str>) -> Value {
+        let mut message = json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": stop_reason,
+        });
+        if let Some(error) = error {
+            message["errorMessage"] = json!(error);
+        }
+        json!({ "type": "message_end", "message": message })
+    }
+
+    #[test]
+    fn spawn_points_pi_at_its_lane_models_file_and_feeds_the_prompt_on_stdin() {
+        let spawn = pi().spawn(&job());
+
+        assert_eq!(spawn.program, PathBuf::from("pi"));
+        assert_eq!(
+            spawn.args,
+            [
+                "--mode",
+                "json",
+                "--no-session",
+                "--provider",
+                "onerig",
+                "--model",
+                "gpt-5.5-think-deeper",
+                "--tools",
+                "read,grep,find,ls,edit,write",
+                "Follow the onerig task above.",
+            ]
+        );
+        assert_eq!(spawn.stdin.as_deref(), Some("the task"));
+        assert_eq!(
+            spawn.env_set,
+            [("PI_CODING_AGENT_DIR".to_string(), HOME.to_string())]
+        );
+        assert_eq!(spawn.files.len(), 1);
+        assert_eq!(
+            spawn.files[0].0,
+            PathBuf::from(format!("{HOME}/models.json"))
+        );
+
+        let models: Value = serde_json::from_str(&spawn.files[0].1).unwrap();
+        let provider = &models["providers"]["onerig"];
+        assert_eq!(provider["baseUrl"], "http://127.0.0.1:4143/v1");
+        assert_eq!(provider["api"], "openai-completions");
+        assert_eq!(provider["apiKey"], "not-needed");
+        assert_eq!(provider["compat"]["supportsDeveloperRole"], false);
+        assert_eq!(provider["compat"]["supportsReasoningEffort"], false);
+        assert_eq!(provider["compat"]["supportsUsageInStreaming"], false);
+        assert_eq!(provider["models"][0]["id"], "gpt-5.5-think-deeper");
+        assert_eq!(
+            provider["models"][0]["name"],
+            "gpt-5.5-think-deeper through onerig"
+        );
+    }
+
+    #[test]
+    fn probe_runs_version_then_list_models_with_the_lane_directory() {
+        let spawns = pi().probe_spawns();
+
+        assert_eq!(spawns.len(), 2);
+        assert_eq!(spawns[0].args, ["--version"]);
+        assert_eq!(spawns[1].args, ["--list-models", "onerig"]);
+        for spawn in &spawns {
+            assert_eq!(
+                spawn.env_set,
+                [("PI_CODING_AGENT_DIR".to_string(), HOME.to_string())]
+            );
+            assert_eq!(
+                spawn.files[0].0,
+                PathBuf::from(format!("{HOME}/models.json"))
+            );
+        }
+    }
+
+    #[test]
+    fn probe_accepts_a_listed_model_and_rejects_a_missing_one_or_a_failed_version() {
+        let adapter = pi();
+        let listed = text_out("onerig/gpt-5.5-think-deeper\n", Some(0));
+        let version = text_out("\npi 0.9.0\n", Some(0));
+
+        assert_eq!(
+            adapter.probe_result(&[version.clone(), listed.clone()]),
+            Ok(Probe {
+                version: "pi 0.9.0".into()
+            })
+        );
+        assert!(matches!(
+            adapter.probe_result(&[version.clone(), text_out("onerig/other\n", Some(0))]),
+            Err(ProbeError::Unsupported(m))
+                if m == "model gpt-5.5-think-deeper is not listed by pi for http://127.0.0.1:4143/v1"
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[version.clone(), text_out("", Some(1))]),
+            Err(ProbeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[text_out("pi 0.9.0", Some(1)), listed]),
+            Err(ProbeError::Unsupported(m)) if m.contains("pi")
+        ));
+    }
+
+    #[test]
+    fn parse_reports_tool_paths_commands_and_assistant_starts_only() {
+        let adapter = pi();
+        let tool = |name: &str, args: Value| {
+            json!({
+                "type": "tool_execution_end",
+                "toolName": name,
+                "args": args,
+                "isError": false,
+            })
+            .to_string()
+        };
+
+        assert_eq!(
+            adapter.parse(&tool("read", json!({"path": "/w/a.rs"}))),
+            [HarnessEvent::Tool {
+                name: "read".into(),
+                detail: "/w/a.rs".into()
+            }]
+        );
+        assert_eq!(
+            adapter.parse(&tool("bash", json!({"command": "cargo test"}))),
+            [HarnessEvent::Tool {
+                name: "bash".into(),
+                detail: "cargo test".into()
+            }]
+        );
+        assert_eq!(
+            adapter.parse(&tool("grep", json!({"pattern": "fn main"}))),
+            [HarnessEvent::Tool {
+                name: "grep".into(),
+                detail: "fn main".into()
+            }]
+        );
+        assert_eq!(
+            adapter.parse(&tool("find", json!({}))),
+            [HarnessEvent::Tool {
+                name: "find".into(),
+                detail: String::new()
+            }]
+        );
+
+        let start = |role: &str| {
+            json!({"type": "message_start", "message": {"role": role, "content": []}}).to_string()
+        };
+        assert_eq!(
+            adapter.parse(&start("assistant")),
+            [HarnessEvent::Started {
+                model: Some("gpt-5.5-think-deeper".into())
+            }]
+        );
+        assert!(adapter.parse(&start("user")).is_empty());
+        assert!(adapter.parse("not json").is_empty());
+    }
+
+    #[test]
+    fn outcome_joins_the_last_assistant_text_blocks() {
+        let lines = [
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            assistant_end("stop", None),
+            json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "all "},
+                        {"type": "text", "text": "done"},
+                    ],
+                    "stopReason": "stop",
+                },
+            }),
+        ];
+
+        assert_eq!(
+            pi().outcome(&job(), &out(&lines, Some(0))),
+            Outcome::Done {
+                text: "all done".into(),
+                structured: None,
+            }
+        );
+    }
+
+    #[test]
+    fn outcome_classifies_errors_by_their_message() {
+        let quota = [assistant_end(
+            "error",
+            Some("PerUserThrottled: try again later"),
+        )];
+        let auth = [assistant_end("error", Some("401 Unauthorized"))];
+        let length = [assistant_end("length", None)];
+
+        assert!(matches!(
+            pi().outcome(&job(), &out(&quota, Some(1))),
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pi().outcome(&job(), &out(&auth, Some(1))),
+            Outcome::Failed {
+                kind: FailureKind::Auth,
+                ..
+            }
+        ));
+        assert!(matches!(pi().outcome(&job(), &out(&length, Some(1))),
+            Outcome::Failed { kind: FailureKind::Unknown, message, .. }
+            if message == "pi ended with stopReason length"));
+    }
+
+    #[test]
+    fn outcome_without_an_assistant_message_names_the_exit_code() {
+        let lines = [json!({
+            "type": "message_end",
+            "message": {"role": "user", "content": [], "stopReason": "stop"},
+        })];
+
+        let outcome = pi().outcome(&job(), &out(&lines, Some(3)));
+
+        assert!(
+            matches!(outcome, Outcome::Failed { kind: FailureKind::Unknown, message, .. }
+            if message.contains("pi ended without an answer") && message.contains("3"))
+        );
+    }
+}

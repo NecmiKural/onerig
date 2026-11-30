@@ -343,6 +343,7 @@ mod tests {
             bin: "agy".into(),
             provider: None,
             model: Some("gemini-4-hydrogen-medium".into()),
+            base_url: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,

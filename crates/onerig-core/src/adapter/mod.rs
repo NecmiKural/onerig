@@ -148,6 +148,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod opencode;
+pub mod pi;
 
 /// Extracts a JSON object from raw or fenced/prose-wrapped model output.
 pub fn extract_json_object(text: &str) -> Option<serde_json::Value> {

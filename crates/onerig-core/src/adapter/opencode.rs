@@ -270,6 +270,7 @@ mod tests {
             bin: "opencode".into(),
             provider: None,
             model: Some(model.into()),
+            base_url: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,

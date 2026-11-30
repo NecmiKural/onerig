@@ -147,6 +147,7 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Agy if lane.mode == Mode::Direct => Some(ProviderId::AgyDirect),
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
+        HarnessKind::Pi => None,
         HarnessKind::Fake => None,
     }
 }
@@ -183,6 +184,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
             .to_string(),
         provider,
         model: Some(spec.model.clone()),
+        base_url: None,
         effort: spec.effort,
         ultracode: harness == HarnessKind::Claude && spec.ultracode,
         mode,

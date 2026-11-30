@@ -44,6 +44,8 @@ pub enum HarnessKind {
     Agy,
     Codex,
     OpenCode,
+    /// `pi` against an OpenAI-compatible proxy; workers only.
+    Pi,
     /// Scripted lane for tests; accepted only when `ONERIG_TEST` is set.
     Fake,
 }
@@ -56,6 +58,7 @@ impl HarnessKind {
             HarnessKind::Agy => "agy",
             HarnessKind::Codex => "codex",
             HarnessKind::OpenCode => "opencode",
+            HarnessKind::Pi => "pi",
             HarnessKind::Fake => "fake",
         }
     }
@@ -104,6 +107,8 @@ pub struct Lane {
     pub provider: Option<CodexProvider>,
     /// Required for every harness except `Fake`.
     pub model: Option<String>,
+    /// Endpoint of a `Pi` lane's OpenAI-compatible proxy.
+    pub base_url: Option<String>,
     pub effort: Effort,
     pub ultracode: bool,
     pub mode: Mode,
@@ -278,6 +283,7 @@ struct RawLane {
     bin: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    base_url: Option<String>,
     effort: Option<String>,
     ultracode: Option<bool>,
     mode: Option<String>,
@@ -333,6 +339,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     }
     let harness = harness_kind(name, &raw.harness, allow_fake)?;
     check_keys_apply(name, raw, harness)?;
+    check_pi_lane(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
     build_lane(name, raw, harness, mode)
@@ -357,6 +364,7 @@ fn build_lane(
             raw.model.clone(),
             harness != HarnessKind::Fake,
         )?,
+        base_url: raw.base_url.clone().filter(|_| harness == HarnessKind::Pi),
         effort: effort_of(name, raw)?,
         ultracode: raw.ultracode.unwrap_or(false),
         mode,
@@ -378,24 +386,26 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         "agy" => Ok(HarnessKind::Agy),
         "codex" => Ok(HarnessKind::Codex),
         "opencode" => Ok(HarnessKind::OpenCode),
+        "pi" => Ok(HarnessKind::Pi),
         "fake" if allow_fake => Ok(HarnessKind::Fake),
         "fake" => Err(invalid(
             key,
             "fake lanes are for tests and need ONERIG_TEST to be set",
         )),
-        _ => Err(invalid(key, "use claude, agy, codex or opencode")),
+        _ => Err(invalid(key, "use claude, agy, codex, opencode or pi")),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Fake, OpenCode};
-    let rules: [(&str, bool, &[HarnessKind]); 8] = [
+    use HarnessKind::{Agy, Claude, Codex, Fake, OpenCode, Pi};
+    let rules: [(&str, bool, &[HarnessKind]); 9] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode],
+            &[Claude, Agy, Codex, OpenCode, Pi],
         ),
+        ("base_url", raw.base_url.is_some(), &[Pi]),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -403,7 +413,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
         (
             "accept_vendor_terms_risk",
             raw.accept_vendor_terms_risk.is_some(),
-            &[Agy],
+            &[Agy, Pi],
         ),
         ("script", raw.script.is_some(), &[Fake]),
     ];
@@ -484,6 +494,29 @@ fn check_direct_agy(
     required(name, "quota_group", raw.quota_group.as_ref(), true).map(|_| ())
 }
 
+/// A `pi` lane points at an OpenAI-compatible proxy; the work leaves the
+/// machine through the owner's work account, so the risk must be accepted.
+fn check_pi_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    if harness != HarnessKind::Pi {
+        return Ok(());
+    }
+    let base_url = raw.base_url.as_deref().unwrap_or_default();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(invalid(
+            format!("lanes.{name}.base_url"),
+            "is required and must start with http:// or https://",
+        ));
+    }
+    if raw.accept_vendor_terms_risk != Some(true) {
+        return Err(invalid(
+            format!("lanes.{name}.accept_vendor_terms_risk"),
+            "the lane sends work through a work account Microsoft 365 Copilot by way of an \
+             unofficial proxy; set this to true to accept that risk",
+        ));
+    }
+    Ok(())
+}
+
 fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
     match raw.effort.as_deref().unwrap_or("medium") {
         "low" => Ok(Effort::Low),
@@ -541,6 +574,12 @@ fn auto_role_lanes(
     distinct_lanes(key, names, lanes)?;
     for name in names {
         let lane = &lanes[name];
+        if lane.harness == HarnessKind::Pi {
+            return Err(invalid(
+                key,
+                format!("lane {name} is a pi lane; pi lanes may only be in roles.worker"),
+            ));
+        }
         if lane.is_off() || lane.is_manual() {
             return Err(invalid(
                 key,
@@ -639,6 +678,8 @@ struct OutLane<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    base_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ultracode: Option<bool>,
@@ -661,6 +702,9 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         provider: lane.provider.filter(|_| is(HarnessKind::Codex)),
         model: (!is(HarnessKind::Fake))
             .then_some(lane.model.as_deref())
+            .flatten(),
+        base_url: is(HarnessKind::Pi)
+            .then_some(lane.base_url.as_deref())
             .flatten(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
         ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
@@ -711,6 +755,17 @@ model = "deepseek-flash"
 "#;
 
     const GEMINI: &str = "\n[lanes.gemini]\nharness = \"agy\"\nmodel = \"m\"\n";
+
+    const PI: &str = "\n[lanes.m365]\nharness = \"pi\"\nmodel = \"gpt-5.5-think-deeper\"\n\
+                      base_url = \"http://127.0.0.1:4143/v1\"\naccept_vendor_terms_risk = true\n";
+
+    /// BASE with a pi worker lane named `m365`.
+    fn with_pi(extra: &str) -> String {
+        with(&format!("{PI}{extra}")).replace(
+            r#"worker = ["deepseek"]"#,
+            r#"worker = ["deepseek", "m365"]"#,
+        )
+    }
 
     /// BASE with `extra` appended; appended keys land in the last table.
     fn with(extra: &str) -> String {
@@ -1056,6 +1111,7 @@ script = "s.json"
             bin: "/usr/local/bin/codex".into(),
             provider: Some(CodexProvider::Openai),
             model: Some("gpt-5.4".into()),
+            base_url: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
@@ -1070,6 +1126,7 @@ script = "s.json"
             bin: "opencode".into(),
             provider: None,
             model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            base_url: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
@@ -1133,5 +1190,69 @@ script = "s.json"
             Some(PathBuf::from("/h/.config/onerig/config.toml"))
         );
         assert_eq!(default_path(None, None), None);
+    }
+
+    #[test]
+    fn a_pi_lane_parses_with_its_base_url_and_default_bin() {
+        let config = parse(&with_pi(""), false).unwrap();
+        let lane = &config.lanes["m365"];
+
+        assert_eq!(lane.harness, HarnessKind::Pi);
+        assert_eq!(lane.bin, "pi");
+        assert_eq!(lane.base_url.as_deref(), Some("http://127.0.0.1:4143/v1"));
+        assert!(lane.accept_vendor_terms_risk);
+        assert_eq!(config.roles.worker, ["deepseek", "m365"]);
+    }
+
+    #[test]
+    fn a_pi_lane_needs_a_base_url_starting_with_http_or_https() {
+        let missing = with_pi("").replace("base_url = \"http://127.0.0.1:4143/v1\"\n", "");
+        let ftp = with_pi("").replace("http://127.0.0.1:4143/v1", "ftp://127.0.0.1:4143/v1");
+
+        assert_eq!(invalid_key(&missing), "lanes.m365.base_url");
+        assert_eq!(invalid_key(&ftp), "lanes.m365.base_url");
+    }
+
+    #[test]
+    fn a_pi_lane_needs_the_vendor_terms_risk_acknowledgement() {
+        let missing = with_pi("").replace("accept_vendor_terms_risk = true\n", "");
+        let error = parse(&missing, false).unwrap_err();
+
+        assert_eq!(
+            match &error {
+                ConfigError::Invalid { key, .. } => key.clone(),
+                other => panic!("expected an invalid key, got {other:?}"),
+            },
+            "lanes.m365.accept_vendor_terms_risk"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("work account Microsoft 365 Copilot")
+        );
+    }
+
+    #[test]
+    fn base_url_does_not_apply_to_a_lane_whose_harness_is_not_pi() {
+        assert_eq!(
+            invalid_key(&with("base_url = \"http://127.0.0.1:4143/v1\"")),
+            "lanes.deepseek.base_url"
+        );
+    }
+
+    #[test]
+    fn a_pi_lane_may_not_be_a_planner_or_a_reviewer() {
+        let planner = with_pi("").replace(r#"planner = ["plan"]"#, r#"planner = ["m365"]"#);
+        let reviewer = with_pi("").replace(r#"reviewer = ["review"]"#, r#"reviewer = ["m365"]"#);
+
+        for text in [planner, reviewer] {
+            let error = parse(&text, false).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("m365"), "{message}");
+            assert!(
+                message.contains("planner") || message.contains("reviewer"),
+                "{message}"
+            );
+        }
     }
 }
