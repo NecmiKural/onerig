@@ -737,9 +737,9 @@ mod tests {
         let cfg_path = root.join("config.toml");
         let cfg_text = format!(
             "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\"]\n\n\
-             [lanes.plan]\nharness = \"fake\"\nscript = \"{}\"\n\n\
-             [lanes.review]\nharness = \"fake\"\nscript = \"{}\"\n\n\
-             [lanes.w1]\nharness = \"fake\"\nscript = \"{}\"\n",
+             [lanes.plan]\nharness = \"fake\"\nscript = '{}'\n\n\
+             [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\n\
+             [lanes.w1]\nharness = \"fake\"\nscript = '{}'\n",
             script.display(),
             script.display(),
             script.display()

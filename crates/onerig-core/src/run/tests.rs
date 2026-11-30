@@ -43,7 +43,7 @@ fn fixture(workers: &str, max_attempts: u32, steps: Vec<Value>) -> Fixture {
     std::fs::write(&script, json!({ "steps": steps }).to_string()).unwrap();
     let fake = |name: &str| {
         format!(
-            "[lanes.{name}]\nharness = \"fake\"\nscript = \"{}\"\n",
+            "[lanes.{name}]\nharness = \"fake\"\nscript = '{}'\n",
             script.display()
         )
     };

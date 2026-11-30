@@ -39,7 +39,7 @@ fn world(steps: Vec<Value>) -> World {
     std::fs::write(&script, json!({ "steps": steps }).to_string()).unwrap();
     let lane = |name: &str| {
         format!(
-            "[lanes.{name}]\nharness = \"fake\"\nscript = \"{}\"\n",
+            "[lanes.{name}]\nharness = \"fake\"\nscript = '{}'\n",
             script.display()
         )
     };
