@@ -783,7 +783,8 @@ mod pathext_tests {
         let second = dir.path().join("second");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        std::fs::write(second.join("tool.cmd"), "@echo off\r\n").unwrap();
+        // Upper case as in PATHEXT: Linux file names are case-sensitive.
+        std::fs::write(second.join("tool.CMD"), "@echo off\r\n").unwrap();
         let path = std::env::join_paths([first, second]).unwrap();
         (dir, path)
     }
