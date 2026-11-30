@@ -345,6 +345,16 @@ impl App {
             self.chat.push_system(&format!("cannot save config: {err}"));
             return;
         }
+        if self.config_path == onerig_core::project_config::local_path(&self.main_repo) {
+            let approved = std::fs::read(&self.config_path).and_then(|bytes| {
+                onerig_core::project_config::approve(&self.data_home, &self.main_repo, &bytes)
+            });
+            if let Err(err) = approved {
+                self.chat.push_system(&format!(
+                    "cannot record the saved project configuration as approved: {err}"
+                ));
+            }
+        }
         match Lanes::build(&new_cfg, &self.main_halt, &self.main_repo, &self.data_home) {
             Ok(runner) => {
                 self.config = new_cfg;
@@ -1021,5 +1031,25 @@ mod tests {
         assert_eq!(panic_text(Box::new(42usize)), "worker thread panicked");
         assert_eq!(classify_event(Event::FocusGained), TerminalEvent::Ignore);
         assert_eq!(classify_event(Event::Resize(80, 24)), TerminalEvent::Resize);
+    }
+
+    #[test]
+    fn saving_a_project_local_config_records_it_as_approved() {
+        let mut h = make_harness(vec![], false, "s4");
+        let local = onerig_core::project_config::local_path(&h.app.main_repo);
+        h.app.config_path = local.clone();
+        let mut updated = h.app.config.clone();
+        updated.run.max_attempts = 5;
+
+        h.app
+            .handle_action(CommandAction::SaveConfig(updated, "max_attempts=5".into()))
+            .unwrap();
+
+        let bytes = std::fs::read(&local).unwrap();
+        assert!(onerig_core::project_config::is_approved(
+            &h.app.data_home,
+            &h.app.main_repo,
+            &bytes
+        ));
     }
 }

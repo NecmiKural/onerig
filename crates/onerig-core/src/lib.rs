@@ -12,6 +12,7 @@ pub mod harness;
 pub mod plan;
 pub mod policy;
 pub mod process;
+pub mod project_config;
 pub mod prompt;
 pub mod run;
 pub mod runner;

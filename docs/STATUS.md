@@ -32,7 +32,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 7b | Flexible role assignment, `codex` `provider` (`deepseek`/`openai`), `opus` planner default, role-aware `claude`/`codex`/`agy` adapters, catalog, `config::to_toml` & `config::save` | done, `5585a67` |
 | 8 | Planner turn: answer schema and parser, prompt with the conversation, session files, transcript, session lock | done, `b6be8c1` |
 | 9 | Chat screen: input, conversation, panel, commands, `/btw`, `/model` picker, `--continue` | done |
-| 10 | Native Windows support (design section 10a) | to do (after 17b and 19) |
+| 10 | Native Windows support (design section 10a) | **next** |
 | 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | to do |
 | 12 | copass reads `from_owner` (in the copass repository) | to do |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories so multiple accounts of the same harness can sit in one failover chain without signing out) | to do |
@@ -42,7 +42,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 17a | Worker guard: Claude/OpenCode deny rules, `PATH` guard (`onerig __guard`, `guard::decide`), `HarnessEvent::Blocked` shown in chat, dashboard and plain output (design 11a.1–11a.3) | done |
 | 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | done |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c` continuation when revising on the same lane instead of starting cold) | to do |
-| 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | **next** |
+| 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | done |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
@@ -58,7 +58,7 @@ on port 4141, then delete the clone).
    identity and configuration, a folder lock, the home/size/nested-repository
    refusals, `shadow_branch` and `shadow_start` in the state (format 1),
    `Machine` owning its `Git`, and `onerig undo`.
-2. **19** (design 5a): project-local `.onerig/config.toml`, approved by the
+2. ~~19~~ done: project-local `.onerig/config.toml`, approved by the
    owner at a terminal; exact content kept under the data home.
 3. **10** (design 10a): Windows code behind `cfg`, checked by a
    `windows-latest` CI job; `.cmd` guard scripts calling `onerig __guard`.

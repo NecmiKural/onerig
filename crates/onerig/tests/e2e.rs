@@ -379,6 +379,42 @@ fn a_run_works_in_a_plain_directory_without_git() {
 }
 
 #[test]
+fn an_unapproved_project_configuration_stops_with_exit_2() {
+    let world = world(vec![]);
+    let local = world.repo.join(".onerig/config.toml");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    let config = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["review"]
+worker = ["deepseek"]
+
+[lanes.plan]
+harness = "claude"
+model = "sonnet"
+
+[lanes.review]
+harness = "claude"
+model = "sonnet"
+
+[lanes.deepseek]
+harness = "codex"
+model = "deepseek-flash"
+"#;
+    std::fs::write(&local, config).unwrap();
+
+    let output = world
+        .command(env!("CARGO_BIN_EXE_onerig"))
+        .arg("doctor")
+        .output()
+        .unwrap();
+
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains("has not been approved"), "{error}");
+}
+
+#[test]
 fn undo_without_a_run_explains_and_exits_1() {
     let world = world(vec![]);
     let plain_dir = world.root.join("plain-project");

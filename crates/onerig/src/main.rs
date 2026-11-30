@@ -7,7 +7,7 @@ mod lanes;
 mod plain;
 mod tui;
 
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -106,18 +106,34 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(code) = answer_early(&cli)? {
         return Ok(code);
     }
-    let cfg_path = config_path(cli.config.as_deref())?;
-    let Some(config) = load_config(&cfg_path, cli.config.is_none())? else {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let (cfg_path, is_default, data) = select_config(&cli, &cwd)?;
+    let Some(config) = load_config(&cfg_path, is_default)? else {
         return Ok(ExitCode::from(2));
     };
     let stop = watch_signals()?;
-    let data = data_dir()?;
-    let cwd = std::env::current_dir().context("cannot read the current directory")?;
 
     let Some(command) = cli.command else {
         return run_chat(config, cfg_path, &cwd, data, stop, cli.resume_session);
     };
     dispatch_command(&command, &config, &cwd, &data, &stop)
+}
+
+/// The configuration path to load, whether it is the global default, and the
+/// data home the rest of the command needs.
+fn select_config(cli: &Cli, cwd: &Path) -> anyhow::Result<(PathBuf, bool, PathBuf)> {
+    let project = project_root(cwd);
+    let data = data_dir()?;
+    let global = config_path(None)?;
+    let (path, is_default) = choose_config(
+        cli.config.as_deref(),
+        &project,
+        global,
+        &data,
+        at_terminal(),
+        &mut confirm_project_config,
+    )?;
+    Ok((path, is_default, data))
 }
 
 /// `--continue` must stand alone, and `undo` is answered before any runner,
@@ -368,15 +384,85 @@ fn data_dir() -> anyhow::Result<PathBuf> {
     .context("set HOME or XDG_DATA_HOME so onerig knows where to put worktrees")
 }
 
+fn project_root(cwd: &Path) -> PathBuf {
+    Git::new()
+        .workspace(cwd)
+        .map_or_else(|_| cwd.to_path_buf(), |(root, _)| root)
+}
+
 fn config_path(given: Option<&Path>) -> anyhow::Result<PathBuf> {
     match given {
         Some(path) => Ok(path.to_path_buf()),
-        None => config::default_path(
-            std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-            std::env::var("HOME").ok().as_deref(),
-        )
-        .context("set HOME or pass --config"),
+        None => default_config_path(),
     }
+}
+
+fn default_config_path() -> anyhow::Result<PathBuf> {
+    config::default_path(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+    .context("set HOME or pass --config")
+}
+
+/// Picks `--config`, else an approved project file, else the global file. The
+/// flag is true only for the global default, which may be created on first use.
+fn choose_config(
+    given: Option<&Path>,
+    project: &Path,
+    global: PathBuf,
+    data: &Path,
+    terminal: bool,
+    ask: &mut dyn FnMut(&[String]) -> bool,
+) -> anyhow::Result<(PathBuf, bool)> {
+    if let Some(path) = given {
+        return Ok((path.to_path_buf(), false));
+    }
+    let local = onerig_core::project_config::local_path(project);
+    if !local.exists() {
+        return Ok((global, true));
+    }
+    let bytes = read_project_config(&local)?;
+    if onerig_core::project_config::is_approved(data, project, &bytes) {
+        return Ok((local, false));
+    }
+    let parsed = parse_project_config(&local, &bytes)?;
+    if !terminal {
+        bail!(
+            "{} is this project's own onerig configuration and has not been approved; run onerig at a terminal to approve it, or pass --config",
+            local.display()
+        );
+    }
+    if ask(&onerig_core::project_config::summary(&parsed, &local)) {
+        onerig_core::project_config::approve(data, project, &bytes)?;
+        return Ok((local, false));
+    }
+    eprintln!(
+        "using the global configuration instead of {}",
+        local.display()
+    );
+    Ok((global, true))
+}
+
+fn read_project_config(path: &Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn parse_project_config(path: &Path, bytes: &[u8]) -> anyhow::Result<Config> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    config::parse(text, false).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+}
+
+/// Shows the project configuration and asks the owner to trust it.
+fn confirm_project_config(lines: &[String]) -> bool {
+    lines.iter().for_each(|line| eprintln!("{line}"));
+    eprint!("Use this project's onerig configuration? [y/N] ");
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 /// `None` when there is no configuration file and none was created; at a
@@ -544,5 +630,200 @@ mod tests {
                 .is_some()
         );
         assert!(auto_path.exists());
+    }
+
+    const PROJECT_CONFIG: &str = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["review"]
+worker = ["deepseek"]
+
+[lanes.plan]
+harness = "claude"
+model = "sonnet"
+
+[lanes.review]
+harness = "claude"
+model = "sonnet"
+
+[lanes.deepseek]
+harness = "codex"
+model = "deepseek-flash"
+"#;
+
+    struct ProjectDirs {
+        _tmp: tempfile::TempDir,
+        project: PathBuf,
+        data: PathBuf,
+        global: PathBuf,
+    }
+
+    fn project_dirs() -> ProjectDirs {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        ProjectDirs {
+            _tmp: tmp,
+            project,
+            data: root.join("data"),
+            global: root.join("global/config.toml"),
+        }
+    }
+
+    #[test]
+    fn a_given_config_is_used_without_asking() {
+        let dirs = project_dirs();
+        let given = dirs.project.join("chosen.toml");
+
+        let (path, is_default) = choose_config(
+            Some(&given),
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            true,
+            &mut |_| panic!("must not ask"),
+        )
+        .unwrap();
+
+        assert_eq!(path, given);
+        assert!(!is_default);
+    }
+
+    #[test]
+    fn without_a_project_file_the_global_configuration_is_the_default() {
+        let dirs = project_dirs();
+
+        let (path, is_default) = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            false,
+            &mut |_| panic!("must not ask"),
+        )
+        .unwrap();
+
+        assert_eq!(path, dirs.global);
+        assert!(is_default);
+    }
+
+    #[test]
+    fn an_approved_project_file_is_used_without_asking() {
+        let dirs = project_dirs();
+        let local = onerig_core::project_config::local_path(&dirs.project);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, PROJECT_CONFIG).unwrap();
+        onerig_core::project_config::approve(&dirs.data, &dirs.project, PROJECT_CONFIG.as_bytes())
+            .unwrap();
+
+        let (path, is_default) = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            false,
+            &mut |_| panic!("must not ask"),
+        )
+        .unwrap();
+
+        assert_eq!(path, local);
+        assert!(!is_default);
+    }
+
+    #[test]
+    fn a_new_project_file_is_approved_when_the_owner_says_yes() {
+        let dirs = project_dirs();
+        let local = onerig_core::project_config::local_path(&dirs.project);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, PROJECT_CONFIG).unwrap();
+
+        let (path, is_default) = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            true,
+            &mut |lines| {
+                assert!(lines[0].starts_with("project configuration: "));
+                assert!(lines.iter().any(|line| line.contains("lane plan: claude")));
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(path, local);
+        assert!(!is_default);
+        assert!(onerig_core::project_config::is_approved(
+            &dirs.data,
+            &dirs.project,
+            PROJECT_CONFIG.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn a_declined_project_file_falls_back_to_the_global_configuration() {
+        let dirs = project_dirs();
+        let local = onerig_core::project_config::local_path(&dirs.project);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, PROJECT_CONFIG).unwrap();
+
+        let (path, is_default) = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            true,
+            &mut |_| false,
+        )
+        .unwrap();
+
+        assert_eq!(path, dirs.global);
+        assert!(is_default);
+        assert!(!onerig_core::project_config::is_approved(
+            &dirs.data,
+            &dirs.project,
+            PROJECT_CONFIG.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn without_a_terminal_an_unapproved_project_file_stops() {
+        let dirs = project_dirs();
+        let local = onerig_core::project_config::local_path(&dirs.project);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, PROJECT_CONFIG).unwrap();
+
+        let error = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            false,
+            &mut |_| panic!("must not ask"),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("has not been approved"));
+    }
+
+    #[test]
+    fn a_project_file_that_does_not_parse_names_its_path() {
+        let dirs = project_dirs();
+        let local = onerig_core::project_config::local_path(&dirs.project);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, "not a configuration").unwrap();
+
+        let error = choose_config(
+            None,
+            &dirs.project,
+            dirs.global.clone(),
+            &dirs.data,
+            true,
+            &mut |_| panic!("must not ask"),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains(&local.display().to_string()));
     }
 }

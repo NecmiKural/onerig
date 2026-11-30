@@ -1,0 +1,152 @@
+//! A project's own onerig configuration, used only once the owner approved
+//! its exact content (design section 5a).
+
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::shadow::stable_hash;
+
+/// `<project>/.onerig/config.toml`.
+pub fn local_path(project: &Path) -> PathBuf {
+    project.join(".onerig").join("config.toml")
+}
+
+/// `<data home>/onerig/trusted/<16 hex digits of the project path hash>.toml`.
+pub fn approved_copy(data_home: &Path, project: &Path) -> PathBuf {
+    let hash = format!(
+        "{:016x}",
+        stable_hash(project.as_os_str().as_encoded_bytes())
+    );
+    data_home
+        .join("onerig")
+        .join("trusted")
+        .join(format!("{hash}.toml"))
+}
+
+/// True only when the approved copy exists and its bytes equal `content`.
+pub fn is_approved(data_home: &Path, project: &Path, content: &[u8]) -> bool {
+    std::fs::read(approved_copy(data_home, project)).is_ok_and(|copy| copy == content)
+}
+
+/// Stores `content` as the approved copy, atomically within its directory.
+pub fn approve(data_home: &Path, project: &Path, content: &[u8]) -> std::io::Result<()> {
+    let copy = approved_copy(data_home, project);
+    let dir = copy.parent().expect("the approved copy has a parent");
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(
+        "{}.{}.tmp",
+        copy.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&temp, content)?;
+    std::fs::rename(&temp, &copy)
+}
+
+/// The lines shown before asking the owner whether to trust the file.
+pub fn summary(config: &Config, path: &Path) -> Vec<String> {
+    let mut lines = vec![format!("project configuration: {}", path.display())];
+    for (name, lane) in &config.lanes {
+        let mut line = format!("  lane {name}: {} (bin {})", lane.harness.name(), lane.bin);
+        if lane.accept_vendor_terms_risk {
+            line.push_str(" - accepts vendor terms risk");
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["review"]
+worker = ["deepseek"]
+
+[lanes.plan]
+harness = "claude"
+model = "sonnet"
+
+[lanes.review]
+harness = "claude"
+model = "sonnet"
+
+[lanes.deepseek]
+harness = "codex"
+model = "deepseek-flash"
+"#;
+
+    const DIRECT_AGY: &str = r#"
+[lanes.gemini]
+harness = "agy"
+model = "m"
+mode = "direct"
+quota_group = "G"
+accept_vendor_terms_risk = true
+"#;
+
+    #[test]
+    fn the_local_path_is_under_the_project_dot_onerig_directory() {
+        let project = Path::new("/work/shop");
+
+        assert_eq!(
+            local_path(project),
+            PathBuf::from("/work/shop/.onerig/config.toml")
+        );
+    }
+
+    #[test]
+    fn the_approved_copy_is_named_by_the_project_path_hash() {
+        let data = Path::new("/data");
+        let project = Path::new("/work/shop");
+        let copy = approved_copy(data, project);
+        let another = approved_copy(data, Path::new("/work/other"));
+
+        assert_eq!(copy.parent(), Some(Path::new("/data/onerig/trusted")));
+        assert_eq!(copy, approved_copy(data, project));
+        assert_ne!(copy, another);
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        let hash = name.strip_suffix(".toml").unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn approving_the_content_makes_exactly_that_content_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project = dir.path().join("shop");
+        let content = b"[roles]\n";
+
+        assert!(!is_approved(&data, &project, content));
+        approve(&data, &project, content).unwrap();
+
+        assert!(is_approved(&data, &project, content));
+        assert!(!is_approved(&data, &project, b"other"));
+        assert!(!is_approved(&data, &project, b"[roles]\n\n"));
+    }
+
+    #[test]
+    fn the_summary_names_the_path_each_lane_and_the_vendor_risk() {
+        let config = crate::config::parse(&format!("{BASE}{DIRECT_AGY}"), true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert_eq!(
+            lines,
+            [
+                "project configuration: /work/shop/.onerig/config.toml",
+                "  lane deepseek: codex (bin codex)",
+                "  lane gemini: agy (bin agy) - accepts vendor terms risk",
+                "  lane plan: claude (bin claude)",
+                "  lane review: claude (bin claude)",
+            ]
+        );
+    }
+}
