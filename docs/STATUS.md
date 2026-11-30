@@ -47,6 +47,9 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 21 | Generic `command` harness for any stdin-to-stdout CLI | to do |
 | 22 | Configuration revisions with one-step revert in `/model` | to do |
 | 23 | The chat screen's look: calm conversation with coloured speaker bars, rounded panel and input, terminal-theme colours (design 8a) | in progress |
+| 24 | `/update`: a daily background check against crates.io with a small `/update to install v<x>` note, and `/update` installing with `cargo install onerig --locked` and reopening the same session (owner's decisions in the concepts brief, 2026-12-01) | to do, design next |
+| 25 | Tabs: several sessions in one screen, working at the same time, like opencode's tabs (owner's decisions in the concepts brief, 2026-12-01) | to do, design next |
+| 26 | Remote control and chat apps: drive onerig from a phone, like the remote control of Claude Code, Codex, Antigravity or opencode, or from Telegram like hermes and openclaw (owner's idea, 2026-12-01). Needs its own design note first: it must not break the non-goal of a cloud relay of our own, must accept only the owner, and must never expose the M365 proxy | later |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

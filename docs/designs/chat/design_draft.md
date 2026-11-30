@@ -270,6 +270,193 @@ Opening `/model` (while idle) shows a modal overlay over the chat screen
    refreshes the right-hand panel, and records a concise system line in the
    conversation.
 
+### 6.8 `/update` (build steps 24 and 24b)
+
+Added at the owner's request on 2026-12-01, after opencode's
+"/update to install v…" note. onerig is installed with
+`cargo install onerig`, so cargo both checks and installs; no HTTP library
+is added. Revised the same day after a three-reviewer pass (section 14).
+
+**The binary's path.** `main` reads `std::env::current_exe()` once, at
+start, and canonicalises it. That path goes to `Lanes::build` (the worker
+guard's scripts) and to the restart below, so a binary replaced while
+onerig runs (on Linux `current_exe()` then ends in ` (deleted)`) never
+breaks either.
+
+**Cargo.** Every cargo call uses the `cargo` beside the binary when there is
+one (rustup puts both in `~/.cargo/bin`), else `cargo` from `PATH`; runs
+with the data home as its working directory, so a project's
+`rust-toolchain.toml` or `.cargo/config.toml` plays no part; and gets a
+null stdin.
+
+**The check.** `chat::run` (not `App::new`, so tests never touch the
+network) starts a background check unless `ONERIG_NO_UPDATE_CHECK` is set
+to anything non-empty:
+
+- The last answer is kept in `<data home>/onerig/update-check.json` as
+  `{"checked_at": <unix seconds>, "latest": "<version>"}`, written to a
+  temporary file and renamed into place. An answer younger than 24 hours is
+  used without a network call.
+- Otherwise it runs `cargo search onerig --limit 3` through `process::run`
+  with a 10-second limit and the screen's stop flag (so `/quit` ends it and
+  joins its thread), stderr captured, and takes the line that starts with
+  `onerig = "` (the exact name; `onerig-core` may be listed too). Cargo
+  sends only its own user agent; nothing about the owner, the project or the
+  configuration leaves the machine.
+- Versions compare as numbers `major.minor.patch`. Anything else (a
+  pre-release, no such line, a failure, no cargo) means "no note", and a
+  failure is not cached.
+- A newer version adds one banner line, `/update to install v<latest>`,
+  with `/update` in cyan and the rest in dark grey. Nothing else changes.
+
+**The command.** `/update` (slash popup: "install the newest onerig and
+reopen this session"):
+
+1. Refused while any tab works (section 6.9; with one tab: while its main
+   action or `/btw` turn works): "busy: <action> — /stop it first".
+2. The install root is the binary's folder's parent (`~/.cargo` for
+   `~/.cargo/bin/onerig`). When that folder is not named `bin` or the root
+   has no `.crates2.json` listing `onerig`, it says this copy was not
+   installed with `cargo install` (giving its path) and does nothing.
+3. Otherwise the screen quits as with `/quit` (threads joined, locks
+   released, terminal restored) and `chat::run` returns
+   `Exit::Update { sessions }` to `main`, which prints
+   `updating onerig: cargo install onerig --locked --root <root>` and runs
+   that with the terminal as its output. Passing `--root` makes cargo
+   replace this binary even when `CARGO_INSTALL_ROOT` or `install.root`
+   point elsewhere. Cargo itself does nothing, quickly, when the version is
+   already current, so there is no separate "already newest" refusal.
+4. If cargo failed or could not start, `main` prints that and waits for
+   Enter, so the error stays readable.
+5. Then `main` starts the binary at the same path with
+   `--session <id>` for every tab that was open, the active one last
+   (plus `--config <path>` when one was given on the command line, kept in
+   `ChatContext::given_config`). `--session` is a hidden, repeatable flag
+   that opens exactly those sessions as tabs. On Unix the restart is `exec`;
+   `main` builds it as a `Command`, so tests never replace the test process.
+
+**Windows (step 24b).** Windows keeps a running `.exe` open, so cargo cannot
+replace it. Until step 24b, `/update` on Windows says: quit and run
+`cargo install onerig --locked`. Step 24b: before cargo runs, onerig renames
+its binary to `onerig.exe.old-<pid>` (allowed for a running program) and
+copies that file back to `onerig.exe`; cargo can overwrite the copy, and if
+cargo fails nothing needs undoing. The restart is a child process whose exit
+code becomes onerig's. At start, onerig deletes `onerig.exe.old-*` files
+beside its binary, best effort, skipping any still in use.
+
+**Tests.** Version comparison; reading `cargo search` output with and
+without `onerig-core` lines; cache age and the atomic write; the refusals
+(busy, not a cargo install); the cargo command line with `--root` and the
+working directory; the restart command line with several `--session` ids
+and `--config`; the wait after a failed cargo; `--session` opening the
+given sessions. Step 24b: the rename and copy with a fake binary in a
+temporary directory, and the clean-up at start.
+
+### 6.9 Tabs (build step 25)
+
+Added at the owner's request on 2026-12-01, after opencode's tabs; revised
+the same day after the three-reviewer pass. Each tab is one session
+(section 5) with its own planner conversation, runs, `/btw` turn and panel;
+tabs work at the same time.
+
+**Structure.** Files: `chat/tabs.rs` (the screen and the tab strip),
+`chat/sessions.rs` (the `/sessions` list).
+
+- `Tab` is today's `App` plus the session lock, which moves out of
+  `main.rs`: session, lock, transcript, `Chat`, formatter, runner,
+  main and side threads, their halts, and the background channel.
+  `Tab::close` stops and joins only its own threads and releases its lock;
+  it never sets the quit flag.
+- `Screen` owns the tabs, the active index, the configuration and its path,
+  the binary's path, the update note and the event loop. Each frame drains
+  the background events of every tab. All tabs' halts share one quit flag
+  (`Halt::with_shared_quit`), so a signal stops everything; quitting sets it
+  and then closes every tab.
+- `render` takes a `View`: the active tab's `Chat`, the tab labels, the
+  active index and the update note.
+- A tab **works** while its main action or its `/btw` turn runs
+  (`main_busy || side_busy`). "Any tab works" is checked by the screen.
+
+**Opening and closing.**
+
+- onerig opens with one new tab; `--continue` opens the latest session in
+  it, as today; `--session <id>` (section 6.8) opens the given ones.
+- `SessionDir::latest` skips sessions whose transcript is empty, so tabs
+  opened and left unused never become "the latest".
+- `/new` or Ctrl-T opens a new tab with a new session and switches to it.
+- `/sessions` opens a list in the `/model` modal's style (`PickerView`),
+  newest first: the date and time from the session id, then the first
+  owner message that is not `/btw` (cut to fit, or "new session"). Up and
+  Down move, Enter opens, Esc closes. Enter on a session already in a tab
+  switches to it; otherwise onerig takes its lock and opens it in a new tab,
+  replayed as `--continue` does; if another onerig holds the lock, the
+  active tab says `session <id> is open in another onerig` and nothing
+  opens.
+- `/close` closes the active tab; refused while it works
+  ("busy: <action> — /stop it first"). Closing the last tab quits.
+- `/quit` and Ctrl-D quit everything: every tab's action is stopped (a run
+  pauses `interrupted`, resumable later from its session), every thread is
+  joined, every lock released.
+
+**Switching.** Ctrl-N and Ctrl-P move to the next and previous tab (both
+wrap), and `/tab <n>` jumps to tab n. These keys reach the program in raw
+mode in macOS Terminal, iTerm2 and Windows Terminal; Ctrl-arrows (taken by
+macOS Spaces) and Option-digits (they type characters on macOS) are not
+used. The screen handles Ctrl-T, Ctrl-N and Ctrl-P before the tab's
+`Chat::handle_key`. Each tab keeps its input line, history and scroll.
+
+**Commands while busy.** Section 6.5 still holds inside a tab, except that
+`/new`, `/tab`, `/sessions` and the tab keys always work, so the owner can
+leave a busy tab. `/close` checks the active tab; `/model` and `/update`
+check every tab and refuse while any works ("busy: tab <n> works — wait or
+/stop it").
+
+**The tab strip.** With one tab the status bar is exactly section 8a's.
+With two or more, the labels sit between the logo and the active tab's
+state, separated by ` │ `: `<n> <title>`, plus ` ●` in yellow when that tab
+works. Tabs are numbered by position, so numbers shift after a close; there
+is no limit of nine. The title is the first non-`/btw` owner message, cut
+to 18 characters with `…`, or "new session". The active label is bold with
+its number in cyan; the others are dark grey. When the labels do not fit,
+every title is cut to 8 characters; if they still do not fit, only the
+active label shows, between `‹<hidden before>` and `<hidden after>›`.
+At 80 columns with three tabs, the second active and working:
+
+```text
+ ◈ onerig  1 add retries to th… │ 2 fix login ● │ 3 new session    ● run
+```
+
+**Work at the same time.**
+
+- Each run has its own worktree and branch, so runs of different tabs do
+  not touch each other's files.
+- A plain folder (section 11a.4) is locked by the run using it. All tabs
+  share one folder, so `/go` in a tab is refused while another tab's run
+  works in a plain folder: "the folder is in use by tab <n>'s run". The
+  waiting plan stays.
+- Harness configuration under the data home (`codex/<lane>/config.toml`,
+  `pi/<lane>/models.json`) is shared by tabs that use the same lane.
+  `process::write_files` skips a file whose content is already the same and
+  otherwise writes a temporary file and renames it, so one spawn never reads
+  a half-written file of another.
+- The tabs use the same lane accounts, so their quota is spent together.
+  Which lanes are exhausted is kept per run (`state.json`); sharing that
+  between runs, in a quota file under the data home, is for step 14.
+- `/model` saves the configuration of every tab, so it is refused while
+  any tab works; after a save every tab rebuilds its runner.
+
+**Tests.** With `TestBackend` and the fake runner: two tabs run at the same
+time and each shows only its own lines. All tabs share one fake script, so
+the test orders them with `hang` steps. Also: `/close` on a working tab is
+refused and on an idle tab releases its lock without stopping other tabs;
+`/tab`, `/new` and Ctrl-N/P work while the active tab is busy; `/model`
+and `/update` are refused while another tab works; `/go` is refused in a
+plain folder while another tab runs, and the plan stays; `/sessions` lists
+titles, switches to an open one, opens a closed one by replay, and reports
+one locked elsewhere; `latest` skips empty sessions; the strip at 80 and
+120 columns with one, three and many tabs; `write_files` leaves an
+identical file untouched; `/quit` stops and joins every tab.
+
 ## 7. Origin lines
 
 Every prompt onerig builds starts with exactly one of these lines:
@@ -814,10 +1001,27 @@ Decisions after a readiness review (2026-11-30):
 | 21 | A generic `command` harness: any CLI that takes the prompt on stdin and prints its answer becomes a lane by configuration (from paperclip's "if it can receive a heartbeat"). | A scripted CLI drives a whole task in tests. | no |
 | 22 | Configuration revisions: `/model` keeps the previous `config.toml` and can go back one step. | Save, revert and the approval of section 5a work together in tests. | no |
 | 23 | The chat screen's look (section 8a). | `TestBackend` tests check the text and colours of 8a at 80 and 120 columns; the owner looks at it in a real terminal. | no |
+| 24 | `/update` on Unix (section 6.8), with `--session` and the binary's path read once. | The check, the cache, the refusals, and the cargo and restart command lines pass in tests; the owner updates once from a published version on macOS. | no |
+| 24b | `/update` on Windows (section 6.8). | The rename-and-copy and the clean-up pass in tests; the owner updates once on Windows. | no (owner's machine) |
+| 25 | Tabs (section 6.9). | The tests listed in 6.9 pass; the owner checks Ctrl-T, Ctrl-N and Ctrl-P in macOS Terminal and Windows Terminal. | no |
+| 26 | Remote control and chat apps (Telegram and the like), owner's idea of 2026-12-01. | A design note first: no cloud relay of our own, only the owner may drive it, the M365 proxy never exposed. | later |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
 ## 14. Changes across drafts
+
+Draft 4 (2026-12-01) added the screen's look (§8a), `/update` (§6.8) and
+tabs (§6.9). A three-reviewer pass (scope, design, implementation
+readiness) changed §6.8 and §6.9 before any code: the restart reopens the
+open sessions by id (`--session`) instead of `--continue`, which opens the
+newest session; the binary's path is read once at start; cargo installs
+with `--root` and runs outside the project; the "already newest" refusal
+and the second update note were cut; Windows self-update moved to step
+24b with a rename-and-copy instead of a rename-and-undo; tab keys avoid
+those macOS keeps (Ctrl-arrows, Option-digits) and Ctrl-W; the strip lost
+its extra marks; "works" covers `/btw` turns; closing a tab never sets the
+shared quit flag; shared harness files under the data home are written
+atomically; `/go` in a plain folder is refused while another tab runs.
 
 Draft 3 (2026-11-25) added `/btw` side turns (§6.6), native Windows (§10a),
 flexible role/provider/model selection and `/model` persistence (§6.7, step 7b),
