@@ -46,6 +46,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 20 | A check before review: `[run] check` runs the project's tests after each worker attempt, before the reviewer (design 11b) | done |
 | 21 | Generic `command` harness for any stdin-to-stdout CLI | to do |
 | 22 | Configuration revisions with one-step revert in `/model` | to do |
+| 23 | The chat screen's look: calm conversation with coloured speaker bars, rounded panel and input, terminal-theme colours (design 8a) | in progress |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

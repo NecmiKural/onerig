@@ -325,6 +325,78 @@ The panel shows the current run's tasks (✓ done, ▸ current, · waiting, or
 "proposed" for a waiting plan) and the lanes with probe and quota state, as
 today's dashboard does. Below 80 columns the panel is hidden.
 
+## 8a. How the screen looks (build step 23)
+
+The owner chose a calm chat look on 2026-12-01: the conversation flows
+without a frame, each message is marked by a coloured bar, and only the panel
+and the input keep a (rounded) frame. Colours come from the terminal's own
+16-colour theme, never RGB, so light and dark themes, macOS Terminal and
+Windows Terminal all stay readable. The words of every line stay as section 8
+gives them; only their styling changes, and `--plain` output and the logs are
+untouched.
+
+Colours:
+
+| Who or what | Colour |
+|-------------|--------|
+| `owner` | green |
+| `planner` | magenta |
+| `reviewer` | yellow |
+| a lane | by its row in the panel: cyan, blue, light cyan, light blue, then again |
+| frames, hints, tool steps, onerig's plain notices | dark grey |
+| accent: the logo, the input prompt `›`, the current task | cyan |
+
+Rows, top to bottom:
+
+- **Status bar** (one row): ` ◈ onerig` in bold cyan and the version in dark
+  grey on the left. On the right, one state: `● <action>` in yellow while
+  something works (`● run + btw` with a side question), `◇ plan waiting · /go`
+  in magenta while a proposal waits, `○ ready` in dark grey otherwise; during
+  a run `t<current>/<total>` follows.
+- **Conversation**, one column in from the left, no frame. The banner stays
+  at the top until it scrolls away.
+  - A line `<from> → <to>…` starts a message: a blank row above it (not at
+    the very top), then `┃ ` in the colour of `<from>`, `<from>` in bold in
+    that colour, ` → ` in dark grey, `<to>` in its own colour, the rest
+    plain.
+  - A line starting with two spaces continues the message above and gets the
+    same bar.
+  - A tool line `  <lane>  <tool> <detail>` gets the bar in the lane's
+    colour, then an icon and `<tool> <detail>` in dark grey: `✎` when the
+    tool name contains `edit`, `write` or `patch`; `$` when it contains
+    `run`, `bash`, `command`, `shell` or `exec`; `·` otherwise.
+  - A line `onerig  <text>` has no bar: two spaces, an icon and `<text>`.
+    `✓` in green for `check passed…` and `done…`; `✗` in red for
+    `check failed…`, `check timed out…`, `failed…` and `blocked…`; `◆` in
+    cyan for `commit…`; `!` in yellow for `paused…` and for text containing
+    `out of quota` or `hand-over`; `·` with dark grey text for the rest. The
+    missing bar is what says onerig spoke; the logs keep the `onerig` label.
+  - Long lines wrap at spaces; a word longer than the row breaks. Wrapped
+    rows keep the bar and the indent of their line.
+  - When scrolled up, the last row says `↓ more below · PgDn` in dark grey.
+- **Panel** (36 columns, from 80 columns up), two rounded frames in dark
+  grey with bold titles:
+  - ` Tasks `, with `<done>/<total>` on the right of the top edge during a
+    run and `proposed` while a plan waits. Rows: `✓` green with the title in
+    dark grey, `▸` cyan with the title in bold, `·` dark grey for waiting.
+  - ` Lanes `: the three role lines in dark grey, a blank row, then one row
+    per lane: a dot, the name in its colour padded to 10, the harness in dark
+    grey padded to 6, the state. The dot is green for `ok` and quota
+    figures, red for `failed` and `exhausted`, dark grey for the rest. A
+    quota figure `<n>% left` shows as five cells, `▰` for each fifth left
+    (rounded) and `▱` for the rest, then `<n>%`; the cells are green above
+    50, yellow above 20, red otherwise. Other states are dark grey text.
+  - Text too long for its row ends in `…` instead of being cut.
+- **Input**: a rounded frame in dark grey with no title, the prompt `› ` in
+  cyan.
+- **Footer** (one row): the same hints as now, each command in the default
+  colour and its description in dark grey.
+- The `/model` picker and the command popup get rounded frames; nothing else
+  changes there.
+
+Tests render with `TestBackend` at 80 and 120 columns and check the text and
+the colours of the cells that carry meaning (bars, names, icons, dots).
+
 ## 9. Threads
 
 - The UI thread owns the terminal and draws on every key and every record.
@@ -741,6 +813,7 @@ Decisions after a readiness review (2026-11-30):
 | 20 | A check before review (section 11b). | Done 2026-11-30: A failing check sends the task back without a reviewer job and its output reaches the next attempt; a passing one goes to review; all with the fake runner. | no |
 | 21 | A generic `command` harness: any CLI that takes the prompt on stdin and prints its answer becomes a lane by configuration (from paperclip's "if it can receive a heartbeat"). | A scripted CLI drives a whole task in tests. | no |
 | 22 | Configuration revisions: `/model` keeps the previous `config.toml` and can go back one step. | Save, revert and the approval of section 5a work together in tests. | no |
+| 23 | The chat screen's look (section 8a). | `TestBackend` tests check the text and colours of 8a at 80 and 120 columns; the owner looks at it in a real terminal. | no |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
