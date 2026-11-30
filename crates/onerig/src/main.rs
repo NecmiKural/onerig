@@ -365,11 +365,15 @@ fn undo_lines(report: &onerig_core::undo::UndoReport) -> Vec<String> {
 /// SIGINT, SIGTERM and SIGHUP set the quit flag; the run then pauses.
 fn watch_signals() -> anyhow::Result<Halt> {
     let stop = Halt::new();
-    for signal in [
+    #[cfg(unix)]
+    let signals = [
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGHUP,
-    ] {
+    ];
+    #[cfg(windows)]
+    let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+    for signal in signals {
         signal_hook::flag::register(signal, stop.quit_flag()).context("cannot watch signals")?;
     }
     Ok(stop)
@@ -377,11 +381,13 @@ fn watch_signals() -> anyhow::Result<Halt> {
 
 fn data_dir() -> anyhow::Result<PathBuf> {
     let home = std::env::var("HOME").ok();
-    data_home(
+    let data = data_home(
         std::env::var("XDG_DATA_HOME").ok().as_deref(),
         home.as_deref(),
-    )
-    .context("set HOME or XDG_DATA_HOME so onerig knows where to put worktrees")
+    );
+    #[cfg(windows)]
+    let data = data.or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    data.context("set HOME or XDG_DATA_HOME so onerig knows where to put worktrees")
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
@@ -398,11 +404,16 @@ fn config_path(given: Option<&Path>) -> anyhow::Result<PathBuf> {
 }
 
 fn default_config_path() -> anyhow::Result<PathBuf> {
-    config::default_path(
+    let global = config::default_path(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
-    )
-    .context("set HOME or pass --config")
+    );
+    #[cfg(windows)]
+    let global = global.or_else(|| {
+        std::env::var_os("APPDATA")
+            .map(|appdata| PathBuf::from(appdata).join("onerig").join("config.toml"))
+    });
+    global.context("set HOME or pass --config")
 }
 
 /// Picks `--config`, else an approved project file, else the global file. The

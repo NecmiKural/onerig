@@ -5,8 +5,11 @@
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -64,7 +67,7 @@ pub fn run(
 
 fn finish(mut job: Job, reason: Reason, on_line: &mut dyn FnMut(&str)) -> Ended {
     if reason == Reason::Exited {
-        signal_group(job.pgid, libc::SIGKILL);
+        hard_stop(job.pgid);
     } else {
         job.terminate(on_line);
     }
@@ -106,12 +109,81 @@ fn is_removed(name: &OsStr, patterns: &[String]) -> bool {
         })
 }
 
+/// The first program interrupted, the second killed outright. On Windows the
+/// id is the child's process id (`taskkill` takes the tree with `/T`).
+#[cfg(unix)]
+fn soft_stop(pgid: i32) {
+    signal_group(pgid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn hard_stop(pgid: i32) {
+    signal_group(pgid, libc::SIGKILL);
+}
+
+#[cfg(windows)]
+fn soft_stop(pid: i32) {
+    taskkill(&["/T", "/PID", &pid.to_string()]);
+}
+
+#[cfg(windows)]
+fn hard_stop(pid: i32) {
+    taskkill(&["/T", "/F", "/PID", &pid.to_string()]);
+}
+
+#[cfg(windows)]
+fn taskkill(args: &[&str]) {
+    let _ = Command::new("taskkill")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
 fn signal_group(pgid: i32, signal: i32) {
     // SAFETY: killpg only sends a signal; a group that is gone gives ESRCH,
     // which needs no handling.
     unsafe {
         libc::killpg(pgid, signal);
     }
+}
+
+/// npm installs `claude` and `codex` as `.cmd` files, which `Command::new`
+/// does not find by name; Unix resolves them through the shell itself.
+#[cfg(windows)]
+fn resolve_program(program: &Path) -> PathBuf {
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let path = std::env::var_os("PATH");
+    find_with_pathext(program, path.as_deref(), &pathext)
+}
+
+/// The search behind `resolve_program`, free of the environment so it can be
+/// tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_with_pathext(program: &Path, path: Option<&OsStr>, pathext: &str) -> PathBuf {
+    if program.extension().is_some() || program.components().count() > 1 {
+        return program.to_path_buf();
+    }
+    let Some(path) = path else {
+        return program.to_path_buf();
+    };
+    for dir in std::env::split_paths(path) {
+        for extension in pathext.split(';').filter(|ext| !ext.is_empty()) {
+            let mut name = program.as_os_str().to_os_string();
+            name.push(extension);
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    program.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn resolve_program(program: &Path) -> PathBuf {
+    program.to_path_buf()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,14 +215,17 @@ struct Job {
 
 impl Job {
     fn start(spawn: &Spawn, cwd: &Path) -> Result<Job, String> {
-        let mut command = Command::new(&spawn.program);
+        let mut command = Command::new(resolve_program(&spawn.program));
         command
             .args(&spawn.args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0200);
         for (name, _) in std::env::vars_os() {
             if is_removed(&name, &spawn.env_remove) {
                 command.env_remove(&name);
@@ -240,15 +315,15 @@ impl Job {
         }
     }
 
-    /// SIGTERM to the group, SIGKILL after the grace period; the group is
+    /// A soft stop, then a hard one after the grace period; the process tree is
     /// killed in any case so no descendant outlives the job.
     fn terminate(&mut self, on_line: &mut dyn FnMut(&str)) {
-        signal_group(self.pgid, libc::SIGTERM);
+        soft_stop(self.pgid);
         let deadline = Instant::now() + GRACE;
         while self.status.is_none() && Instant::now() < deadline {
             self.step(on_line);
         }
-        signal_group(self.pgid, libc::SIGKILL);
+        hard_stop(self.pgid);
         if self.status.is_none() {
             self.status = self.child.wait().ok();
         }
@@ -319,7 +394,7 @@ fn read_chunks(mut pipe: impl Read, sender: &Sender<Piece>) {
     let _ = sender.send(Piece::Closed);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
@@ -694,5 +769,60 @@ mod tests {
         let seen = drive_here(&spawn, ROOMY);
 
         assert_eq!(exited(seen.ended).exit_code, Some(7));
+    }
+}
+
+#[cfg(test)]
+mod pathext_tests {
+    use super::*;
+
+    /// Two PATH directories, only the second holding `tool.cmd`.
+    fn two_dirs() -> (tempfile::TempDir, std::ffi::OsString) {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("tool.cmd"), "@echo off\r\n").unwrap();
+        let path = std::env::join_paths([first, second]).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_cmd_file_in_a_later_path_directory_is_found_through_pathext() {
+        let (_dir, path) = two_dirs();
+
+        let found = find_with_pathext(Path::new("tool"), Some(&path), ".EXE;.CMD");
+
+        assert_eq!(found.parent().unwrap().file_name().unwrap(), "second");
+        assert_eq!(
+            found.file_name().unwrap().to_string_lossy().to_lowercase(),
+            "tool.cmd"
+        );
+    }
+
+    #[test]
+    fn a_program_with_an_extension_is_returned_unchanged() {
+        let (_dir, path) = two_dirs();
+
+        let found = find_with_pathext(Path::new("tool.cmd"), Some(&path), ".EXE;.CMD");
+
+        assert_eq!(found, PathBuf::from("tool.cmd"));
+    }
+
+    #[test]
+    fn a_program_found_nowhere_is_returned_unchanged() {
+        let (_dir, path) = two_dirs();
+
+        let found = find_with_pathext(Path::new("missing"), Some(&path), ".EXE;.CMD");
+
+        assert_eq!(found, PathBuf::from("missing"));
+    }
+
+    #[test]
+    fn without_a_path_the_program_is_returned_unchanged() {
+        let found = find_with_pathext(Path::new("tool"), None, ".EXE;.CMD");
+
+        assert_eq!(found, PathBuf::from("tool"));
     }
 }

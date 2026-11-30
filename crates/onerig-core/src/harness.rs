@@ -207,14 +207,15 @@ fn write_raw_log(path: &Path, output: &Output) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::Role;
     use std::sync::Mutex;
 
     /// Runs `sh -c <script>`; each stdout line becomes a text event, and the
-    /// outcome is Done for exit 0.
+    /// outcome is Done for exit 0. The whole module drives `/bin/sh`, so it is
+    /// Unix-only.
     struct Shell {
         script: &'static str,
         probes: Vec<&'static str>,

@@ -2,8 +2,12 @@
 //! temporary repository (design build step 1).
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -87,6 +91,7 @@ impl World {
         self.onerig(args).output().unwrap()
     }
 
+    #[cfg(unix)]
     fn spawn(&self, args: &[&str]) -> Child {
         self.onerig(args)
             .stdout(Stdio::piped())
@@ -104,6 +109,7 @@ impl World {
     }
 
     /// Waits until a file appears in the run's worktree.
+    #[cfg(unix)]
     fn wait_for_worktree_file(&self, name: &str) {
         let worktrees = self.root.join("data/onerig/worktrees/shop");
         let started = Instant::now();
@@ -135,6 +141,7 @@ fn work(file: &str) -> Value {
             "outcome": { "type": "done", "text": "ok", "structured": null } })
 }
 
+#[cfg(unix)]
 fn hang() -> Value {
     json!({ "lane": "w1", "hang": true, "writes": [["half.txt", "x\n"]] })
 }
@@ -152,6 +159,7 @@ fn last_line(text: &str) -> &str {
     text.lines().last().unwrap_or("")
 }
 
+#[cfg(unix)]
 fn signal(child: &Child, name: &str) {
     let status = Command::new("kill")
         .arg(format!("-{name}"))
@@ -203,6 +211,7 @@ fn a_run_commits_one_task_after_another_and_leaves_the_checkout_alone() {
     assert!(is_clean(&world, &world.repo));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_run_killed_during_a_worker_is_finished_by_resume() {
     let world = world(vec![plan(1), hang(), work("a.txt"), approve()]);
@@ -223,6 +232,7 @@ fn a_run_killed_during_a_worker_is_finished_by_resume() {
     assert_eq!(world.run_commits(), ["Task 1"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_during_a_worker_pauses_the_run_as_interrupted() {
     let world = world(vec![plan(1), hang(), work("a.txt"), approve()]);

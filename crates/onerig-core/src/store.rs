@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -574,8 +575,11 @@ impl Lock {
             .truncate(false)
             .open(&path)
             .map_err(lock_io)?;
-        if !try_flock(&file) {
-            return Err(LockError::Held { path });
+        if let Err(error) = file.try_lock() {
+            return Err(match error {
+                std::fs::TryLockError::WouldBlock => LockError::Held { path },
+                std::fs::TryLockError::Error(error) => lock_io(error),
+            });
         }
         let mut lock = Lock { file, path };
         if let Some(pgid) = lock.previous_pgid().filter(|&pgid| group_exists(pgid)) {
@@ -614,12 +618,8 @@ impl Lock {
     }
 }
 
-fn try_flock(file: &File) -> bool {
-    // SAFETY: the descriptor belongs to `file`, which outlives this call.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-}
-
 /// Signal 0 checks that a process group exists without touching it.
+#[cfg(unix)]
 fn group_exists(pgid: i32) -> bool {
     // 0 would address this process's own group and 1 every process.
     if pgid <= 1 {
@@ -628,6 +628,27 @@ fn group_exists(pgid: i32) -> bool {
     // SAFETY: kill with signal 0 sends nothing; it only checks the target.
     let result = unsafe { libc::kill(-pgid, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// On Windows the recorded id is a process id, and a whole-word match keeps
+/// `123` from matching the row of `1234`.
+#[cfg(windows)]
+fn group_exists(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &filter, "/NH"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let id = pid.to_string();
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|word| word == id)
 }
 
 #[cfg(test)]
@@ -943,6 +964,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_recorded_group_that_still_exists_is_reported_not_signalled() {
         let repo = tempfile::tempdir().unwrap();
@@ -958,6 +980,13 @@ mod tests {
         let result = Lock::acquire(&dir);
 
         assert!(matches!(result, Err(LockError::OrphanGroup { pgid, .. }) if pgid == own_group));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_process_id_counts_as_existing_and_a_freed_one_does_not() {
+        assert!(group_exists(std::process::id() as i32));
+        assert!(!group_exists(2_000_000_000));
     }
 
     #[test]
@@ -999,6 +1028,7 @@ mod tests {
         assert_eq!(lock_content(&dir)["pgid"], json!(null));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_real_process_group_counts_as_existing() {
         // SAFETY: getpgrp has no preconditions.

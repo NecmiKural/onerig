@@ -87,14 +87,29 @@ impl Codex {
     }
 }
 
+/// Whether the key variable is set. Only the environment of a child can be
+/// asked, so the check is a command of its own; Windows has no `/bin/sh`.
+fn key_check(variable: &str) -> Spawn {
+    let (program, flag, test) = if cfg!(windows) {
+        (
+            "cmd",
+            "/C",
+            format!("if defined {variable} (exit 0) else (exit 1)"),
+        )
+    } else {
+        ("/bin/sh", "-c", format!("[ -n \"${variable}\" ]"))
+    };
+    Spawn {
+        program: program.into(),
+        args: vec![flag.into(), test],
+        ..Spawn::default()
+    }
+}
+
 impl Adapter for Codex {
     fn probe_spawns(&self) -> Vec<Spawn> {
         let auth = match self.provider {
-            CodexProvider::Deepseek => Spawn {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), format!("[ -n \"${KEY_VARIABLE}\" ]")],
-                ..Spawn::default()
-            },
+            CodexProvider::Deepseek => key_check(KEY_VARIABLE),
             CodexProvider::Openai => self.command(&["login", "status"]),
         };
         vec![

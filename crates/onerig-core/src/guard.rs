@@ -1,6 +1,7 @@
 //! Which commands a worker job may run, and the PATH scripts that ask this
 //! module instead of running the real program.
 
+#[cfg(unix)]
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -172,6 +173,7 @@ fn rm_is_blocked(args: &[String], cwd: &Path, root: &Path, temp: &Path) -> bool 
         .any(|target| target_is_unsafe(target, cwd, &root, &temp))
 }
 
+#[cfg(unix)]
 const SCRIPT_NAMES: [&str; 3] = ["rm", "git", "sudo"];
 
 #[cfg(unix)]

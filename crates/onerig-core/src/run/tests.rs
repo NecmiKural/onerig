@@ -457,6 +457,7 @@ fn a_reviewer_that_fails_twice_pauses_without_using_an_attempt() {
     assert_eq!(finished.state.attempts_used, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_commit_keeps_the_approval_and_resume_only_commits() {
     let f = fixture(
