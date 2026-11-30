@@ -21,6 +21,7 @@ pub struct Lanes {
     scripted: Option<FakeRunner>,
     scripted_lanes: BTreeSet<String>,
     harness: HarnessRunner,
+    guard_warning: Option<String>,
 }
 
 impl Lanes {
@@ -42,6 +43,16 @@ impl Lanes {
             }
             None => None,
         };
+        let (guard, guard_warning) =
+            match onerig_core::guard::install(data_home, &std::env::current_exe()?) {
+                Ok(dir) => (Some(dir), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "worker guard not installed: {error}; workers run without the PATH guard"
+                    )),
+                ),
+            };
         let limits = Limits {
             idle: config.run.idle_timeout,
             total: config.run.job_timeout,
@@ -49,8 +60,14 @@ impl Lanes {
         Ok(Lanes {
             scripted,
             scripted_lanes,
-            harness: HarnessRunner::new(adapters, limits, stop.clone(), cwd.to_path_buf()),
+            harness: HarnessRunner::new(adapters, limits, stop.clone(), cwd.to_path_buf(), guard),
+            guard_warning,
         })
+    }
+
+    /// Why the worker `PATH` guard is missing, when it could not be installed.
+    pub fn guard_warning(&self) -> Option<&str> {
+        self.guard_warning.as_deref()
     }
 
     fn pick(&mut self, lane: &str) -> &mut dyn Runner {
@@ -238,6 +255,32 @@ mod tests {
     }
 
     fn can_move_to_a_thread<T: Send>() {}
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_guard_install_leaves_no_warning() {
+        let data = tempfile::tempdir().unwrap();
+        let script = script();
+        let config = config_with("\"w\"", "", script.path());
+
+        let lanes = Lanes::build(&config, &Halt::new(), Path::new("."), data.path()).unwrap();
+
+        assert_eq!(lanes.guard_warning(), None);
+        assert!(data.path().join("onerig").join("guard").is_dir());
+    }
+
+    #[test]
+    fn a_failed_guard_install_keeps_the_lanes_and_warns() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let script = script();
+        let config = config_with("\"w\"", "", script.path());
+
+        let lanes = Lanes::build(&config, &Halt::new(), Path::new("."), file.path()).unwrap();
+
+        let warning = lanes.guard_warning().expect("install must fail");
+        assert!(warning.contains("worker guard not installed"));
+        assert!(warning.contains("workers run without the PATH guard"));
+    }
 
     #[test]
     fn the_lanes_runner_can_move_to_a_worker_thread() {

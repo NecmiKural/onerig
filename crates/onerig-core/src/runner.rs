@@ -36,6 +36,7 @@ pub enum HarnessEvent {
     Started { model: Option<String> },
     Text { text: String },
     Tool { name: String, detail: String },
+    Blocked { command: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +134,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&outcome).unwrap(),
             json!({ "type": "failed", "kind": "quota", "message": "balance is empty", "reset_at": null })
+        );
+    }
+
+    #[test]
+    fn a_blocked_event_is_written_with_its_command() {
+        let blocked = HarnessEvent::Blocked {
+            command: "git push".into(),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&blocked).unwrap(),
+            json!({ "type": "blocked", "command": "git push" })
         );
     }
 

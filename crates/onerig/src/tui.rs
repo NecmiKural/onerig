@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use onerig_core::config::Config;
 use onerig_core::halt::Halt;
+use onerig_core::runner::HarnessEvent;
 use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -94,7 +95,14 @@ impl Screen {
             LogEntry::Policy(event) => self.apply_policy(event, record),
             LogEntry::Harness(_) | LogEntry::Outcome(_) => {}
         }
-        if let Some(line) = plain::line(record) {
+        let line = match &record.entry {
+            LogEntry::Harness(HarnessEvent::Blocked { command }) => Some(format!(
+                "onerig  blocked {}: {command}",
+                record.lane.as_deref().unwrap_or("?")
+            )),
+            _ => plain::line(record),
+        };
+        if let Some(line) = line {
             self.activity.extend(line.lines().map(str::to_string));
             let excess = self.activity.len().saturating_sub(ACTIVITY_LINES);
             self.activity.drain(..excess);
@@ -613,6 +621,23 @@ model = "m"
         });
 
         assert!(stop.is_set());
+    }
+
+    #[test]
+    fn a_blocked_record_shows_the_lane_and_the_command_in_the_activity() {
+        let screen = screen_after(&[record(
+            Some(1),
+            Some(1),
+            Some("w1"),
+            LogEntry::Harness(HarnessEvent::Blocked {
+                command: "git push".into(),
+            }),
+        )]);
+
+        assert_eq!(
+            screen.activity.back().unwrap(),
+            "onerig  blocked w1: git push"
+        );
     }
 
     #[test]

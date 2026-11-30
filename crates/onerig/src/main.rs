@@ -63,6 +63,9 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = guard_shim() {
+        std::process::exit(code);
+    }
     match run_cli(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
@@ -70,6 +73,21 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The hidden `__guard` subcommand the PATH scripts call. It runs before
+/// clap so it never shows in `--help`.
+fn guard_shim() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("__guard") {
+        return None;
+    }
+    let Some(name) = args.next() else {
+        eprintln!("usage: onerig __guard <program> [args...]");
+        return Some(2);
+    };
+    let rest: Vec<String> = args.collect();
+    Some(onerig_core::guard::run_shim(&name, &rest))
 }
 
 /// What a `run` or `resume` needs besides the runner.
@@ -107,6 +125,9 @@ fn dispatch_command(
     stop: &Halt,
 ) -> anyhow::Result<ExitCode> {
     let mut runner = lanes::Lanes::build(config, stop, cwd, data)?;
+    if let Some(warning) = runner.guard_warning() {
+        eprintln!("{warning}");
+    }
     if matches!(command, Command::Doctor) {
         return Ok(run_doctor(config, &mut runner));
     }

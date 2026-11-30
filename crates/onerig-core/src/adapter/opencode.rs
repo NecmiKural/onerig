@@ -35,6 +35,10 @@ const AUTH_SIGNS: [&str; 8] = [
     "authentication",
 ];
 
+/// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
+/// the shared guard, whose rule depends on the targets.
+const WORKER_CONFIG: &str = "{\"permission\":{\"bash\":{\"*\":\"allow\",\"sudo *\":\"deny\",\"git push*\":\"deny\",\"git reset --hard*\":\"deny\",\"git clean -f*\":\"deny\"}}}";
+
 pub struct OpenCode {
     bin: String,
     model: String,
@@ -130,10 +134,17 @@ impl Adapter for OpenCode {
         if let Some(schema) = job.schema {
             append_schema_instruction(&mut prompt, schema);
         }
-        Spawn {
+        let mut spawn = Spawn {
             stdin: Some(prompt),
             ..self.command(&args)
+        };
+        if job.role == Role::Worker {
+            spawn.env_set.push((
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                WORKER_CONFIG.to_string(),
+            ));
         }
+        spawn
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
@@ -384,6 +395,26 @@ mod tests {
         let stdin = planner.stdin.unwrap();
         assert!(stdin.starts_with("You are the planner"));
         assert!(stdin.contains("JSON Schema"));
+    }
+
+    #[test]
+    fn worker_spawns_carry_the_bash_permission_config_and_planners_do_not() {
+        const CONFIG: &str = "{\"permission\":{\"bash\":{\"*\":\"allow\",\"sudo *\":\"deny\",\"git push*\":\"deny\",\"git reset --hard*\":\"deny\",\"git clean -f*\":\"deny\"}}}";
+        let worker = opencode().spawn(&job(Role::Worker, None));
+        assert!(
+            worker
+                .env_set
+                .iter()
+                .any(|(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value == CONFIG)
+        );
+
+        let planner = opencode().spawn(&job(Role::Planner, None));
+        assert!(
+            !planner
+                .env_set
+                .iter()
+                .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+        );
     }
 
     #[test]

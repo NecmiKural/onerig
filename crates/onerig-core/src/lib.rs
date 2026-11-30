@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod catalog;
 pub mod config;
 pub mod fake;
+pub mod guard;
 pub mod halt;
 pub mod harness;
 pub mod plan;

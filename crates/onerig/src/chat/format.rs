@@ -68,6 +68,10 @@ impl LogFormatter {
                 let lane = record.lane.as_deref().unwrap_or("?");
                 vec![format!("  {lane}  {name} {detail}")]
             }
+            LogEntry::Harness(HarnessEvent::Blocked { command }) => {
+                let lane = record.lane.as_deref().unwrap_or("?");
+                vec![format!("onerig  blocked {lane}: {command}")]
+            }
             LogEntry::Harness(_) | LogEntry::Outcome(_) => Vec::new(),
         }
     }
@@ -258,6 +262,22 @@ mod tests {
             )),
             ["onerig  done: branch onerig/r1"]
         );
+    }
+
+    #[test]
+    fn a_blocked_event_names_the_lane_and_the_command() {
+        let mut fmt = LogFormatter::default();
+        let record = LogRecord {
+            ts: 1,
+            task: Some(1),
+            attempt: Some(1),
+            lane: Some("w1".into()),
+            entry: LogEntry::Harness(HarnessEvent::Blocked {
+                command: "git push".into(),
+            }),
+        };
+
+        assert_eq!(fmt.format(&record), ["onerig  blocked w1: git push"]);
     }
 
     #[test]

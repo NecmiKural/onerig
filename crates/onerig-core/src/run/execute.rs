@@ -151,10 +151,27 @@ impl Machine<'_> {
         if manual {
             return self.pause_for_human(&name);
         }
-        let Some((outcome, text)) = self.job(&name, Role::Worker, prompt, None)? else {
+        let result = self.job(&name, Role::Worker, prompt, None);
+        self.note_guard_blocks();
+        let Some((outcome, text)) = result? else {
             return Ok(());
         };
         self.after_worker(&name, outcome, &text)
+    }
+
+    /// Each line the worker guard wrote becomes a blocked record; the file is
+    /// removed so the next attempt starts clean.
+    fn note_guard_blocks(&mut self) {
+        let path = self.state.worktree.join(".onerig").join("guard.log");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            self.note(LogEntry::Harness(HarnessEvent::Blocked {
+                command: line.to_string(),
+            }));
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     pub(super) fn worker_prompt(&self, attempt: u32, tell_user: bool) -> Result<String, GitError> {

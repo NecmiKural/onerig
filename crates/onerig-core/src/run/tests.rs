@@ -167,6 +167,38 @@ fn paused(finished: &Finished) -> &Paused {
 }
 
 #[test]
+fn a_worker_guard_log_becomes_blocked_records_and_is_removed() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [[".onerig/guard.log", "git push\nsudo ls\n"],
+                               ["a.txt", "content\n"]],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            approve(),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    let blocked: Vec<(Option<&str>, &str)> = records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::Harness(HarnessEvent::Blocked { command }) => {
+                Some((record.lane.as_deref(), command.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocked, [(Some("w1"), "git push"), (Some("w1"), "sudo ls")]);
+    assert!(!finished.state.worktree.join(".onerig/guard.log").exists());
+}
+
+#[test]
 fn a_plan_of_two_tasks_becomes_two_commits_on_the_run_branch() {
     let f = fixture(
         r#"["w1"]"#,

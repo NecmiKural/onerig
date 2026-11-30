@@ -34,6 +34,45 @@ const AUTH_SIGNS: [&str; 4] = [
 /// Stops Claude from picking up a caller's global `CLAUDE.md` subagent delegation rules.
 const STANDALONE_NOTE: &str = "You are running inside onerig as a standalone job. Complete your role directly with your allowed tools; never delegate to subagents or external worker CLIs.";
 
+/// Bash rules a worker gets on top of the user-question denial. `rm` is left
+/// to the shared guard, whose rule depends on the targets.
+const WORKER_DISALLOWED: [&str; 4] = [
+    "Bash(sudo:*)",
+    "Bash(git push:*)",
+    "Bash(git reset --hard:*)",
+    "Bash(git clean -f:*)",
+];
+
+fn tool_args(role: Role) -> Vec<&'static str> {
+    match role {
+        Role::Planner | Role::Reviewer => vec!["--tools", "Read", "Glob", "Grep"],
+        Role::Worker => vec![
+            "--tools",
+            "Read",
+            "Edit",
+            "Write",
+            "Glob",
+            "Grep",
+            "Bash",
+            "--allowedTools",
+            "Read",
+            "Edit",
+            "Write",
+            "Glob",
+            "Grep",
+            "Bash",
+        ],
+    }
+}
+
+fn disallowed_args(role: Role) -> Vec<&'static str> {
+    let mut values = vec!["--disallowedTools", "AskUserQuestion", "Agent"];
+    if role == Role::Worker {
+        values.extend(WORKER_DISALLOWED);
+    }
+    values
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claude {
     bin: String,
@@ -136,30 +175,8 @@ impl Adapter for Claude {
             "--append-system-prompt",
             &system_note,
         ]);
-        match job.role {
-            Role::Planner | Role::Reviewer => {
-                args.extend(["--tools", "Read", "Glob", "Grep"]);
-            }
-            Role::Worker => {
-                args.extend([
-                    "--tools",
-                    "Read",
-                    "Edit",
-                    "Write",
-                    "Glob",
-                    "Grep",
-                    "Bash",
-                    "--allowedTools",
-                    "Read",
-                    "Edit",
-                    "Write",
-                    "Glob",
-                    "Grep",
-                    "Bash",
-                ]);
-            }
-        }
-        args.extend(["--disallowedTools", "AskUserQuestion", "Agent"]);
+        args.extend(tool_args(job.role));
+        args.extend(disallowed_args(job.role));
         Spawn {
             stdin: Some(job.prompt.clone()),
             ..self.command(&args)
@@ -175,6 +192,7 @@ impl Adapter for Claude {
                 model: value["model"].as_str().map(str::to_string),
             }],
             (Some("assistant"), _) => content_events(&value["message"]["content"]),
+            (Some("result"), _) => denial_events(&value["permission_denials"]),
             _ => Vec::new(),
         }
     }
@@ -189,6 +207,23 @@ impl Adapter for Claude {
             None => classify_message(exit_message("claude ended without a result", output)),
         }
     }
+}
+
+/// Claude lists the tool calls its rules refused on the result line; each
+/// becomes a blocked event, named by its command, else its tool.
+fn denial_events(denials: &Value) -> Vec<HarnessEvent> {
+    denials
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| HarnessEvent::Blocked {
+            command: entry["tool_input"]["command"]
+                .as_str()
+                .or_else(|| entry["tool_name"].as_str())
+                .unwrap_or("a denied tool")
+                .to_string(),
+        })
+        .collect()
 }
 
 fn content_events(content: &Value) -> Vec<HarnessEvent> {
@@ -378,7 +413,34 @@ mod tests {
         assert!(args.contains("--append-system-prompt You are running inside onerig"));
         assert!(args.contains("--tools Read Edit Write Glob Grep Bash"));
         assert!(args.contains("--allowedTools Read Edit Write Glob Grep Bash"));
-        assert!(args.ends_with("--disallowedTools AskUserQuestion Agent"));
+        assert!(args.ends_with(
+            "--disallowedTools AskUserQuestion Agent Bash(sudo:*) Bash(git push:*) \
+             Bash(git reset --hard:*) Bash(git clean -f:*)"
+        ));
+    }
+
+    #[test]
+    fn worker_spawns_carry_the_destructive_bash_rules_and_planners_do_not() {
+        let worker = claude().spawn(&job(Role::Worker, None));
+        let tail: Vec<&str> = worker.args[worker.args.len() - 6..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                "AskUserQuestion",
+                "Agent",
+                "Bash(sudo:*)",
+                "Bash(git push:*)",
+                "Bash(git reset --hard:*)",
+                "Bash(git clean -f:*)",
+            ]
+        );
+
+        let planner = claude().spawn(&job(Role::Planner, None));
+        assert!(!planner.args.iter().any(|a| a == "Bash(sudo:*)"));
+        assert!(!planner.args.iter().any(|a| a == "Bash(git push:*)"));
     }
 
     #[test]
@@ -558,6 +620,36 @@ mod tests {
         assert!(
             matches!(killed, Outcome::Failed { kind: FailureKind::Unknown, message, .. }
             if message == "claude ended without a result (a signal)")
+        );
+    }
+
+    #[test]
+    fn a_result_line_turns_each_permission_denial_into_a_blocked_event() {
+        let text = line(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "permission_denials": [
+                { "tool_name": "Bash", "tool_use_id": "t1",
+                  "tool_input": { "command": "git push origin main" } },
+                { "tool_name": "Write", "tool_use_id": "t2",
+                  "tool_input": { "file_path": "/x" } }
+            ]
+        }));
+
+        let events = claude().parse(&text);
+
+        assert_eq!(
+            events,
+            [
+                HarnessEvent::Blocked {
+                    command: "git push origin main".into()
+                },
+                HarnessEvent::Blocked {
+                    command: "Write".into()
+                },
+            ]
         );
     }
 

@@ -11,6 +11,10 @@ pub fn line(record: &LogRecord) -> Option<String> {
     let body = match &record.entry {
         LogEntry::State(event) => state_line(record, event)?,
         LogEntry::Policy(event) => policy_line(record, event),
+        LogEntry::Harness(HarnessEvent::Blocked { command }) => format!(
+            "blocked   {}: {command}",
+            record.lane.as_deref().unwrap_or("?")
+        ),
         LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
         LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
     };
@@ -89,6 +93,7 @@ fn harness_text(event: &HarnessEvent) -> String {
             .take(TEXT_WIDTH)
             .collect(),
         HarnessEvent::Tool { name, detail } => format!("tool {name} {detail}"),
+        HarnessEvent::Blocked { command } => format!("blocked   {command}"),
     }
 }
 
@@ -301,6 +306,20 @@ mod tests {
             printed,
             format!("20:15:01 t1 a1 w  {}", "x".repeat(TEXT_WIDTH))
         );
+    }
+
+    #[test]
+    fn a_blocked_record_names_the_lane_and_the_command() {
+        let blocked = record(
+            Some(1),
+            Some(1),
+            Some("w1"),
+            LogEntry::Harness(HarnessEvent::Blocked {
+                command: "git push".into(),
+            }),
+        );
+
+        assert_eq!(line(&blocked).unwrap(), "20:15:01 blocked   w1: git push");
     }
 
     #[test]

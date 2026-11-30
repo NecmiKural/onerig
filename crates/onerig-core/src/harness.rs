@@ -8,7 +8,7 @@ use crate::adapter::{Adapter, Output, Spawn};
 use crate::halt::Halt;
 use crate::process::{self, Ended, Limits};
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Runner,
 };
 
 /// Probes and quota calls must answer within this time.
@@ -20,6 +20,8 @@ pub struct HarnessRunner {
     stop: Halt,
     /// Working directory of probe and quota calls: the main checkout.
     probe_cwd: PathBuf,
+    /// The guard scripts' directory, put on a worker job's `PATH`.
+    guard: Option<PathBuf>,
 }
 
 impl HarnessRunner {
@@ -28,12 +30,14 @@ impl HarnessRunner {
         limits: Limits,
         stop: Halt,
         probe_cwd: PathBuf,
+        guard: Option<PathBuf>,
     ) -> HarnessRunner {
         HarnessRunner {
             adapters,
             limits,
             stop,
             probe_cwd,
+            guard,
         }
     }
 
@@ -94,7 +98,7 @@ impl Runner for HarnessRunner {
         let Some(adapter) = self.adapters.get(lane) else {
             return Outcome::failed(FailureKind::Unknown, format!("lane {lane} has no adapter"));
         };
-        let spawn = adapter.spawn(job);
+        let spawn = with_guard(adapter.spawn(job), self.guard.as_deref(), job);
         let ended = process::run(
             &spawn,
             &job.cwd,
@@ -113,6 +117,38 @@ impl Runner for HarnessRunner {
         }
         outcome
     }
+}
+
+/// Worker jobs get the guard scripts first on `PATH` and the job's root, so
+/// the scripts can tell a safe `rm` from a destructive one. Adapter entries
+/// come first, so these win.
+fn with_guard(spawn: Spawn, guard: Option<&Path>, job: &Job) -> Spawn {
+    let Some(dir) = guard.filter(|_| job.role == Role::Worker) else {
+        return spawn;
+    };
+    let mut spawn = spawn;
+    spawn.env_set.push(("PATH".to_string(), guard_path(dir)));
+    spawn.env_set.push((
+        "ONERIG_GUARD_DIR".to_string(),
+        dir.to_string_lossy().into_owned(),
+    ));
+    spawn.env_set.push((
+        "ONERIG_GUARD_ROOT".to_string(),
+        job.cwd.to_string_lossy().into_owned(),
+    ));
+    spawn
+}
+
+/// The guard directory, then the process's own `PATH`.
+fn guard_path(dir: &Path) -> String {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(dirs).map_or_else(
+        |_| dir.to_string_lossy().into_owned(),
+        |joined| joined.to_string_lossy().into_owned(),
+    )
 }
 
 /// The outcome of an ended job, with its output when there is one.
@@ -243,7 +279,7 @@ mod tests {
     fn runner(adapter: Shell, limits: Limits) -> HarnessRunner {
         let adapters: BTreeMap<String, Box<dyn Adapter>> =
             BTreeMap::from([("lane".to_string(), Box::new(adapter) as Box<dyn Adapter>)]);
-        HarnessRunner::new(adapters, limits, Halt::new(), std::env::temp_dir())
+        HarnessRunner::new(adapters, limits, Halt::new(), std::env::temp_dir(), None)
     }
 
     fn shell(script: &'static str) -> Shell {
@@ -415,6 +451,55 @@ mod tests {
     fn durations_read_in_minutes_when_they_are_whole_minutes() {
         assert_eq!(minutes(Duration::from_secs(300)), "5 min");
         assert_eq!(minutes(Duration::from_secs(90)), "90 s");
+    }
+
+    fn guarded(job: &Job, guard: Option<&Path>) -> std::collections::BTreeMap<String, String> {
+        let spawn = Spawn {
+            program: "/bin/sh".into(),
+            ..Spawn::default()
+        };
+        with_guard(spawn, guard, job).env_set.into_iter().collect()
+    }
+
+    #[test]
+    fn a_worker_spawn_gets_the_guard_on_path_and_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Path::new("/data/onerig/guard/abc");
+        let job = job(dir.path());
+
+        let env = guarded(&job, Some(guard));
+
+        assert_eq!(
+            env.get("ONERIG_GUARD_DIR").map(String::as_str),
+            Some("/data/onerig/guard/abc")
+        );
+        assert_eq!(
+            env.get("ONERIG_GUARD_ROOT").map(String::as_str),
+            Some(dir.path().to_str().unwrap())
+        );
+        let first = std::env::split_paths(&env["PATH"]).next().unwrap();
+        assert_eq!(first, guard);
+        assert!(env["PATH"].starts_with("/data/onerig/guard/abc"));
+    }
+
+    #[test]
+    fn a_planner_spawn_does_not_get_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Path::new("/data/onerig/guard/abc");
+        let job = Job {
+            role: Role::Planner,
+            ..job(dir.path())
+        };
+
+        assert!(guarded(&job, Some(guard)).is_empty());
+    }
+
+    #[test]
+    fn no_guard_directory_adds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+
+        assert!(guarded(&job, None).is_empty());
     }
 
     struct Missing;

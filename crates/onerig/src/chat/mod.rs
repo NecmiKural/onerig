@@ -82,6 +82,7 @@ impl App {
     fn new(ctx: ChatContext) -> anyhow::Result<App> {
         let (tx, rx) = mpsc::channel();
         let runner = Lanes::build(&ctx.config, &ctx.stop, &ctx.main_repo, &ctx.data_home)?;
+        let guard_warning = runner.guard_warning().map(str::to_string);
         let raw_seq = ctx.session.next_raw_log_seq();
         let mut app = App {
             chat: Chat::new(&ctx.config),
@@ -107,6 +108,9 @@ impl App {
             app.replay_session()?;
         }
         if let Some(warning) = vendor_terms_warning(&app.config) {
+            app.chat.push_system(&warning);
+        }
+        if let Some(warning) = guard_warning {
             app.chat.push_system(&warning);
         }
         Ok(app)

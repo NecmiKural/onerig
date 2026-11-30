@@ -1,6 +1,6 @@
 # Status: where the work stands
 
-Last updated 2026-11-30 (for v0.2.4). Update this file in the same
+Last updated 2026-11-30 (v0.2.4 plus the worker guard, unreleased). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
@@ -32,23 +32,38 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 7b | Flexible role assignment, `codex` `provider` (`deepseek`/`openai`), `opus` planner default, role-aware `claude`/`codex`/`agy` adapters, catalog, `config::to_toml` & `config::save` | done, `5585a67` |
 | 8 | Planner turn: answer schema and parser, prompt with the conversation, session files, transcript, session lock | done, `b6be8c1` |
 | 9 | Chat screen: input, conversation, panel, commands, `/btw`, `/model` picker, `--continue` | done |
-| 10 | Native Windows support (design section 10a) | **next** |
+| 10 | Native Windows support (design section 10a) | to do (after 17b and 19) |
 | 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | to do |
 | 12 | copass reads `from_owner` (in the copass repository) | to do |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories so multiple accounts of the same harness can sit in one failover chain without signing out) | to do |
 | 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` beyond `agy` to local Claude/Codex usage windows where observable, warning before 429s) | to do |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with the hand-over context or `copass` handoff instead of manual copy/paste) | to do |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`, human-readable and editable across sessions without a database or daemon) | to do |
-| 17 | Default-safe destructive command guard across harnesses (deny `git push`, `git reset --hard`, `git clean -f`, `rm -rf`, `sudo` inside worker runs, especially for non-git workspaces) | to do |
+| 17a | Worker guard: Claude/OpenCode deny rules, `PATH` guard (`onerig __guard`, `guard::decide`), `HarnessEvent::Blocked` shown in chat, dashboard and plain output (design 11a.1–11a.3) | done |
+| 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | **next** |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c` continuation when revising on the same lane instead of starting cold) | to do |
+| 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | to do, before 10 |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
-## Next: step 10, concretely
+## Next: step 17b, then 19, 10 and 11
 
-1. **Native Windows support (`docs/designs/chat/design_draft.md` §10a)**:
-   - Isolate POSIX/Windows platform specifics (`process.rs` process groups / Job objects, `store.rs` file locking, signal handling in `crates/onerig/src/main.rs`) under `#[cfg(unix)]` / `#[cfg(windows)]`.
-   - Ensure `XDG_CONFIG_HOME` / `LOCALAPPDATA` / `APPDATA` resolution, binary invocation (`.cmd`/`.exe`), and path handling pass cleanly under Windows targets.
+Order agreed with the owner on 2026-11-30: everything that can be done
+before the Windows session, then a prompt for an agent on the owner's
+Windows computer (clone, build, run the M365 lane through pi and the proxy
+on port 4141, then delete the clone).
+
+1. **17b** (design 11a.4): `Git::shadow`, a private history in
+   `<data home>/onerig/shadow/<folder>-<hash>/` with an isolated git
+   identity and configuration, a folder lock, the home/size/nested-repository
+   refusals, `shadow_branch` and `shadow_start` in the state (format 1),
+   `Machine` owning its `Git`, and `onerig undo`.
+2. **19** (design 5a): project-local `.onerig/config.toml`, approved by the
+   owner at a terminal; exact content kept under the data home.
+3. **10** (design 10a): Windows code behind `cfg`, checked by a
+   `windows-latest` CI job; `.cmd` guard scripts calling `onerig __guard`.
+4. **11** (design 10): the `pi` adapter and the M365 lane, built from pi's
+   documented JSON events; the live task runs on Windows.
 
 ## Rules for whoever continues
 
