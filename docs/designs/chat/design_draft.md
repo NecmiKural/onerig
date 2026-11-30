@@ -662,6 +662,31 @@ reviewer, so a red check costs no review tokens.
   `onerig  check passed: <command>` or
   `onerig  check failed (exit <code>): <command>`.
 
+Decisions after a readiness review (2026-11-30):
+
+- The machine runs the check itself through `process::run` (no `Runner`
+  change), with `idle = total = run.job_timeout` (a check may compile for a
+  long time while writing only to stderr), the run's stop flags, and the
+  run lock's process-group record, as `job()` does. Tests use commands that
+  mean the same in `sh` and `cmd`: `exit 0`, `exit 3`, `echo boom`.
+- `state.check { command, passed, exit_code: Option<i32>, tail }`; a
+  timeout is a failure with `exit_code: null` and the note "<command> timed
+  out after <job_timeout>". A stopped check or one that cannot start writes
+  no record. The tail is the last 4 KB of stdout and the stderr tail
+  together (`prompt::output_tail`).
+- A failed check sets the new `LastEnd::Check`, whose hand-over reason is
+  "check failed"; the issue list keeps its heading.
+- `config::to_toml` keeps `check`; the approval summary lists it after the
+  lanes as `  check: <command>`.
+- Plain output: `t1 check        passed: <command>` or
+  `t1 check        failed (exit 3): <command>` / `failed (timed out): ...`,
+  which the dashboard shows as it shows every plain line; the chat shows
+  `onerig  check passed: <command>` and the failed forms.
+- A `check` in the global configuration runs in every project, so the
+  README recommends setting it in a project's own `.onerig/config.toml`.
+- For capturing fixtures, `ONERIG_KEEP_RAW_LOGS=1` makes every harness job
+  keep its raw output in the run directory, not only failed ones.
+
 ## 12. Testing
 
 - The fake runner's script gains planner-turn answers (`reply`, `goal`,
