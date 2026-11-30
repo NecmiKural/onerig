@@ -85,6 +85,30 @@ pub(crate) fn classify_error_text(
     Outcome::failed(kind, message)
 }
 
+pub(crate) fn append_schema_instruction(prompt: &mut String, schema: &str) {
+    prompt.push_str("\n\nAnswer with ONLY a JSON object matching this JSON Schema:\n");
+    prompt.push_str(schema);
+}
+
+pub(crate) fn structured_or_done(harness: &str, job: &Job, text: String) -> Outcome {
+    if job.schema.is_none() {
+        return Outcome::Done {
+            text,
+            structured: None,
+        };
+    }
+    match extract_json_object(&text) {
+        Some(value) => Outcome::Done {
+            text,
+            structured: Some(value),
+        },
+        None => Outcome::failed(
+            FailureKind::Unknown,
+            format!("{harness} gave no structured answer"),
+        ),
+    }
+}
+
 /// A subprocess call, described but not started.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
@@ -123,6 +147,7 @@ pub trait Adapter: Send {
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 
 /// Extracts a JSON object from raw or fenced/prose-wrapped model output.
 pub fn extract_json_object(text: &str) -> Option<serde_json::Value> {

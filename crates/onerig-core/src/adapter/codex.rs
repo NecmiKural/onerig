@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, TagParser, classify_error_text, exit_message, extract_json_object,
-    json_lines, prepend_role,
+    Adapter, Output, Spawn, TagParser, append_schema_instruction, classify_error_text,
+    exit_message, json_lines, prepend_role, structured_or_done,
 };
 
 const PARSER: TagParser = TagParser {
@@ -19,9 +19,7 @@ const PARSER: TagParser = TagParser {
     parse_step: item_event,
 };
 use crate::config::{CodexProvider, Lane};
-use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
-};
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
 
 /// DeepSeek documents its Codex integration for this version and later.
 const MIN_VERSION: (u64, u64) = (0, 164);
@@ -194,7 +192,7 @@ impl Adapter for Codex {
         let lines = json_lines(&output.stdout);
         if lines.iter().any(|v| v["type"] == "turn.completed") {
             let text = last_message(&lines);
-            return structured_or_done(job, text);
+            return structured_or_done("codex", job, text);
         }
         let message = final_error(&lines)
             .unwrap_or_else(|| exit_message("codex ended without finishing its turn", output));
@@ -214,29 +212,9 @@ fn schema_file_path(job: &Job) -> PathBuf {
 fn prompt_for_job(provider: CodexProvider, job: &Job) -> String {
     let mut prompt = prepend_role(job.role, &job.prompt);
     if let (CodexProvider::Deepseek, Some(schema)) = (provider, job.schema) {
-        prompt.push_str("\n\nAnswer with ONLY a JSON object matching this JSON Schema:\n");
-        prompt.push_str(schema);
+        append_schema_instruction(&mut prompt, schema);
     }
     prompt
-}
-
-fn structured_or_done(job: &Job, text: String) -> Outcome {
-    if job.schema.is_none() {
-        return Outcome::Done {
-            text,
-            structured: None,
-        };
-    }
-    match extract_json_object(&text) {
-        Some(value) => Outcome::Done {
-            text,
-            structured: Some(value),
-        },
-        None => Outcome::failed(
-            FailureKind::Unknown,
-            "codex gave no structured answer".to_string(),
-        ),
-    }
 }
 
 /// `codex-cli 0.171.0` to `(0, 171)`.
@@ -303,7 +281,7 @@ fn final_error(lines: &[Value]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::{Effort, HarnessKind, Mode};
-    use crate::runner::Role;
+    use crate::runner::{FailureKind, Role};
     use serde_json::json;
 
     const TASK: &str = include_str!("../../tests/fixtures/codex/deepseek-task.jsonl");

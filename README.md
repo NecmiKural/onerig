@@ -4,7 +4,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `agy`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `agy`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -82,6 +82,10 @@ creating branches.
 - **DeepSeek / OpenAI (`codex`)** runs through `codex exec` with its own
   `CODEX_HOME`, so your `~/.codex` and its login are left alone (`provider = "deepseek"`
   reads `DEEPSEEK_API_KEY`; `provider = "openai"` uses your OpenAI Codex sign-in).
+- **OpenCode (`opencode`)** drives OpenCode Go or configured providers via
+  `opencode run --format json --archived --standalone -m <provider/model>`
+  (for example `opencode-go/deepseek-v4.1-flash` or `opencode-go/deepseek-v4-pro`)
+  with live `/model` discovery from `opencode models`.
 - **Antigravity (`agy`)** is a manual lane by default: onerig writes the
   hand-over, pauses and tells you how to continue in `agy`, then reviews what
   you did after `/go` or `onerig resume`.
@@ -100,8 +104,8 @@ you accept that risk for your own account.
 cargo install onerig
 ```
 
-onerig needs git and the harness CLIs your lanes use (`claude`, `codex`,
-`agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
+onerig needs git (optional for plain/office directories) and the harness CLIs
+your lanes use (`claude`, `codex`, `opencode`, `agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
 (or `--config <file>`); when the default config is missing at a terminal, onerig
 creates it from the example automatically (`--config` offers `[Y/n]`, and
 non-terminals print the example).

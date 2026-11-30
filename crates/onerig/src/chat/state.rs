@@ -1,6 +1,6 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
-use onerig_core::config::Config;
+use onerig_core::config::{Config, HarnessKind};
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent};
 use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
@@ -99,6 +99,7 @@ pub struct Chat {
     pub role_summary: [String; 3],
     pub picker: Option<ModelPicker>,
     pub agy_models: Vec<(String, String)>,
+    pub opencode_models: Vec<(String, String)>,
     pub slash_selected: usize,
 }
 
@@ -119,6 +120,7 @@ impl Chat {
             role_summary: [String::new(), String::new(), String::new()],
             picker: None,
             agy_models: Vec::new(),
+            opencode_models: Vec::new(),
             slash_selected: 0,
         };
         chat.refresh_config(config);
@@ -302,13 +304,19 @@ impl Chat {
     }
 
     pub fn open_picker(&mut self, config: &Config) {
-        self.picker = Some(ModelPicker::new(config.clone(), self.agy_models.clone()));
+        let mut picker = ModelPicker::new(config.clone(), self.agy_models.clone());
+        picker.set_harness_models(HarnessKind::OpenCode, self.opencode_models.clone());
+        self.picker = Some(picker);
     }
 
-    pub fn set_agy_models(&mut self, models: Vec<(String, String)>) {
-        self.agy_models = models.clone();
+    pub fn set_harness_models(&mut self, kind: HarnessKind, models: Vec<(String, String)>) {
+        match kind {
+            HarnessKind::Agy => self.agy_models = models.clone(),
+            HarnessKind::OpenCode => self.opencode_models = models.clone(),
+            _ => {}
+        }
         if let Some(picker) = &mut self.picker {
-            picker.set_agy_models(models);
+            picker.set_harness_models(kind, models);
         }
     }
 
@@ -729,7 +737,11 @@ mod tests {
 
         // Picker intercepts keys and closes cleanly.
         chat.open_picker(&cfg);
-        chat.set_agy_models(vec![("gemini-4".into(), "Gemini".into())]);
+        chat.set_harness_models(HarnessKind::Agy, vec![("gemini-4".into(), "Gemini".into())]);
+        chat.set_harness_models(
+            HarnessKind::OpenCode,
+            vec![("opencode-go/deepseek-v4.1-flash".into(), "Flash".into())],
+        );
         assert_eq!(
             chat.handle_key(key(KeyCode::Esc), &cfg),
             CommandAction::None

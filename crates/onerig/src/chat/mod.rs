@@ -22,7 +22,7 @@ use onerig_core::worktree::Git;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::chat::format::LogFormatter;
-use crate::chat::picker::fetch_agy_models;
+use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
 use crate::chat::state::{Chat, CommandAction};
 use crate::lanes::{Lanes, vendor_terms_warning};
 
@@ -45,7 +45,7 @@ enum BgEvent {
     MainPanicked(String),
     SideTurnDone(TurnResult),
     SidePanicked(String),
-    AgyModels(Vec<(String, String)>),
+    Models(onerig_core::config::HarnessKind, Vec<(String, String)>),
 }
 
 pub fn run(ctx: ChatContext) -> anyhow::Result<()> {
@@ -73,6 +73,7 @@ struct App {
     side_thread: Option<JoinHandle<()>>,
     record_next_run: Option<bool>,
     agy_fetched: bool,
+    opencode_fetched: bool,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
 }
@@ -98,6 +99,7 @@ impl App {
             side_thread: None,
             record_next_run: None,
             agy_fetched: false,
+            opencode_fetched: false,
             tx,
             rx,
         };
@@ -206,7 +208,7 @@ impl App {
             BgEvent::MainPanicked(err) => self.on_main_panic(&err),
             BgEvent::SideTurnDone(result) => self.on_side_turn_done(result),
             BgEvent::SidePanicked(err) => self.on_side_panic(&err),
-            BgEvent::AgyModels(models) => self.chat.set_agy_models(models),
+            BgEvent::Models(kind, models) => self.chat.set_harness_models(kind, models),
         }
     }
 
@@ -318,17 +320,20 @@ impl App {
 
     fn open_model_picker(&mut self) {
         self.chat.open_picker(&self.config);
-        if !self.agy_fetched {
-            self.agy_fetched = true;
-            let bin = agy_bin_for(&self.config);
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let models = fetch_agy_models(&bin);
-                if !models.is_empty() {
-                    let _ = tx.send(BgEvent::AgyModels(models));
-                }
-            });
-        }
+        spawn_model_fetch(
+            &mut self.agy_fetched,
+            bin_for(&self.config, onerig_core::config::HarnessKind::Agy),
+            onerig_core::config::HarnessKind::Agy,
+            fetch_agy_models,
+            &self.tx,
+        );
+        spawn_model_fetch(
+            &mut self.opencode_fetched,
+            bin_for(&self.config, onerig_core::config::HarnessKind::OpenCode),
+            onerig_core::config::HarnessKind::OpenCode,
+            fetch_opencode_models,
+            &self.tx,
+        );
     }
 
     fn apply_new_config(&mut self, new_cfg: Config, summary: &str) {
@@ -621,12 +626,32 @@ fn classify_event(ev: Event) -> TerminalEvent {
     }
 }
 
-fn agy_bin_for(config: &Config) -> String {
+fn spawn_model_fetch(
+    fetched: &mut bool,
+    bin: String,
+    kind: onerig_core::config::HarnessKind,
+    fetch: fn(&str) -> Vec<(String, String)>,
+    tx: &Sender<BgEvent>,
+) {
+    if *fetched {
+        return;
+    }
+    *fetched = true;
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let models = fetch(&bin);
+        if !models.is_empty() {
+            let _ = tx.send(BgEvent::Models(kind, models));
+        }
+    });
+}
+
+fn bin_for(config: &Config, kind: onerig_core::config::HarnessKind) -> String {
     config
         .lanes
         .values()
-        .find(|l| l.harness == onerig_core::config::HarnessKind::Agy)
-        .map_or_else(|| "agy".to_string(), |l| l.bin.clone())
+        .find(|l| l.harness == kind)
+        .map_or_else(|| kind.name().to_string(), |l| l.bin.clone())
 }
 
 fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {

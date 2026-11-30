@@ -9,6 +9,7 @@ use onerig_core::adapter::Adapter;
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::config::{Config, HarnessKind, Lane};
 use onerig_core::fake::FakeRunner;
 use onerig_core::halt::Halt;
@@ -112,6 +113,7 @@ fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<
         HarnessKind::Claude => Ok(Box::new(Claude::new(lane))),
         HarnessKind::Codex => Ok(Box::new(Codex::new(name, lane, data_home))),
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
+        HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
 }
@@ -221,6 +223,18 @@ mod tests {
         let mut lanes = Lanes::build(&config, &stop, Path::new("."), Path::new("/data")).unwrap();
 
         assert_eq!(lanes.quota("deepseek"), None);
+    }
+
+    #[test]
+    fn an_opencode_lane_gets_its_adapter() {
+        let script = script();
+        let opencode = "\n[lanes.flash]\nharness = \"opencode\"\nmodel = \"opencode-go/deepseek-v4.1-flash\"\n";
+        let config = config_with("\"flash\"", opencode, script.path());
+        let stop = Halt::new();
+
+        let mut lanes = Lanes::build(&config, &stop, Path::new("."), Path::new("/data")).unwrap();
+
+        assert_eq!(lanes.quota("flash"), None);
     }
 
     fn can_move_to_a_thread<T: Send>() {}

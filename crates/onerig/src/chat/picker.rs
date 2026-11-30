@@ -1,7 +1,7 @@
 //! Pure `/model` modal picker state machine for selecting roles, providers,
 //! models, effort, and the ordered worker fail-over chain.
 
-use onerig_core::adapter::agy;
+use onerig_core::adapter::{agy, opencode};
 use onerig_core::catalog::{
     LaneSpec, ProviderId, RoleSlot, add_chain_lane, any_agy_risk_accepted, default_models,
     move_chain_lane, provider_of, providers_for_single_role, providers_for_worker,
@@ -69,6 +69,7 @@ pub enum PickerAction {
 pub struct ModelPicker {
     config: Config,
     agy_models: Vec<(String, String)>,
+    opencode_models: Vec<(String, String)>,
     step: Step,
 }
 
@@ -77,12 +78,17 @@ impl ModelPicker {
         ModelPicker {
             config,
             agy_models,
+            opencode_models: Vec::new(),
             step: Step::Roles { selected: 0 },
         }
     }
 
-    pub fn set_agy_models(&mut self, models: Vec<(String, String)>) {
-        self.agy_models = models;
+    pub fn set_harness_models(&mut self, kind: HarnessKind, models: Vec<(String, String)>) {
+        match kind {
+            HarnessKind::Agy => self.agy_models = models,
+            HarnessKind::OpenCode => self.opencode_models = models,
+            _ => {}
+        }
     }
 
     pub fn sync_config(&mut self, config: Config) {
@@ -566,6 +572,9 @@ impl ModelPicker {
         {
             return self.agy_models.clone();
         }
+        if provider == ProviderId::OpenCode && !self.opencode_models.is_empty() {
+            return self.opencode_models.clone();
+        }
         default_models(provider)
             .iter()
             .map(|m| ((*m).to_string(), (*m).to_string()))
@@ -871,6 +880,7 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
                 "direct"
             }
         ),
+        HarnessKind::OpenCode => format!("opencode · {model}"),
         HarnessKind::Fake => "fake".to_string(),
     };
     format!("{name} [{detail}]")
@@ -884,13 +894,17 @@ pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
     }
 }
 
-/// Fetches live models from `agy models` (never starts a model turn).
-pub fn fetch_agy_models(bin: &str) -> Vec<(String, String)> {
-    let Ok(output) = std::process::Command::new(bin)
-        .arg("models")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .output()
-    else {
+fn fetch_cli_models(
+    bin: &str,
+    extra_env: Option<(&str, &str)>,
+    parse: fn(&[String]) -> Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("models");
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    let Ok(output) = cmd.output() else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -900,7 +914,21 @@ pub fn fetch_agy_models(bin: &str) -> Vec<(String, String)> {
         .lines()
         .map(str::to_string)
         .collect();
-    agy::parse_models(&lines)
+    parse(&lines)
+}
+
+/// Fetches live models from `agy models` (never starts a model turn).
+pub fn fetch_agy_models(bin: &str) -> Vec<(String, String)> {
+    fetch_cli_models(
+        bin,
+        Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
+        agy::parse_models,
+    )
+}
+
+/// Fetches live models from `opencode models` (never starts a model turn).
+pub fn fetch_opencode_models(bin: &str) -> Vec<(String, String)> {
+    fetch_cli_models(bin, None, opencode::parse_models)
 }
 
 #[cfg(test)]
@@ -1180,5 +1208,28 @@ mod tests {
         assert!(w.view().footer.contains("mode: direct"));
         w.handle_key(key(KeyCode::Enter));
         assert!(w.view().title.contains("Risk"));
+
+        // OpenCode provider + dynamic models + lane summary.
+        let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        oc.set_harness_models(
+            HarnessKind::OpenCode,
+            vec![("opencode-go/kimi-k3".into(), "opencode-go/kimi-k3".into())],
+        );
+        oc.handle_key(key(KeyCode::Down));
+        oc.handle_key(key(KeyCode::Down));
+        oc.handle_key(key(KeyCode::Enter)); // Worker chain
+        oc.handle_key(key(KeyCode::Char('a'))); // Add worker lane
+        for _ in 0..5 {
+            oc.handle_key(key(KeyCode::Down)); // ProviderId::OpenCode
+        }
+        oc.handle_key(key(KeyCode::Enter));
+        let PickerAction::Apply(oc_cfg, _) = oc.handle_key(key(KeyCode::Enter)) else {
+            panic!("expected OpenCode Apply");
+        };
+        assert_eq!(
+            oc_cfg.lanes["opencode"].model.as_deref(),
+            Some("opencode-go/kimi-k3")
+        );
+        assert!(lane_summary(&oc_cfg, "opencode").contains("opencode · opencode-go/kimi-k3"));
     }
 }

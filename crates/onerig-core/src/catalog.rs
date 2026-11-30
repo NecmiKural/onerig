@@ -27,6 +27,7 @@ pub enum ProviderId {
     CodexOpenai,
     CodexDeepseek,
     AgyDirect,
+    OpenCode,
     AgyHandover,
 }
 
@@ -37,6 +38,7 @@ impl ProviderId {
             ProviderId::CodexOpenai => "OpenAI (Codex)",
             ProviderId::CodexDeepseek => "DeepSeek (Codex)",
             ProviderId::AgyDirect => "Antigravity (direct)",
+            ProviderId::OpenCode => "OpenCode (Go / CLI)",
             ProviderId::AgyHandover => "Antigravity (manual handover)",
         }
     }
@@ -46,6 +48,7 @@ impl ProviderId {
             ProviderId::Claude => "claude",
             ProviderId::CodexOpenai => "openai",
             ProviderId::CodexDeepseek => "deepseek",
+            ProviderId::OpenCode => "opencode",
             ProviderId::AgyDirect | ProviderId::AgyHandover => "gemini",
         }
     }
@@ -60,19 +63,21 @@ pub struct LaneSpec {
     pub accept_vendor_terms_risk: bool,
 }
 
-const SINGLE_ROLE_PROVIDERS: [ProviderId; 4] = [
+const SINGLE_ROLE_PROVIDERS: [ProviderId; 5] = [
     ProviderId::Claude,
     ProviderId::CodexOpenai,
     ProviderId::CodexDeepseek,
     ProviderId::AgyDirect,
+    ProviderId::OpenCode,
 ];
 
-const WORKER_PROVIDERS: [ProviderId; 5] = [
+const WORKER_PROVIDERS: [ProviderId; 6] = [
     ProviderId::Claude,
     ProviderId::CodexOpenai,
     ProviderId::CodexDeepseek,
     ProviderId::AgyDirect,
     ProviderId::AgyHandover,
+    ProviderId::OpenCode,
 ];
 
 const CLAUDE_MODELS: [&str; 6] = [
@@ -93,6 +98,14 @@ const AGY_MODELS: [&str; 6] = [
     "claude-sonnet-5-5-medium",
     "gpt-oss-120b-medium",
 ];
+const OPENCODE_MODELS: [&str; 6] = [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/deepseek-v4-pro",
+    "opencode-go/kimi-k3.1-pro",
+    "opencode-go/qwen4-max",
+    "opencode-go/glm-5.3",
+    "opencode-go/gpt-6-luna",
+];
 
 pub fn providers_for_single_role() -> &'static [ProviderId] {
     &SINGLE_ROLE_PROVIDERS
@@ -108,6 +121,7 @@ pub fn default_models(provider: ProviderId) -> &'static [&'static str] {
         ProviderId::CodexOpenai => &OPENAI_MODELS,
         ProviderId::CodexDeepseek => &DEEPSEEK_MODELS,
         ProviderId::AgyDirect | ProviderId::AgyHandover => &AGY_MODELS,
+        ProviderId::OpenCode => &OPENCODE_MODELS,
     }
 }
 
@@ -119,24 +133,26 @@ pub fn agy_quota_group(model: &str) -> &'static str {
     }
 }
 
+fn codex_provider_id(provider: Option<CodexProvider>) -> ProviderId {
+    match provider.unwrap_or(CodexProvider::Deepseek) {
+        CodexProvider::Deepseek => ProviderId::CodexDeepseek,
+        CodexProvider::Openai => ProviderId::CodexOpenai,
+    }
+}
+
 pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
     match lane.harness {
         HarnessKind::Claude => Some(ProviderId::Claude),
-        HarnessKind::Codex => Some(match lane.provider.unwrap_or(CodexProvider::Deepseek) {
-            CodexProvider::Deepseek => ProviderId::CodexDeepseek,
-            CodexProvider::Openai => ProviderId::CodexOpenai,
-        }),
-        HarnessKind::Agy => Some(match lane.mode {
-            Mode::Direct => ProviderId::AgyDirect,
-            Mode::Handover | Mode::Off => ProviderId::AgyHandover,
-        }),
+        HarnessKind::Codex => Some(codex_provider_id(lane.provider)),
+        HarnessKind::Agy if lane.mode == Mode::Direct => Some(ProviderId::AgyDirect),
+        HarnessKind::Agy => Some(ProviderId::AgyHandover),
+        HarnessKind::OpenCode => Some(ProviderId::OpenCode),
         HarnessKind::Fake => None,
     }
 }
 
-/// Builds a valid `Lane` from `spec`, optionally preserving `bin` on same-harness edits.
-pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
-    let (harness, provider, mode) = match spec.provider {
+fn harness_tuple(provider: ProviderId) -> (HarnessKind, Option<CodexProvider>, Mode) {
+    match provider {
         ProviderId::Claude => (HarnessKind::Claude, None, Mode::Direct),
         ProviderId::CodexOpenai => (
             HarnessKind::Codex,
@@ -150,7 +166,13 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         ),
         ProviderId::AgyDirect => (HarnessKind::Agy, None, Mode::Direct),
         ProviderId::AgyHandover => (HarnessKind::Agy, None, Mode::Handover),
-    };
+        ProviderId::OpenCode => (HarnessKind::OpenCode, None, Mode::Direct),
+    }
+}
+
+/// Builds a valid `Lane` from `spec`, optionally preserving `bin` on same-harness edits.
+pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
+    let (harness, provider, mode) = harness_tuple(spec.provider);
     let quota_group =
         (harness == HarnessKind::Agy).then(|| agy_quota_group(&spec.model).to_string());
     Lane {

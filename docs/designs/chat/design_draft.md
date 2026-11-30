@@ -437,6 +437,8 @@ Also needed on Windows:
 | 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with hand-over context or `copass` handoff). | Single command/shortcut launches the harness in the task worktree with hand-over context attached without copy/paste; terminal restore test passes. | no |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`). | Memory file is read into planner context and editable directly by the owner without a database or daemon; round-trip tests pass. | no |
+| 17 | Default-safe destructive command guard across harnesses (deny `git push`, `git reset --hard`, `git clean -f`, `rm -rf`, `sudo` in worker runs). | Worker runs enforce destructive command blocks by default (especially in non-git workspaces) and pass tests. | no |
+| 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c`). | Revising on the same lane continues its harness session instead of starting cold; cross-lane fail-over still writes a fresh hand-over. | no |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

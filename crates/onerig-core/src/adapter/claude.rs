@@ -31,6 +31,9 @@ const AUTH_SIGNS: [&str; 4] = [
     "oauth token has expired",
 ];
 
+/// Stops Claude from picking up a caller's global `CLAUDE.md` subagent delegation rules.
+const STANDALONE_NOTE: &str = "You are running inside onerig as a standalone job. Complete your role directly with your allowed tools; never delegate to subagents or external worker CLIs.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claude {
     bin: String,
@@ -122,10 +125,17 @@ impl Adapter for Claude {
         if let Some(schema) = job.schema {
             args.extend(["--json-schema", schema]);
         }
-        args.extend(["--permission-mode", "dontAsk", "--no-session-persistence"]);
-        if let Some(role) = role_prompt(job.role) {
-            args.extend(["--append-system-prompt", role]);
-        }
+        let system_note = match role_prompt(job.role) {
+            Some(role) => format!("{role}\n\n{STANDALONE_NOTE}"),
+            None => STANDALONE_NOTE.to_string(),
+        };
+        args.extend([
+            "--permission-mode",
+            "dontAsk",
+            "--no-session-persistence",
+            "--append-system-prompt",
+            &system_note,
+        ]);
         match job.role {
             Role::Planner | Role::Reviewer => {
                 args.extend(["--tools", "Read", "Glob", "Grep"]);
@@ -149,7 +159,7 @@ impl Adapter for Claude {
                 ]);
             }
         }
-        args.extend(["--disallowedTools", "AskUserQuestion"]);
+        args.extend(["--disallowedTools", "AskUserQuestion", "Agent"]);
         Spawn {
             stdin: Some(job.prompt.clone()),
             ..self.command(&args)
@@ -345,7 +355,8 @@ mod tests {
         assert_eq!(spawn.program, std::path::PathBuf::from("claude"));
         assert!(args.starts_with("-p --safe-mode --model sonnet --effort low --output-format stream-json --verbose --json-schema "));
         assert!(args.contains("--permission-mode dontAsk --no-session-persistence --append-system-prompt You are the planner"));
-        assert!(args.ends_with("--tools Read Glob Grep --disallowedTools AskUserQuestion"));
+        assert!(args.contains("never delegate to subagents"));
+        assert!(args.ends_with("--tools Read Glob Grep --disallowedTools AskUserQuestion Agent"));
         assert_eq!(spawn.stdin.as_deref(), Some("the prompt"));
         assert_eq!(
             spawn.env_remove,
@@ -359,18 +370,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_without_a_schema_or_a_role_leaves_those_flags_out() {
+    fn a_call_without_a_schema_or_a_role_leaves_schema_out_and_keeps_standalone_note() {
         let spawn = claude().spawn(&job(Role::Worker, None));
 
-        assert!(
-            !spawn
-                .args
-                .iter()
-                .any(|a| a == "--json-schema" || a == "--append-system-prompt")
-        );
+        assert!(!spawn.args.iter().any(|a| a == "--json-schema"));
         let args = spawn.args.join(" ");
+        assert!(args.contains("--append-system-prompt You are running inside onerig"));
         assert!(args.contains("--tools Read Edit Write Glob Grep Bash"));
         assert!(args.contains("--allowedTools Read Edit Write Glob Grep Bash"));
+        assert!(args.ends_with("--disallowedTools AskUserQuestion Agent"));
     }
 
     #[test]

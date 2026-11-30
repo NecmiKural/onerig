@@ -43,6 +43,7 @@ pub enum HarnessKind {
     Claude,
     Agy,
     Codex,
+    OpenCode,
     /// Scripted lane for tests; accepted only when `ONERIG_TEST` is set.
     Fake,
 }
@@ -54,6 +55,7 @@ impl HarnessKind {
             HarnessKind::Claude => "claude",
             HarnessKind::Agy => "agy",
             HarnessKind::Codex => "codex",
+            HarnessKind::OpenCode => "opencode",
             HarnessKind::Fake => "fake",
         }
     }
@@ -375,20 +377,25 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         "claude" => Ok(HarnessKind::Claude),
         "agy" => Ok(HarnessKind::Agy),
         "codex" => Ok(HarnessKind::Codex),
+        "opencode" => Ok(HarnessKind::OpenCode),
         "fake" if allow_fake => Ok(HarnessKind::Fake),
         "fake" => Err(invalid(
             key,
             "fake lanes are for tests and need ONERIG_TEST to be set",
         )),
-        _ => Err(invalid(key, "use claude, agy or codex")),
+        _ => Err(invalid(key, "use claude, agy, codex or opencode")),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Fake};
+    use HarnessKind::{Agy, Claude, Codex, Fake, OpenCode};
     let rules: [(&str, bool, &[HarnessKind]); 8] = [
         ("provider", raw.provider.is_some(), &[Codex]),
-        ("model", raw.model.is_some(), &[Claude, Agy, Codex]),
+        (
+            "model",
+            raw.model.is_some(),
+            &[Claude, Agy, Codex, OpenCode],
+        ),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -1058,6 +1065,20 @@ script = "s.json"
         };
         config.lanes.insert("openai".into(), openai_lane);
         config.roles.worker.push("openai".into());
+        let opencode_lane = Lane {
+            harness: HarnessKind::OpenCode,
+            bin: "opencode".into(),
+            provider: None,
+            model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        };
+        config.lanes.insert("opencode".into(), opencode_lane);
+        config.roles.worker.push("opencode".into());
 
         config.lanes.get_mut("plan").unwrap().effort = Effort::Xhigh;
         config.lanes.get_mut("plan").unwrap().ultracode = true;
