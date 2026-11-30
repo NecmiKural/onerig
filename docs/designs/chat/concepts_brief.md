@@ -34,6 +34,8 @@ to it, read the answers, and watch the work happen in one place.
 | Talking while agents work | `/btw <text>`, like Claude Code's: a side question to the planner while a run goes on (added the same day). |
 | Role, provider and model selection | Default planner is Claude (`opus`), reviewer is Claude (`sonnet`). Any automatic provider (`claude`, `codex` with `openai` or `deepseek`, `agy` direct) can serve any role (`pi` stays worker-only); `worker` supports ordered fail-over chain editing (including `agy` manual handover). Editable in `config.toml` and interactively via `/model` (added 2026-11-25). |
 | Windows | onerig runs natively on Windows; the owner tests the M365 lane from a Windows computer (added the same day). |
+| Worker guard (2026-11-30) | Harness deny rules plus a shared guard on `PATH` stop `sudo`, `git push`, `git reset --hard`, `git clean -f`, and `rm -r` of the job's root or of anything outside it, in worker jobs. A blocked command fails, the work goes on, and the block is shown. |
+| Plain folders (2026-11-30) | A folder that is not a git repository gets a private snapshot history in onerig's data folder, out of the worker's reach, so the reviewer sees a real diff and `onerig undo` can put the folder back. |
 
 ## Constraints carried over
 

@@ -409,6 +409,197 @@ Also needed on Windows:
   `from_owner` and say "written by the owner" for those tasks. That change
   is made in the copass repository, by its own adapter.
 
+## 11a. Worker guard and plain-folder snapshots (build step 17)
+
+Decided by the owner on 2026-11-30: harness rules plus a shared guard; a
+blocked command fails and the work goes on; a folder that is not a git
+repository gets a private snapshot history. The threat is an agent's
+accident (a model deleting or pushing by mistake), not an agent trying to
+escape: every layer can be bypassed on purpose, and together they stop the
+common mistakes. Draft 2 of this section resolves three reviews (section
+11a.7).
+
+### 11a.1 What is blocked, in worker jobs only
+
+| Command | Blocked when |
+|---------|--------------|
+| `sudo` | always |
+| `git push` | always, in any form |
+| `git reset` | with `--hard` |
+| `git clean` | with a force flag (`-f`, `--force`, or a short cluster containing `f`) |
+| `rm` | recursive (`-r`, `-R`, `--recursive`, or a cluster containing `r`/`R`) and any target that is the job's root itself, outside the job's root and outside the temporary directory, or given with `--no-preserve-root` |
+
+`rm -rf build` inside the job's root stays allowed, because build and test
+scripts do it all the time and the job's root is either a throwaway
+worktree or a snapshotted plain folder. Targets are made absolute against
+the command's working directory and normalised lexically (no symlink
+resolution). `git`'s global options before the subcommand are skipped
+(`-C <dir>`, `-c <key=value>`, `--git-dir=…`, `--work-tree=…`,
+`--namespace=…`, `--no-pager`, `-p`, `--bare`); aliases are not resolved.
+Planner and reviewer jobs have read-only tools and get none of this.
+
+### 11a.2 Layers
+
+1. **Harness rules**, added by each worker adapter:
+   - Claude: the existing `--disallowedTools` list gains `Bash(sudo:*)`,
+     `Bash(git push:*)`, `Bash(git reset --hard:*)` and `Bash(git clean -f:*)`
+     **[unobserved: rule syntax]**. `rm` is left to layer 2, whose rule
+     depends on the targets.
+   - OpenCode: `OPENCODE_CONFIG_CONTENT` (present in OpenCode 2.4.1
+     **[observed]**) set to
+     `{"permission":{"bash":{"*":"allow","sudo *":"deny","git push*":"deny","git reset --hard*":"deny","git clean -f*":"deny"}}}`;
+     `--auto` approves only what is not denied **[observed in
+     `opencode run --help`]**; how this merges with the owner's own config
+     is **[unobserved]**.
+   - Codex: already in the `workspace-write` sandbox, which has no network.
+     agy: already `--sandbox`. pi (step 11): none of its own.
+2. **Shared guard on `PATH`.** The decision lives in onerig itself:
+   `onerig-core::guard::decide(program, args, cwd, root, temp)` is a pure
+   function with unit tests. Three tiny POSIX scripts `rm`, `git` and
+   `sudo` each run `exec "<onerig executable>" __guard <name> "$@"`. The
+   hidden `__guard` subcommand calls `decide`; on a block it prints
+   `onerig blocked "<command>": destructive commands are not allowed in worker runs; leave this step to the owner.`
+   to stderr, appends the command line (newlines replaced by spaces) to
+   `<job cwd>/.onerig/guard.log`, and exits 1 even if the append fails;
+   otherwise it executes the real program: the first match on `PATH`
+   without the guard directory. The scripts live in
+   `<data home>/onerig/guard/<16 hex digits of a hash of their content>/`,
+   written to a temporary name and renamed, so a directory's content never
+   changes once it exists and concurrent runs cannot truncate each other's
+   scripts. A program called by absolute path (`/bin/rm`) bypasses this
+   layer.
+
+`HarnessRunner::run` adds layer 2 to every worker job's spawn in one place:
+`PATH` with the guard directory first, plus `ONERIG_GUARD_ROOT=<job cwd>`.
+The runner gets the guard directory from `Lanes::build`, which installs it;
+if installing fails, onerig prints one warning line and runs without
+layer 2. Layer 2 is Unix-only until build step 10 adds `.cmd` scripts that
+call the same `__guard` subcommand.
+
+Dropped from draft 1: a push block through `GIT_CONFIG_*` variables. Codex
+filters variables whose names contain `KEY` out of its shell, which would
+leave `GIT_CONFIG_COUNT` without its key and break every git call in a Codex
+worker; it would also replace an owner's own `GIT_CONFIG_COUNT`, and a
+longer `pushInsteadOf` of the owner's wins over an empty one.
+
+### 11a.3 Seeing a block
+
+After each worker job the run machine reads and then removes
+`<worktree>/.onerig/guard.log`, and records one
+`policy.blocked { lane, command }` per line. The Claude adapter also turns
+each entry of its result line's `permission_denials` into the same
+`harness`-reported block **[unobserved: entry shape]**; OpenCode's denials
+are not visible to onerig **[unobserved]**. The conversation shows
+`onerig  blocked <lane>: <command>`; the plain output prints
+`blocked   <lane>: <command>`. The attempt itself goes on; the worker got
+the message.
+
+### 11a.4 A folder that is not a git repository
+
+The owner's folder is not turned into a repository, and nothing new is
+written inside it except `.onerig/` (as today). onerig keeps a private
+history in `<data home>/onerig/shadow/<folder name>-<8 hex digits of a hash
+of its path>/`, out of the worker's reach and out of cloud-synced folders,
+and drives it with a `Git` built by `Git::shadow(folder, git_dir)`:
+
+- `GIT_DIR` and `GIT_WORK_TREE` point at the history and the folder;
+- `GIT_CONFIG_GLOBAL` points at an empty file in the data home and
+  `GIT_CONFIG_NOSYSTEM=1`, so the owner's identity, signing, hooks and
+  global ignore rules do not apply;
+- `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME` `onerig`, and
+  `GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL` `onerig@localhost`;
+- the history's `info/exclude` lists `.onerig/`. The folder's own
+  `.gitignore` files apply: ignored files are neither shown nor restored.
+
+`Machine` owns its `Git` (today it borrows the one in `Env`). The run's
+state keeps `branch` empty, as plain runs have today, so prompts, the done
+line and the next run's base do not change; two new fields, defaulting to
+empty and keeping state format 1, hold `shadow_branch` (`onerig/<run id>`
+in the history) and `shadow_start` (the start snapshot's hash). Wherever
+the code tests `branch.is_empty()` today it uses `shadow_branch` when that
+is set; a plain run started before step 17b has neither and keeps today's
+behaviour on resume.
+
+Start of a plain-folder run, before `RunDir::create`:
+
+1. Refuse the home directory and a filesystem root.
+2. Take the folder lock `<history>/onerig.lock` (`Lock::acquire_file`) for
+   the whole run; a second run or an undo in the same folder is refused.
+   With the lock held, a leftover `index.lock` is removed.
+3. Create the history if missing (`git init`), list what a snapshot would
+   hold (`git ls-files --others --cached --exclude-standard -z`), and
+   refuse above 10,000 files or 200 MB.
+4. Commit everything as "before run <id>" on a new branch
+   `onerig/<run id>` (the history may already hold earlier runs). If the
+   commit contains a nested repository (a gitlink), refuse and name it:
+   its files would not be snapshotted.
+5. Write the run's state with `shadow_branch` and `shadow_start`.
+
+During the run, `task_base`, the reviewer's diff (`task_diff`) and the
+commit of an approved task (`commit_task`) work on the history exactly as
+in a git run. The worker still edits the folder itself.
+
+**`onerig undo`** undoes the latest plain-folder run in this folder (no run
+id: undoing an older run would also undo the later ones):
+
+1. Take the folder lock; refuse if a run holds it.
+2. Commit the folder's current state as "before undo of <id>" on
+   `refs/onerig/undo-<id>`, so the undo can itself be undone by hand.
+3. For each path the run changed between `shadow_start` and the tip of
+   `shadow_branch`: when the file's current content still equals the
+   tip's (or the file is still absent), put back the start version, or
+   remove the file if the run added it. Otherwise leave it and list it as
+   changed since the run.
+4. Print what was restored and what was left; exit 0, or 1 if nothing
+   could be undone. A git run is not undoable this way (its work is on its
+   own branch), which onerig says.
+
+### 11a.5 Limits
+
+- Windows: layer 2 waits for `.cmd` scripts (step 10); PowerShell's
+  `Remove-Item` is not covered by layer 2 on any platform.
+- A harness that rebuilds `PATH` from the owner's shell start-up files may
+  put another `rm` or `git` before the guard directory **[unobserved for
+  Claude Code's Bash tool]**; layer 1 still applies.
+- Ignored files of a plain folder (its own `.gitignore`) are not in the
+  snapshot.
+
+### 11a.6 Tests
+
+- `guard::decide` table tests for every row of 11a.1, including
+  `git -C x push`, `rm -rf build` (allowed), `rm -rf ..`, `rm -rf /tmp/x`
+  (allowed), `rm -r -f ~/x`.
+- The installed scripts are checked by running one with `sh` against a stub
+  `onerig` (Unix only).
+- A fake worker step writes `.onerig/guard.log` with its existing `writes`
+  field; the run log then holds `policy.blocked`.
+- Claude and OpenCode worker spawns carry their rules; planner and
+  reviewer spawns do not.
+- Plain-folder runs: real diff in the review prompt, shadow commits,
+  refusal of home, of over 10,000 files and of a nested repository, the
+  folder lock, and `undo` restoring changed files while leaving a file the
+  owner edited afterwards.
+
+### 11a.7 Changes from draft 1 of this section
+
+- The `GIT_CONFIG_*` push block is dropped (Codex filters `KEY` variables;
+  owner config collisions; longer `pushInsteadOf` wins) — design review.
+- The rule decision moved from shell scripts into Rust (`guard::decide`),
+  tested as a table; scripts are content-addressed (no rewrite races) —
+  all three reviews.
+- `rm` is blocked by target, not by flags alone, so build and test scripts
+  keep working inside the job's root — design review.
+- The block log lives in the worktree (sandboxes cannot write the run
+  directory); Claude's own denials are recorded too — readiness and
+  zoom-out reviews.
+- The shadow history moved out of the folder into the data home, with an
+  isolated git identity and configuration, a folder lock, size and nested-
+  repository checks — all three reviews.
+- `branch` stays empty for plain runs; `shadow_branch` and `shadow_start`
+  are new fields — design and readiness reviews.
+- `undo` takes no run id and restores only files nobody changed since the
+  run — zoom-out and design reviews.
+
 ## 12. Testing
 
 - The fake runner's script gains planner-turn answers (`reply`, `goal`,
@@ -437,7 +628,8 @@ Also needed on Windows:
 | 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with hand-over context or `copass` handoff). | Single command/shortcut launches the harness in the task worktree with hand-over context attached without copy/paste; terminal restore test passes. | no |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`). | Memory file is read into planner context and editable directly by the owner without a database or daemon; round-trip tests pass. | no |
-| 17 | Default-safe destructive command guard across harnesses (deny `git push`, `git reset --hard`, `git clean -f`, `rm -rf`, `sudo` in worker runs). | Worker runs enforce destructive command blocks by default (especially in non-git workspaces) and pass tests. | no |
+| 17a | Worker guard (section 11a.1 to 11a.3): harness rules, `PATH` scripts, push block, `policy.blocked`. | The guard scripts block and pass the commands of 11a.1 in tests; a fake worker job's blocked call shows as `policy.blocked`; Claude and OpenCode spawns carry their deny rules. | no |
+| 17b | Plain-folder snapshots and `onerig undo` (section 11a.4). | A plain-folder run gives the reviewer a real diff, commits approved tasks to the shadow history, refuses home and oversized folders, and `undo` restores the start state, all in tests. | no |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c`). | Revising on the same lane continues its harness session instead of starting cold; cross-lane fail-over still writes a fresh hand-over. | no |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
