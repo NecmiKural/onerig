@@ -36,6 +36,7 @@ to it, read the answers, and watch the work happen in one place.
 | Windows | onerig runs natively on Windows; the owner tests the M365 lane from a Windows computer (added the same day). |
 | Worker guard (2026-11-30) | Harness deny rules plus a shared guard on `PATH` stop `sudo`, `git push`, `git reset --hard`, `git clean -f`, and `rm -r` of the job's root or of anything outside it, in worker jobs. A blocked command fails, the work goes on, and the block is shown. |
 | Plain folders (2026-11-30) | A folder that is not a git repository gets a private snapshot history in onerig's data folder, out of the worker's reach, so the reviewer sees a real diff and `onerig undo` can put the folder back. |
+| Project configuration (2026-11-30) | `<project>/.onerig/config.toml`, when present, replaces the global configuration for that project; onerig uses it only after the owner approves its exact content. |
 
 ## Constraints carried over
 

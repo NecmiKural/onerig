@@ -75,6 +75,37 @@ job stays fresh (`--no-session-persistence`).
   today. The planner reads the same tree: its working directory is that
   run's worktree, or the main checkout.
 
+## 5a. Which configuration a run uses (build step 19)
+
+Decided by the owner on 2026-11-30: a project may have its own onerig
+configuration; if it has none, the global one applies, as with git's or
+Claude Code's settings.
+
+1. `--config <file>` wins, as today.
+2. Otherwise, if `<project>/.onerig/config.toml` exists, it is used instead
+   of the global file, whole: no merging. `<project>` is the git main
+   checkout, or the folder itself when it is not a repository.
+3. Otherwise the global `$XDG_CONFIG_HOME/onerig/config.toml`, created on
+   first use at a terminal as today.
+
+`.onerig/` is excluded from git by onerig, but a cloned repository can
+still contain a committed `.onerig/config.toml`, and such a file can point
+a lane's `bin` at a script of its own or loosen the guard. So a local file
+is used only once the owner has approved its exact content:
+
+- The approved content is kept in `<data home>/onerig/trusted/<16 hex
+  digits of a hash of the project path>.toml`. A file is trusted when its
+  bytes equal that copy; comparing the whole content, not a hash, means a
+  crafted file cannot pass as an approved one.
+- At a terminal, a new or changed local file is shown (its path, every
+  lane's harness and `bin`, and any `accept_vendor_terms_risk`), and onerig
+  asks `Use this project's onerig configuration? [y/N]`. Yes stores the copy
+  and uses the file; no uses the global configuration and says so.
+- Without a terminal, an untrusted local file stops onerig with exit code 2
+  and a message to approve it at a terminal or to pass `--config`.
+- When onerig itself saves the configuration (`/model`), it writes the file
+  in use, and a saved local file is stored as approved at the same time.
+
 ## 6. What the owner types
 
 ### 6.1 Text: a planner turn
@@ -631,6 +662,7 @@ id: undoing an older run would also undo the later ones):
 | 17a | Worker guard (section 11a.1 to 11a.3): harness rules, `PATH` scripts, push block, `policy.blocked`. | The guard scripts block and pass the commands of 11a.1 in tests; a fake worker job's blocked call shows as `policy.blocked`; Claude and OpenCode spawns carry their deny rules. | no |
 | 17b | Plain-folder snapshots and `onerig undo` (section 11a.4). | A plain-folder run gives the reviewer a real diff, commits approved tasks to the shadow history, refuses home and oversized folders, and `undo` restores the start state, all in tests. | no |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c`). | Revising on the same lane continues its harness session instead of starting cold; cross-lane fail-over still writes a fresh hand-over. | no |
+| 19 | Project-local configuration with owner approval (section 5a). | A trusted local file is used, a changed one is asked about at a terminal and refused without one, and `/model` saves to the file in use, all in tests. | no |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
