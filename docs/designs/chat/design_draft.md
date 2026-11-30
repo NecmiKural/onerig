@@ -631,6 +631,37 @@ id: undoing an older run would also undo the later ones):
 - `undo` takes no run id and restores only files nobody changed since the
   run — zoom-out and design reviews.
 
+## 11b. A check before review (build step 20)
+
+Decided by the owner on 2026-11-30, from a look at paperclip's review gates:
+a project's own test command runs after each worker attempt and before the
+reviewer, so a red check costs no review tokens.
+
+- **Configuration.** `[run] check = "<command>"`, optional; absent means no
+  check, as today. An empty string is a configuration error. A project's
+  own `.onerig/config.toml` may set it, so the approval summary of section
+  5a shows it as `  check: <command>`.
+- **When.** At the start of the reviewing phase, before the reviewer's
+  prompt is built, for every attempt (also after a manual lane's `/go`, and
+  again on resume, since running a check twice is harmless). A run whose
+  task is already approved (its commit failed) skips it.
+- **How.** The command runs in the task's working directory (the worktree,
+  or the plain folder) through `sh -c` on Unix and `cmd /C` on Windows,
+  with the run's idle and job timeouts and its stop flags, through the
+  process driver, so it is stopped like a job. It runs without the worker
+  guard: it is the owner's command, not an agent's.
+- **Passed** (exit code 0): the reviewer runs as before.
+- **Failed** (another exit code, or a timeout): no reviewer job. The task
+  goes back to executing exactly as after a `revise` verdict, with one
+  issue `{ file: "(check)", note: "<command> exited <code>: <last 4 KB of
+  its output>" }`, so the next attempt's hand-over shows what failed.
+- **Stopped**: the run pauses `interrupted`, as for a job. **Cannot start**
+  (no shell): the run pauses `job_failed` with the reason.
+- **Record.** A new `state.check { command, passed, exit_code, tail }`
+  record; the chat, the dashboard and the plain output show
+  `onerig  check passed: <command>` or
+  `onerig  check failed (exit <code>): <command>`.
+
 ## 12. Testing
 
 - The fake runner's script gains planner-turn answers (`reply`, `goal`,
@@ -656,13 +687,16 @@ id: undoing an older run would also undo the later ones):
 | 11 | `pi` adapter and the M365 lane. | Built 2026-11-30 from pi's documented JSON events (prompt on stdin, per-lane models.json); the live task is still to do. One real task through the proxy, run by the owner on Windows, captured as a fixture. Needs the owner's pi, proxy and sign-in, and an explicit go-ahead. | yes |
 | 12 | copass reads `from_owner` (copass repository). | copass test with an owner task passes. | no |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories per lane). | Two accounts of the same harness sit in one failover chain without signing out; tests verify isolated env/home resolution and failover. | no |
-| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
+| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). Also a cost brake (from paperclip): token and cost figures the harnesses report are summed per run and shown in the panel, and `[run] max_cost_usd` pauses a run that reaches it. | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with hand-over context or `copass` handoff). | Single command/shortcut launches the harness in the task worktree with hand-over context attached without copy/paste; terminal restore test passes. | no |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`). | Memory file is read into planner context and editable directly by the owner without a database or daemon; round-trip tests pass. | no |
 | 17a | Worker guard (section 11a.1 to 11a.3): harness rules, `PATH` scripts, push block, `policy.blocked`. | Done 2026-11-30: The guard scripts block and pass the commands of 11a.1 in tests; a fake worker job's blocked call shows as `policy.blocked`; Claude and OpenCode spawns carry their deny rules. | no |
 | 17b | Plain-folder snapshots and `onerig undo` (section 11a.4). | Done 2026-11-30: A plain-folder run gives the reviewer a real diff, commits approved tasks to the shadow history, refuses home and oversized folders, and `undo` restores the start state, all in tests. After each worker attempt the folder is also saved to `refs/onerig/left-<run id>`, so `undo` puts back an unapproved attempt's edits too. | no |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c`). | Revising on the same lane continues its harness session instead of starting cold; cross-lane fail-over still writes a fresh hand-over. | no |
 | 19 | Project-local configuration with owner approval (section 5a). | Done 2026-11-30: A trusted local file is used, a changed one is asked about at a terminal and refused without one, and `/model` saves to the file in use, all in tests. | no |
+| 20 | A check before review (section 11b). | A failing check sends the task back without a reviewer job and its output reaches the next attempt; a passing one goes to review; all with the fake runner. | no |
+| 21 | A generic `command` harness: any CLI that takes the prompt on stdin and prints its answer becomes a lane by configuration (from paperclip's "if it can receive a heartbeat"). | A scripted CLI drives a whole task in tests. | no |
+| 22 | Configuration revisions: `/model` keeps the previous `config.toml` and can go back one step. | Save, revert and the approval of section 5a work together in tests. | no |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

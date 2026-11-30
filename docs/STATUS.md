@@ -32,17 +32,20 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 7b | Flexible role assignment, `codex` `provider` (`deepseek`/`openai`), `opus` planner default, role-aware `claude`/`codex`/`agy` adapters, catalog, `config::to_toml` & `config::save` | done, `5585a67` |
 | 8 | Planner turn: answer schema and parser, prompt with the conversation, session files, transcript, session lock | done, `b6be8c1` |
 | 9 | Chat screen: input, conversation, panel, commands, `/btw`, `/model` picker, `--continue` | done |
-| 10 | Native Windows support (design section 10a) | built: draft PR NecmiKural/onerig#1 (windows-support), CI on Linux, macOS and Windows |
+| 10 | Native Windows support (design section 10a) | done: PR NecmiKural/onerig#1 merged, CI green on Linux, macOS and Windows |
 | 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | built from pi's documented events; live task on the owner's Windows computer still to do |
 | 12 | copass reads `from_owner` (in the copass repository) | to do |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories so multiple accounts of the same harness can sit in one failover chain without signing out) | to do |
-| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` beyond `agy` to local Claude/Codex usage windows where observable, warning before 429s) | to do |
+| 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` beyond `agy` to local Claude/Codex usage windows where observable, warning before 429s), plus a cost brake: per-run token and cost totals in the panel and `[run] max_cost_usd` | to do |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with the hand-over context or `copass` handoff instead of manual copy/paste) | to do |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`, human-readable and editable across sessions without a database or daemon) | to do |
 | 17a | Worker guard: Claude/OpenCode deny rules, `PATH` guard (`onerig __guard`, `guard::decide`), `HarnessEvent::Blocked` shown in chat, dashboard and plain output (design 11a.1–11a.3) | done |
 | 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | done |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c` continuation when revising on the same lane instead of starting cold) | to do |
 | 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | done |
+| 20 | A check before review: `[run] check` runs the project's tests after each worker attempt, before the reviewer (design 11b) | **next** |
+| 21 | Generic `command` harness for any stdin-to-stdout CLI | to do |
+| 22 | Configuration revisions with one-step revert in `/model` | to do |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
