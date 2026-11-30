@@ -323,6 +323,14 @@ mod tests {
         codex_with(CodexProvider::Deepseek, "deepseek-flash")
     }
 
+    /// The lane's codex home, built the same way `Codex::new` builds it.
+    fn home() -> PathBuf {
+        Path::new("/data")
+            .join("onerig")
+            .join("codex")
+            .join("deepseek")
+    }
+
     fn job() -> Job {
         Job {
             role: Role::Worker,
@@ -354,16 +362,10 @@ mod tests {
         assert_eq!(spawn.stdin.as_deref(), Some("the task"));
         assert_eq!(
             spawn.env_set,
-            [(
-                "CODEX_HOME".to_string(),
-                "/data/onerig/codex/deepseek".to_string()
-            )]
+            [("CODEX_HOME".to_string(), home().display().to_string())]
         );
         let (path, config) = &spawn.files[0];
-        assert_eq!(
-            path,
-            &PathBuf::from("/data/onerig/codex/deepseek/config.toml")
-        );
+        assert_eq!(path, &home().join("config.toml"));
         assert!(config.starts_with("model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n"));
         assert!(config.contains("base_url = \"https://api.deepseek.com/\"\nwire_api = \"responses\"\nenv_key = \"DEEPSEEK_API_KEY\"\n"));
         assert!(!config.contains("sk-"));
@@ -506,8 +508,16 @@ mod tests {
     #[test]
     fn the_key_check_reads_the_variable_without_printing_it() {
         let spawns = codex().probe_spawns();
+        let expected = if cfg!(windows) {
+            vec![
+                "/C".to_string(),
+                "if defined DEEPSEEK_API_KEY (exit 0) else (exit 1)".to_string(),
+            ]
+        } else {
+            vec!["-c".to_string(), "[ -n \"$DEEPSEEK_API_KEY\" ]".to_string()]
+        };
 
-        assert_eq!(spawns[2].args, ["-c", "[ -n \"$DEEPSEEK_API_KEY\" ]"]);
+        assert_eq!(spawns[2].args, expected);
         assert_eq!(codex().quota_spawn(), None);
     }
 
@@ -556,7 +566,7 @@ mod tests {
         assert!(openai_spawn.args.contains(&"--output-schema".to_string()));
         assert_eq!(
             openai_spawn.files[0].0,
-            PathBuf::from("/r/raw-1.schema.json")
+            Path::new("/r").join("raw-1.schema.json")
         );
         assert_eq!(openai_spawn.files[0].1, schema);
         assert!(

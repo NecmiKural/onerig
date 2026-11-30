@@ -234,7 +234,10 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
 
-    const HOME: &str = "/data/onerig/pi/m365";
+    /// The lane's pi home, built the same way `Pi::new` builds it.
+    fn home() -> PathBuf {
+        Path::new("/data").join("onerig").join("pi").join("m365")
+    }
 
     fn lane() -> Lane {
         Lane {
@@ -318,13 +321,13 @@ mod tests {
         assert_eq!(spawn.stdin.as_deref(), Some("the task"));
         assert_eq!(
             spawn.env_set,
-            [("PI_CODING_AGENT_DIR".to_string(), HOME.to_string())]
+            [(
+                "PI_CODING_AGENT_DIR".to_string(),
+                home().display().to_string()
+            )]
         );
         assert_eq!(spawn.files.len(), 1);
-        assert_eq!(
-            spawn.files[0].0,
-            PathBuf::from(format!("{HOME}/models.json"))
-        );
+        assert_eq!(spawn.files[0].0, home().join("models.json"));
 
         let models: Value = serde_json::from_str(&spawn.files[0].1).unwrap();
         let provider = &models["providers"]["onerig"];
@@ -351,12 +354,12 @@ mod tests {
         for spawn in &spawns {
             assert_eq!(
                 spawn.env_set,
-                [("PI_CODING_AGENT_DIR".to_string(), HOME.to_string())]
+                [(
+                    "PI_CODING_AGENT_DIR".to_string(),
+                    home().display().to_string()
+                )]
             );
-            assert_eq!(
-                spawn.files[0].0,
-                PathBuf::from(format!("{HOME}/models.json"))
-            );
+            assert_eq!(spawn.files[0].0, home().join("models.json"));
         }
     }
 

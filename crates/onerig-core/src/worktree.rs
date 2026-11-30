@@ -31,6 +31,33 @@ pub enum Committed {
     Nothing,
 }
 
+const VERBATIM_PREFIX: &str = r"\\?\";
+
+/// Whether `rest` starts with a drive such as `C:` or `c:`.
+fn starts_with_drive(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic()
+    )
+}
+
+/// Windows canonical paths start with `\\?\` (`\\?\C:\Users\...`), which git
+/// refuses. Drop the prefix from drive paths; UNC verbatim paths and paths
+/// without the prefix are returned unchanged.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    match text.strip_prefix(VERBATIM_PREFIX) {
+        Some(rest) if starts_with_drive(rest) => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// `Path::canonicalize` without the Windows verbatim prefix.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(strip_verbatim)
+}
+
 /// `$XDG_DATA_HOME` when it is an absolute path, else `~/.local/share`.
 /// The caller reads the environment.
 pub fn data_home(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
@@ -220,7 +247,7 @@ impl Git {
         match self.main_checkout(cwd) {
             Ok(main) => Ok((main, true)),
             Err(GitError::Preflight(_)) => {
-                let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+                let root = canonical(cwd).unwrap_or_else(|_| cwd.to_path_buf());
                 Ok((root, false))
             }
             Err(err) => Err(err),
@@ -320,9 +347,14 @@ mod tests {
 
     #[test]
     fn data_home_is_xdg_data_home_when_it_is_set() {
-        let home = data_home(Some("/xdg/data"), Some("/home/u"));
+        let xdg = if cfg!(windows) {
+            r"C:\xdg\data"
+        } else {
+            "/xdg/data"
+        };
+        let home = data_home(Some(xdg), Some("/home/u"));
 
-        assert_eq!(home, Some(PathBuf::from("/xdg/data")));
+        assert_eq!(home, Some(PathBuf::from(xdg)));
     }
 
     #[test]
@@ -416,6 +448,26 @@ mod tests {
         assert_eq!(with_exclude_line("a\n.onerig/\nb\n"), None);
     }
 
+    #[test]
+    fn strip_verbatim_drops_the_prefix_from_drive_paths_only() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\Users\x")),
+            PathBuf::from(r"C:\Users\x")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from("/tmp/x")),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"C:\x")),
+            PathBuf::from(r"C:\x")
+        );
+    }
+
     // Integration tests against real repositories.
 
     struct Repo {
@@ -441,7 +493,7 @@ mod tests {
     /// A repository with one commit and a local identity.
     fn repo() -> Repo {
         let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().canonicalize().unwrap().join("shop");
+        let main = canonical(dir.path()).unwrap().join("shop");
         std::fs::create_dir(&main).unwrap();
         let repo = Repo {
             _dir: dir,

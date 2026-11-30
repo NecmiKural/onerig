@@ -275,8 +275,8 @@ mod tests {
         let home_dir = tempfile::tempdir().unwrap();
         let folder_dir = tempfile::tempdir().unwrap();
         Case {
-            home: home_dir.path().canonicalize().unwrap(),
-            folder: folder_dir.path().canonicalize().unwrap(),
+            home: crate::worktree::canonical(home_dir.path()).unwrap(),
+            folder: crate::worktree::canonical(folder_dir.path()).unwrap(),
             _home_dir: home_dir,
             _folder_dir: folder_dir,
         }

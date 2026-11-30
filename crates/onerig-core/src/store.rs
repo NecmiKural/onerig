@@ -951,13 +951,24 @@ mod tests {
     fn the_lock_records_the_pid_and_the_childs_group() {
         let repo = tempfile::tempdir().unwrap();
         let dir = RunDir::create(repo.path(), "r1").unwrap();
-        let mut lock = Lock::acquire(&dir).unwrap();
+        let lock = Lock::acquire(&dir).unwrap();
+        drop(lock);
 
         assert_eq!(
             lock_content(&dir),
             json!({ "pid": std::process::id(), "pgid": null })
         );
+
+        // Other tests fork children in parallel; a child between fork and exec
+        // briefly holds a copy of the descriptor, and with it the lock.
+        let mut lock = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Lock::acquire(&dir).ok()
+            })
+            .expect("the lock is free again");
         lock.set_pgid(Some(12345)).unwrap();
+        drop(lock);
         assert_eq!(
             lock_content(&dir),
             json!({ "pid": std::process::id(), "pgid": 12345 })
@@ -999,7 +1010,8 @@ mod tests {
         )
         .unwrap();
 
-        let _lock = Lock::acquire(&dir).unwrap();
+        let lock = Lock::acquire(&dir).unwrap();
+        drop(lock);
 
         assert_eq!(lock_content(&dir)["pgid"], json!(null));
     }
@@ -1024,6 +1036,7 @@ mod tests {
 
         lock.set_pgid(Some(1_234_567)).unwrap();
         lock.set_pgid(None).unwrap();
+        drop(lock);
 
         assert_eq!(lock_content(&dir)["pgid"], json!(null));
     }

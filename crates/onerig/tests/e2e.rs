@@ -21,7 +21,7 @@ struct World {
 /// A repository with one commit, a fake configuration and the given script.
 fn world(steps: Vec<Value>) -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = onerig_core::worktree::canonical(tmp.path()).unwrap();
     let repo = root.join("shop");
     std::fs::create_dir_all(&repo).unwrap();
     let world = World {

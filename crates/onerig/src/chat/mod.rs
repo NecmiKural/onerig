@@ -713,7 +713,7 @@ mod tests {
 
     fn make_harness(steps: Vec<serde_json::Value>, resume: bool, session_id: &str) -> Harness {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = onerig_core::worktree::canonical(tmp.path()).unwrap();
         let repo = root.join("repo");
         let data = root.join("data");
         std::fs::create_dir_all(&repo).unwrap();

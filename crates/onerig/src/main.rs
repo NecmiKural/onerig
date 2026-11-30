@@ -671,7 +671,7 @@ model = "deepseek-flash"
 
     fn project_dirs() -> ProjectDirs {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = onerig_core::worktree::canonical(tmp.path()).unwrap();
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
         ProjectDirs {

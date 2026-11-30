@@ -29,7 +29,7 @@ struct Fixture {
 /// agy lane gemini, and the given worker chain and script steps.
 fn fixture(workers: &str, max_attempts: u32, steps: Vec<Value>) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = crate::worktree::canonical(tmp.path()).unwrap();
     let main = root.join("shop");
     std::fs::create_dir(&main).unwrap();
     let git = Git::isolated();
@@ -850,7 +850,7 @@ fn plain_directory_without_git_executes_and_reviews_in_place() {
 
     let (result, records) = f.go_plain(Call::Start, &plain_dir);
     let finished = result.unwrap();
-    let plain = plain_dir.canonicalize().unwrap();
+    let plain = crate::worktree::canonical(&plain_dir).unwrap();
     let branch = format!("onerig/{}", finished.run_id);
 
     assert_eq!(finished.exit, Exit::Done);
@@ -932,7 +932,7 @@ fn a_plain_run_pauses_then_resumes_with_the_task_commit_in_its_shadow_branch() {
     let first = first.unwrap();
     let (second, _) = f.go_plain(Call::Resume(None), &plain_dir);
     let second = second.unwrap();
-    let plain = plain_dir.canonicalize().unwrap();
+    let plain = crate::worktree::canonical(&plain_dir).unwrap();
 
     assert_eq!(first.exit, Exit::Paused);
     assert_eq!(paused(&first).reason, PauseReason::NoLane);
@@ -962,7 +962,7 @@ fn a_plain_run_that_pauses_records_what_the_failed_attempt_left() {
 
     let (result, _) = f.go_plain(Call::Start, &plain_dir);
     let finished = result.unwrap();
-    let plain = plain_dir.canonicalize().unwrap();
+    let plain = crate::worktree::canonical(&plain_dir).unwrap();
 
     assert_eq!(paused(&finished).reason, PauseReason::NoLane);
     let shadow = Shadow::open(&f.data, &plain).unwrap();

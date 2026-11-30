@@ -177,8 +177,8 @@ mod tests {
     fn case() -> Case {
         let home_dir = tempfile::tempdir().unwrap();
         let folder_dir = tempfile::tempdir().unwrap();
-        let home = home_dir.path().canonicalize().unwrap();
-        let folder = folder_dir.path().canonicalize().unwrap();
+        let home = crate::worktree::canonical(home_dir.path()).unwrap();
+        let folder = crate::worktree::canonical(folder_dir.path()).unwrap();
         let shadow = Shadow::open(&home, &folder).unwrap();
         Case {
             _home_dir: home_dir,
@@ -343,12 +343,12 @@ mod tests {
     fn a_git_repository_and_a_folder_without_runs_are_refused() {
         let git = Git::isolated();
         let _home_dir = tempfile::tempdir().unwrap();
-        let home = _home_dir.path().canonicalize().unwrap();
+        let home = crate::worktree::canonical(_home_dir.path()).unwrap();
         let _repo_dir = tempfile::tempdir().unwrap();
-        let repo = _repo_dir.path().canonicalize().unwrap();
+        let repo = crate::worktree::canonical(_repo_dir.path()).unwrap();
         git.run(&repo, &["init", "-q"]).unwrap();
         let _plain_dir = tempfile::tempdir().unwrap();
-        let plain = _plain_dir.path().canonicalize().unwrap();
+        let plain = crate::worktree::canonical(_plain_dir.path()).unwrap();
 
         let in_repo = undo_latest(&home, &repo, &git).unwrap_err();
         let no_runs = undo_latest(&home, &plain, &git).unwrap_err();
