@@ -53,6 +53,9 @@ enum Command {
     },
     /// Check that every lane can run. Makes no model call.
     Doctor,
+    /// Put a folder that is not a git repository back as it was before its
+    /// latest onerig run.
+    Undo,
 }
 
 #[derive(clap::Args)]
@@ -100,8 +103,8 @@ struct Session<'s> {
 }
 
 fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
-    if cli.resume_session && cli.command.is_some() {
-        bail!("--continue can only be used without a subcommand");
+    if let Some(code) = answer_early(&cli)? {
+        return Ok(code);
     }
     let cfg_path = config_path(cli.config.as_deref())?;
     let Some(config) = load_config(&cfg_path, cli.config.is_none())? else {
@@ -115,6 +118,20 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         return run_chat(config, cfg_path, &cwd, data, stop, cli.resume_session);
     };
     dispatch_command(&command, &config, &cwd, &data, &stop)
+}
+
+/// `--continue` must stand alone, and `undo` is answered before any runner,
+/// configuration or terminal is needed.
+fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
+    if cli.resume_session && cli.command.is_some() {
+        bail!("--continue can only be used without a subcommand");
+    }
+    if matches!(cli.command, Some(Command::Undo)) {
+        let data = data_dir()?;
+        let cwd = std::env::current_dir().context("cannot read the current directory")?;
+        return Ok(Some(run_undo(&cwd, &data)));
+    }
+    Ok(None)
 }
 
 fn dispatch_command(
@@ -134,6 +151,7 @@ fn dispatch_command(
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
         Command::Doctor => true,
+        Command::Undo => unreachable!("undo is answered before a run starts"),
     };
     let session = Session {
         command,
@@ -269,7 +287,63 @@ fn dispatch<'a>(
         Command::Resume { run_id, .. } => run::resume(config, cwd, run_id.as_deref(), env),
         Command::Run { goal, .. } => run::start(config, cwd, goal, env),
         Command::Doctor => unreachable!("doctor is answered before a run starts"),
+        Command::Undo => unreachable!("undo is answered before a run starts"),
     }
+}
+
+/// `onerig undo`: restores the latest plain-folder run's start state.
+fn run_undo(cwd: &Path, data: &Path) -> ExitCode {
+    let git = Git::new();
+    match onerig_core::undo::undo_latest(data, cwd, &git) {
+        Ok(report) => {
+            undo_lines(&report)
+                .iter()
+                .for_each(|line| println!("{line}"));
+            if report.undid_anything() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("onerig: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The lines `onerig undo` prints for a report, in the order it prints them.
+fn undo_lines(report: &onerig_core::undo::UndoReport) -> Vec<String> {
+    if !report.undid_anything() {
+        let mut lines = vec![format!("nothing to undo for run {}", report.run_id)];
+        lines.extend(
+            report
+                .left
+                .iter()
+                .map(|path| format!("  left     {path} (changed after the run)")),
+        );
+        return lines;
+    }
+    let mut lines = vec![format!("undid run {}", report.run_id)];
+    lines.extend(
+        report
+            .restored
+            .iter()
+            .map(|path| format!("  restored {path}")),
+    );
+    lines.extend(
+        report
+            .removed
+            .iter()
+            .map(|path| format!("  removed  {path}")),
+    );
+    lines.extend(
+        report
+            .left
+            .iter()
+            .map(|path| format!("  left     {path} (changed after the run)")),
+    );
+    lines
 }
 
 /// SIGINT, SIGTERM and SIGHUP set the quit flag; the run then pauses.
@@ -398,6 +472,47 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn undo_lines_report_what_changed() {
+        let report = onerig_core::undo::UndoReport {
+            run_id: "r1".into(),
+            restored: vec!["a.txt".into()],
+            removed: vec!["c.txt".into()],
+            left: vec!["b.txt".into()],
+        };
+
+        let lines = undo_lines(&report);
+
+        assert_eq!(
+            lines,
+            [
+                "undid run r1",
+                "  restored a.txt",
+                "  removed  c.txt",
+                "  left     b.txt (changed after the run)",
+            ]
+        );
+    }
+
+    #[test]
+    fn undo_lines_say_nothing_was_undone_and_still_list_the_left_paths() {
+        let report = onerig_core::undo::UndoReport {
+            run_id: "r1".into(),
+            left: vec!["a.txt".into()],
+            ..onerig_core::undo::UndoReport::default()
+        };
+
+        let lines = undo_lines(&report);
+
+        assert_eq!(
+            lines,
+            [
+                "nothing to undo for run r1",
+                "  left     a.txt (changed after the run)",
+            ]
+        );
+    }
 
     #[test]
     fn the_example_is_written_unless_declined() {

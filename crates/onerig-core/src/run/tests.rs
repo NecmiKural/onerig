@@ -944,6 +944,42 @@ fn a_plain_run_pauses_then_resumes_with_the_task_commit_in_its_shadow_branch() {
 }
 
 #[test]
+fn a_plain_run_that_pauses_records_what_the_failed_attempt_left() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["half.txt", "x\n"]],
+                    "outcome": { "type": "failed", "kind": "quota",
+                                 "message": "quota happened", "reset_at": null } }),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, _) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+    let plain = plain_dir.canonicalize().unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let shadow = Shadow::open(&f.data, &plain).unwrap();
+    let reference = format!("refs/onerig/left-{}", finished.run_id);
+    assert!(
+        shadow
+            .git
+            .check(&plain, &["rev-parse", "--verify", "--quiet", &reference])
+            .unwrap(),
+        "the failed attempt left edits in the folder"
+    );
+    let listed = shadow
+        .git
+        .must(&plain, &["ls-tree", "--name-only", &reference]);
+    assert!(listed.lines().any(|path| path == "half.txt"), "{listed}");
+}
+
+#[test]
 fn a_plain_run_from_before_the_history_resumes_in_place_without_snapshots() {
     let f = fixture(
         r#"["w1"]"#,

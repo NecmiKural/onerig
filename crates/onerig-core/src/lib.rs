@@ -19,4 +19,5 @@ pub mod session;
 pub mod shadow;
 pub mod store;
 pub mod turn;
+pub mod undo;
 pub mod worktree;

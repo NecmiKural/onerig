@@ -512,6 +512,23 @@ fn is_resumable(repo: &Path, run_id: &str) -> bool {
         .is_ok_and(|state| !matches!(state.phase, Phase::Done | Phase::Failed))
 }
 
+/// The newest run whose state has a plain-folder snapshot, whatever its phase.
+/// Runs that cannot be read or have no snapshot are skipped.
+pub fn latest_plain_run(folder: &Path) -> Result<Option<State>, StoreError> {
+    for id in sorted_entries(&runs_root(folder))? {
+        let Some(state) = RunDir::open(folder, &id)
+            .and_then(|dir| dir.read_state())
+            .ok()
+        else {
+            continue;
+        };
+        if !state.shadow_branch.is_empty() {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LockError {
     #[error("another onerig process is working on this run (lock {})", path.display())]

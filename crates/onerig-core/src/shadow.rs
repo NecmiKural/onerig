@@ -68,6 +68,35 @@ pub fn refuse_wrong_place(folder: &Path, home: Option<&Path>) -> Result<(), Shad
     Ok(())
 }
 
+/// Stages the whole folder as it is and writes it as a commit whose parent is
+/// the current head, then points `reference` at the commit. `HEAD` and the
+/// branch it names stay where they are; only `reference` moves. Returns the
+/// commit id.
+pub fn save_folder(
+    git: &Git,
+    folder: &Path,
+    reference: &str,
+    message: &str,
+) -> Result<String, GitError> {
+    git.run(folder, &["add", "-A"])?;
+    let tree = git.run(folder, &["write-tree"])?;
+    let parent = git.run(folder, &["rev-parse", "HEAD"])?;
+    let commit = git.run(
+        folder,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent.trim(),
+            "-m",
+            message,
+        ],
+    )?;
+    let commit = commit.trim().to_string();
+    git.run(folder, &["update-ref", reference, &commit])?;
+    Ok(commit)
+}
+
 /// The history for one folder, driven through `git` with the folder as its
 /// work tree.
 #[derive(Debug, Clone)]

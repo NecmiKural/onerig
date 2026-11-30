@@ -40,9 +40,9 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with the hand-over context or `copass` handoff instead of manual copy/paste) | to do |
 | 16 | Plain-Markdown project memory (`.onerig/memory.md`, human-readable and editable across sessions without a database or daemon) | to do |
 | 17a | Worker guard: Claude/OpenCode deny rules, `PATH` guard (`onerig __guard`, `guard::decide`), `HarnessEvent::Blocked` shown in chat, dashboard and plain output (design 11a.1–11a.3) | done |
-| 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | **next** |
+| 17b | Plain-folder snapshots in a private history under the data home, folder lock, `onerig undo` (design 11a.4) | done |
 | 18 | Same-lane session resume on reviewer `revise` attempts (`--session` / `-c` continuation when revising on the same lane instead of starting cold) | to do |
-| 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | to do, before 10 |
+| 19 | Project-local `.onerig/config.toml` replacing the global configuration, used only after the owner approves its exact content (design 5a) | **next** |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
@@ -53,7 +53,7 @@ before the Windows session, then a prompt for an agent on the owner's
 Windows computer (clone, build, run the M365 lane through pi and the proxy
 on port 4141, then delete the clone).
 
-1. **17b** (design 11a.4): `Git::shadow`, a private history in
+1. ~~17b~~ done: `Git::shadow`, a private history in
    `<data home>/onerig/shadow/<folder>-<hash>/` with an isolated git
    identity and configuration, a folder lock, the home/size/nested-repository
    refusals, `shadow_branch` and `shadow_start` in the state (format 1),

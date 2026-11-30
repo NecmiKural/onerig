@@ -154,6 +154,7 @@ impl Machine<'_> {
         }
         let result = self.job(&name, Role::Worker, prompt, None);
         self.note_guard_blocks();
+        self.note_left_folder();
         let Some((outcome, text)) = result? else {
             return Ok(());
         };
@@ -173,6 +174,20 @@ impl Machine<'_> {
             }));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Saves what the attempt left in a plain folder under a ref of its own, so
+    /// a later undo can still see edits the run never committed.
+    fn note_left_folder(&mut self) {
+        if self.state.shadow_branch.is_empty() {
+            return;
+        }
+        let _ = crate::shadow::save_folder(
+            &self.git,
+            &self.state.worktree,
+            &format!("refs/onerig/left-{}", self.state.run_id),
+            &format!("after attempt of run {}", self.state.run_id),
+        );
     }
 
     pub(super) fn worker_prompt(&self, attempt: u32, tell_user: bool) -> Result<String, GitError> {

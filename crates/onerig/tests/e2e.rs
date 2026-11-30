@@ -377,3 +377,21 @@ fn a_run_works_in_a_plain_directory_without_git() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
 }
+
+#[test]
+fn undo_without_a_run_explains_and_exits_1() {
+    let world = world(vec![]);
+    let plain_dir = world.root.join("plain-project");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let output = world
+        .command(env!("CARGO_BIN_EXE_onerig"))
+        .current_dir(&plain_dir)
+        .arg("undo")
+        .output()
+        .unwrap();
+
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.contains("no onerig run with a snapshot"), "{error}");
+}
