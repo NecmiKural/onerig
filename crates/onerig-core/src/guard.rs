@@ -281,15 +281,13 @@ fn find_program(name: &str, env: &ShimEnv) -> Option<PathBuf> {
 fn is_guard_script(path: &Path) -> bool {
     use std::io::Read;
 
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut head = Vec::new();
-    if file.take(512).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    head.windows(GUARD_MARK.len())
-        .any(|window| window == GUARD_MARK)
+    std::fs::File::open(path).ok().is_some_and(|file| {
+        let mut head = Vec::new();
+        file.take(512).read_to_end(&mut head).ok().is_some_and(|_| {
+            head.windows(GUARD_MARK.len())
+                .any(|window| window == GUARD_MARK)
+        })
+    })
 }
 
 pub fn run_shim(name: &str, args: &[String]) -> i32 {
@@ -568,6 +566,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_rm_allows_force_without_recursive() {
+        // Not recursive, so even a target outside the root does not matter.
+        assert_eq!(decide_in("rm", &["--force", "/etc/x"]), Verdict::Allow);
+    }
+
+    #[test]
+    fn parse_rm_blocks_recursive_root_target() {
+        let verdict = decide_in("rm", &["--recursive", "--force", "/etc"]);
+
+        assert_eq!(verdict, blocked("rm", &["--recursive", "--force", "/etc"]));
+    }
+
+    #[test]
+    fn parse_rm_allows_verbose_file() {
+        assert_eq!(decide_in("rm", &["--verbose", "a.txt"]), Verdict::Allow);
+    }
+
+    #[test]
     fn the_shown_command_line_replaces_line_breaks_with_spaces() {
         let verdict = decide_in("sudo", &["a\nb", "c\rd"]);
 
@@ -702,6 +718,28 @@ mod tests {
         assert_eq!(
             plan_shim("git", &args(&["status"]), &env),
             ShimAction::Exec(real)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_guard_script_ignores_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid takes no arguments, touches no memory, and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("create a directory");
+        let bin = dir.path().join("bin");
+        let git = stub(&bin, "git", "__guard");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o000))
+            .expect("make the stub unreadable");
+        let env = with_path(shim_env(dir.path()), &[bin.as_path()]);
+
+        assert_eq!(
+            plan_shim("git", &args(&["status"]), &env),
+            ShimAction::Exec(git)
         );
     }
 

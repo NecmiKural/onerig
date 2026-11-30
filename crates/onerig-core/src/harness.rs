@@ -453,6 +453,13 @@ mod tests {
         assert_eq!(minutes(Duration::from_secs(90)), "90 s");
     }
 
+    #[test]
+    fn minutes_switches_to_minutes_at_sixty_seconds() {
+        assert_eq!(minutes(Duration::from_secs(60)), "1 min");
+        assert_eq!(minutes(Duration::from_secs(120)), "2 min");
+        assert_eq!(minutes(Duration::from_secs(90)), "90 s");
+    }
+
     fn guarded(job: &Job, guard: Option<&Path>) -> std::collections::BTreeMap<String, String> {
         let spawn = Spawn {
             program: "/bin/sh".into(),

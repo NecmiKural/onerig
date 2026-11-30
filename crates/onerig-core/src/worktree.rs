@@ -119,6 +119,23 @@ impl Git {
         }
     }
 
+    /// Drives a private history for a plain folder; the owner's identity, signing, hooks and global ignore rules must not apply.
+    pub fn shadow(folder: &Path, git_dir: &Path, empty_config: &Path) -> Git {
+        let path = |value: &Path| value.to_string_lossy().into_owned();
+        Git {
+            envs: vec![
+                ("GIT_DIR".into(), path(git_dir)),
+                ("GIT_WORK_TREE".into(), path(folder)),
+                ("GIT_CONFIG_GLOBAL".into(), path(empty_config)),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_AUTHOR_NAME".into(), "onerig".into()),
+                ("GIT_AUTHOR_EMAIL".into(), "onerig@localhost".into()),
+                ("GIT_COMMITTER_NAME".into(), "onerig".into()),
+                ("GIT_COMMITTER_EMAIL".into(), "onerig@localhost".into()),
+            ],
+        }
+    }
+
     /// Runs `git` with the given arguments in `dir`; for test setup.
     #[cfg(test)]
     pub(crate) fn must(&self, dir: &Path, args: &[&str]) -> String {
@@ -157,7 +174,7 @@ impl Git {
         ))
     }
 
-    fn run(&self, dir: &Path, args: &[&str]) -> Result<String, GitError> {
+    pub(crate) fn run(&self, dir: &Path, args: &[&str]) -> Result<String, GitError> {
         match self.output(dir, args)? {
             (Some(0), stdout, _) => Ok(stdout),
             (_, _, stderr) => Err(GitError::Failed {
@@ -168,7 +185,7 @@ impl Git {
     }
 
     /// For commands whose exit code 1 is an answer, not a failure.
-    fn check(&self, dir: &Path, args: &[&str]) -> Result<bool, GitError> {
+    pub(crate) fn check(&self, dir: &Path, args: &[&str]) -> Result<bool, GitError> {
         match self.output(dir, args)? {
             (Some(0), _, _) => Ok(true),
             (Some(1), _, _) => Ok(false),
