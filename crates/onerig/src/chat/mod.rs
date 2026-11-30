@@ -991,7 +991,11 @@ mod tests {
             })
             .unwrap();
         wait_idle(&mut h.app);
-        assert!(h.app.chat.lines.iter().any(|l| l.contains("done: branch")));
+        assert!(
+            h.app.chat.lines.iter().any(|l| l.contains("done: branch")),
+            "chat lines: {:#?}",
+            h.app.chat.lines
+        );
 
         // Frame loop & key press handling with TestBackend + panic/rebuild helpers.
         let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
