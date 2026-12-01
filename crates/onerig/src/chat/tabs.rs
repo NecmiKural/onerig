@@ -1170,14 +1170,13 @@ mod tests {
         screen.tabs[0].chat.side_busy = false;
         assert!(!screen.request_update());
         assert_eq!(screen.exit, ChatExit::Quit);
-        assert!(
-            screen.tabs[0]
-                .chat
-                .lines
-                .last()
-                .unwrap()
-                .contains("not installed with cargo install")
-        );
+        // Windows says it is not ready before it looks at the install.
+        let refusal = if cfg!(windows) {
+            "not ready on Windows"
+        } else {
+            "not installed with cargo install"
+        };
+        assert!(screen.tabs[0].chat.lines.last().unwrap().contains(refusal));
     }
 
     #[test]
