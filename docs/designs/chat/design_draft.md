@@ -312,8 +312,9 @@ to anything non-empty:
 **The command.** `/update` (slash popup: "install the newest onerig and
 reopen this session"):
 
-1. Refused while any tab works (section 6.9; with one tab: while its main
-   action or `/btw` turn works): "busy: <action> — /stop it first".
+1. Refused while any tab works (section 6.9). With one tab: while its main
+   action works, with section 6.5's busy message; while only its `/btw`
+   turn works, with `busy: btw — wait for its answer`.
 2. The install root is the binary's folder's parent (`~/.cargo` for
    `~/.cargo/bin/onerig`). When that folder is not named `bin` or the root
    has no `.crates2.json` listing `onerig`, it says this copy was not
@@ -330,9 +331,10 @@ reopen this session"):
    Enter, so the error stays readable.
 5. Then `main` starts the binary at the same path with
    `--session <id>` for every tab that was open, the active one last
-   (plus `--config <path>` when one was given on the command line, kept in
-   `ChatContext::given_config`). `--session` is a hidden, repeatable flag
-   that opens exactly those sessions as tabs. On Unix the restart is `exec`;
+   (plus `--config <path>` when one was given on the command line). `--session` is a hidden, repeatable flag
+   that opens exactly those sessions as tabs (until step 25, the last one
+   given); like `--continue` it stands alone, without a subcommand. On Unix
+   the restart is `exec`;
    `main` builds it as a `Command`, so tests never replace the test process.
 
 **Windows (step 24b).** Windows keeps a running `.exe` open, so cargo cannot
