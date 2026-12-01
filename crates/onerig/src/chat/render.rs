@@ -14,13 +14,17 @@ use crate::chat::style::{self, *};
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
 
-const OUROBOROS: [&str; 5] = [
-    "  ╭──────╮ ",
-    "╭─╯╭────╮╰╮",
-    "│  │    ◈▸│",
-    "╰─╮╰────╯╭╯",
-    "  ╰──────╯ ",
+/// The rig: a mast in the text colour and a sail in the accent, drawn in half
+/// blocks on the pixel grid of `docs/assets/onerig-logo-*.svg`.
+const RIG: [(&str, &str); 5] = [
+    ("█ ", "█▄▄"),
+    ("█ ", "████▄"),
+    ("█ ", "██████"),
+    ("█ ", "███████"),
+    ("█", ""),
 ];
+/// Columns the rig takes before the banner's text.
+const RIG_WIDTH: usize = 11;
 
 pub fn render(chat: &Chat, frame: &mut Frame) {
     let full = frame.area();
@@ -146,12 +150,15 @@ fn visible_rows(
 
 fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
     let ver = env!("CARGO_PKG_VERSION");
+    let sail = Style::new().fg(ACCENT);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
     if width < 54 {
         let mut lines = vec![
-            Line::styled(
-                format!("◈▸ o n e r i g  v{ver}"),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
+            Line::from(vec![
+                Span::raw("▌"),
+                Span::styled("▙", sail),
+                Span::styled(format!(" onerig  v{ver}"), bold),
+            ]),
             Line::styled("type / for commands · /model", Style::new().fg(MUTED)),
         ];
         if let Some(note) = &chat.update_note {
@@ -161,27 +168,28 @@ fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
     let info = [
-        format!("  o n e r i g  v{ver}"),
+        format!("  onerig  v{ver}"),
         "  one rig for every agent harness".into(),
         format!("  {}", chat.role_summary[0]),
         format!("  {}", chat.role_summary[2]),
         "  type / for commands · /model to configure".into(),
     ];
-    let ring_style = Style::new().fg(ACCENT);
-    let mut lines: Vec<Line<'static>> = OUROBOROS
+    let mut lines: Vec<Line<'static>> = RIG
         .iter()
         .zip(info)
         .enumerate()
-        .map(|(i, (ring, text))| {
+        .map(|(i, ((mast, cloth), text))| {
             let info_style = if i == 0 {
-                Style::new().add_modifier(Modifier::BOLD)
+                bold
             } else if i == 1 || i == 4 {
                 Style::new().fg(MUTED)
             } else {
                 Style::default()
             };
+            let pad = RIG_WIDTH - mast.chars().count() - cloth.chars().count();
             Line::from(vec![
-                Span::styled(*ring, ring_style),
+                Span::raw(*mast),
+                Span::styled(format!("{cloth}{}", " ".repeat(pad)), sail),
                 Span::styled(text, info_style),
             ])
         })
@@ -610,13 +618,13 @@ mod tests {
     }
 
     #[test]
-    fn renders_ouroboros_banner_slash_popup_and_adapts_on_resize() {
+    fn renders_rig_banner_slash_popup_and_adapts_on_resize() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut chat = Chat::new(&cfg);
 
         let startup_wide = screen_text(&chat, 100, 24);
-        assert!(startup_wide.contains("◈▸"));
-        assert!(startup_wide.contains("o n e r i g"));
+        assert!(startup_wide.contains("█ ███████"));
+        assert!(startup_wide.contains("onerig  v"));
 
         chat.input = "/".into();
         chat.cursor = 1;
@@ -627,10 +635,32 @@ mod tests {
 
         // Narrow & tiny resize never panics and stays responsive.
         let narrow = screen_text(&chat, 48, 14);
-        assert!(narrow.contains("o n e r i g"));
+        assert!(narrow.contains("▌▙ onerig"));
         chat.open_picker(&cfg);
         let tiny_picker = screen_text(&chat, 24, 9);
         assert!(tiny_picker.contains("Models"));
+    }
+
+    #[test]
+    fn the_rig_has_a_mast_in_the_text_colour_and_a_sail_in_the_accent() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        let wide = screen_buffer(&chat, 100, 24);
+        let y = (0..wide.area.height)
+            .find(|&y| row_text(&wide, y).contains("█ ███████"))
+            .expect("the rig's widest row is on screen");
+        let mast = column_of(&row_text(&wide, y), "█ ███████");
+        assert_eq!(wide[(mast, y)].fg, Color::Reset);
+        assert_eq!(wide[(mast + 2, y)].fg, ACCENT);
+
+        let narrow = screen_buffer(&chat, 48, 14);
+        let y = (0..narrow.area.height)
+            .find(|&y| row_text(&narrow, y).contains("▌▙"))
+            .expect("the small rig is on screen");
+        let mast = column_of(&row_text(&narrow, y), "▌▙");
+        assert_eq!(narrow[(mast, y)].fg, Color::Reset);
+        assert_eq!(narrow[(mast + 1, y)].fg, ACCENT);
     }
 
     #[test]
@@ -741,9 +771,9 @@ mod tests {
         let buffer = screen_buffer(&chat, 100, 30);
 
         let title_y = (0..buffer.area.height)
-            .find(|&y| row_text(&buffer, y).contains("o n e r i g"))
+            .find(|&y| row_text(&buffer, y).contains("onerig  v"))
             .expect("the banner title is on screen");
-        let title_x = column_of(&row_text(&buffer, title_y), "o n e r i g");
+        let title_x = column_of(&row_text(&buffer, title_y), "onerig  v");
         assert!(buffer[(title_x, title_y)].modifier.contains(Modifier::BOLD));
 
         let hint_y = (0..buffer.area.height)

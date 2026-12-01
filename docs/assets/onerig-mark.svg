@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="256" height="256" shape-rendering="crispEdges" role="img" aria-label="onerig">
+  <title>onerig</title>
+  <rect width="16" height="16" rx="3" fill="#0D1117"/>
+  <path fill="#E6EDF3" d="M3.5 3h1v1h-1zM3.5 4h1v1h-1zM3.5 5h1v1h-1zM3.5 6h1v1h-1zM3.5 7h1v1h-1zM3.5 8h1v1h-1zM3.5 9h1v1h-1zM3.5 10h1v1h-1zM3.5 11h1v1h-1zM3.5 12h1v1h-1z"/>
+  <path fill="#3CCFC4" d="M5.5 3h1v1h-1zM5.5 4h3v1h-3zM5.5 5h4v1h-4zM5.5 6h5v1h-5zM5.5 7h6v1h-6zM5.5 8h6v1h-6zM5.5 9h7v1h-7zM5.5 10h7v1h-7z"/>
+</svg>

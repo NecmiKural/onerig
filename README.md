@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/onerig-logo-dark.svg">
+    <img alt="onerig" src="docs/assets/onerig-logo-light.svg" width="320">
+  </picture>
+</p>
+
 # onerig
 
 One rig for every agent harness: Claude Code plans and reviews, cheaper coding
