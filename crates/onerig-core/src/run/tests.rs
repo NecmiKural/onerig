@@ -972,7 +972,13 @@ fn a_pinned_lane_out_of_quota_pauses_instead_of_falling_back() {
     let paused = paused(&finished);
     assert_eq!(paused.reason, PauseReason::NoLane);
     assert!(paused.message.starts_with("w1: quota exhausted"));
-    assert!(!paused.message.contains("w2"));
+    // A word, not a substring: temporary paths in the message are random.
+    assert!(
+        !paused
+            .message
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "w2")
+    );
 }
 
 #[test]
