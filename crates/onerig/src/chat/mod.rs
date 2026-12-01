@@ -1135,14 +1135,13 @@ mod tests {
         let mut h = make_harness(vec![], false, "u1");
 
         assert!(!h.app.request_update());
-        assert!(
-            h.app
-                .chat
-                .lines
-                .last()
-                .unwrap()
-                .contains("not installed with cargo install")
-        );
+        // Windows says it is not ready before it looks at the install.
+        let refusal = if cfg!(windows) {
+            "not ready on Windows"
+        } else {
+            "not installed with cargo install"
+        };
+        assert!(h.app.chat.lines.last().unwrap().contains(refusal));
 
         h.app.chat.side_busy = true;
         assert!(!h.app.request_update());
