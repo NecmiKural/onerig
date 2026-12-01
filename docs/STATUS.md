@@ -1,11 +1,16 @@
 # Status: where the work stands
 
-Last updated 2026-12-01 (v0.2.5 plus steps 23b and 25, unreleased). Update this file in the same
+Last updated 2026-12-01 (v0.2.6). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.2.5 is on crates.io (`onerig`, `onerig-core`), adding the chat
+- onerig 0.2.6 is on crates.io (`onerig`, `onerig-core`), adding tabs
+  (step 25: several sessions in one screen, working at the same time, with
+  `/new`, `/tab`, `/close`, `/sessions` and Ctrl-T/N/P) and the rig logo in the
+  README and the chat banner (step 23b). It is the first version `/update`
+  can install from an earlier one.
+- onerig 0.2.5 added the chat
   screen's calm look (step 23), `/update` with a daily update check on Unix
   (step 24), the M365 lane through `pi` (step 11, run live on Windows),
   native Windows (step 10), the worker guard and plain-folder snapshots
