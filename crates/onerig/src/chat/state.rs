@@ -21,7 +21,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 5] = [
+const SLASH_COMMANDS: [SlashCommand; 6] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -44,6 +44,12 @@ const SLASH_COMMANDS: [SlashCommand; 5] = [
         name: "/stop",
         usage: "/stop",
         description: "stop the active planner or worker run",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/update",
+        usage: "/update",
+        description: "install the newest onerig and reopen this session",
         takes_arg: false,
     },
     SlashCommand {
@@ -80,6 +86,7 @@ pub enum CommandAction {
     OpenModelPicker,
     SaveConfig(Config, String),
     StopMain,
+    Update,
     Quit,
 }
 
@@ -101,6 +108,7 @@ pub struct Chat {
     pub agy_models: Vec<(String, String)>,
     pub opencode_models: Vec<(String, String)>,
     pub slash_selected: usize,
+    pub update_note: Option<String>,
 }
 
 impl Chat {
@@ -122,6 +130,7 @@ impl Chat {
             agy_models: Vec::new(),
             opencode_models: Vec::new(),
             slash_selected: 0,
+            update_note: None,
         };
         chat.refresh_config(config);
         chat
@@ -512,6 +521,7 @@ impl Chat {
         match raw {
             "/go" => CommandAction::Go,
             "/model" => CommandAction::OpenModelPicker,
+            "/update" => CommandAction::Update,
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
             _ if raw.starts_with('/') => {
                 self.push_system(&format!("unknown command: {raw}"));
@@ -835,5 +845,31 @@ mod tests {
         chat.handle_key(key(KeyCode::Up), &cfg);
         chat.handle_key(key(KeyCode::Esc), &cfg);
         assert!(chat.input.is_empty());
+    }
+
+    #[test]
+    fn update_is_dispatched_only_when_idle() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(type_line(&mut chat, &cfg, "/update"), CommandAction::Update);
+
+        chat.main_busy = Some("run".into());
+        assert_eq!(type_line(&mut chat, &cfg, "/update"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("busy: run"));
+    }
+
+    #[test]
+    fn the_slash_popup_lists_update_for_up() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for ch in "/up".chars() {
+            chat.handle_key(key(KeyCode::Char(ch)), &cfg);
+        }
+
+        let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
+        assert_eq!(names, ["/update"]);
     }
 }

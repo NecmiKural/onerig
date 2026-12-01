@@ -25,6 +25,21 @@ pub struct Lanes {
     guard_warning: Option<String>,
 }
 
+/// The binary's path, read once at start (design section 6.8).
+static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Remembers the path `main` read and canonicalised; a second set is ignored.
+pub fn remember_exe(path: PathBuf) {
+    let _ = EXE.set(path);
+}
+
+fn exe_or_current(remembered: Option<&PathBuf>) -> std::io::Result<PathBuf> {
+    match remembered {
+        Some(path) => Ok(path.clone()),
+        None => std::env::current_exe(),
+    }
+}
+
 impl Lanes {
     /// `data_home` is where lanes that need a directory of their own keep it.
     pub fn build(
@@ -45,7 +60,7 @@ impl Lanes {
             None => None,
         };
         let (guard, guard_warning) =
-            match onerig_core::guard::install(data_home, &std::env::current_exe()?) {
+            match onerig_core::guard::install(data_home, &exe_or_current(EXE.get())?) {
                 Ok(dir) => (Some(dir), None),
                 Err(error) => (
                     None,
@@ -157,8 +172,8 @@ pub fn vendor_terms_warning(config: &Config) -> Option<String> {
             continue;
         }
         match lane.harness {
-            HarnessKind::Agy if agy.is_none() => agy = Some(agy_warning(name)),
-            HarnessKind::Pi if pi.is_none() => pi = Some(pi_warning(name)),
+            HarnessKind::Agy if agy.is_none() => agy = Some(vendor_warning(name, AGY_MESSAGE)),
+            HarnessKind::Pi if pi.is_none() => pi = Some(vendor_warning(name, PI_MESSAGE)),
             _ => {}
         }
     }
@@ -166,19 +181,16 @@ pub fn vendor_terms_warning(config: &Config) -> Option<String> {
     (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
-fn agy_warning(name: &str) -> String {
-    format!(
-        "onerig: warning: lane {name} drives agy directly. Google's Antigravity terms and FAQ \
-         treat driving agy from another agent on a consumer sign-in as a breach that can lead to \
-         account suspension; you enabled it at your own risk."
-    )
-}
+const AGY_MESSAGE: &str = "drives agy directly. Google's Antigravity terms and FAQ treat \
+                           driving agy from another agent on a consumer sign-in as a breach \
+                           that can lead to account suspension; you enabled it at your own risk.";
 
-fn pi_warning(name: &str) -> String {
-    format!(
-        "onerig: warning: lane {name} sends code to Microsoft 365 Copilot through an unofficial \
-         proxy on your work account; your employer's policy or Microsoft's terms may forbid this."
-    )
+const PI_MESSAGE: &str = "sends code to Microsoft 365 Copilot through an unofficial proxy on \
+                          your work account; your employer's policy or Microsoft's terms may \
+                          forbid this.";
+
+fn vendor_warning(name: &str, message: &str) -> String {
+    format!("onerig: warning: lane {name} {message}")
 }
 
 impl Runner for Lanes {
@@ -317,6 +329,17 @@ mod tests {
     #[test]
     fn the_lanes_runner_can_move_to_a_worker_thread() {
         can_move_to_a_thread::<Lanes>();
+    }
+
+    #[test]
+    fn the_remembered_exe_wins_over_the_running_binary() {
+        let remembered = PathBuf::from("/somewhere/onerig");
+
+        assert_eq!(exe_or_current(Some(&remembered)).unwrap(), remembered);
+        assert_eq!(
+            exe_or_current(None).unwrap(),
+            std::env::current_exe().unwrap()
+        );
     }
 
     const PI_LANE: &str = "\n[lanes.m365]\nharness = \"pi\"\nmodel = \"gpt-5.5-think-deeper\"\n\

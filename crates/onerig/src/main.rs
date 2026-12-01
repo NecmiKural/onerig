@@ -6,6 +6,7 @@ mod doctor;
 mod lanes;
 mod plain;
 mod tui;
+mod update;
 
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,9 @@ struct Cli {
     /// Reopen the latest chat session in the current repository.
     #[arg(long = "continue")]
     resume_session: bool,
+    /// Open this session as a tab; repeatable and internal, used by `/update`.
+    #[arg(long = "session", value_name = "ID", hide = true)]
+    sessions: Vec<String>,
     /// Configuration file; default $XDG_CONFIG_HOME/onerig/config.toml.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -106,6 +110,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(code) = answer_early(&cli)? {
         return Ok(code);
     }
+    let exe = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .context("cannot find onerig's own binary")?;
+    lanes::remember_exe(exe.clone());
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let (cfg_path, is_default, data) = select_config(&cli, &cwd)?;
     let Some(config) = load_config(&cfg_path, is_default)? else {
@@ -113,8 +121,13 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     let stop = watch_signals()?;
 
+    let launch = ChatLaunch {
+        reopen: reopen_mode(&cli.sessions, cli.resume_session),
+        config_arg: cli.config.clone(),
+        exe,
+    };
     let Some(command) = cli.command else {
-        return run_chat(config, cfg_path, &cwd, data, stop, cli.resume_session);
+        return run_chat(config, cfg_path, &cwd, data, stop, launch);
     };
     dispatch_command(&command, &config, &cwd, &data, &stop)
 }
@@ -136,11 +149,38 @@ fn select_config(cli: &Cli, cwd: &Path) -> anyhow::Result<(PathBuf, bool, PathBu
     Ok((path, is_default, data))
 }
 
-/// `--continue` must stand alone, and `undo` is answered before any runner,
-/// configuration or terminal is needed.
+/// Which session the screen opens.
+enum Reopen {
+    New,
+    Latest,
+    /// The ids `--session` gave, the last one opening until tabs arrive.
+    Ids(Vec<String>),
+}
+
+impl Reopen {
+    fn is_resume(&self) -> bool {
+        !matches!(self, Reopen::New)
+    }
+}
+
+fn reopen_mode(sessions: &[String], resume: bool) -> Reopen {
+    if !sessions.is_empty() {
+        Reopen::Ids(sessions.to_vec())
+    } else if resume {
+        Reopen::Latest
+    } else {
+        Reopen::New
+    }
+}
+
+/// `--continue` and `--session` must stand alone, and `undo` is answered
+/// before any runner, configuration or terminal is needed.
 fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     if cli.resume_session && cli.command.is_some() {
         bail!("--continue can only be used without a subcommand");
+    }
+    if !cli.sessions.is_empty() && cli.command.is_some() {
+        bail!("--session can only be used without a subcommand");
     }
     if matches!(cli.command, Some(Command::Undo)) {
         let data = data_dir()?;
@@ -179,28 +219,63 @@ fn dispatch_command(
     run_session(&session, &mut runner, plain_wanted)
 }
 
+/// What the chat screen needs from the command line besides the configuration.
+struct ChatLaunch {
+    reopen: Reopen,
+    /// `--config` as given, passed on when `/update` restarts onerig.
+    config_arg: Option<PathBuf>,
+    exe: PathBuf,
+}
+
 fn run_chat(
     config: Config,
     config_path: PathBuf,
     cwd: &Path,
     data_home: PathBuf,
     stop: Halt,
-    resume: bool,
+    launch: ChatLaunch,
 ) -> anyhow::Result<ExitCode> {
-    let main_repo = chat::ensure_session_repo(cwd)?;
-    let session = open_chat_session(&main_repo, resume)?;
+    let ChatLaunch {
+        reopen,
+        config_arg,
+        exe,
+    } = launch;
+    let (main_repo, session) = open_chat(cwd, &reopen)?;
     ensure_interactive_terminal()?;
-    let _lock = session.lock()?;
-    chat::run(chat::ChatContext {
+    let lock = session.lock()?;
+    let resume = reopen.is_resume();
+    let exit = chat::run(chat::ChatContext {
         config,
         config_path,
         main_repo,
-        data_home,
+        data_home: data_home.clone(),
         stop,
         session,
         resume,
+        exe: exe.clone(),
     })?;
-    Ok(ExitCode::SUCCESS)
+    drop(lock);
+    finish_chat(exit, &exe, &data_home, config_arg.as_deref())
+}
+
+fn open_chat(cwd: &Path, reopen: &Reopen) -> anyhow::Result<(PathBuf, SessionDir)> {
+    let main_repo = chat::ensure_session_repo(cwd)?;
+    let session = open_chat_session(&main_repo, reopen)?;
+    Ok((main_repo, session))
+}
+
+fn finish_chat(
+    exit: chat::ChatExit,
+    exe: &Path,
+    data_home: &Path,
+    config_arg: Option<&Path>,
+) -> anyhow::Result<ExitCode> {
+    match exit {
+        chat::ChatExit::Quit => Ok(ExitCode::SUCCESS),
+        chat::ChatExit::Update { sessions } => {
+            update::install_and_restart(exe, data_home, &sessions, config_arg)
+        }
+    }
 }
 
 fn ensure_interactive_terminal() -> anyhow::Result<()> {
@@ -210,14 +285,28 @@ fn ensure_interactive_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_chat_session(main_repo: &Path, resume: bool) -> anyhow::Result<SessionDir> {
-    if !resume {
-        let id = chat::new_session_id(std::process::id());
-        return Ok(SessionDir::create(main_repo, &id)?);
+fn open_chat_session(main_repo: &Path, reopen: &Reopen) -> anyhow::Result<SessionDir> {
+    match reopen {
+        Reopen::New => new_session(main_repo),
+        Reopen::Latest => latest_session(main_repo),
+        Reopen::Ids(ids) => opened_session(main_repo, ids),
     }
+}
+
+fn new_session(main_repo: &Path) -> anyhow::Result<SessionDir> {
+    let id = chat::new_session_id(std::process::id());
+    Ok(SessionDir::create(main_repo, &id)?)
+}
+
+fn latest_session(main_repo: &Path) -> anyhow::Result<SessionDir> {
     let id = SessionDir::latest(main_repo)?
         .context("there is no session to continue in this repository")?;
     Ok(SessionDir::open(main_repo, &id)?)
+}
+
+fn opened_session(main_repo: &Path, ids: &[String]) -> anyhow::Result<SessionDir> {
+    let id = ids.last().context("--session needs a session id")?;
+    Ok(SessionDir::open(main_repo, id)?)
 }
 
 fn run_doctor(config: &Config, runner: &mut lanes::Lanes) -> ExitCode {
@@ -568,6 +657,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
     use std::io::Cursor;
 
     #[test]
@@ -836,5 +926,61 @@ model = "deepseek-flash"
         .unwrap_err();
 
         assert!(error.to_string().contains(&local.display().to_string()));
+    }
+
+    #[test]
+    fn session_ids_are_repeatable_and_hidden() {
+        let cli = Cli::try_parse_from(["onerig", "--session", "a", "--session", "b"]).unwrap();
+
+        assert_eq!(cli.sessions, vec!["a", "b"]);
+        assert!(
+            !Cli::command()
+                .render_help()
+                .to_string()
+                .contains("--session")
+        );
+    }
+
+    #[test]
+    fn a_session_flag_stands_alone() {
+        let cli = Cli::try_parse_from(["onerig", "--session", "a", "run", "x"]).unwrap();
+
+        assert!(answer_early(&cli).is_err());
+    }
+
+    #[test]
+    fn ids_open_that_session_even_when_a_newer_one_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        SessionDir::create(dir.path(), "s1").unwrap();
+        SessionDir::create(dir.path(), "s2").unwrap();
+
+        let session = open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into()])).unwrap();
+
+        assert_eq!(session.path().file_name().unwrap(), "s1");
+    }
+
+    #[test]
+    fn finishing_quits_cleanly_or_hands_the_update_to_the_installer() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            finish_chat(chat::ChatExit::Quit, dir.path(), dir.path(), None).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let error = finish_chat(
+            chat::ChatExit::Update {
+                sessions: vec!["s".into()],
+            },
+            &dir.path().join("onerig"),
+            dir.path(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not installed with cargo install")
+        );
     }
 }

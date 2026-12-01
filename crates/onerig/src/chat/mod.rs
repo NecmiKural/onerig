@@ -26,6 +26,7 @@ use crate::chat::format::LogFormatter;
 use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
 use crate::chat::state::{Chat, CommandAction};
 use crate::lanes::{Lanes, vendor_terms_warning};
+use crate::update;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -37,6 +38,14 @@ pub struct ChatContext {
     pub stop: Halt,
     pub session: SessionDir,
     pub resume: bool,
+    pub exe: PathBuf,
+}
+
+/// Why the screen closed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChatExit {
+    Quit,
+    Update { sessions: Vec<String> },
 }
 
 enum BgEvent {
@@ -47,15 +56,22 @@ enum BgEvent {
     SideTurnDone(TurnResult),
     SidePanicked(String),
     Models(onerig_core::config::HarnessKind, Vec<(String, String)>),
+    UpdateAvailable(String),
 }
 
-pub fn run(ctx: ChatContext) -> anyhow::Result<()> {
-    let mut app = App::new(ctx)?;
+pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
+    let app = App::new(ctx)?;
+    run_screen(app)
+}
+
+fn run_screen(mut app: App) -> anyhow::Result<ChatExit> {
+    app.start_update_check();
     let mut terminal = ratatui::init();
     let result = app.event_loop(&mut terminal);
     app.shutdown();
     ratatui::restore();
-    result
+    result?;
+    Ok(app.exit)
 }
 
 struct App {
@@ -65,6 +81,8 @@ struct App {
     data_home: PathBuf,
     main_halt: Halt,
     session: SessionDir,
+    exe: PathBuf,
+    exit: ChatExit,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
     chat: Chat,
@@ -72,6 +90,7 @@ struct App {
     runner: Option<Lanes>,
     main_thread: Option<JoinHandle<()>>,
     side_thread: Option<JoinHandle<()>>,
+    update_thread: Option<JoinHandle<()>>,
     record_next_run: Option<bool>,
     agy_fetched: bool,
     opencode_fetched: bool,
@@ -93,12 +112,15 @@ impl App {
             data_home: ctx.data_home,
             main_halt: ctx.stop,
             session: ctx.session,
+            exe: ctx.exe,
+            exit: ChatExit::Quit,
             transcript: Vec::new(),
             raw_seq,
             formatter: LogFormatter::default(),
             runner: Some(runner),
             main_thread: None,
             side_thread: None,
+            update_thread: None,
             record_next_run: None,
             agy_fetched: false,
             opencode_fetched: false,
@@ -127,6 +149,23 @@ impl App {
         }
         self.transcript = records;
         Ok(())
+    }
+
+    /// The daily check; started from `run`, not `new`, so tests never touch
+    /// the network.
+    fn start_update_check(&mut self) {
+        if !update::check_enabled(std::env::var_os(update::NO_CHECK_ENV).as_deref()) {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.update_thread = Some(update::spawn_check(
+            self.exe.clone(),
+            self.data_home.clone(),
+            self.main_halt.with_shared_quit(),
+            move |latest| {
+                let _ = tx.send(BgEvent::UpdateAvailable(latest));
+            },
+        ));
     }
 
     fn replay_run(&mut self, run_id: &str) {
@@ -214,6 +253,7 @@ impl App {
             BgEvent::SideTurnDone(result) => self.on_side_turn_done(result),
             BgEvent::SidePanicked(err) => self.on_side_panic(&err),
             BgEvent::Models(kind, models) => self.chat.set_harness_models(kind, models),
+            BgEvent::UpdateAvailable(latest) => self.chat.update_note = Some(latest),
         }
     }
 
@@ -301,9 +341,37 @@ impl App {
             CommandAction::SaveConfig(new_cfg, summary) => {
                 self.apply_new_config(new_cfg, &summary);
             }
+            CommandAction::Update => return Ok(self.request_update()),
             other => self.dispatch_work_action(other),
         }
         Ok(false)
+    }
+
+    /// `/update` asks for an install and a restart; true means the screen quits.
+    fn request_update(&mut self) -> bool {
+        if self.chat.side_busy {
+            self.chat.push_system("busy: btw — wait for its answer");
+            return false;
+        }
+        if cfg!(windows) {
+            self.chat.push_system(
+                "/update is not ready on Windows yet: quit and run `cargo install onerig --locked`",
+            );
+            return false;
+        }
+        if let Err(message) = update::install_root(&self.exe) {
+            self.chat.push_system(&message);
+            return false;
+        }
+        let session = self
+            .session
+            .path()
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.exit = ChatExit::Update {
+            sessions: vec![session],
+        };
+        true
     }
 
     fn dispatch_work_action(&mut self, action: CommandAction) {
@@ -319,6 +387,7 @@ impl App {
             | CommandAction::OpenModelPicker
             | CommandAction::SaveConfig(_, _)
             | CommandAction::StopMain
+            | CommandAction::Update
             | CommandAction::Quit => {}
         }
     }
@@ -607,6 +676,7 @@ impl App {
         self.main_halt.stop();
         join_thread(&mut self.main_thread);
         join_thread(&mut self.side_thread);
+        join_thread(&mut self.update_thread);
     }
 }
 
@@ -760,6 +830,7 @@ mod tests {
             stop: Halt::new(),
             session,
             resume,
+            exe: PathBuf::from("/nonexistent/onerig"),
         })
         .unwrap();
         Harness { _tmp: tmp, app }
@@ -915,6 +986,7 @@ mod tests {
             stop: Halt::new(),
             session: SessionDir::open(&repo, "s1").unwrap(),
             resume: true,
+            exe: PathBuf::from("/nonexistent/onerig"),
         })
         .unwrap();
         assert!(
@@ -1056,5 +1128,57 @@ mod tests {
             &h.app.main_repo,
             &bytes
         ));
+    }
+
+    #[test]
+    fn update_refuses_outside_a_cargo_install_and_btw_and_otherwise_exits() {
+        let mut h = make_harness(vec![], false, "u1");
+
+        assert!(!h.app.request_update());
+        assert!(
+            h.app
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("not installed with cargo install")
+        );
+
+        h.app.chat.side_busy = true;
+        assert!(!h.app.request_update());
+        assert!(h.app.chat.lines.last().unwrap().contains("busy: btw"));
+        h.app.chat.side_busy = false;
+
+        if cfg!(windows) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("onerig");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            tmp.path().join(".crates2.json"),
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+        h.app.exe = exe;
+
+        assert!(h.app.handle_action(CommandAction::Update).unwrap());
+        assert_eq!(
+            h.app.exit,
+            ChatExit::Update {
+                sessions: vec!["u1".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_background_update_note_reaches_the_chat() {
+        let mut h = make_harness(vec![], false, "u2");
+
+        h.app.on_bg(BgEvent::UpdateAvailable("9.9.9".into()));
+
+        assert_eq!(h.app.chat.update_note.as_deref(), Some("9.9.9"));
     }
 }

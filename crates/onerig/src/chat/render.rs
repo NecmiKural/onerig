@@ -147,14 +147,18 @@ fn visible_rows(
 fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
     let ver = env!("CARGO_PKG_VERSION");
     if width < 54 {
-        return vec![
+        let mut lines = vec![
             Line::styled(
                 format!("◈▸ o n e r i g  v{ver}"),
                 Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Line::styled("type / for commands · /model", Style::new().fg(MUTED)),
-            Line::from(""),
         ];
+        if let Some(note) = &chat.update_note {
+            lines.push(update_banner_line(note, false));
+        }
+        lines.push(Line::from(""));
+        return lines;
     }
     let info = [
         format!("  o n e r i g  v{ver}"),
@@ -182,8 +186,25 @@ fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
             ])
         })
         .collect();
+    if let Some(note) = &chat.update_note {
+        lines.push(update_banner_line(note, true));
+    }
     lines.push(Line::from(""));
     lines
+}
+
+/// The one banner line a newer release adds (design section 6.8).
+fn update_banner_line(note: &str, indent: bool) -> Line<'static> {
+    let mut spans = Vec::new();
+    if indent {
+        spans.push(Span::raw(" ".repeat(13)));
+    }
+    spans.push(Span::styled("/update", Style::new().fg(ACCENT)));
+    spans.push(Span::styled(
+        format!(" to install v{note}"),
+        Style::new().fg(MUTED),
+    ));
+    Line::from(spans)
 }
 
 fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
@@ -756,5 +777,17 @@ mod tests {
         assert!(!screen_text(&chat, 11, 9).contains("Models"));
         assert!(screen_text(&chat, 30, 5).contains("Models"));
         assert!(!screen_text(&chat, 30, 4).contains("Models"));
+    }
+
+    #[test]
+    fn a_newer_version_adds_the_update_note_to_the_banner() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+
+        assert!(!screen_text(&chat, 100, 24).contains("/update to install"));
+
+        chat.update_note = Some("9.9.9".into());
+        assert!(screen_text(&chat, 100, 24).contains("/update to install v9.9.9"));
+        assert!(screen_text(&chat, 48, 14).contains("/update to install v9.9.9"));
     }
 }
