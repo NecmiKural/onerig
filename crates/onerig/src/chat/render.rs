@@ -7,12 +7,14 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::chat::picker::ModelPicker;
+use crate::chat::picker::PickerView;
 use crate::chat::state::{Chat, SlashCommand};
 use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
+/// The logo and the gap before the tab strip.
+const LOGO_WIDTH: usize = 11;
 
 /// The rig: a mast in the text colour and a sail in the accent, drawn in half
 /// blocks on the pixel grid of `docs/assets/onerig-logo-*.svg`.
@@ -26,15 +28,19 @@ const RIG: [(&str, &str); 5] = [
 /// Columns the rig takes before the banner's text.
 const RIG_WIDTH: usize = 11;
 
-/// What a frame draws: the active tab's conversation and the strip's labels.
-/// The tab strip itself is part B, so `titles` and `active` are carried but
-/// not drawn yet.
+/// One tab in the strip.
+pub struct TabLabel {
+    pub title: String,
+    pub working: bool,
+}
+
+/// What a frame draws: the active tab's conversation, the strip's labels, and
+/// the session list when it is open.
 pub struct View<'a> {
     pub chat: &'a Chat,
-    #[allow(dead_code)]
-    pub titles: Vec<String>,
-    #[allow(dead_code)]
+    pub tabs: Vec<TabLabel>,
     pub active: usize,
+    pub modal: Option<PickerView>,
 }
 
 pub fn render(view: &View, frame: &mut Frame) {
@@ -48,7 +54,7 @@ pub fn render(view: &View, frame: &mut Frame) {
     ])
     .areas(full);
 
-    render_title(chat, frame, title);
+    render_title(view, frame, title);
     if body.width >= MIN_PANEL_COLS && body.height >= 8 {
         let [left, right] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(PANEL_WIDTH)]).areas(body);
@@ -57,33 +63,116 @@ pub fn render(view: &View, frame: &mut Frame) {
     } else {
         render_conversation(chat, frame, body);
     }
-    render_input(chat, frame, input);
+    render_input(chat, frame, input, view.modal.is_some());
     render_footer(chat, frame, footer);
 
     if let Some(picker) = &chat.picker {
-        render_picker(picker, frame, full);
+        render_picker_view(&picker.view(), frame, full);
+    } else if let Some(modal) = &view.modal {
+        render_picker_view(modal, frame, full);
     } else {
         render_slash_popup(chat, frame, input, full);
     }
 }
 
-fn render_title(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let left = Line::from(vec![
-        Span::styled(
-            " ◈ onerig",
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
+fn render_title(view: &View, frame: &mut Frame, area: Rect) {
+    let mut right = status_spans(view.chat);
+    right.push(Span::raw(" "));
+    let right_width: usize = right.iter().map(|span| span.content.chars().count()).sum();
+
+    // The rig logo's sail, then the name; the strip follows when there is
+    // more than one tab, the version when there is not.
+    let mut left = vec![
+        Span::styled(" ◣", Style::new().fg(ACCENT)),
+        Span::raw(" "),
+        Span::styled("onerig", Style::new().add_modifier(Modifier::BOLD)),
+    ];
+    if view.tabs.len() > 1 {
+        let available = usize::from(area.width).saturating_sub(LOGO_WIDTH + right_width + 2);
+        left.push(Span::raw("  "));
+        left.extend(tab_strip(&view.tabs, view.active, available));
+    } else {
+        left.push(Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::new().fg(MUTED),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(left), area);
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(left)), area);
 
-    let mut spans = status_spans(chat);
-    spans.push(Span::raw(" "));
-    let right = Paragraph::new(Line::from(spans)).alignment(Alignment::Right);
+    let right = Paragraph::new(Line::from(right)).alignment(Alignment::Right);
     frame.render_widget(right, area);
+}
+
+fn tab_strip(labels: &[TabLabel], active: usize, available: usize) -> Vec<Span<'static>> {
+    if labels.get(active).is_none() {
+        return Vec::new();
+    }
+    let full = tab_labels(labels, active, 18);
+    if spans_width(&full) <= available {
+        return full;
+    }
+    let short = tab_labels(labels, active, 8);
+    if spans_width(&short) <= available {
+        return short;
+    }
+    active_label(labels, active)
+}
+
+fn tab_labels(labels: &[TabLabel], active: usize, title_width: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" │ ", Style::new().fg(MUTED)));
+        }
+        if index == active {
+            spans.push(Span::styled(
+                format!("{} ", index + 1),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                fit(&label.title, title_width),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("{} {}", index + 1, fit(&label.title, title_width)),
+                Style::new().fg(MUTED),
+            ));
+        }
+        if label.working {
+            spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
+        }
+    }
+    spans
+}
+
+fn active_label(labels: &[TabLabel], active: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if active > 0 {
+        spans.push(Span::styled(format!("‹{active} "), Style::new().fg(MUTED)));
+    }
+    if let Some(label) = labels.get(active) {
+        spans.push(Span::styled(
+            format!("{} ", active + 1),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            fit(&label.title, 18),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        if label.working {
+            spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
+        }
+    }
+    let after = labels.len().saturating_sub(active + 1);
+    if after > 0 {
+        spans.push(Span::styled(format!(" {after}›"), Style::new().fg(MUTED)));
+    }
+    spans
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.chars().count()).sum()
 }
 
 fn status_spans(chat: &Chat) -> Vec<Span<'static>> {
@@ -342,13 +431,13 @@ fn panel_lane_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_input(chat: &Chat, frame: &mut Frame, area: Rect) {
+fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     let line = Line::from(vec![
         Span::styled("› ", Style::new().fg(ACCENT)),
         Span::raw(chat.input.clone()),
     ]);
     frame.render_widget(Paragraph::new(line).block(style::frame()), area);
-    if chat.picker.is_none() && area.width > 4 && area.height > 2 {
+    if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
         let prefix = 2u16;
         let offset = u16::try_from(chat.cursor).unwrap_or(u16::MAX);
         let max_x = area.x + area.width.saturating_sub(2);
@@ -397,11 +486,10 @@ fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
     spans
 }
 
-fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
+fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     if area.width < 12 || area.height < 5 {
         return;
     }
-    let view = picker.view();
     let max_w = area.width.min(74);
     let width = area.width.saturating_sub(6).clamp(12, max_w);
     let max_h = area.height.saturating_sub(2).max(5);
@@ -433,7 +521,7 @@ fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(format!(" {}", view.footer)));
 
     let widget = Paragraph::new(lines)
-        .block(style::frame().title(view.title))
+        .block(style::frame().title(view.title.clone()))
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
 }
@@ -481,6 +569,8 @@ fn slash_popup_lines<'a>(matches: &[&'static SlashCommand], selected: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::picker::PickerLine;
+    use crate::chat::sessions::{SessionEntry, SessionPicker};
     use crate::chat::state::RunPanel;
     use onerig_core::config::{EXAMPLE, parse};
     use onerig_core::plan::{Plan, Task};
@@ -493,14 +583,22 @@ mod tests {
     fn view(chat: &Chat) -> View<'_> {
         View {
             chat,
-            titles: vec!["s1".into()],
+            tabs: vec![TabLabel {
+                title: "s1".into(),
+                working: false,
+            }],
             active: 0,
+            modal: None,
         }
     }
 
     fn screen_buffer(chat: &Chat, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        screen_buffer_of(&view(chat), width, height)
+    }
+
+    fn screen_buffer_of(view: &View, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render(&view(chat), frame)).unwrap();
+        terminal.draw(|frame| render(view, frame)).unwrap();
         terminal.backend().buffer().clone()
     }
 
@@ -510,6 +608,14 @@ mod tests {
         u16::try_from(row[..byte].chars().count()).expect("the column fits")
     }
 
+    /// Where needle first appears on screen, as (column, row).
+    fn position_of(buffer: &ratatui::buffer::Buffer, needle: &str) -> (u16, u16) {
+        let y = (0..buffer.area.height)
+            .find(|&y| row_text(buffer, y).contains(needle))
+            .expect("the text is on screen");
+        (column_of(&row_text(buffer, y), needle), y)
+    }
+
     fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
         (0..buffer.area.width)
             .map(|x| buffer[(x, y)].symbol().to_string())
@@ -517,7 +623,11 @@ mod tests {
     }
 
     fn screen_text(chat: &Chat, width: u16, height: u16) -> String {
-        let buffer = screen_buffer(chat, width, height);
+        screen_text_of(&view(chat), width, height)
+    }
+
+    fn screen_text_of(view: &View, width: u16, height: u16) -> String {
+        let buffer = screen_buffer_of(view, width, height);
         (0..buffer.area.height)
             .map(|y| row_text(&buffer, y))
             .collect::<Vec<_>>()
@@ -653,9 +763,13 @@ mod tests {
         assert!(with_slash.contains("/model"));
         assert!(with_slash.contains("/btw <question>"));
 
-        // Narrow & tiny resize never panics and stays responsive.
+        // Narrow & tiny resize never panics and stays responsive. The command
+        // popup of ten rows now covers the banner at this height, so the input
+        // is cleared first.
+        chat.input.clear();
+        chat.cursor = 0;
         let narrow = screen_text(&chat, 48, 14);
-        assert!(narrow.contains("▌▙ onerig"));
+        assert!(narrow.contains("▌▙ onerig"), "narrow: {narrow}");
         chat.open_picker(&cfg);
         let tiny_picker = screen_text(&chat, 24, 9);
         assert!(tiny_picker.contains("Models"));
@@ -681,6 +795,50 @@ mod tests {
         let mast = column_of(&row_text(&narrow, y), "▌▙");
         assert_eq!(narrow[(mast, y)].fg, Color::Reset);
         assert_eq!(narrow[(mast + 1, y)].fg, ACCENT);
+    }
+
+    #[test]
+    fn the_banner_text_starts_after_the_rig_and_keeps_its_colours() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.update_note = Some("9.9.9".into());
+        // 70 columns: the wide banner, and no panel to share the rows with.
+        let buffer = screen_buffer(&chat, 70, 24);
+        let (mast, _) = position_of(&buffer, "█ ███████");
+        for text in [
+            "onerig  v",
+            "one rig for every agent harness",
+            "plan: ",
+            "work: ",
+            "type / for commands · /model to configure",
+            "/update to install",
+        ] {
+            assert_eq!(position_of(&buffer, text).0, mast + 13, "{text}");
+        }
+        let fg = |text: &str| {
+            let (x, y) = position_of(&buffer, text);
+            buffer[(x, y)].fg
+        };
+        assert_eq!(fg("plan: "), Color::Reset);
+        assert_eq!(
+            fg("type / for commands · /model to configure"),
+            Color::DarkGray
+        );
+    }
+
+    #[test]
+    fn the_rig_needs_54_columns_and_the_narrow_banner_keeps_to_the_margin() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.update_note = Some("9.9.9".into());
+        // One column of margin on each side: 56 columns leave the rig its 54.
+        assert!(screen_text(&chat, 56, 14).contains("█ ███████"));
+        assert!(screen_text(&chat, 55, 14).contains("▌▙ onerig"));
+        let narrow = screen_buffer(&chat, 48, 14);
+        assert_eq!(
+            position_of(&narrow, "/update to install").0,
+            position_of(&narrow, "▌▙").0
+        );
     }
 
     #[test]
@@ -839,5 +997,524 @@ mod tests {
         chat.update_note = Some("9.9.9".into());
         assert!(screen_text(&chat, 100, 24).contains("/update to install v9.9.9"));
         assert!(screen_text(&chat, 48, 14).contains("/update to install v9.9.9"));
+    }
+
+    #[test]
+    fn three_tabs_show_their_titles_and_the_active_number_in_the_accent() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let view = View {
+            chat: &chat,
+            tabs: vec![
+                TabLabel {
+                    title: "add retries to the HTTP client".into(),
+                    working: false,
+                },
+                TabLabel {
+                    title: "fix login".into(),
+                    working: true,
+                },
+                TabLabel {
+                    title: "new session".into(),
+                    working: false,
+                },
+            ],
+            active: 1,
+            modal: None,
+        };
+
+        let buffer = screen_buffer_of(&view, 80, 24);
+        let row = row_text(&buffer, 0);
+
+        assert!(row.contains("1 add retries to th…"), "row: {row}");
+        assert!(row.contains("2 fix login ●"), "row: {row}");
+        assert!(row.contains("│ 3 new session"), "row: {row}");
+        assert!(!row.contains("v0."), "row: {row}");
+        let number = column_of(&row, "2 fix login");
+        assert_eq!(buffer[(number, 0)].fg, ACCENT);
+    }
+
+    #[test]
+    fn one_tab_keeps_the_sail_and_the_version() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let buffer = screen_buffer(&chat, 80, 24);
+        let row = row_text(&buffer, 0);
+
+        assert!(row.contains(" ◣ onerig v"), "row: {row}");
+        let sail = column_of(&row, "◣");
+        assert_eq!(buffer[(sail, 0)].fg, ACCENT);
+        let name = column_of(&row, "onerig");
+        assert!(buffer[(name, 0)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn many_tabs_fall_back_to_the_active_label_with_hidden_counts() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let tabs = (0..12)
+            .map(|index| TabLabel {
+                title: format!("a very long tab title number {index}"),
+                working: false,
+            })
+            .collect();
+        let view = View {
+            chat: &chat,
+            tabs,
+            active: 5,
+            modal: None,
+        };
+
+        let row = row_text(&screen_buffer_of(&view, 60, 24), 0);
+
+        assert!(row.contains("‹5 "), "row: {row}");
+        assert!(row.contains(" 6›"), "row: {row}");
+        assert!(row.contains("6 "), "row: {row}");
+    }
+
+    #[test]
+    fn the_session_modal_renders_its_title_and_lines() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let picker = SessionPicker::new(vec![
+            SessionEntry {
+                id: "20261201-014227-0a14".into(),
+                title: "add retries".into(),
+            },
+            SessionEntry {
+                id: "20261201-014228-0a15".into(),
+                title: "fix login".into(),
+            },
+        ]);
+        let view = View {
+            chat: &chat,
+            tabs: vec![TabLabel {
+                title: "s1".into(),
+                working: false,
+            }],
+            active: 0,
+            modal: Some(picker.view()),
+        };
+
+        let screen = screen_text_of(&view, 90, 22);
+
+        assert!(screen.contains("Sessions"));
+        assert!(screen.contains("2026-12-01 01:42  add retries"));
+        assert!(screen.contains("Enter open · Esc close"));
+    }
+
+    fn labels(titles: &[&str]) -> Vec<TabLabel> {
+        titles
+            .iter()
+            .map(|title| TabLabel {
+                title: (*title).to_string(),
+                working: false,
+            })
+            .collect()
+    }
+
+    fn tab_view<'a>(chat: &'a Chat, tabs: Vec<TabLabel>, active: usize) -> View<'a> {
+        View {
+            chat,
+            tabs,
+            active,
+            modal: None,
+        }
+    }
+
+    /// The columns the title's right-hand status takes, as `render_title` counts
+    /// them: its spans plus the trailing space it appends.
+    fn title_right_width(chat: &Chat) -> usize {
+        status_spans(chat)
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum::<usize>()
+            + 1
+    }
+
+    #[test]
+    fn the_tab_strip_shows_full_titles_at_the_exact_width_and_short_ones_one_tighter() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let full = tab_labels(&labels(&["a ten char", "a ten char"]), 0, 18);
+        let short = tab_labels(&labels(&["a ten char", "a ten char"]), 0, 8);
+        let margin = LOGO_WIDTH + title_right_width(&chat) + 2;
+
+        // Exactly the full labels: they are shown, with a separator only
+        // between tabs.
+        let exact_full = u16::try_from(margin + spans_width(&full)).unwrap();
+        let row = row_text(
+            &screen_buffer_of(
+                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
+                exact_full,
+                24,
+            ),
+            0,
+        );
+        assert!(row.contains("1 a ten char"), "row: {row}");
+        assert!(row.contains("│ 2 a ten char"), "row: {row}");
+        assert!(!row.contains("│ 1 "), "row: {row}");
+
+        // One column tighter and the short labels take over.
+        let one_tighter = row_text(
+            &screen_buffer_of(
+                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
+                exact_full - 1,
+                24,
+            ),
+            0,
+        );
+        assert!(one_tighter.contains("1 a ten c…"), "row: {one_tighter}");
+        assert!(!one_tighter.contains("a ten char"), "row: {one_tighter}");
+
+        // Exactly the short labels: still the short ones, not the active-only
+        // fallback.
+        let exact_short = u16::try_from(margin + spans_width(&short)).unwrap();
+        let short_row = row_text(
+            &screen_buffer_of(
+                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
+                exact_short,
+                24,
+            ),
+            0,
+        );
+        assert!(short_row.contains("1 a ten c…"), "row: {short_row}");
+        assert!(short_row.contains("│ 2 a ten c…"), "row: {short_row}");
+        assert!(!short_row.contains('‹'), "row: {short_row}");
+    }
+
+    #[test]
+    fn the_active_label_marks_hidden_tabs_only_on_the_side_that_has_them() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let titles = [
+            "a long tab title here",
+            "b long tab title here",
+            "c long tab title here",
+            "d long tab title here",
+            "e long tab title here",
+            "f long tab title here",
+        ];
+        let row_at = |active: usize| {
+            row_text(
+                &screen_buffer_of(&tab_view(&chat, labels(&titles), active), 60, 24),
+                0,
+            )
+        };
+
+        let first = row_at(0);
+        assert!(first.contains("1 a long tab title"), "row: {first}");
+        assert!(!first.contains('‹'), "row: {first}");
+        assert!(first.contains(" 5›"), "row: {first}");
+
+        let second = row_at(1);
+        assert!(second.contains("‹1 "), "row: {second}");
+        assert!(second.contains(" 4›"), "row: {second}");
+
+        let second_last = row_at(4);
+        assert!(second_last.contains(" 1›"), "row: {second_last}");
+
+        let last = row_at(5);
+        assert!(last.contains("‹5 "), "row: {last}");
+        assert!(!last.contains('›'), "row: {last}");
+    }
+
+    #[test]
+    fn the_status_bar_counts_run_tasks_only_when_the_run_has_some() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.active_run = Some(RunPanel {
+            run_id: Some("r".into()),
+            goal: "g".into(),
+            tasks: vec![
+                ("one".into(), TaskMark::Done),
+                ("two".into(), TaskMark::Waiting),
+            ],
+            lane: None,
+            attempt: None,
+        });
+
+        let row = row_text(&screen_buffer(&chat, 100, 30), 0);
+        assert!(row.contains("t1/2"), "row: {row}");
+
+        chat.active_run.as_mut().unwrap().tasks.clear();
+        let row = row_text(&screen_buffer(&chat, 100, 30), 0);
+        assert!(!row.contains("t0/0"), "row: {row}");
+    }
+
+    #[test]
+    fn the_conversation_keeps_one_column_of_margin() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.apply_transcript(&TranscriptEntry::Owner {
+            text: "add sub".into(),
+            btw: false,
+        });
+
+        let buffer = screen_buffer(&chat, 100, 30);
+        let (bar, _) = position_of(&buffer, "┃");
+
+        assert_eq!(bar, 1);
+    }
+
+    #[test]
+    fn the_conversation_keeps_a_column_even_at_three_columns_wide() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        let buffer = screen_buffer(&chat, 3, 10);
+
+        assert_eq!(buffer[(1, 1)].symbol(), "▌");
+    }
+
+    #[test]
+    fn one_row_of_scroll_shows_the_more_below_note() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..10).map(|i| format!("onerig  line {i}")));
+        chat.scroll_from_bottom = 1;
+
+        // Six rows leave the conversation a single row, which the note takes.
+        let screen = screen_text(&chat, 100, 6);
+        assert!(screen.contains("↓ more below"), "screen: {screen}");
+    }
+
+    #[test]
+    fn a_zero_height_conversation_does_not_underflow_when_scrolled() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..10).map(|i| format!("onerig  line {i}")));
+        chat.scroll_from_bottom = 1;
+
+        // An empty conversation body has no row to give the note.
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        terminal
+            .draw(|frame| render_conversation(&chat, frame, Rect::new(0, 0, 40, 0)))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_tasks_title_counts_only_done_tasks() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.active_run = Some(RunPanel {
+            run_id: None,
+            goal: "g".into(),
+            tasks: vec![
+                ("one".into(), TaskMark::Done),
+                ("two".into(), TaskMark::Current),
+                ("three".into(), TaskMark::Waiting),
+            ],
+            lane: None,
+            attempt: None,
+        });
+
+        let screen = screen_text(&chat, 100, 30);
+
+        assert!(screen.contains(" 1/3 "), "screen: {screen}");
+    }
+
+    #[test]
+    fn a_long_task_title_ends_with_an_ellipsis_at_the_panel_border() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.active_run = Some(RunPanel {
+            run_id: None,
+            goal: "g".into(),
+            tasks: vec![("x".repeat(60), TaskMark::Current)],
+            lane: None,
+            attempt: None,
+        });
+
+        let buffer = screen_buffer(&chat, 100, 30);
+        let y = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("▸ t1 "))
+            .expect("the task row is on screen");
+        let row = row_text(&buffer, y);
+
+        assert_eq!(buffer[(98, y)].symbol(), "…", "row: {row}");
+        assert_eq!(buffer[(99, y)].symbol(), "│", "row: {row}");
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_while_the_picker_or_a_modal_is_open() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "ab".into();
+        chat.cursor = 2;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        assert!(terminal.backend().cursor_visible());
+
+        chat.open_picker(&cfg);
+        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        assert!(!terminal.backend().cursor_visible());
+
+        chat.picker = None;
+        let modal = PickerView {
+            title: " Sessions ".into(),
+            lines: vec![PickerLine {
+                text: "one".into(),
+                selected: false,
+            }],
+            footer: "Enter open · Esc close".into(),
+        };
+        let with_modal = View {
+            chat: &chat,
+            tabs: vec![TabLabel {
+                title: "s1".into(),
+                working: false,
+            }],
+            active: 0,
+            modal: Some(modal),
+        };
+        terminal.draw(|frame| render(&with_modal, frame)).unwrap();
+        assert!(!terminal.backend().cursor_visible());
+
+        let mut narrow = Terminal::new(TestBackend::new(4, 10)).unwrap();
+        narrow.draw(|frame| render(&view(&chat), frame)).unwrap();
+        assert!(!narrow.backend().cursor_visible());
+    }
+
+    #[test]
+    fn the_picker_is_centred() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.open_picker(&cfg);
+
+        let width = 90u16;
+        let popup = width.saturating_sub(6).clamp(12, width.min(74));
+        let left = u16::try_from((usize::from(width) - usize::from(popup)) / 2).unwrap();
+        let buffer = screen_buffer(&chat, width, 30);
+        let row = (0..buffer.area.height)
+            .map(|y| row_text(&buffer, y))
+            .find(|row| row.contains("Models & Providers"))
+            .expect("the picker title is on screen");
+
+        assert_eq!(column_of(&row, "╭"), left, "row: {row}");
+    }
+
+    #[test]
+    fn a_long_picker_line_wraps_without_trimming_its_leading_spaces() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let modal = PickerView {
+            title: " Long ".into(),
+            lines: vec![PickerLine {
+                text: format!("   {}", "word ".repeat(40)),
+                selected: false,
+            }],
+            footer: "Esc close".into(),
+        };
+        let view = View {
+            chat: &chat,
+            tabs: vec![TabLabel {
+                title: "s1".into(),
+                working: false,
+            }],
+            active: 0,
+            modal: Some(modal),
+        };
+
+        let buffer = screen_buffer_of(&view, 90, 30);
+        let y = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("word"))
+            .expect("the wrapped line is on screen");
+        let row = row_text(&buffer, y);
+
+        // Popup left column 8, its border, the "   " prefix and the text's own
+        // three leading spaces: "word" starts at column 15.
+        assert_eq!(column_of(&row, "word"), 15, "row: {row}");
+    }
+
+    #[test]
+    fn the_slash_popup_needs_four_rows_below_the_title_and_twenty_columns() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "/".into();
+        chat.cursor = 1;
+        let render_popup = |input: Rect, full: Rect| {
+            let mut terminal = Terminal::new(TestBackend::new(full.width, full.height)).unwrap();
+            terminal
+                .draw(|frame| render_slash_popup(&chat, frame, input, full))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| row_text(&buffer, y))
+                .collect::<Vec<_>>()
+        };
+
+        // The input must start four rows below the title: at row three the
+        // popup has nowhere to go.
+        let high = render_popup(Rect::new(0, 3, 100, 3), Rect::new(0, 0, 100, 24));
+        assert!(!high.join("\n").contains("Commands"));
+        let low = render_popup(Rect::new(0, 4, 100, 3), Rect::new(0, 0, 100, 24));
+        assert!(low.join("\n").contains("Commands"));
+
+        // Nineteen columns is one too few; twenty draws it from column one to
+        // the last column.
+        let narrow = render_popup(Rect::new(0, 20, 19, 3), Rect::new(0, 0, 19, 24));
+        assert!(!narrow.join("\n").contains("Commands"));
+        let wide = render_popup(Rect::new(0, 20, 20, 3), Rect::new(0, 0, 20, 24));
+        let y = wide
+            .iter()
+            .position(|row| row.contains("Commands"))
+            .expect("the popup title is on screen");
+        assert_eq!(column_of(&wide[y], "╭"), 1, "row: {}", wide[y]);
+
+        let bottom_row = &wide[y + 11];
+        assert_eq!(column_of(bottom_row, "╰"), 1, "row: {bottom_row}");
+        assert_eq!(column_of(bottom_row, "╯"), 19, "row: {bottom_row}");
+    }
+
+    #[test]
+    fn only_the_selected_slash_row_is_reversed() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "/".into();
+        let matches = chat.slash_matches();
+
+        let lines = slash_popup_lines(&matches, 2);
+        let reversed: Vec<bool> = lines
+            .iter()
+            .map(|line| line.style.add_modifier.contains(Modifier::REVERSED))
+            .collect();
+
+        assert_eq!(reversed.iter().filter(|&&flag| flag).count(), 1);
+        assert!(reversed[2]);
+    }
+
+    #[test]
+    fn a_single_conversation_row_shows_the_more_below_note() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..10).map(|i| format!("onerig  line {i}")));
+        chat.scroll_from_bottom = 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| render_conversation(&chat, frame, Rect::new(0, 0, 100, 1)))
+            .unwrap();
+
+        let row = row_text(terminal.backend().buffer(), 0);
+        assert!(row.contains("↓ more below"), "row: {row}");
+    }
+
+    #[test]
+    fn the_input_cursor_needs_more_than_two_rows() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render_input(&chat, frame, Rect::new(0, 0, 40, 2), false))
+            .unwrap();
+        assert!(!terminal.backend().cursor_visible());
+
+        terminal
+            .draw(|frame| render_input(&chat, frame, Rect::new(0, 0, 40, 3), false))
+            .unwrap();
+        assert!(terminal.backend().cursor_visible());
     }
 }

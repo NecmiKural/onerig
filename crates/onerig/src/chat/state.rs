@@ -21,7 +21,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 6] = [
+const SLASH_COMMANDS: [SlashCommand; 10] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -39,6 +39,30 @@ const SLASH_COMMANDS: [SlashCommand; 6] = [
         usage: "/btw <question>",
         description: "ask planner a side question while running",
         takes_arg: true,
+    },
+    SlashCommand {
+        name: "/new",
+        usage: "/new",
+        description: "open a new tab",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/tab",
+        usage: "/tab <n>",
+        description: "switch to tab n",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/close",
+        usage: "/close",
+        description: "close this tab",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/sessions",
+        usage: "/sessions",
+        description: "open an earlier session in a tab",
+        takes_arg: false,
     },
     SlashCommand {
         name: "/stop",
@@ -88,6 +112,12 @@ pub enum CommandAction {
     StopMain,
     Update,
     Quit,
+    NewTab,
+    NextTab,
+    PrevTab,
+    SwitchTab(usize),
+    CloseTab,
+    OpenSessions,
 }
 
 #[derive(Debug)]
@@ -372,6 +402,7 @@ impl Chat {
                 self.fill_slash_command(matches[idx]);
                 Some(CommandAction::None)
             }
+            KeyCode::Enter if matches[idx].name == "/tab" => Some(self.submit(config)),
             KeyCode::Enter => Some(self.activate_slash_command(matches[idx], config)),
             _ => None,
         }
@@ -410,10 +441,10 @@ impl Chat {
     }
 
     fn handle_shortcut_key(&mut self, key: KeyEvent) -> Option<CommandAction> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(action) = self.control_key(key) {
+            return Some(action);
+        }
         match key.code {
-            KeyCode::Char('c') if ctrl => Some(CommandAction::StopMain),
-            KeyCode::Char('d') if ctrl && self.input.is_empty() => Some(CommandAction::Quit),
             KeyCode::PageUp => {
                 self.scroll_from_bottom = self
                     .scroll_from_bottom
@@ -433,6 +464,21 @@ impl Chat {
                 self.history_down();
                 Some(CommandAction::None)
             }
+            _ => None,
+        }
+    }
+
+    /// The chat's control keys; `None` without the modifier or for other keys.
+    fn control_key(&self, key: KeyEvent) -> Option<CommandAction> {
+        if !key.modifiers.contains(KeyModifiers::CONTROL) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('t') => Some(CommandAction::NewTab),
+            KeyCode::Char('n') => Some(CommandAction::NextTab),
+            KeyCode::Char('p') => Some(CommandAction::PrevTab),
+            KeyCode::Char('c') => Some(CommandAction::StopMain),
+            KeyCode::Char('d') if self.input.is_empty() => Some(CommandAction::Quit),
             _ => None,
         }
     }
@@ -481,6 +527,9 @@ impl Chat {
             self.clear_input();
             return CommandAction::Quit;
         }
+        if let Some(action) = self.try_tab_command(&raw) {
+            return action;
+        }
         if let Some(action) = self.try_btw(&raw) {
             return action;
         }
@@ -489,6 +538,18 @@ impl Chat {
             return CommandAction::None;
         }
         self.dispatch_idle(&raw, config)
+    }
+
+    fn try_tab_command(&mut self, raw: &str) -> Option<CommandAction> {
+        let parsed = tab_command(raw)?;
+        self.clear_input();
+        match parsed {
+            Ok(action) => Some(action),
+            Err(usage) => {
+                self.push_system(usage);
+                Some(CommandAction::None)
+            }
+        }
     }
 
     fn try_btw(&mut self, raw: &str) -> Option<CommandAction> {
@@ -620,6 +681,34 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map_or(text.len(), |(byte, _)| byte)
+}
+
+/// The tab commands; `Some` only for `/new`, `/close`, `/sessions` and `/tab`.
+fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
+    let (name, rest) = match raw.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, Some(rest.trim())),
+        None => (raw, None),
+    };
+    match name {
+        "/new" => Some(Ok(CommandAction::NewTab)),
+        "/close" => Some(Ok(CommandAction::CloseTab)),
+        "/sessions" => Some(Ok(CommandAction::OpenSessions)),
+        "/tab" => Some(switch_command(rest)),
+        _ => None,
+    }
+}
+
+/// The `/tab` argument: a whole number of one or more.
+fn switch_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
+    match rest.and_then(whole_number) {
+        Some(number) => Ok(CommandAction::SwitchTab(number)),
+        None => Err("usage: /tab <n>"),
+    }
+}
+
+/// A whole number of one or more, as `/tab` takes it.
+fn whole_number(text: &str) -> Option<usize> {
+    text.parse::<usize>().ok().filter(|number| *number >= 1)
 }
 
 #[cfg(test)]
@@ -871,5 +960,82 @@ mod tests {
 
         let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
         assert_eq!(names, ["/update"]);
+    }
+
+    #[test]
+    fn tab_commands_work_while_the_tab_works() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        chat.main_busy = Some("run".into());
+
+        assert_eq!(type_line(&mut chat, &cfg, "/new"), CommandAction::NewTab);
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/close"),
+            CommandAction::CloseTab
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/sessions"),
+            CommandAction::OpenSessions
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/tab 2"),
+            CommandAction::SwitchTab(2)
+        );
+        assert!(chat.input.is_empty());
+
+        assert_eq!(type_line(&mut chat, &cfg, "/tab 0"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /tab <n>"));
+        assert_eq!(type_line(&mut chat, &cfg, "/tab x"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /tab <n>"));
+        // A bare `/tab` submits at once and reports the usage line.
+        for ch in "/tab".chars() {
+            chat.handle_key(key(KeyCode::Char(ch)), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter), &cfg),
+            CommandAction::None
+        );
+        assert!(chat.lines.last().unwrap().contains("usage: /tab <n>"));
+        assert!(chat.input.is_empty());
+
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert_eq!(chat.handle_key(ctrl('t'), &cfg), CommandAction::NewTab);
+        assert_eq!(chat.handle_key(ctrl('n'), &cfg), CommandAction::NextTab);
+        assert_eq!(chat.handle_key(ctrl('p'), &cfg), CommandAction::PrevTab);
+
+        chat.clear_input();
+        chat.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &cfg);
+        assert_eq!(chat.input, "t");
+    }
+
+    #[test]
+    fn tab_numbers_start_at_one() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/tab 1"),
+            CommandAction::SwitchTab(1)
+        );
+        assert!(chat.input.is_empty());
+
+        assert_eq!(type_line(&mut chat, &cfg, "/tab 0"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /tab <n>"));
+        assert_eq!(type_line(&mut chat, &cfg, "/tab 00"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /tab <n>"));
+    }
+
+    #[test]
+    fn the_slash_popup_lists_the_new_tab_commands() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), &cfg);
+
+        let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
+        assert!(names.contains(&"/new"));
+        assert!(names.contains(&"/tab"));
+        assert!(names.contains(&"/close"));
+        assert!(names.contains(&"/sessions"));
     }
 }

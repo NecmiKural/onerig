@@ -162,8 +162,16 @@ Inside interactive chat:
 - `/model` opens the modal picker for role providers, models, Claude
   thinking depth (`low`..`max` + `ultracode`), Antigravity mode (`handover` /
   `direct`), and ordered fail-over chains (saved to `config.toml`).
+- Tabs: each tab is its own session, and tabs work at the same time.
+  `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
+  `/close` closes the current one, and `/sessions` reopens an earlier session
+  of this project in a tab.
+- `/update` installs a newer onerig with `cargo install` and reopens your tabs;
+  the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
+  daily check off).
 - Typing `/` opens an interactive command menu (`Tab` fills, `Enter` runs).
-- `/stop` (or `Ctrl-C`) stops the current action; `/quit` (or `Ctrl-D`) exits.
+- `/stop` (or `Ctrl-C`) stops the current action; `/quit` (or `Ctrl-D`) exits
+  every tab.
 
 In a terminal, `run` and `resume` show a live screen with the tasks, the lanes
 and the activity; `q` stops the run so that `resume` can continue it later.

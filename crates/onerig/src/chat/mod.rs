@@ -4,6 +4,7 @@
 pub mod format;
 pub mod picker;
 pub mod render;
+pub mod sessions;
 pub mod state;
 mod style;
 mod tabs;
@@ -38,9 +39,7 @@ pub struct ChatContext {
     pub data_home: PathBuf,
     pub stop: Halt,
     pub exe: PathBuf,
-    /// The folder is not a git repository. Only the tab strip work of part B
-    /// opens such a folder; this part carries the flag through untouched.
-    #[allow(dead_code)]
+    /// The folder is not a git repository, so a run locks it while it works.
     pub plain_folder: bool,
     /// One session per tab, the last one active; never empty.
     pub sessions: Vec<SessionDir>,
@@ -75,6 +74,7 @@ struct TabBase {
     data_home: PathBuf,
     stop: Halt,
     exe: PathBuf,
+    plain_folder: bool,
 }
 
 pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
@@ -91,6 +91,7 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         data_home: ctx.data_home,
         stop: ctx.stop,
         exe: ctx.exe,
+        plain_folder: ctx.plain_folder,
     };
     let tabs = open_tabs(&base, ctx.sessions, ctx.resume)?;
     Ok(Screen::new(base, tabs))
@@ -112,8 +113,7 @@ struct Tab {
     main_halt: Halt,
     session: SessionDir,
     /// Held for the tab's life; releasing it is the drop of this field.
-    #[allow(dead_code)]
-    lock: Lock,
+    _lock: Lock,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
     chat: Chat,
@@ -144,7 +144,7 @@ impl Tab {
             data_home: base.data_home.clone(),
             main_halt,
             session,
-            lock,
+            _lock: lock,
             transcript: Vec::new(),
             raw_seq,
             formatter: LogFormatter::default(),
@@ -321,7 +321,13 @@ impl Tab {
             | CommandAction::SaveConfig(_, _)
             | CommandAction::StopMain
             | CommandAction::Update
-            | CommandAction::Quit => {}
+            | CommandAction::Quit
+            | CommandAction::NewTab
+            | CommandAction::NextTab
+            | CommandAction::PrevTab
+            | CommandAction::SwitchTab(_)
+            | CommandAction::CloseTab
+            | CommandAction::OpenSessions => {}
         }
     }
 
@@ -343,10 +349,12 @@ impl Tab {
         );
     }
 
-    fn apply_new_config(&mut self, new_cfg: Config, summary: &str) {
+    /// Saves the configuration and rebuilds this tab's runner; true means both
+    /// happened, so the screen can rebuild the other tabs too.
+    fn apply_new_config(&mut self, new_cfg: Config, summary: &str) -> bool {
         if let Err(err) = config::save(&self.config_path, &new_cfg) {
             self.chat.push_system(&format!("cannot save config: {err}"));
-            return;
+            return false;
         }
         if self.config_path == onerig_core::project_config::local_path(&self.main_repo) {
             let approved = std::fs::read(&self.config_path).and_then(|bytes| {
@@ -366,11 +374,27 @@ impl Tab {
                 self.append_record(TranscriptEntry::System {
                     text: format!("saved config: {summary}"),
                 });
+                true
             }
-            Err(err) => self
-                .chat
-                .push_system(&format!("cannot rebuild lanes: {err}")),
+            Err(err) => {
+                self.chat
+                    .push_system(&format!("cannot rebuild lanes: {err}"));
+                false
+            }
         }
+    }
+
+    /// Takes a configuration saved by another tab: no file write, just this
+    /// tab's runner and panel.
+    fn reload_config(&mut self, config: &Config) {
+        self.config = config.clone();
+        self.rebuild_runner();
+        self.chat.refresh_config(&self.config);
+    }
+
+    /// The first line of the first non-btw owner message, or `new session`.
+    fn title(&self) -> String {
+        crate::chat::sessions::session_title(&self.transcript)
     }
 
     fn start_planner_turn(&mut self, text: String, btw: bool, active: Option<ActiveRun>) {
@@ -610,9 +634,8 @@ impl Tab {
         join_thread(&mut self.side_thread);
     }
 
-    /// Whether this tab's main action or its `/btw` turn is running. Part B
-    /// refuses screen-wide commands while any tab works.
-    #[allow(dead_code)]
+    /// Whether this tab's main action or its `/btw` turn is running. The
+    /// screen refuses screen-wide commands while any tab works.
     fn works(&self) -> bool {
         self.chat.main_busy.is_some() || self.chat.side_busy
     }
@@ -769,6 +792,7 @@ pub(super) mod test_support {
             data_home: data,
             stop: Halt::new(),
             exe: PathBuf::from("/nonexistent/onerig"),
+            plain_folder: false,
         };
         Fixture { _tmp: tmp, base }
     }
@@ -939,8 +963,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
         let view = View {
             chat: &h.tab.chat,
-            titles: vec!["s1".into()],
+            tabs: vec![crate::chat::render::TabLabel {
+                title: "s1".into(),
+                working: false,
+            }],
             active: 0,
+            modal: None,
         };
         term.draw(|f| render::render(&view, f)).unwrap();
 

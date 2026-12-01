@@ -1,6 +1,6 @@
 # Status: where the work stands
 
-Last updated 2026-12-01 (v0.2.5). Update this file in the same
+Last updated 2026-12-01 (v0.2.5 plus steps 23b and 25, unreleased). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
@@ -56,7 +56,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 23b | The rig logo (owner's choice, 2026-12-01): a mast and a sail on one pixel grid. `docs/assets/` holds the light and dark logo with a pixel wordmark and the square mark on its own tile; the README shows the logo through `<picture>`; the chat banner draws the same rig in half blocks, the mast in the text colour and the sail in cyan, with `▌▙` below 54 columns. Open: the status bar still shows `◈ onerig`, and design 8a still names `◈` | done |
 | 24 | `/update` on Unix (design 6.8): a daily background check through `cargo search` with a `/update to install v<x>` banner line, and `/update` installing with `cargo install onerig --locked --root <root>` and reopening the same session through the hidden `--session` flag; the binary's path is read once at start; on Windows `/update` says to update by hand until step 24b | done; the owner's first real update waits for a published version newer than the one installed |
 | 24b | `/update` on Windows: rename-and-copy of the running `.exe` (design 6.8) | to do |
-| 25 | Tabs: several sessions in one screen, working at the same time, like opencode's tabs (design 6.9) | in progress: part A done (the chat's `App` is now a `Tab` with its own session lock and halt, a `Screen` runs the event loop over every tab, `--session` opens several sessions as tabs, empty sessions are never the latest, shared harness files are written atomically); part B (tab commands and keys, the strip, busy rules, `/sessions`) to do |
+| 25 | Tabs: several sessions in one screen, working at the same time, like opencode's tabs (design 6.9): `Tab` and `Screen`, `/new` and Ctrl-T, Ctrl-N/Ctrl-P and `/tab <n>`, `/close`, `/sessions`, the tab strip in the status bar, busy rules across tabs, one run at a time in a plain folder | done; the owner checks Ctrl-T, Ctrl-N and Ctrl-P in macOS Terminal and Windows Terminal |
 | 26 | Remote control and chat apps: drive onerig from a phone, like the remote control of Claude Code, Codex, Antigravity or opencode, or from Telegram like hermes and openclaw (owner's idea, 2026-12-01). Needs its own design note first: it must not break the non-goal of a cloud relay of our own, must accept only the owner, and must never expose the M365 proxy | later |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.

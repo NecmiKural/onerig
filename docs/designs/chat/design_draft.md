@@ -391,10 +391,11 @@ tabs work at the same time.
   date and time from the session id (UTC, as ids are made), then the first
   owner message that is not `/btw` (cut to fit, or "new session"). Up and
   Down move, Enter opens, Esc closes. Enter on a session already in a tab
-  switches to it; otherwise onerig takes its lock and opens it in a new tab,
-  replayed as `--continue` does; if another onerig holds the lock, the
+  switches to it; otherwise the new tab takes its lock, in one attempt, and
+  replays it as `--continue` does; if another onerig holds the lock, the
   active tab says `session <id> is open in another onerig` and nothing
-  opens.
+  opens. (Locking to check and then locking again raced with children that
+  other threads fork, which inherit the lock file for a moment.)
 - `/close` closes the active tab; refused while it works
   ("busy: <action> — /stop it first"). Closing the last tab quits.
 - `/quit` and Ctrl-D quit everything: every tab's action is stopped (a run
