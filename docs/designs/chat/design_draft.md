@@ -427,7 +427,7 @@ active label shows, between `‹<hidden before>` and `<hidden after>›`.
 At 80 columns with three tabs, the second active and working:
 
 ```text
- ◈ onerig  1 add retries to th… │ 2 fix login ● │ 3 new session    ● run
+ ◣ onerig  1 add retries to th… │ 2 fix login ● │ 3 new session    ● run
 ```
 
 **Work at the same time.**
@@ -539,7 +539,8 @@ Colours:
 
 Rows, top to bottom:
 
-- **Status bar** (one row): ` ◈ onerig` in bold cyan and the version in dark
+- **Status bar** (one row): ` ◣ onerig` (the rig logo's sail `◣` in cyan,
+  `onerig` in bold; until 2026-12-01 a cyan `◈`) and the version in dark
   grey on the left. On the right, one state: `● <action>` in yellow while
   something works (`● run + btw` with a side question), `◇ plan waiting · /go`
   in magenta while a proposal waits, `○ ready` in dark grey otherwise; during
