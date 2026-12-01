@@ -6,6 +6,7 @@ pub mod picker;
 pub mod render;
 pub mod state;
 mod style;
+mod tabs;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,7 +18,7 @@ use onerig_core::halt::Halt;
 use onerig_core::plan::owner_plan;
 use onerig_core::run::{self, Env, NewRun};
 use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord, messages, session_runs};
-use onerig_core::store::{LogEntry, LogRecord, RunDir, StateEvent};
+use onerig_core::store::{Lock, LogEntry, LogRecord, RunDir, StateEvent};
 use onerig_core::turn::{ActiveRun, TurnPrompt, TurnResult, run_turn};
 use onerig_core::worktree::Git;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -25,8 +26,8 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use crate::chat::format::LogFormatter;
 use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
 use crate::chat::state::{Chat, CommandAction};
+use crate::chat::tabs::Screen;
 use crate::lanes::{Lanes, vendor_terms_warning};
-use crate::update;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -36,9 +37,14 @@ pub struct ChatContext {
     pub main_repo: PathBuf,
     pub data_home: PathBuf,
     pub stop: Halt,
-    pub session: SessionDir,
-    pub resume: bool,
     pub exe: PathBuf,
+    /// The folder is not a git repository. Only the tab strip work of part B
+    /// opens such a folder; this part carries the flag through untouched.
+    #[allow(dead_code)]
+    pub plain_folder: bool,
+    /// One session per tab, the last one active; never empty.
+    pub sessions: Vec<SessionDir>,
+    pub resume: bool,
 }
 
 /// Why the screen closed.
@@ -56,33 +62,58 @@ enum BgEvent {
     SideTurnDone(TurnResult),
     SidePanicked(String),
     Models(onerig_core::config::HarnessKind, Vec<(String, String)>),
-    UpdateAvailable(String),
+}
+
+/// What every tab is built from: the configuration and its path, the folder
+/// the sessions live in, the root halt (signals set its quit flag), and the
+/// binary `/update` installs.
+#[derive(Clone)]
+struct TabBase {
+    config: Config,
+    config_path: PathBuf,
+    main_repo: PathBuf,
+    data_home: PathBuf,
+    stop: Halt,
+    exe: PathBuf,
 }
 
 pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
-    let app = App::new(ctx)?;
-    run_screen(app)
+    open_screen(ctx)?.run()
 }
 
-fn run_screen(mut app: App) -> anyhow::Result<ChatExit> {
-    app.start_update_check();
-    let mut terminal = ratatui::init();
-    let result = app.event_loop(&mut terminal);
-    app.shutdown();
-    ratatui::restore();
-    result?;
-    Ok(app.exit)
+/// The screen with one tab per session, the last one active. Tabs are built
+/// before the terminal changes, so a held lock stops here.
+fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
+    let base = TabBase {
+        config: ctx.config,
+        config_path: ctx.config_path,
+        main_repo: ctx.main_repo,
+        data_home: ctx.data_home,
+        stop: ctx.stop,
+        exe: ctx.exe,
+    };
+    let tabs = open_tabs(&base, ctx.sessions, ctx.resume)?;
+    Ok(Screen::new(base, tabs))
 }
 
-struct App {
+fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow::Result<Vec<Tab>> {
+    sessions
+        .into_iter()
+        .map(|session| Tab::new(base, session, resume))
+        .collect()
+}
+
+/// One session and its workers, with the session lock held for its life.
+struct Tab {
     config: Config,
     config_path: PathBuf,
     main_repo: PathBuf,
     data_home: PathBuf,
     main_halt: Halt,
     session: SessionDir,
-    exe: PathBuf,
-    exit: ChatExit,
+    /// Held for the tab's life; releasing it is the drop of this field.
+    #[allow(dead_code)]
+    lock: Lock,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
     chat: Chat,
@@ -90,7 +121,6 @@ struct App {
     runner: Option<Lanes>,
     main_thread: Option<JoinHandle<()>>,
     side_thread: Option<JoinHandle<()>>,
-    update_thread: Option<JoinHandle<()>>,
     record_next_run: Option<bool>,
     agy_fetched: bool,
     opencode_fetched: bool,
@@ -98,45 +128,45 @@ struct App {
     rx: Receiver<BgEvent>,
 }
 
-impl App {
-    fn new(ctx: ChatContext) -> anyhow::Result<App> {
+impl Tab {
+    fn new(base: &TabBase, session: SessionDir, resume: bool) -> anyhow::Result<Tab> {
+        let lock = session.lock()?;
+        let main_halt = base.stop.with_shared_quit();
         let (tx, rx) = mpsc::channel();
-        let runner = Lanes::build(&ctx.config, &ctx.stop, &ctx.main_repo, &ctx.data_home)?;
+        let runner = Lanes::build(&base.config, &main_halt, &base.main_repo, &base.data_home)?;
         let guard_warning = runner.guard_warning().map(str::to_string);
-        let raw_seq = ctx.session.next_raw_log_seq();
-        let mut app = App {
-            chat: Chat::new(&ctx.config),
-            config: ctx.config,
-            config_path: ctx.config_path,
-            main_repo: ctx.main_repo,
-            data_home: ctx.data_home,
-            main_halt: ctx.stop,
-            session: ctx.session,
-            exe: ctx.exe,
-            exit: ChatExit::Quit,
+        let raw_seq = session.next_raw_log_seq();
+        let mut tab = Tab {
+            chat: Chat::new(&base.config),
+            config: base.config.clone(),
+            config_path: base.config_path.clone(),
+            main_repo: base.main_repo.clone(),
+            data_home: base.data_home.clone(),
+            main_halt,
+            session,
+            lock,
             transcript: Vec::new(),
             raw_seq,
             formatter: LogFormatter::default(),
             runner: Some(runner),
             main_thread: None,
             side_thread: None,
-            update_thread: None,
             record_next_run: None,
             agy_fetched: false,
             opencode_fetched: false,
             tx,
             rx,
         };
-        if ctx.resume {
-            app.replay_session()?;
+        if resume {
+            tab.replay_session()?;
         }
-        if let Some(warning) = vendor_terms_warning(&app.config) {
-            app.chat.push_system(&warning);
+        if let Some(warning) = vendor_terms_warning(&tab.config) {
+            tab.chat.push_system(&warning);
         }
         if let Some(warning) = guard_warning {
-            app.chat.push_system(&warning);
+            tab.chat.push_system(&warning);
         }
-        Ok(app)
+        Ok(tab)
     }
 
     fn replay_session(&mut self) -> anyhow::Result<()> {
@@ -149,23 +179,6 @@ impl App {
         }
         self.transcript = records;
         Ok(())
-    }
-
-    /// The daily check; started from `run`, not `new`, so tests never touch
-    /// the network.
-    fn start_update_check(&mut self) {
-        if !update::check_enabled(std::env::var_os(update::NO_CHECK_ENV).as_deref()) {
-            return;
-        }
-        let tx = self.tx.clone();
-        self.update_thread = Some(update::spawn_check(
-            self.exe.clone(),
-            self.data_home.clone(),
-            self.main_halt.with_shared_quit(),
-            move |latest| {
-                let _ = tx.send(BgEvent::UpdateAvailable(latest));
-            },
-        ));
     }
 
     fn replay_run(&mut self, run_id: &str) {
@@ -181,58 +194,6 @@ impl App {
                 self.chat.apply_log(log, &mut self.formatter);
             }
         }
-    }
-
-    fn event_loop<B: ratatui::backend::Backend>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-    ) -> anyhow::Result<()> {
-        self.run_loop(terminal, read_terminal_event)
-    }
-
-    fn run_loop<B: ratatui::backend::Backend>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-        mut next_event: impl FnMut() -> anyhow::Result<Option<Event>>,
-    ) -> anyhow::Result<()> {
-        let _ = terminal.draw(|frame| render::render(&self.chat, frame));
-        while !self.quit_requested() {
-            let ev = next_event()?;
-            if !self.apply_frame(terminal, ev)? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn quit_requested(&self) -> bool {
-        self.main_halt
-            .quit_flag()
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn apply_frame<B: ratatui::backend::Backend>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-        ev: Option<Event>,
-    ) -> anyhow::Result<bool> {
-        let mut dirty = self.drain_bg();
-        let quit = match ev.map(classify_event).unwrap_or(TerminalEvent::Ignore) {
-            TerminalEvent::Key(key) => {
-                dirty = true;
-                let action = self.chat.handle_key(key, &self.config);
-                self.handle_action(action)?
-            }
-            TerminalEvent::Resize => {
-                dirty = true;
-                false
-            }
-            TerminalEvent::Ignore => false,
-        };
-        if dirty {
-            let _ = terminal.draw(|frame| render::render(&self.chat, frame));
-        }
-        Ok(!quit && !self.quit_requested())
     }
 
     fn drain_bg(&mut self) -> bool {
@@ -253,7 +214,6 @@ impl App {
             BgEvent::SideTurnDone(result) => self.on_side_turn_done(result),
             BgEvent::SidePanicked(err) => self.on_side_panic(&err),
             BgEvent::Models(kind, models) => self.chat.set_harness_models(kind, models),
-            BgEvent::UpdateAvailable(latest) => self.chat.update_note = Some(latest),
         }
     }
 
@@ -341,37 +301,10 @@ impl App {
             CommandAction::SaveConfig(new_cfg, summary) => {
                 self.apply_new_config(new_cfg, &summary);
             }
-            CommandAction::Update => return Ok(self.request_update()),
+            CommandAction::Update => {}
             other => self.dispatch_work_action(other),
         }
         Ok(false)
-    }
-
-    /// `/update` asks for an install and a restart; true means the screen quits.
-    fn request_update(&mut self) -> bool {
-        if self.chat.side_busy {
-            self.chat.push_system("busy: btw — wait for its answer");
-            return false;
-        }
-        if cfg!(windows) {
-            self.chat.push_system(
-                "/update is not ready on Windows yet: quit and run `cargo install onerig --locked`",
-            );
-            return false;
-        }
-        if let Err(message) = update::install_root(&self.exe) {
-            self.chat.push_system(&message);
-            return false;
-        }
-        let session = self
-            .session
-            .path()
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        self.exit = ChatExit::Update {
-            sessions: vec![session],
-        };
-        true
     }
 
     fn dispatch_work_action(&mut self, action: CommandAction) {
@@ -669,14 +602,27 @@ impl App {
         }
     }
 
-    fn shutdown(&mut self) {
-        self.main_halt
-            .quit_flag()
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Stops and joins only this tab's threads. The quit flag is the screen's,
+    /// and the session lock is released when the tab is dropped.
+    fn close(&mut self) {
         self.main_halt.stop();
         join_thread(&mut self.main_thread);
         join_thread(&mut self.side_thread);
-        join_thread(&mut self.update_thread);
+    }
+
+    /// Whether this tab's main action or its `/btw` turn is running. Part B
+    /// refuses screen-wide commands while any tab works.
+    #[allow(dead_code)]
+    fn works(&self) -> bool {
+        self.chat.main_busy.is_some() || self.chat.side_busy
+    }
+
+    /// The session folder's name, which identifies the tab.
+    fn session_id(&self) -> String {
+        self.session
+            .path()
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     }
 }
 
@@ -753,14 +699,14 @@ pub fn new_session_id(pid: u32) -> String {
     onerig_core::store::run_id(now_ms(), pid)
 }
 
-pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<PathBuf> {
+pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {
     let git = Git::new();
     let (main, is_git) = git.workspace(cwd)?;
     if is_git {
         git.preflight(&main)?;
         git.ensure_excluded(&main)?;
     }
-    Ok(main)
+    Ok((main, is_git))
 }
 
 fn now_ms() -> u64 {
@@ -770,19 +716,19 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod test_support {
     use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::process::Command;
 
-    struct Harness {
-        _tmp: tempfile::TempDir,
-        app: App,
+    /// A temporary git repository with a fake-runner configuration, and the
+    /// base every tab in these tests is built from.
+    pub(super) struct Fixture {
+        pub _tmp: tempfile::TempDir,
+        pub base: TabBase,
     }
 
-    fn make_harness(steps: Vec<serde_json::Value>, resume: bool, session_id: &str) -> Harness {
+    pub(super) fn fixture(steps: Vec<serde_json::Value>) -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let root = onerig_core::worktree::canonical(tmp.path()).unwrap();
         let repo = root.join("repo");
@@ -816,37 +762,58 @@ mod tests {
             script.display()
         );
         std::fs::write(&cfg_path, cfg_text).unwrap();
-        let config = config::load(&cfg_path, true).unwrap();
-        let session = if resume {
-            SessionDir::open(&repo, session_id).unwrap()
-        } else {
-            SessionDir::create(&repo, session_id).unwrap()
-        };
-        let app = App::new(ChatContext {
-            config,
+        let base = TabBase {
+            config: config::load(&cfg_path, true).unwrap(),
             config_path: cfg_path,
             main_repo: repo,
             data_home: data,
             stop: Halt::new(),
-            session,
-            resume,
             exe: PathBuf::from("/nonexistent/onerig"),
-        })
-        .unwrap();
-        Harness { _tmp: tmp, app }
+        };
+        Fixture { _tmp: tmp, base }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::fixture;
+    use super::*;
+    use crate::chat::render::View;
+    use crate::chat::tabs::Screen;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    struct Harness {
+        _tmp: tempfile::TempDir,
+        base: TabBase,
+        tab: Tab,
     }
 
-    fn wait_idle(app: &mut App) {
+    fn make_harness(steps: Vec<serde_json::Value>, resume: bool, session_id: &str) -> Harness {
+        let case = fixture(steps);
+        let session = if resume {
+            SessionDir::open(&case.base.main_repo, session_id).unwrap()
+        } else {
+            SessionDir::create(&case.base.main_repo, session_id).unwrap()
+        };
+        let tab = Tab::new(&case.base, session, resume).unwrap();
+        Harness {
+            _tmp: case._tmp,
+            base: case.base,
+            tab,
+        }
+    }
+
+    fn wait_idle(tab: &mut Tab) {
         let start = std::time::Instant::now();
-        while (app.chat.main_busy.is_some() || app.chat.side_busy)
-            && start.elapsed() < Duration::from_secs(10)
-        {
-            app.drain_bg();
+        while tab.works() && start.elapsed() < Duration::from_secs(10) {
+            tab.drain_bg();
             thread::sleep(Duration::from_millis(10));
         }
-        app.drain_bg();
-        assert!(app.chat.main_busy.is_none(), "main action never finished");
-        assert!(!app.chat.side_busy, "side action never finished");
+        tab.drain_bg();
+        assert!(tab.chat.main_busy.is_none(), "main action never finished");
+        assert!(!tab.chat.side_busy, "side action never finished");
     }
 
     fn wait_for_file(dir: &Path, name: &str) {
@@ -913,55 +880,55 @@ mod tests {
             "s1",
         );
 
-        h.app
+        h.tab
             .handle_action(CommandAction::SendPlanner("what is here?".into()))
             .unwrap();
-        wait_idle(&mut h.app);
-        assert_eq!(h.app.chat.waiting_plan, None);
+        wait_idle(&mut h.tab);
+        assert_eq!(h.tab.chat.waiting_plan, None);
 
-        h.app
+        h.tab
             .handle_action(CommandAction::SendPlanner("add a.txt".into()))
             .unwrap();
-        wait_idle(&mut h.app);
-        assert!(h.app.chat.waiting_plan.is_some());
+        wait_idle(&mut h.tab);
+        assert!(h.tab.chat.waiting_plan.is_some());
 
         // Start /go -> worker hangs after writing a.txt; send /btw mid-run, then /stop + /go resume.
-        h.app.handle_action(CommandAction::Go).unwrap();
-        let wt_parent = h.app.data_home.join("onerig/worktrees/repo");
+        h.tab.handle_action(CommandAction::Go).unwrap();
+        let wt_parent = h.tab.data_home.join("onerig/worktrees/repo");
         wait_for_file(&wt_parent, "a.txt");
-        h.app.drain_bg();
-        assert!(h.app.chat.active_run.is_some());
+        h.tab.drain_bg();
+        assert!(h.tab.chat.active_run.is_some());
 
-        h.app
+        h.tab
             .handle_action(CommandAction::Btw("progress?".into()))
             .unwrap();
         let btw_start = std::time::Instant::now();
-        while h.app.chat.side_busy && btw_start.elapsed() < Duration::from_secs(5) {
-            h.app.drain_bg();
+        while h.tab.chat.side_busy && btw_start.elapsed() < Duration::from_secs(5) {
+            h.tab.drain_bg();
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!h.app.chat.side_busy);
+        assert!(!h.tab.chat.side_busy);
         assert!(
-            h.app
+            h.tab
                 .chat
                 .lines
                 .iter()
                 .any(|l| l.contains("Still running t1.")),
             "lines: {:?}",
-            h.app.chat.lines
+            h.tab.chat.lines
         );
         // Main run is still active until stopped!
-        assert!(h.app.chat.main_busy.is_some());
+        assert!(h.tab.chat.main_busy.is_some());
 
-        h.app.handle_action(CommandAction::StopMain).unwrap();
-        wait_idle(&mut h.app);
+        h.tab.handle_action(CommandAction::StopMain).unwrap();
+        wait_idle(&mut h.tab);
 
         // Resume paused run with /go -> finishes with commit!
-        h.app.handle_action(CommandAction::Go).unwrap();
-        wait_idle(&mut h.app);
-        assert!(h.app.chat.lines.iter().any(|l| l.contains("commit")));
+        h.tab.handle_action(CommandAction::Go).unwrap();
+        wait_idle(&mut h.tab);
+        assert!(h.tab.chat.lines.iter().any(|l| l.contains("commit")));
         assert!(
-            h.app
+            h.tab
                 .chat
                 .lines
                 .iter()
@@ -970,25 +937,23 @@ mod tests {
 
         // Render with TestBackend.
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        term.draw(|f| render::render(&h.app.chat, f)).unwrap();
+        let view = View {
+            chat: &h.tab.chat,
+            titles: vec!["s1".into()],
+            active: 0,
+        };
+        term.draw(|f| render::render(&view, f)).unwrap();
 
         // Reopen with --continue (replay) and confirm transcript + run logs restore.
-        let repo = h.app.main_repo.clone();
-        let cfg = h.app.config.clone();
-        let cfg_path = h.app.config_path.clone();
-        let data = h.app.data_home.clone();
-        h.app.shutdown();
-        let replayed = App::new(ChatContext {
-            config: cfg,
-            config_path: cfg_path,
-            main_repo: repo.clone(),
-            data_home: data,
-            stop: Halt::new(),
-            session: SessionDir::open(&repo, "s1").unwrap(),
-            resume: true,
-            exe: PathBuf::from("/nonexistent/onerig"),
-        })
-        .unwrap();
+        let Harness {
+            _tmp,
+            base,
+            mut tab,
+        } = h;
+        let repo = tab.main_repo.clone();
+        tab.close();
+        drop(tab);
+        let replayed = Tab::new(&base, SessionDir::open(&repo, "s1").unwrap(), true).unwrap();
         assert!(
             replayed
                 .chat
@@ -1003,22 +968,23 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("done: branch onerig/"))
         );
+        drop(_tmp);
     }
 
     #[test]
     fn model_picker_saves_config_and_refreshes_runner_and_panel() {
         let mut h = make_harness(vec![], false, "s2");
-        let mut updated = h.app.config.clone();
+        let mut updated = h.tab.config.clone();
         updated.run.max_attempts = 7;
 
-        h.app
+        h.tab
             .handle_action(CommandAction::SaveConfig(updated, "max_attempts=7".into()))
             .unwrap();
 
-        let disk = config::load(&h.app.config_path, true).unwrap();
+        let disk = config::load(&h.tab.config_path, true).unwrap();
         assert_eq!(disk.run.max_attempts, 7);
         assert!(
-            h.app
+            h.tab
                 .chat
                 .lines
                 .last()
@@ -1043,66 +1009,68 @@ mod tests {
         let mut h = make_harness(vec![work, approve], false, "s3");
 
         // OpenModelPicker opens picker (skipping live agy spawn when already flagged).
-        h.app.agy_fetched = true;
-        assert!(!h.app.handle_action(CommandAction::OpenModelPicker).unwrap());
-        assert!(h.app.chat.picker.is_some());
-        h.app.chat.picker = None;
+        h.tab.agy_fetched = true;
+        assert!(!h.tab.handle_action(CommandAction::OpenModelPicker).unwrap());
+        assert!(h.tab.chat.picker.is_some());
+        h.tab.chat.picker = None;
 
         // DirectLane runs owner-directed task.
-        h.app
+        h.tab
             .handle_action(CommandAction::DirectLane {
                 lane: "w1".into(),
                 text: "   ".into(),
             })
             .unwrap();
-        assert!(h.app.chat.lines.last().unwrap().contains("invalid task"));
+        assert!(h.tab.chat.lines.last().unwrap().contains("invalid task"));
 
-        h.app
+        h.tab
             .handle_action(CommandAction::DirectLane {
                 lane: "w1".into(),
                 text: "write direct.txt".into(),
             })
             .unwrap();
-        wait_idle(&mut h.app);
+        wait_idle(&mut h.tab);
         assert!(
-            h.app.chat.lines.iter().any(|l| l.contains("done: branch")),
+            h.tab.chat.lines.iter().any(|l| l.contains("done: branch")),
             "chat lines: {:#?}",
-            h.app.chat.lines
+            h.tab.chat.lines
         );
 
         // Frame loop & key press handling with TestBackend + panic/rebuild helpers.
+        let root = h.base.stop.clone();
+        let mut screen = Screen::new(h.base, vec![h.tab]);
         let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let quit_key = ratatui::crossterm::event::KeyEvent::new(
             ratatui::crossterm::event::KeyCode::Char('d'),
             ratatui::crossterm::event::KeyModifiers::CONTROL,
         );
         assert!(
-            !h.app
+            !screen
                 .apply_frame(&mut term, Some(Event::Key(quit_key)))
                 .unwrap()
         );
-        assert!(h.app.handle_action(CommandAction::Quit).unwrap());
-        assert!(!h.app.handle_action(CommandAction::StopMain).unwrap());
+        assert!(screen.tabs[0].handle_action(CommandAction::Quit).unwrap());
+        assert!(
+            !screen.tabs[0]
+                .handle_action(CommandAction::StopMain)
+                .unwrap()
+        );
 
-        h.app
-            .main_halt
-            .quit_flag()
+        root.quit_flag()
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        h.app.event_loop(&mut term).unwrap();
-        h.app
-            .main_halt
-            .quit_flag()
+        screen.event_loop(&mut term).unwrap();
+        root.quit_flag()
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut events = std::collections::VecDeque::from([
             Some(Event::FocusGained),
             Some(Event::Resize(100, 30)),
             Some(Event::Key(quit_key)),
         ]);
-        h.app
+        screen
             .run_loop(&mut term, || Ok(events.pop_front().flatten()))
             .unwrap();
-        h.app.on_main_panic("boom");
-        h.app.on_side_panic("side boom");
+        screen.tabs[0].on_main_panic("boom");
+        screen.tabs[0].on_side_panic("side boom");
         assert!(panic_text(Box::new("str err")).contains("str err"));
         assert!(panic_text(Box::new(String::from("owned err"))).contains("owned err"));
         assert_eq!(panic_text(Box::new(42usize)), "worker thread panicked");
@@ -1113,40 +1081,48 @@ mod tests {
     #[test]
     fn saving_a_project_local_config_records_it_as_approved() {
         let mut h = make_harness(vec![], false, "s4");
-        let local = onerig_core::project_config::local_path(&h.app.main_repo);
-        h.app.config_path = local.clone();
-        let mut updated = h.app.config.clone();
+        let local = onerig_core::project_config::local_path(&h.tab.main_repo);
+        h.tab.config_path = local.clone();
+        let mut updated = h.tab.config.clone();
         updated.run.max_attempts = 5;
 
-        h.app
+        h.tab
             .handle_action(CommandAction::SaveConfig(updated, "max_attempts=5".into()))
             .unwrap();
 
         let bytes = std::fs::read(&local).unwrap();
         assert!(onerig_core::project_config::is_approved(
-            &h.app.data_home,
-            &h.app.main_repo,
+            &h.tab.data_home,
+            &h.tab.main_repo,
             &bytes
         ));
     }
 
     #[test]
     fn update_refuses_outside_a_cargo_install_and_btw_and_otherwise_exits() {
-        let mut h = make_harness(vec![], false, "u1");
+        let h = make_harness(vec![], false, "u1");
+        let mut screen = Screen::new(h.base, vec![h.tab]);
 
-        assert!(!h.app.request_update());
+        assert!(!screen.request_update());
         // Windows says it is not ready before it looks at the install.
         let refusal = if cfg!(windows) {
             "not ready on Windows"
         } else {
             "not installed with cargo install"
         };
-        assert!(h.app.chat.lines.last().unwrap().contains(refusal));
+        assert!(screen.tabs[0].chat.lines.last().unwrap().contains(refusal));
 
-        h.app.chat.side_busy = true;
-        assert!(!h.app.request_update());
-        assert!(h.app.chat.lines.last().unwrap().contains("busy: btw"));
-        h.app.chat.side_busy = false;
+        screen.tabs[0].chat.side_busy = true;
+        assert!(!screen.request_update());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("busy: btw")
+        );
+        screen.tabs[0].chat.side_busy = false;
 
         if cfg!(windows) {
             return;
@@ -1161,23 +1137,14 @@ mod tests {
             r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
         )
         .unwrap();
-        h.app.exe = exe;
+        screen.base.exe = exe;
 
-        assert!(h.app.handle_action(CommandAction::Update).unwrap());
+        assert!(screen.request_update());
         assert_eq!(
-            h.app.exit,
+            screen.exit,
             ChatExit::Update {
                 sessions: vec!["u1".into()]
             }
         );
-    }
-
-    #[test]
-    fn a_background_update_note_reaches_the_chat() {
-        let mut h = make_harness(vec![], false, "u2");
-
-        h.app.on_bg(BgEvent::UpdateAvailable("9.9.9".into()));
-
-        assert_eq!(h.app.chat.update_note.as_deref(), Some("9.9.9"));
     }
 }

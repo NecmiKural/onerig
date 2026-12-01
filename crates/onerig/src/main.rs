@@ -149,11 +149,11 @@ fn select_config(cli: &Cli, cwd: &Path) -> anyhow::Result<(PathBuf, bool, PathBu
     Ok((path, is_default, data))
 }
 
-/// Which session the screen opens.
+/// Which sessions the screen opens as tabs.
 enum Reopen {
     New,
     Latest,
-    /// The ids `--session` gave, the last one opening until tabs arrive.
+    /// The ids `--session` gave, each opening as a tab.
     Ids(Vec<String>),
 }
 
@@ -240,9 +240,9 @@ fn run_chat(
         config_arg,
         exe,
     } = launch;
-    let (main_repo, session) = open_chat(cwd, &reopen)?;
+    let (main_repo, is_git) = chat::ensure_session_repo(cwd)?;
+    let sessions = open_chat_session(&main_repo, &reopen)?;
     ensure_interactive_terminal()?;
-    let lock = session.lock()?;
     let resume = reopen.is_resume();
     let exit = chat::run(chat::ChatContext {
         config,
@@ -250,18 +250,12 @@ fn run_chat(
         main_repo,
         data_home: data_home.clone(),
         stop,
-        session,
-        resume,
         exe: exe.clone(),
+        plain_folder: !is_git,
+        sessions,
+        resume,
     })?;
-    drop(lock);
     finish_chat(exit, &exe, &data_home, config_arg.as_deref())
-}
-
-fn open_chat(cwd: &Path, reopen: &Reopen) -> anyhow::Result<(PathBuf, SessionDir)> {
-    let main_repo = chat::ensure_session_repo(cwd)?;
-    let session = open_chat_session(&main_repo, reopen)?;
-    Ok((main_repo, session))
 }
 
 fn finish_chat(
@@ -285,11 +279,11 @@ fn ensure_interactive_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_chat_session(main_repo: &Path, reopen: &Reopen) -> anyhow::Result<SessionDir> {
+fn open_chat_session(main_repo: &Path, reopen: &Reopen) -> anyhow::Result<Vec<SessionDir>> {
     match reopen {
-        Reopen::New => new_session(main_repo),
-        Reopen::Latest => latest_session(main_repo),
-        Reopen::Ids(ids) => opened_session(main_repo, ids),
+        Reopen::New => Ok(vec![new_session(main_repo)?]),
+        Reopen::Latest => Ok(vec![latest_session(main_repo)?]),
+        Reopen::Ids(ids) => opened_sessions(main_repo, ids),
     }
 }
 
@@ -304,9 +298,14 @@ fn latest_session(main_repo: &Path) -> anyhow::Result<SessionDir> {
     Ok(SessionDir::open(main_repo, &id)?)
 }
 
-fn opened_session(main_repo: &Path, ids: &[String]) -> anyhow::Result<SessionDir> {
-    let id = ids.last().context("--session needs a session id")?;
-    Ok(SessionDir::open(main_repo, id)?)
+/// Every id `--session` gave, in order; the last one opens as the active tab.
+fn opened_sessions(main_repo: &Path, ids: &[String]) -> anyhow::Result<Vec<SessionDir>> {
+    if ids.is_empty() {
+        bail!("--session needs a session id");
+    }
+    ids.iter()
+        .map(|id| Ok(SessionDir::open(main_repo, id)?))
+        .collect()
 }
 
 fn run_doctor(config: &Config, runner: &mut lanes::Lanes) -> ExitCode {
@@ -954,9 +953,32 @@ model = "deepseek-flash"
         SessionDir::create(dir.path(), "s1").unwrap();
         SessionDir::create(dir.path(), "s2").unwrap();
 
-        let session = open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into()])).unwrap();
+        let sessions = open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into()])).unwrap();
 
-        assert_eq!(session.path().file_name().unwrap(), "s1");
+        assert_eq!(sessions[0].path().file_name().unwrap(), "s1");
+    }
+
+    #[test]
+    fn ids_open_every_session_as_a_tab_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        SessionDir::create(dir.path(), "s1").unwrap();
+        SessionDir::create(dir.path(), "s2").unwrap();
+
+        let sessions =
+            open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into(), "s2".into()])).unwrap();
+
+        let names: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                session
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["s1", "s2"]);
     }
 
     #[test]

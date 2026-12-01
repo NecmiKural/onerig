@@ -11,6 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,15 +86,42 @@ fn finish(mut job: Job, reason: Reason, on_line: &mut dyn FnMut(&str)) -> Ended 
 fn write_files(spawn: &Spawn, cwd: &Path) -> Result<(), String> {
     for (path, text) in &spawn.files {
         let full = cwd.join(path);
-        let write = || -> std::io::Result<()> {
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&full, text)
-        };
-        write().map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_one(&full, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// Leaves a file whose content is already exact untouched, so its timestamp
+/// stays; otherwise replaces it through a temporary file in the same folder.
+fn write_one(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::read(path).is_ok_and(|current| current == text.as_bytes()) {
+        return Ok(());
+    }
+    let temporary = temporary_path(path);
+    std::fs::write(&temporary, text)?;
+    let renamed = std::fs::rename(&temporary, path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    renamed
+}
+
+/// A unique name in the target's own folder, so the rename stays on one
+/// filesystem: `.<file name>.<pid>.<n>.tmp`.
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let temporary = format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    path.with_file_name(temporary)
 }
 
 /// An exact variable name, or a prefix followed by `*`.
@@ -399,7 +427,7 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime};
 
     /// Limits no passing test comes near; a regression fails instead of hanging.
     const ROOMY: Limits = Limits {
@@ -588,6 +616,84 @@ mod tests {
         let seen = drive(&spawn, dir.path(), ROOMY, &Halt::new());
 
         assert_eq!(seen.lines, ["absolute", "relative"]);
+    }
+
+    /// Sets an old modification time on a file so a rewrite would show.
+    fn set_old_mtime(path: &Path) -> SystemTime {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+        old
+    }
+
+    #[test]
+    fn an_identical_file_is_left_untouched_and_a_different_one_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt.txt");
+        std::fs::write(&path, "same").unwrap();
+        let old = set_old_mtime(&path);
+        let same = Spawn {
+            files: vec![("prompt.txt".into(), "same".into())],
+            ..sh("exit 0")
+        };
+
+        let seen = drive(&same, dir.path(), ROOMY, &Halt::new());
+
+        assert!(matches!(seen.ended, Ended::Exited(_)), "{:?}", seen.ended);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+
+        let different = Spawn {
+            files: vec![("prompt.txt".into(), "new".into())],
+            ..sh("cat prompt.txt")
+        };
+
+        let seen = drive(&different, dir.path(), ROOMY, &Halt::new());
+
+        assert_eq!(seen.lines, ["new"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn writing_files_leaves_no_temporary_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn = Spawn {
+            files: vec![
+                ("a.txt".into(), "one".into()),
+                ("sub/b.txt".into(), "two".into()),
+            ],
+            ..sh("exit 0")
+        };
+
+        let seen = drive(&spawn, dir.path(), ROOMY, &Halt::new());
+
+        assert!(matches!(seen.ended, Ended::Exited(_)), "{:?}", seen.ended);
+        for folder in [dir.path().to_path_buf(), dir.path().join("sub")] {
+            let names: Vec<String> = std::fs::read_dir(&folder)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !names.iter().any(|name| name.ends_with(".tmp")),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_names_are_unique_per_write_and_live_beside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+
+        let first = temporary_path(&path);
+        let second = temporary_path(&path);
+
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(dir.path()));
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".a.txt."), "{name}");
+        assert!(name.ends_with(".tmp"), "{name}");
+        assert!(name.contains(&std::process::id().to_string()), "{name}");
     }
 
     #[test]
@@ -803,21 +909,13 @@ mod pathext_tests {
     }
 
     #[test]
-    fn a_program_with_an_extension_is_returned_unchanged() {
+    fn a_program_with_an_extension_or_no_match_is_returned_unchanged() {
         let (_dir, path) = two_dirs();
+        let unchanged =
+            |program: &str| find_with_pathext(Path::new(program), Some(&path), ".EXE;.CMD");
 
-        let found = find_with_pathext(Path::new("tool.cmd"), Some(&path), ".EXE;.CMD");
-
-        assert_eq!(found, PathBuf::from("tool.cmd"));
-    }
-
-    #[test]
-    fn a_program_found_nowhere_is_returned_unchanged() {
-        let (_dir, path) = two_dirs();
-
-        let found = find_with_pathext(Path::new("missing"), Some(&path), ".EXE;.CMD");
-
-        assert_eq!(found, PathBuf::from("missing"));
+        assert_eq!(unchanged("tool.cmd"), PathBuf::from("tool.cmd"));
+        assert_eq!(unchanged("missing"), PathBuf::from("missing"));
     }
 
     #[test]

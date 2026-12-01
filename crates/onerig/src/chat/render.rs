@@ -26,7 +26,19 @@ const RIG: [(&str, &str); 5] = [
 /// Columns the rig takes before the banner's text.
 const RIG_WIDTH: usize = 11;
 
-pub fn render(chat: &Chat, frame: &mut Frame) {
+/// What a frame draws: the active tab's conversation and the strip's labels.
+/// The tab strip itself is part B, so `titles` and `active` are carried but
+/// not drawn yet.
+pub struct View<'a> {
+    pub chat: &'a Chat,
+    #[allow(dead_code)]
+    pub titles: Vec<String>,
+    #[allow(dead_code)]
+    pub active: usize,
+}
+
+pub fn render(view: &View, frame: &mut Frame) {
+    let chat = view.chat;
     let full = frame.area();
     let [title, body, input, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -478,9 +490,17 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
 
+    fn view(chat: &Chat) -> View<'_> {
+        View {
+            chat,
+            titles: vec!["s1".into()],
+            active: 0,
+        }
+    }
+
     fn screen_buffer(chat: &Chat, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render(chat, frame)).unwrap();
+        terminal.draw(|frame| render(&view(chat), frame)).unwrap();
         terminal.backend().buffer().clone()
     }
 
@@ -756,7 +776,7 @@ mod tests {
         chat.cursor = 2;
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| render(&chat, frame)).unwrap();
+        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
 
         assert_eq!(
             terminal.get_cursor_position().unwrap(),

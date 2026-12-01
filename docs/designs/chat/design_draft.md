@@ -387,7 +387,8 @@ tabs work at the same time.
   opened and left unused never become "the latest".
 - `/new` or Ctrl-T opens a new tab with a new session and switches to it.
 - `/sessions` opens a list in the `/model` modal's style (`PickerView`),
-  newest first: the date and time from the session id, then the first
+  newest first, of the sessions with at least one transcript record: the
+  date and time from the session id (UTC, as ids are made), then the first
   owner message that is not `/btw` (cut to fit, or "new session"). Up and
   Down move, Enter opens, Esc closes. Enter on a session already in a tab
   switches to it; otherwise onerig takes its lock and opens it in a new tab,
@@ -409,8 +410,9 @@ used. The screen handles Ctrl-T, Ctrl-N and Ctrl-P before the tab's
 
 **Commands while busy.** Section 6.5 still holds inside a tab, except that
 `/new`, `/tab`, `/sessions` and the tab keys always work, so the owner can
-leave a busy tab. `/close` checks the active tab; `/model` and `/update`
-check every tab and refuse while any works ("busy: tab <n> works — wait or
+leave a busy tab. `/close` checks the active tab ("busy: <action> — /stop
+it first"). `/model` and `/update` keep their own checks for the active tab
+and are refused while another tab works ("busy: tab <n> works — wait or
 /stop it").
 
 **The tab strip.** With one tab the status bar is exactly section 8a's.

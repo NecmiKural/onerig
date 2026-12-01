@@ -32,11 +32,13 @@ impl SessionDir {
         Ok(SessionDir { path })
     }
 
+    /// The newest session that has a transcript with at least one record; a
+    /// session opened and never used is never "the latest".
     pub fn latest(repo: &Path) -> Result<Option<String>, StoreError> {
-        let ids = sorted_entries(&sessions_root(repo))?;
-        Ok(ids
+        let root = sessions_root(repo);
+        Ok(sorted_entries(&root)?
             .into_iter()
-            .find(|id| sessions_root(repo).join(id).is_dir()))
+            .find(|id| has_records(&root.join(id))))
     }
 
     pub fn path(&self) -> &Path {
@@ -79,6 +81,11 @@ impl SessionDir {
     fn transcript_path(&self) -> PathBuf {
         self.path.join("transcript.jsonl")
     }
+}
+
+/// Whether the session folder holds a transcript with at least one record.
+fn has_records(session_dir: &Path) -> bool {
+    std::fs::metadata(session_dir.join("transcript.jsonl")).is_ok_and(|meta| meta.len() > 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +266,41 @@ mod tests {
         assert_eq!(dir.read_transcript().unwrap(), records);
     }
 
+    fn owner_record(ts: u64) -> TranscriptRecord {
+        TranscriptRecord {
+            ts,
+            entry: TranscriptEntry::Owner {
+                text: "hello".into(),
+                btw: false,
+            },
+        }
+    }
+
+    #[test]
+    fn latest_skips_sessions_without_a_transcript_or_with_an_empty_one() {
+        let repo = tempfile::tempdir().unwrap();
+        let s1 = SessionDir::create(repo.path(), "s1").unwrap();
+        SessionDir::create(repo.path(), "s2").unwrap();
+        let s3 = SessionDir::create(repo.path(), "s3").unwrap();
+        std::fs::write(s3.path().join("transcript.jsonl"), "").unwrap();
+        s1.append(&owner_record(1)).unwrap();
+
+        assert_eq!(
+            SessionDir::latest(repo.path()).unwrap().as_deref(),
+            Some("s1")
+        );
+    }
+
+    #[test]
+    fn latest_is_none_when_no_session_has_records() {
+        let repo = tempfile::tempdir().unwrap();
+        SessionDir::create(repo.path(), "s1").unwrap();
+        let s2 = SessionDir::create(repo.path(), "s2").unwrap();
+        std::fs::write(s2.path().join("transcript.jsonl"), "").unwrap();
+
+        assert_eq!(SessionDir::latest(repo.path()).unwrap(), None);
+    }
+
     #[test]
     fn session_dir_handles_latest_lock_and_raw_log_sequence() {
         let repo = tempfile::tempdir().unwrap();
@@ -266,6 +308,8 @@ mod tests {
 
         let s1 = SessionDir::create(repo.path(), "20261125-090000-0001").unwrap();
         let s2 = SessionDir::create(repo.path(), "20261125-100000-0002").unwrap();
+        s1.append(&owner_record(1)).unwrap();
+        s2.append(&owner_record(2)).unwrap();
         assert_eq!(
             SessionDir::latest(repo.path()).unwrap().as_deref(),
             Some("20261125-100000-0002")
