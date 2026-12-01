@@ -151,7 +151,10 @@ impl Adapter for Pi {
             return Vec::new();
         };
         let event = match value["type"].as_str() {
-            Some("tool_execution_end") => Some(HarnessEvent::Tool {
+            // pi 1.5.0 puts a tool's arguments in `tool_execution_start`; its
+            // `tool_execution_end` carries only the result. Counting both would
+            // print every tool twice, so the line comes from the start.
+            Some("tool_execution_start") => Some(HarnessEvent::Tool {
                 name: value["toolName"].as_str().unwrap_or_default().to_string(),
                 detail: tool_detail(&value["args"]),
             }),
@@ -410,10 +413,9 @@ mod tests {
         let adapter = pi();
         let tool = |name: &str, args: Value| {
             json!({
-                "type": "tool_execution_end",
+                "type": "tool_execution_start",
                 "toolName": name,
                 "args": args,
-                "isError": false,
             })
             .to_string()
         };
@@ -458,6 +460,20 @@ mod tests {
         );
         assert!(adapter.parse(&start("user")).is_empty());
         assert!(adapter.parse("not json").is_empty());
+        // The end of a tool carries no arguments; counting it too would print
+        // the call twice.
+        assert!(
+            adapter
+                .parse(
+                    &json!({
+                        "type": "tool_execution_end",
+                        "toolName": "read",
+                        "result": {"content": "x"},
+                    })
+                    .to_string()
+                )
+                .is_empty()
+        );
     }
 
     #[test]
@@ -518,21 +534,44 @@ mod tests {
     const LIVE: &str = include_str!("../../tests/fixtures/pi/task.jsonl");
 
     #[test]
-    fn the_captured_stream_starts_once_and_ends_with_the_assistants_text() {
+    fn the_captured_stream_reports_every_turn_and_tool_and_ends_with_the_assistants_text() {
         let pi = pi();
 
         let events: Vec<HarnessEvent> = LIVE.lines().flat_map(|line| pi.parse(line)).collect();
         let outcome = pi.outcome(&job(), &text_out(LIVE, Some(0)));
 
-        // Only the assistant's message_start counts, not the system's or the user's.
+        // A six-tool task: each of the seven assistant turns opens with its own
+        // message_start, and each tool is named once, with what it touched.
+        // Only the assistant's message_start counts, not the system's, the
+        // user's or a toolResult's.
+        let started = HarnessEvent::Started {
+            model: Some("gpt-5.5-think-deeper".into()),
+        };
+        let tool = |name: &str, detail: &str| HarnessEvent::Tool {
+            name: name.into(),
+            detail: detail.into(),
+        };
         assert_eq!(
             events,
-            [HarnessEvent::Started {
-                model: Some("gpt-5.5-think-deeper".into())
-            }]
+            [
+                started.clone(),
+                tool("ls", "."),
+                started.clone(),
+                tool("read", "calc.py"),
+                started.clone(),
+                tool("read", "test_calc.py"),
+                started.clone(),
+                tool("edit", "calc.py"),
+                started.clone(),
+                tool("edit", "test_calc.py"),
+                started.clone(),
+                tool("read", "calc.py"),
+                started,
+            ]
         );
         assert!(
-            matches!(&outcome, Outcome::Done { text, .. } if text.starts_with("I can’t modify")),
+            matches!(&outcome, Outcome::Done { text, .. }
+                if text.starts_with("Implemented the requested changes")),
             "{outcome:?}"
         );
     }

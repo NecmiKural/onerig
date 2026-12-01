@@ -15,7 +15,7 @@ deliberate authentication failure.
 | `claude/chat-proposal.jsonl` | the same with `--effort low` and `<TURN_SCHEMA>`, feature request (`tasks` non-empty) |
 | `agy/usage.json` | `agy -p /usage --output-format json --print-timeout 60s` (agy 1.5.14, `AGY_CLI_DISABLE_AUTO_UPDATE=true`); zero tokens, no conversation |
 | `agy/task.jsonl` | `agy -p <prompt> --dangerously-skip-permissions --sandbox --output-format stream-json --model gemini-4-hydrogen-medium --print-timeout 30m` (agy 1.5.14, same environment); conversation id replaced |
-| `pi/task.jsonl` | `pi --mode json --no-session --provider onerig --model gpt-5.5-think-deeper --tools read,grep,find,ls,edit,write "Follow the onerig task above."` with the prompt on stdin (pi 1.5.0 on Windows, 2026-11-30, `PI_CODING_AGENT_DIR` holding a `models.json` for an `onerig` provider at m365-copilot-proxy); the system and user prompts and the thinking text are replaced by placeholders; no tool calls: the endpoint answered text-only |
+| `pi/task.jsonl` | a real `onerig run --plain` with the M365 lane: `harness = "pi"`, `model = "gpt-5.5-think-deeper"`, `base_url = "http://127.0.0.1:4141/v1"` (m365-copilot-proxy), planner and reviewer on Claude Code, goal "add a `subtract(a, b)` function and a unittest" (pi 1.5.0 on Windows, 2026-12-01); only the pi job's JSON lines: the system `content` is empty and its `sections` keep only `tools` and `cwd`, the user message and the thinking text are placeholders, `/work` for the worktree and `/home/user` for the profile; six tool calls (`ls`, `read` ×3, `edit` ×2), `stopReason: "toolUse"` on each tool turn and `"stop"` on the last, zero usage from the proxy |
 | `codex/deepseek-auth-failure.jsonl` | the same, with `DEEPSEEK_API_KEY` set to an invalid test key; exit code 1 |
 | `codex/deepseek-task.jsonl` | `codex exec --json --skip-git-repo-check --sandbox workspace-write --model deepseek-flash -` (Codex 0.171.0, `CODEX_HOME` with a DeepSeek provider: `base_url = "https://api.deepseek.com/"`, `wire_api = "responses"`, `env_key = "DEEPSEEK_API_KEY"`, no model catalog) |
 
@@ -40,13 +40,20 @@ Notes for the adapters:
   terminal tool in `parameters.CommandLine`. Answer text streams as
   `agent_response` deltas, and the final `result.response` repeats it whole.
 - `pi`'s stream is flat: `session`, `agent_start`, `turn_start`,
-  `message_start`/`message_end` for the system, user and assistant messages,
-  `message_update` deltas, `turn_end`, `agent_end` (the whole conversation
-  again, with the tool schemas in `toolsAdded`) and `agent_settled`. The
-  assistant's `message_end` carries `stopReason`, `rawStopReason`,
-  `durationMs` and `responseId`. A tool step would be `tool_execution_end`
-  with `toolName` and `args`; this capture has none, because the upstream
-  model's daily quota was spent and the endpoint answered in plain text with
-  `stopReason: "stop"` and zero usage. That run also showed pi loading the
-  owner's global skills and `AGENTS.md`/`CLAUDE.md`, which the pi lane now
-  turns off.
+  `message_start`/`message_end` for the system, user, assistant and
+  `toolResult` messages, `message_update` deltas, `tool_execution_start`
+  and `tool_execution_end`, `turn_end` (with `toolResults`), `agent_end`
+  (the whole conversation again, with the tool schemas in `toolsAdded`) and
+  `agent_settled`. Every assistant turn opens with its own `message_start`,
+  so the six-tool capture reports `Started` seven times: `started` means a
+  turn began, not that the job began. `tool_execution_end` carries
+  `toolCallId`, `toolName`, `result`, `isError` and `durationMs` but **no
+  `args`** — pi 1.5.0 puts the arguments in `tool_execution_start` (and in
+  `message_end`'s `toolCall` blocks), so the adapter builds its tool line
+  from `tool_execution_start` and ignores `tool_execution_end`.
+  `message_update` streams
+  thinking, text and tool calls (`toolcall_start`, `toolcall_delta`,
+  `toolcall_end`). A tool turn ends with `stopReason: "toolUse"` and
+  `rawStopReason: "tool_calls"`, the last turn with `"stop"`/`"stop"`, and
+  every `message_end` carries `thinkingLevel` (`"off"`) and zero usage,
+  because the lane's `compat` sets `supportsUsageInStreaming` false.
