@@ -462,6 +462,114 @@ one locked elsewhere; `latest` skips empty sessions; the strip at 80 and
 120 columns with one, three and many tabs; `write_files` leaves an
 identical file untouched; `/quit` stops and joins every tab.
 
+### 6.10 The tab bar and the mouse (build step 27)
+
+Added at the owner's request on 2026-12-02, after using the tabs of step 25:
+tabs should be seen, opened, switched and closed with the mouse, as in
+opencode. The owner chose: the tab bar on its own row at the top, always
+shown; the mouse on by default and possible to turn off. Revised the same
+day after a two-reviewer pass (design, implementation readiness).
+
+**The tab bar** is the screen's first row, shown with any number of tabs.
+At 80 columns, three tabs, the second active and working:
+
+```text
+ 1 add retries to th… × │ 2 fix login ● × │ 3 new session ×   + New
+ ◣ onerig v0.2.6                                               ● run
+```
+
+- One label per tab: `<n> <title>`, ` ●` in yellow when it works, then ` ×`
+  in dark grey. The active label's number is cyan and bold and its title
+  bold; the others are dark grey. Labels are separated by ` │ `.
+- The row starts with one space and ends with three spaces and `+ New`
+  (`+` cyan, `New` dark grey), which is always shown. The labels get the
+  room left: width − 1 − 8.
+- Fitting is section 6.9's: titles of 18 characters, then 8, then only the
+  active label between `‹<k> ` and ` <m>›`, its title cut to whatever room
+  is left (at least one character). Nothing is drawn past the width.
+- The status bar (second row) is section 8a's again with any number of
+  tabs: the sail, `onerig`, the version, the active tab's state. Section
+  6.9's strip inside the status bar goes away. The conversation and the
+  panel lose one row; the slash popup stays below the two bars.
+
+**What a click hits.** One pure function, `tab_bar(labels, active, width)`,
+returns the row's spans and its targets, each a column range and one of
+`Switch(i)`, `Close(i)` or `New`:
+
+- `Switch(i)` covers `<n> <title>` and ` ●`; `Close(i)` covers ` ×` (two
+  columns); `New` covers `+ New`; `‹<k> ` is `Switch(active − 1)` and
+  ` <m>›` is `Switch(active + 1)`. The leading space, the separators and the
+  gap before `+ New` hit nothing.
+- Columns are display widths (`Span::width()`), so a wide character in a
+  title does not shift the targets.
+- The screen computes the bar inside each draw, from that frame's width,
+  and keeps its targets. A click is matched against the targets of the
+  last draw, which is what the owner saw, never against a layout recomputed
+  after a tab changed.
+
+**The mouse.**
+
+- `classify_event` turns a left-button press into a click at (column, row)
+  and the wheel into a scroll; every other mouse event (release, drag,
+  move, other buttons, sideways scroll) is ignored without a redraw, since
+  mouse reporting also reports every pointer move.
+- A click on row 0 acts on its target: `Switch(i)` makes tab i active;
+  `New` opens a tab as `/new` does; `Close(i)` closes tab i. Clicks
+  elsewhere do nothing.
+- `Close(i)` and `/close` share `close_tab(index)`: refused while that tab
+  works, with `busy: <action> — /stop it first` for the active tab and
+  `busy: tab <n> works — switch to it and /stop it` for another; closing a
+  tab before the active one keeps the same tab active (the index drops by
+  one); closing the last tab quits. A `×` click within half a second of a
+  close by the mouse is ignored, so a double click does not close two tabs.
+- The wheel, anywhere on the screen, scrolls the active conversation by
+  three rows, within the same bounds as PgUp and PgDn (which keep eight).
+- While the `/model` picker or the session list is open, clicks and the
+  wheel do nothing.
+
+**The terminal.** The screen sets the terminal up itself instead of
+`ratatui::init`: raw mode, the alternate screen, and mouse reporting
+(crossterm's `EnableMouseCapture`) when the mouse is on. A guard undoes it
+in its `Drop`, so errors and early returns restore it too. When the screen
+quits, mouse reporting is turned off first, before the tabs are stopped and
+joined (which can take seconds), and pending events are read off
+(`poll(0)`), so no mouse report reaches the shell or the onerig that
+`/update` starts. The screen's panic hook restores the terminal only for a
+panic on the screen's own thread; a worker's panic, which a tab already
+catches and shows as a line, no longer restores the terminal under the
+running screen. (Before step 27, `ratatui::init`'s hook did that for every
+thread.)
+
+**Turning it off.**
+
+- `[ui] mouse = false` in the configuration starts without mouse reporting;
+  the default is `true`. `to_toml` writes `[ui]` only when `mouse = false`,
+  so a file saved by `/model` stays readable by onerig 0.2.6, whose
+  configuration rejects unknown sections. A project configuration (section
+  5a) replaces the global one whole, `[ui]` included.
+- `/mouse` turns mouse reporting on or off for the running screen. It works
+  while tabs work (it joins section 6.9's commands that always work), and
+  with an argument it says `usage: /mouse`. It says
+  `mouse on: clicks reach onerig; hold Shift to select text (Option in iTerm2, Fn in macOS Terminal)`
+  or `mouse off: the terminal selects text again; /mouse turns clicks back on`.
+  It changes neither the file nor the configuration `/model` saves; a
+  restart (and `/update`'s) reads the file again.
+- The event loop's event source receives the wanted mouse state with each
+  call; the real source turns reporting on or off when it differs from what
+  it last applied. Tests record those states instead of touching a
+  terminal.
+
+**Tests.** `tab_bar`'s spans and targets at 80, 120 and 40 columns with one,
+three and twelve tabs (`+ New` always there, nothing past the width, a wide
+character in a title); clicks on a label, a `×` (idle and working tabs, a
+tab before the active one, the last tab, a second click within half a
+second), `‹`/`›`, `+ New` and the gaps; the wheel and its bounds; clicks and
+the wheel ignored while a modal is open; ignored mouse events causing no
+redraw; `/mouse` while a tab works, its messages and its usage line; the
+states the event loop passes to its source; `[ui] mouse` parsed, defaulted,
+and written only when false. Tests that look at row 0 or count rows move
+down one row.
+
 ## 7. Origin lines
 
 Every prompt onerig builds starts with exactly one of these lines:
@@ -1023,6 +1131,7 @@ Decisions after a readiness review (2026-11-30):
 | 24 | `/update` on Unix (section 6.8), with `--session` and the binary's path read once. | The check, the cache, the refusals, and the cargo and restart command lines pass in tests; the owner updates once from a published version on macOS. | no |
 | 24b | `/update` on Windows (section 6.8). | The rename-and-copy and the clean-up pass in tests; the owner updates once on Windows. | no (owner's machine) |
 | 25 | Tabs (section 6.9). | The tests listed in 6.9 pass; the owner checks Ctrl-T, Ctrl-N and Ctrl-P in macOS Terminal and Windows Terminal. | no |
+| 27 | The tab bar and the mouse (section 6.10). | The tests listed in 6.10 pass; the owner clicks tabs, `×` and `+ New` in macOS Terminal and Windows Terminal and selects text with Option/Shift. | no |
 | 26 | Remote control and chat apps (Telegram and the like), owner's idea of 2026-12-01. | A design note first: no cloud relay of our own, only the owner may drive it, the M365 proxy never exposed. | later |
 
 Steps 13–16 each get a short design note before implementation. Explicit non-goals remain unchanged: no Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
