@@ -1,11 +1,17 @@
 # Status: where the work stands
 
-Last updated 2026-11-30 (v0.2.4 plus steps 10, 11, 17, 19 and 20, unreleased). Update this file in the same
+Last updated 2026-12-01 (v0.2.5). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.2.4 is on crates.io (`onerig`, `onerig-core`), adding
+- onerig 0.2.5 is on crates.io (`onerig`, `onerig-core`), adding the chat
+  screen's calm look (step 23), `/update` with a daily update check on Unix
+  (step 24), the M365 lane through `pi` (step 11, run live on Windows),
+  native Windows (step 10), the worker guard and plain-folder snapshots
+  with `onerig undo` (step 17), project-local configuration (step 19) and a
+  check before review (step 20).
+- onerig 0.2.4 added
   `harness = "opencode"` (OpenCode Go / CLI support + live `/model`
   discovery) and standalone subagent isolation for Claude Code jobs.
   Also includes 0.2.3 features: non-git directory support (works in plain folders as well as git
