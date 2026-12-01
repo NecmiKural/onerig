@@ -63,9 +63,12 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 24b | `/update` on Windows: rename-and-copy of the running `.exe` (design 6.8) | to do |
 | 25 | Tabs: several sessions in one screen, working at the same time, like opencode's tabs (design 6.9): `Tab` and `Screen`, `/new` and Ctrl-T, Ctrl-N/Ctrl-P and `/tab <n>`, `/close`, `/sessions`, the tab strip in the status bar, busy rules across tabs, one run at a time in a plain folder | done; the owner checks Ctrl-T, Ctrl-N and Ctrl-P in macOS Terminal and Windows Terminal |
 | 26 | Remote control and chat apps: drive onerig from a phone, like the remote control of Claude Code, Codex, Antigravity or opencode, or from Telegram like hermes and openclaw (owner's idea, 2026-12-01). Needs its own design note first: it must not break the non-goal of a cloud relay of our own, must accept only the owner, and must never expose the M365 proxy | later |
-| 28 | Gateway lanes: a `claude`, `codex`, `opencode` or `pi` lane may name a local model gateway (magpie, LiteLLM…) by `base_url`, so model and account changes inside the lane keep the conversation (owner's decision 2026-12-02; docs/designs/inspirations/magpie.md) | to do, design first |
-| 29 | Continuation hand-over: when a task moves to another lane mid attempt, the hand-over also carries the interrupted attempt's tool steps and last answer, so the next lane continues instead of starting over (owner's decision 2026-12-02) | to do, design first |
+| 28 | Gateway lanes, first the `claude` harness: a lane may sit behind a model gateway on this computer (magpie, LiteLLM…) by `base_url`, so model and account changes inside it keep the conversation (design docs/designs/continuity/design_draft.md section 3) | to do, after step 27 (both change `config.rs`) |
+| 28b | `codex` behind a gateway (design section 4) | to do |
+| 28c | `opencode` behind a gateway (design section 4) | to do |
+| 29 | Continuation hand-over: after an attempt cut short (quota, time-out, failure, interruption), the next hand-over lists the steps that attempt took; an attempt without output no longer erases the earlier one's steps and text (design docs/designs/continuity/design_draft.md section 2) | in progress |
 | 30 | `doctor` says when a harness CLI has a newer version and how to update it the way it was installed (from magpie) | to do |
+| 31 | An onerig gateway of our own: a separate, optional companion (its own crate and binary, "an onerig plugin") that speaks the model APIs and works with onerig's lanes, so the core still never calls a model API (owner's idea, 2026-12-02; docs/designs/inspirations/magpie.md) | later |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

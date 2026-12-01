@@ -75,11 +75,15 @@ one runs out, the next takes over".
   tool steps (from its raw log) and its last assistant text, so the next
   lane continues where it stopped.
 
-**Rejected: onerig's own gateway.** It would break "onerig drives harness
-CLIs and never calls a model API itself", need credentials onerig must not
-hold, and mean translating four APIs with streaming, tool calls and signed
-reasoning. That is magpie's whole product. A gateway lane gives the same
-result.
+**Not inside onerig; later as a companion (step 31).** A gateway built into
+onerig would break "onerig drives harness CLIs and never calls a model API
+itself", need credentials onerig must not hold, and mean translating four
+APIs with streaming, tool calls and signed reasoning, which is magpie's whole
+product. A gateway lane gives the result now. The owner's follow-up of the
+same day: later, an onerig gateway of our own as a separate, optional
+companion (its own crate and binary, "an onerig plugin") that works with
+onerig's lanes; the core keeps the rule, and the companion is the one place
+that speaks model APIs.
 
 ## 5. Other ideas taken, by step
 
