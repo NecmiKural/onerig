@@ -48,6 +48,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 22 | Configuration revisions with one-step revert in `/model` | to do |
 | 23 | The chat screen's look: calm conversation with coloured speaker bars, rounded panel and input, terminal-theme colours (design 8a) | done; the owner's look in a real terminal is still to come |
 | 24 | `/update` on Unix (design 6.8): a daily background check through `cargo search` with a `/update to install v<x>` banner line, and `/update` installing with `cargo install onerig --locked --root <root>` and reopening the same session through the hidden `--session` flag; the binary's path is read once at start; on Windows `/update` says to update by hand until step 24b | done; the owner's first real update waits for a published version newer than the one installed |
+| 24b | `/update` on Windows: rename-and-copy of the running `.exe` (design 6.8) | to do |
 | 25 | Tabs: several sessions in one screen, working at the same time, like opencode's tabs (owner's decisions in the concepts brief, 2026-12-01) | to do, design next |
 | 26 | Remote control and chat apps: drive onerig from a phone, like the remote control of Claude Code, Codex, Antigravity or opencode, or from Telegram like hermes and openclaw (owner's idea, 2026-12-01). Needs its own design note first: it must not break the non-goal of a cloud relay of our own, must accept only the owner, and must never expose the M365 proxy | later |
 
