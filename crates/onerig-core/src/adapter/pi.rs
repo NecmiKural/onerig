@@ -158,11 +158,10 @@ impl Adapter for Pi {
                 name: value["toolName"].as_str().unwrap_or_default().to_string(),
                 detail: tool_detail(&value["args"]),
             }),
-            Some("message_start") if value["message"]["role"] == "assistant" => {
-                Some(HarnessEvent::Started {
-                    model: Some(self.model.clone()),
-                })
-            }
+            // Once per job: every assistant turn opens its own message_start.
+            Some("agent_start") => Some(HarnessEvent::Started {
+                model: Some(self.model.clone()),
+            }),
             _ => None,
         };
         event.into_iter().collect()
@@ -453,11 +452,12 @@ mod tests {
             json!({"type": "message_start", "message": {"role": role, "content": []}}).to_string()
         };
         assert_eq!(
-            adapter.parse(&start("assistant")),
+            adapter.parse(&json!({"type": "agent_start"}).to_string()),
             [HarnessEvent::Started {
                 model: Some("gpt-5.5-think-deeper".into())
             }]
         );
+        assert!(adapter.parse(&start("assistant")).is_empty());
         assert!(adapter.parse(&start("user")).is_empty());
         assert!(adapter.parse("not json").is_empty());
         // The end of a tool carries no arguments; counting it too would print
@@ -534,16 +534,15 @@ mod tests {
     const LIVE: &str = include_str!("../../tests/fixtures/pi/task.jsonl");
 
     #[test]
-    fn the_captured_stream_reports_every_turn_and_tool_and_ends_with_the_assistants_text() {
+    fn the_captured_stream_starts_once_names_every_tool_and_ends_with_the_assistants_text() {
         let pi = pi();
 
         let events: Vec<HarnessEvent> = LIVE.lines().flat_map(|line| pi.parse(line)).collect();
         let outcome = pi.outcome(&job(), &text_out(LIVE, Some(0)));
 
-        // A six-tool task: each of the seven assistant turns opens with its own
-        // message_start, and each tool is named once, with what it touched.
-        // Only the assistant's message_start counts, not the system's, the
-        // user's or a toolResult's.
+        // A six-tool task: pi opens each turn with a message_start, but onerig
+        // reports the start once, from agent_start. Each tool is named once,
+        // with what it touched.
         let started = HarnessEvent::Started {
             model: Some("gpt-5.5-think-deeper".into()),
         };
@@ -554,19 +553,13 @@ mod tests {
         assert_eq!(
             events,
             [
-                started.clone(),
-                tool("ls", "."),
-                started.clone(),
-                tool("read", "calc.py"),
-                started.clone(),
-                tool("read", "test_calc.py"),
-                started.clone(),
-                tool("edit", "calc.py"),
-                started.clone(),
-                tool("edit", "test_calc.py"),
-                started.clone(),
-                tool("read", "calc.py"),
                 started,
+                tool("ls", "."),
+                tool("read", "calc.py"),
+                tool("read", "test_calc.py"),
+                tool("edit", "calc.py"),
+                tool("edit", "test_calc.py"),
+                tool("read", "calc.py"),
             ]
         );
         assert!(

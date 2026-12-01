@@ -33,7 +33,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 8 | Planner turn: answer schema and parser, prompt with the conversation, session files, transcript, session lock | done, `b6be8c1` |
 | 9 | Chat screen: input, conversation, panel, commands, `/btw`, `/model` picker, `--continue` | done |
 | 10 | Native Windows support (design section 10a) | done: PR NecmiKural/onerig#1 merged, CI green on Linux, macOS and Windows |
-| 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | built from pi's documented events; live task on the owner's Windows computer still to do |
+| 11 | `pi` adapter and the M365 lane; the owner runs the live task on Windows | done: on 2026-12-01 a whole run through the M365 lane on Windows ended `done` (six pi tool calls, approved, committed); its capture is `tests/fixtures/pi/task.jsonl`. The run fixed two adapter faults (tool lines from `tool_execution_start`; one start per job from `agent_start`). Open: the doctor checks versions only, so an expired Claude sign-in shows only when the planner fails; in a plain folder the worker can read that folder's `.onerig/` (run logs and sessions), since it works in the folder itself |
 | 12 | copass reads `from_owner` (in the copass repository) | to do |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories so multiple accounts of the same harness can sit in one failover chain without signing out) | to do |
 | 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` beyond `agy` to local Claude/Codex usage windows where observable, warning before 429s), plus a cost brake: per-run token and cost totals in the panel and `[run] max_cost_usd` | to do |
@@ -69,8 +69,8 @@ on port 4141, then delete the clone).
    owner at a terminal; exact content kept under the data home.
 3. ~~10~~ built (PR #1): Windows code behind `cfg`, checked by a
    `windows-latest` CI job; `.cmd` guard scripts calling `onerig __guard`.
-4. ~~11~~ built, live run pending: the `pi` adapter and the M365 lane, built from pi's
-   documented JSON events; the live task runs on Windows.
+4. ~~11~~ done: the `pi` adapter and the M365 lane; the live task ran on
+   Windows on 2026-12-01 and ended `done`.
 
 ## Rules for whoever continues
 

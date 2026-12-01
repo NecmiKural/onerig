@@ -50,6 +50,11 @@ curl.exe -s http://127.0.0.1:4141/v1/models
   only `True` or `False` (the plain command prints account details), or
   `codex --version` and `codex login status`. If none is ready, stop and
   ask the owner which to use.
+- `loggedIn: True` does not prove the session still works: on 2026-12-01 it
+  said `True` while Claude Code's sign-in had expired, and the planner then
+  failed with "OAuth session expired". The doctor below checks versions
+  only. If the planner fails to authenticate, ask the owner to sign in to
+  Claude Code again and rerun.
 - `pi --help` should list `--no-skills`, `--no-extensions`, `--no-mcp`,
   `--no-prompt-templates`, `--no-context-files` and `--no-approve`, which
   onerig passes; report any that are missing (a newer pi may be needed).

@@ -44,9 +44,9 @@ Notes for the adapters:
   `toolResult` messages, `message_update` deltas, `tool_execution_start`
   and `tool_execution_end`, `turn_end` (with `toolResults`), `agent_end`
   (the whole conversation again, with the tool schemas in `toolsAdded`) and
-  `agent_settled`. Every assistant turn opens with its own `message_start`,
-  so the six-tool capture reports `Started` seven times: `started` means a
-  turn began, not that the job began. `tool_execution_end` carries
+  `agent_settled`. Every assistant turn opens with its own `message_start`
+  (seven in this six-tool capture), so the adapter reports the start once,
+  from `agent_start`, which pi sends once per job. `tool_execution_end` carries
   `toolCallId`, `toolName`, `result`, `isError` and `durationMs` but **no
   `args`** — pi 1.5.0 puts the arguments in `tool_execution_start` (and in
   `message_end`'s `toolCall` blocks), so the adapter builds its tool line

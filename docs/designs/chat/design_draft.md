@@ -622,7 +622,7 @@ worker = ["gemini", "m365", "deepseek"]
 runs m365-copilot-proxy and signs in to it; onerig starts neither and never
 sees the account's credentials.
 
-### 10.2 Call **[observed once on Windows, 2026-11-30: `tests/fixtures/pi/task.jsonl`]**
+### 10.2 Call **[observed on Windows: 2026-11-30 without tools, 2026-12-01 with six tool calls in a whole onerig run: `tests/fixtures/pi/task.jsonl`]**
 
 onerig writes `<data home>/onerig/pi/<lane>/models.json` with one provider
 named `onerig`: `baseUrl`, `"api": "openai-completions"`, `"apiKey":
@@ -644,27 +644,40 @@ pi --mode json --no-session --no-skills --no-extensions --no-mcp
   showed pi loading the owner's global skills and `AGENTS.md`/`CLAUDE.md`
   despite `PI_CODING_AGENT_DIR`, which both leaked the owner's setup into the
   request and pulled the model toward unrelated instructions; `--no-approve`
-  also ignores a cloned project's trust-gated pi files. These flags come from
-  pi's documentation **[unobserved with pi 1.5.0]**.
-- Observed stream: `session`, `agent_start`, `turn_start`,
-  `message_start`/`message_end` for the system, user and assistant messages,
-  `message_update` deltas (thinking and text), `turn_end`, `agent_end` (the
-  whole conversation again, with `toolsAdded`), `agent_settled`. The
-  assistant's `message_end` has `stopReason`, `rawStopReason`, `durationMs`
-  and `responseId`. Only the assistant's `message_start` reports the lane as
-  started.
+  also ignores a cloned project's trust-gated pi files. pi 1.5.0 accepts
+  them, and with them the owner's `AGENTS.md` and skills stayed out
+  (2026-12-01).
+- Observed stream: `session`, `agent_start` (once per job), then per turn
+  `turn_start`, `message_start`/`message_end` for the assistant (and for the
+  system and user messages in the first turn), `message_update` deltas
+  (thinking, text, and tool calls as `toolcall_start`, `toolcall_delta`,
+  `toolcall_end`), per tool call `tool_execution_start` (with `toolName` and
+  `args`), `tool_execution_end` (with `toolCallId`, `toolName`, `result`,
+  `isError`, `durationMs`, but no `args`) and a `toolResult` message, and
+  `turn_end` (with `toolResults`); at the end `agent_end` (the whole
+  conversation again, with `toolsAdded`) and `agent_settled`
+  (`{"aborted": false}`). The assistant's `message_end` has `stopReason`,
+  `rawStopReason`, `durationMs`, `responseId`, `thinkingLevel` (`"off"`) and
+  `usage`, which is zero on every call: the lane's `compat` turns usage in
+  streaming off, so the pi lane reports no token figures (step 14's cost
+  brake gets none from it).
 - When the upstream model's quota is spent, the proxy may answer in plain
   text with `stopReason: "stop"` and zero usage instead of failing; the job
   then ends `Done` with no change, and the reviewer sends it back.
 
-- Tools: the lean file set the proxy recommends, without `bash`. Whether
-  adding `bash` helps (the proxy's "shell-routing") is decided by the live
-  task in step 11, not by a setting.
-- `parse`: `tool_execution_end` → a tool line (name; `path` or `command`
-  from its args) **[unobserved: the first run made no tool call]**. The
-  assistant's `message_start` → started.
+- Tools: the lean file set the proxy recommends, without `bash`. The live
+  task of 2026-12-01 settled it: `ls`, `read` ×3 and `edit` ×2 did the work,
+  and the model said, correctly, that it could not run the tests; the check
+  before review (section 11b) runs them instead. `bash` is not added.
+- `parse`: `tool_execution_start` → a tool line (name; `path` or `command`
+  from its args); `tool_execution_end` is ignored, since it has no args and
+  would name every call twice. `agent_start` → started, once per job: every
+  assistant turn opens with its own `message_start`, which would report a
+  six-tool job as started seven times.
 - `outcome`: `Done` when the exit code is 0 and the last assistant
-  `message_end` has `stopReason: "stop"`. `error` or `aborted`: classified by
+  `message_end` has `stopReason: "stop"`. A tool turn ends with
+  `stopReason: "toolUse"` (`rawStopReason: "tool_calls"`); only the last
+  assistant message counts. `error` or `aborted`: classified by
   `errorMessage` — `PerUserThrottled` and the usual quota signs are `Quota`
   (reset one hour later unless the text names a time), sign-in failures
   are `Auth`, the rest `Unknown`. `length`: `Unknown`.
