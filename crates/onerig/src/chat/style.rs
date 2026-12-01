@@ -1,0 +1,622 @@
+//! Colours and line styling for the chat screen (design section 8a).
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType};
+
+use crate::chat::state::PanelLane;
+
+pub const ACCENT: Color = Color::Cyan;
+pub const MUTED: Color = Color::DarkGray;
+const LANE_COLORS: [Color; 4] = [Color::Cyan, Color::Blue, Color::LightCyan, Color::LightBlue];
+const BAR: &str = "┃ ";
+
+/// One conversation line split into what its rows need.
+struct StyledLine {
+    first: Vec<Span<'static>>,
+    next: Vec<Span<'static>>,
+    content: Vec<(String, Style)>,
+    blank_before: bool,
+}
+
+pub fn who_color(name: &str, lanes: &[PanelLane]) -> Color {
+    match name {
+        "owner" => Color::Green,
+        "planner" => Color::Magenta,
+        "reviewer" => Color::Yellow,
+        _ => lanes
+            .iter()
+            .position(|lane| lane.name == name)
+            .map_or(Color::Reset, |index| LANE_COLORS[index % LANE_COLORS.len()]),
+    }
+}
+
+pub fn conversation_rows(
+    lines: &[String],
+    lanes: &[PanelLane],
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    let mut bar = MUTED;
+    for (index, line) in lines.iter().enumerate() {
+        let styled = style_line(line, lanes, index, &mut bar);
+        if styled.blank_before {
+            rows.push(Line::default());
+        }
+        push_rows(
+            &mut rows,
+            &styled.first,
+            &styled.next,
+            styled.content,
+            width,
+        );
+    }
+    rows
+}
+
+fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) -> StyledLine {
+    if let Some(text) = line.strip_prefix("onerig  ") {
+        return notice_line(text);
+    }
+    if let Some((lane, text)) = tool_parts(line, lanes) {
+        *bar = who_color(lane, lanes);
+        return tool_line(text, *bar);
+    }
+    if let Some(text) = line.strip_prefix("  ") {
+        let prefix = bar_spans(*bar);
+        return StyledLine {
+            first: prefix.clone(),
+            next: prefix,
+            content: vec![(text.to_string(), Style::default())],
+            blank_before: false,
+        };
+    }
+    if let Some((from, to, rest)) = message_parts(line) {
+        *bar = who_color(&from, lanes);
+        return message_line(&from, &to, &rest, lanes, index == 0);
+    }
+    StyledLine {
+        first: Vec::new(),
+        next: Vec::new(),
+        content: vec![(line.to_string(), Style::default())],
+        blank_before: false,
+    }
+}
+
+fn message_line(from: &str, to: &str, rest: &str, lanes: &[PanelLane], first: bool) -> StyledLine {
+    let color = who_color(from, lanes);
+    let prefix = bar_spans(color);
+    StyledLine {
+        first: prefix.clone(),
+        next: prefix,
+        content: vec![
+            (
+                from.to_string(),
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            (" → ".to_string(), Style::new().fg(MUTED)),
+            (to.to_string(), Style::new().fg(who_color(to, lanes))),
+            (rest.to_string(), Style::default()),
+        ],
+        blank_before: !first,
+    }
+}
+
+fn tool_line(text: &str, color: Color) -> StyledLine {
+    let bar = Span::styled(BAR, Style::new().fg(color));
+    StyledLine {
+        first: vec![
+            bar.clone(),
+            Span::styled(format!(" {} ", tool_icon(text)), Style::new().fg(MUTED)),
+        ],
+        next: vec![bar, Span::raw("   ")],
+        content: vec![(text.to_string(), Style::new().fg(MUTED))],
+        blank_before: false,
+    }
+}
+
+fn notice_line(text: &str) -> StyledLine {
+    let (icon, color) = notice_icon(text);
+    let content_style = if icon == "·" {
+        Style::new().fg(MUTED)
+    } else {
+        Style::default()
+    };
+    StyledLine {
+        first: vec![
+            Span::raw("  "),
+            Span::styled(icon, Style::new().fg(color)),
+            Span::raw(" "),
+        ],
+        next: vec![Span::raw("    ")],
+        content: vec![(text.to_string(), content_style)],
+        blank_before: false,
+    }
+}
+
+/// `<from> → <to><rest>` split at the first space after the arrow and at the
+/// first space or colon that ends the addressee.
+fn message_parts(line: &str) -> Option<(String, String, String)> {
+    let (from, after) = line.split_once(' ')?;
+    let after = after.strip_prefix("→ ")?;
+    let boundary = after.find([' ', ':']);
+    let (to, rest) = match boundary {
+        Some(index) => (&after[..index], &after[index..]),
+        None => (after, ""),
+    };
+    Some((from.to_string(), to.to_string(), rest.to_string()))
+}
+
+/// `  <lane>  <tool> <detail>` for a lane of the panel.
+fn tool_parts<'a>(line: &'a str, lanes: &[PanelLane]) -> Option<(&'a str, &'a str)> {
+    let rest = line.strip_prefix("  ")?;
+    let (lane, text) = rest.split_once("  ")?;
+    if lanes.iter().any(|panel| panel.name == lane) {
+        Some((lane, text))
+    } else {
+        None
+    }
+}
+
+fn tool_icon(text: &str) -> &'static str {
+    let word = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    if word.contains("edit") || word.contains("write") || word.contains("patch") {
+        "✎"
+    } else if word.contains("run")
+        || word.contains("bash")
+        || word.contains("command")
+        || word.contains("shell")
+        || word.contains("exec")
+    {
+        "$"
+    } else {
+        "·"
+    }
+}
+
+/// (pattern, at the start? else anywhere, icon, colour); the first match wins.
+const NOTICE_ICONS: [(&str, bool, &str, Color); 10] = [
+    ("check passed", true, "✓", Color::Green),
+    ("done", true, "✓", Color::Green),
+    ("check failed", true, "✗", Color::Red),
+    ("check timed out", true, "✗", Color::Red),
+    ("failed", true, "✗", Color::Red),
+    ("blocked", true, "✗", Color::Red),
+    ("commit", true, "◆", ACCENT),
+    ("paused", true, "!", Color::Yellow),
+    ("out of quota", false, "!", Color::Yellow),
+    ("hand-over", false, "!", Color::Yellow),
+];
+
+fn notice_icon(text: &str) -> (&'static str, Color) {
+    NOTICE_ICONS
+        .iter()
+        .find(|(pattern, at_start, _, _)| {
+            if *at_start {
+                text.starts_with(pattern)
+            } else {
+                text.contains(pattern)
+            }
+        })
+        .map_or(("·", MUTED), |(_, _, icon, color)| (*icon, *color))
+}
+
+fn bar_spans(color: Color) -> Vec<Span<'static>> {
+    vec![Span::styled(BAR, Style::new().fg(color))]
+}
+
+/// Turns one styled line into rows, word-wrapping its content at `width`.
+fn push_rows(
+    rows: &mut Vec<Line<'static>>,
+    first: &[Span<'static>],
+    next: &[Span<'static>],
+    content: Vec<(String, Style)>,
+    width: usize,
+) {
+    let prefix_width = spans_width(first);
+    let (indent, content) = strip_indent(content);
+    let wrap_width = width.saturating_sub(prefix_width + indent).max(1);
+    let chars: Vec<(char, Style)> = content
+        .iter()
+        .flat_map(|(text, style)| text.chars().map(|ch| (ch, *style)))
+        .collect();
+    for (index, row) in wrap_chars(&chars, wrap_width).into_iter().enumerate() {
+        let mut spans = if index == 0 {
+            first.to_vec()
+        } else {
+            next.to_vec()
+        };
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.extend(merge_spans(&row));
+        rows.push(Line::from(spans));
+    }
+}
+
+/// Removes the leading spaces of a content and returns their count.
+fn strip_indent(content: Vec<(String, Style)>) -> (usize, Vec<(String, Style)>) {
+    let mut indent = 0;
+    let mut out = Vec::with_capacity(content.len());
+    let mut leading = true;
+    for (text, style) in content {
+        if !leading {
+            out.push((text, style));
+            continue;
+        }
+        let trimmed = text.trim_start_matches(' ');
+        indent += text.chars().count() - trimmed.chars().count();
+        if !trimmed.is_empty() {
+            leading = false;
+            out.push((trimmed.to_string(), style));
+        }
+    }
+    (indent, out)
+}
+
+fn wrap_chars(chars: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
+    if chars.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        if chars.len() - start <= width {
+            rows.push(chars[start..].to_vec());
+            break;
+        }
+        let window = &chars[start..start + width + 1];
+        let space = window.iter().rposition(|(ch, _)| *ch == ' ');
+        match space {
+            Some(index) if index > 0 => {
+                rows.push(chars[start..start + index].to_vec());
+                start += index + 1;
+            }
+            _ => {
+                rows.push(chars[start..start + width].to_vec());
+                start += width;
+            }
+        }
+    }
+    rows
+}
+
+fn merge_spans(chars: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut text = String::new();
+    let mut style = Style::default();
+    for (ch, ch_style) in chars {
+        if !text.is_empty() && *ch_style != style {
+            spans.push(Span::styled(std::mem::take(&mut text), style));
+        }
+        style = *ch_style;
+        text.push(*ch);
+    }
+    if !text.is_empty() {
+        spans.push(Span::styled(text, style));
+    }
+    spans
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.chars().count()).sum()
+}
+
+pub fn frame<'a>() -> Block<'a> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(MUTED))
+}
+
+pub fn fit(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+pub fn quota_cells(percent: u32) -> (String, Color) {
+    let filled = (percent.min(100) as usize * 5 + 50) / 100;
+    let mut cells = "▰".repeat(filled);
+    cells.push_str(&"▱".repeat(5 - filled));
+    let color = if percent > 50 {
+        Color::Green
+    } else if percent > 20 {
+        Color::Yellow
+    } else {
+        Color::Red
+    };
+    (cells, color)
+}
+
+pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled("●", Style::new().fg(lane_dot_color(&lane.status))),
+        Span::raw(" "),
+        Span::styled(
+            format!("{:<10}", fit(&lane.name, 10)),
+            Style::new().fg(color),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{:<6}", fit(lane.harness, 6)),
+            Style::new().fg(MUTED),
+        ),
+        Span::raw(" "),
+    ];
+    spans.extend(state_spans(&lane.status, width.saturating_sub(20)));
+    Line::from(spans)
+}
+
+fn lane_dot_color(status: &str) -> Color {
+    if status == "ok" || status.ends_with("% left") {
+        Color::Green
+    } else if status == "failed" || status == "exhausted" {
+        Color::Red
+    } else {
+        MUTED
+    }
+}
+
+fn state_spans(status: &str, width: usize) -> Vec<Span<'static>> {
+    if let Some(percent) = quota_percent(status) {
+        let (cells, color) = quota_cells(percent);
+        return vec![
+            Span::styled(cells, Style::new().fg(color)),
+            Span::styled(format!(" {percent}%"), Style::new().fg(MUTED)),
+        ];
+    }
+    vec![Span::styled(fit(status, width), Style::new().fg(MUTED))]
+}
+
+fn quota_percent(status: &str) -> Option<u32> {
+    status.strip_suffix("% left")?.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn lanes() -> Vec<PanelLane> {
+        vec![
+            PanelLane {
+                name: "deepseek".into(),
+                harness: "codex",
+                status: "…".into(),
+            },
+            PanelLane {
+                name: "m365".into(),
+                harness: "pi",
+                status: "…".into(),
+            },
+        ]
+    }
+
+    fn rows(lines: &[&str], width: usize) -> Vec<Line<'static>> {
+        let lines: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+        conversation_rows(&lines, &lanes(), width)
+    }
+
+    #[test]
+    fn a_message_line_gets_a_bar_and_name_in_the_speakers_colour() {
+        let rows = rows(&["owner → planner: add sub"], 60);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(&rows[0]), "┃ owner → planner: add sub");
+        assert_eq!(rows[0].spans[0].style.fg, Some(Color::Green));
+        assert_eq!(rows[0].spans[1].content, "owner");
+        assert_eq!(rows[0].spans[1].style.fg, Some(Color::Green));
+        assert!(rows[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(rows[0].spans[2].content, " → ");
+        assert_eq!(rows[0].spans[2].style.fg, Some(MUTED));
+        assert_eq!(rows[0].spans[3].content, "planner");
+        assert_eq!(rows[0].spans[3].style.fg, Some(Color::Magenta));
+    }
+
+    #[test]
+    fn messages_are_separated_by_a_blank_row_and_continuations_keep_the_bar() {
+        let rows = rows(
+            &[
+                "owner → planner: hi",
+                "planner → owner: Two tasks",
+                "  proposed plan: X",
+                "    t1: A",
+            ],
+            60,
+        );
+        let texts: Vec<String> = rows.iter().map(text).collect();
+
+        assert_eq!(
+            texts,
+            [
+                "┃ owner → planner: hi",
+                "",
+                "┃ planner → owner: Two tasks",
+                "┃ proposed plan: X",
+                "┃   t1: A",
+            ]
+        );
+        assert_eq!(rows[3].spans[0].style.fg, Some(Color::Magenta));
+        assert_eq!(rows[4].spans[0].style.fg, Some(Color::Magenta));
+    }
+
+    #[test]
+    fn a_tool_line_uses_the_lanes_colour_and_an_icon() {
+        let rows = rows(
+            &[
+                "  deepseek  edit_file src/http.rs",
+                "  m365  run_command cargo test",
+                "  m365  read src/a.rs",
+            ],
+            60,
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(text(&rows[0]), "┃  ✎ edit_file src/http.rs");
+        assert_eq!(rows[0].spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!(text(&rows[1]), "┃  $ run_command cargo test");
+        assert_eq!(rows[1].spans[0].style.fg, Some(Color::Blue));
+        assert_eq!(text(&rows[2]), "┃  · read src/a.rs");
+        for row in &rows {
+            assert!(
+                row.spans
+                    .iter()
+                    .skip(2)
+                    .all(|span| span.style.fg == Some(MUTED))
+            );
+        }
+    }
+
+    #[test]
+    fn each_tool_word_picks_its_icon() {
+        for tool in ["Write", "apply_patch", "edit"] {
+            let line = format!("  deepseek  {tool} x");
+            assert_eq!(
+                text(&rows(&[line.as_str()], 60)[0]),
+                format!("┃  ✎ {tool} x")
+            );
+        }
+        for tool in ["run", "Bash", "command", "shell", "exec"] {
+            let line = format!("  deepseek  {tool} x");
+            assert_eq!(
+                text(&rows(&[line.as_str()], 60)[0]),
+                format!("┃  $ {tool} x")
+            );
+        }
+        assert_eq!(text(&rows(&["  deepseek  read x"], 60)[0]), "┃  · read x");
+    }
+
+    #[test]
+    fn notices_have_no_bar_and_an_icon_by_meaning() {
+        let rows = rows(
+            &[
+                "onerig  check passed: cargo test",
+                "onerig  check failed (exit 1): cargo test",
+                "onerig  commit a397452 Add",
+                "onerig  deepseek out of quota",
+                "onerig  run 20261201: Add",
+            ],
+            80,
+        );
+
+        assert_eq!(text(&rows[0]), "  ✓ check passed: cargo test");
+        assert_eq!(rows[0].spans[1].style.fg, Some(Color::Green));
+        assert!(text(&rows[1]).starts_with("  ✗ "));
+        assert_eq!(rows[1].spans[1].style.fg, Some(Color::Red));
+        assert!(text(&rows[2]).starts_with("  ◆ "));
+        assert_eq!(rows[2].spans[1].style.fg, Some(Color::Cyan));
+        assert!(text(&rows[3]).starts_with("  ! "));
+        assert_eq!(rows[3].spans[1].style.fg, Some(Color::Yellow));
+        assert_eq!(text(&rows[4]), "  · run 20261201: Add");
+        assert_eq!(rows[4].spans[1].style.fg, Some(MUTED));
+        assert_eq!(rows[4].spans[3].style.fg, Some(MUTED));
+    }
+
+    #[test]
+    fn long_lines_wrap_at_spaces_keeping_bar_and_indent() {
+        let at_spaces = rows(&["owner → planner: alpha beta gamma delta"], 20);
+        let texts: Vec<String> = at_spaces.iter().map(text).collect();
+        assert_eq!(
+            texts,
+            ["┃ owner → planner:", "┃ alpha beta gamma", "┃ delta"]
+        );
+
+        let long_word = rows(&["owner → planner: abcdefghijklmnopqrstuvwxyz"], 20);
+        let texts: Vec<String> = long_word.iter().map(text).collect();
+        assert_eq!(
+            texts,
+            ["┃ owner → planner:", "┃ abcdefghijklmnopqr", "┃ stuvwxyz",]
+        );
+
+        let cont = rows(&["owner → planner: x", "    t1: one two three four"], 16);
+        let tail: Vec<String> = cont.iter().map(text).rev().take(2).rev().collect();
+        assert_eq!(tail, ["┃   t1: one two", "┃   three four"]);
+        for row in &cont[cont.len() - 2..] {
+            assert_eq!(row.spans[0].style.fg, Some(Color::Green));
+        }
+    }
+
+    #[test]
+    fn wrapping_handles_exact_widths_trailing_and_double_spaces() {
+        let exact = rows(&["abcdef"], 6);
+        assert_eq!(exact.iter().map(text).collect::<Vec<_>>(), ["abcdef"]);
+
+        let trailing = rows(&["abcdef "], 6);
+        assert_eq!(trailing.iter().map(text).collect::<Vec<_>>(), ["abcdef"]);
+
+        let at_space = rows(&["abc def"], 3);
+        assert_eq!(
+            at_space.iter().map(text).collect::<Vec<_>>(),
+            ["abc", "def"]
+        );
+
+        let double_space = rows(&["abc  defgh"], 3);
+        assert!(double_space.iter().all(|row| !text(row).is_empty()));
+    }
+
+    #[test]
+    fn a_one_space_indent_is_kept() {
+        let rows = rows(&["owner → planner: x", "   y"], 60);
+
+        assert_eq!(text(rows.last().expect("a continuation row")), "┃  y");
+    }
+
+    #[test]
+    fn fit_adds_an_ellipsis_only_when_needed() {
+        assert_eq!(fit("abc", 3), "abc");
+        assert_eq!(fit("abcdef", 4), "abc…");
+        assert_eq!(fit("x", 0), "");
+    }
+
+    #[test]
+    fn a_quota_state_shows_five_cells_coloured_by_level() {
+        assert_eq!(quota_cells(72), ("▰▰▰▰▱".to_string(), Color::Green));
+        assert_eq!(quota_cells(48), ("▰▰▱▱▱".to_string(), Color::Yellow));
+        assert_eq!(quota_cells(10), ("▰▱▱▱▱".to_string(), Color::Red));
+        assert_eq!(quota_cells(0), ("▱▱▱▱▱".to_string(), Color::Red));
+        assert_eq!(quota_cells(100), ("▰▰▰▰▰".to_string(), Color::Green));
+        assert_eq!(quota_cells(50), ("▰▰▰▱▱".to_string(), Color::Yellow));
+        assert_eq!(quota_cells(20), ("▰▱▱▱▱".to_string(), Color::Red));
+    }
+
+    #[test]
+    fn lane_rows_show_a_dot_name_harness_and_state() {
+        let mut lane = PanelLane {
+            name: "deepseek".into(),
+            harness: "codex",
+            status: "72% left".into(),
+        };
+
+        let row = lane_row(&lane, Color::Cyan, 33);
+        assert_eq!(text(&row), "● deepseek   codex  ▰▰▰▰▱ 72%");
+        assert_eq!(row.spans[0].style.fg, Some(Color::Green));
+        assert_eq!(row.spans[2].style.fg, Some(Color::Cyan));
+
+        lane.status = "exhausted".into();
+        let row = lane_row(&lane, Color::Cyan, 33);
+        assert!(text(&row).ends_with("exhausted"));
+        assert_eq!(row.spans[0].style.fg, Some(Color::Red));
+
+        lane.status = "…".into();
+        assert_eq!(
+            lane_row(&lane, Color::Cyan, 33).spans[0].style.fg,
+            Some(MUTED)
+        );
+    }
+}

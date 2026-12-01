@@ -2,13 +2,14 @@
 
 use onerig_core::turn::TaskMark;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::chat::picker::ModelPicker;
 use crate::chat::state::{Chat, SlashCommand};
+use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
@@ -51,31 +52,96 @@ pub fn render(chat: &Chat, frame: &mut Frame) {
 }
 
 fn render_title(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let status = match (&chat.main_busy, chat.side_busy) {
-        (Some(main), true) => format!(" [{main} + btw]"),
-        (Some(main), false) => format!(" [{main}]"),
-        (None, true) => " [btw]".to_string(),
-        (None, false) => String::new(),
+    let left = Line::from(vec![
+        Span::styled(
+            " ◈ onerig",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" v{}", env!("CARGO_PKG_VERSION")),
+            Style::new().fg(MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(left), area);
+
+    let mut spans = status_spans(chat);
+    spans.push(Span::raw(" "));
+    let right = Paragraph::new(Line::from(spans)).alignment(Alignment::Right);
+    frame.render_widget(right, area);
+}
+
+fn status_spans(chat: &Chat) -> Vec<Span<'static>> {
+    let (text, color) = match (&chat.main_busy, chat.side_busy) {
+        (Some(main), true) => (format!("● {main} + btw"), Color::Yellow),
+        (Some(main), false) => (format!("● {main}"), Color::Yellow),
+        (None, true) => ("● btw".to_string(), Color::Yellow),
+        (None, false) if chat.waiting_plan.is_some() => {
+            ("◇ plan waiting · /go".to_string(), Color::Magenta)
+        }
+        (None, false) => ("○ ready".to_string(), MUTED),
     };
-    let text = format!(" ◈ onerig v{}{status}", env!("CARGO_PKG_VERSION"));
-    frame.render_widget(Paragraph::new(text), area);
+    let mut spans = vec![Span::styled(text, Style::new().fg(color))];
+    if let Some(run) = &chat.active_run
+        && !run.tasks.is_empty()
+    {
+        let current = run
+            .tasks
+            .iter()
+            .filter(|(_, mark)| matches!(mark, TaskMark::Done | TaskMark::Current))
+            .count();
+        let total = run.tasks.len();
+        spans.push(Span::styled(
+            format!("  t{current}/{total}"),
+            Style::new().fg(MUTED),
+        ));
+    }
+    spans
 }
 
 fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let block = Block::bordered().title(" Conversation ");
-    let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
-    let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let mut wrapped: Vec<Line<'static>> = welcome_banner(chat, inner_width);
-    for line in &chat.lines {
-        wrapped.extend(wrap_text(line, inner_width).into_iter().map(Line::from));
+    let area = Rect {
+        x: area.x.saturating_add(1),
+        // One column of margin on the left, one before the panel.
+        width: area.width.saturating_sub(2),
+        ..area
+    };
+    let width = usize::from(area.width).max(1);
+    let mut rows = welcome_banner(chat, width);
+    rows.extend(conversation_rows(&chat.lines, &chat.lanes, width));
+
+    let scrolled = chat.scroll_from_bottom > 0 && area.height > 0;
+    let text_area = Rect {
+        height: if scrolled {
+            area.height - 1
+        } else {
+            area.height
+        },
+        ..area
+    };
+    let visible = visible_rows(rows, usize::from(text_area.height), chat.scroll_from_bottom);
+    frame.render_widget(Paragraph::new(visible), text_area);
+
+    if scrolled {
+        let note = Rect {
+            y: area.y + area.height - 1,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(
+            Paragraph::new(Line::styled("↓ more below · PgDn", Style::new().fg(MUTED))),
+            note,
+        );
     }
-    let total = wrapped.len();
-    let end = total.saturating_sub(chat.scroll_from_bottom);
-    let start = end.saturating_sub(inner_height);
-    frame.render_widget(
-        Paragraph::new(wrapped[start..end].to_vec()).block(block),
-        area,
-    );
+}
+
+fn visible_rows(
+    rows: Vec<Line<'static>>,
+    height: usize,
+    scroll_from_bottom: usize,
+) -> Vec<Line<'static>> {
+    let end = rows.len().saturating_sub(scroll_from_bottom);
+    let start = end.saturating_sub(height);
+    rows[start..end].to_vec()
 }
 
 fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
@@ -84,14 +150,9 @@ fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
         return vec![
             Line::styled(
                 format!("◈▸ o n e r i g  v{ver}"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
-            Line::styled(
-                "type / for commands · /model",
-                Style::default().fg(Color::DarkGray),
-            ),
+            Line::styled("type / for commands · /model", Style::new().fg(MUTED)),
             Line::from(""),
         ];
     }
@@ -102,16 +163,16 @@ fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
         format!("  {}", chat.role_summary[2]),
         "  type / for commands · /model to configure".into(),
     ];
-    let ring_style = Style::default().fg(Color::Cyan);
+    let ring_style = Style::new().fg(ACCENT);
     let mut lines: Vec<Line<'static>> = OUROBOROS
         .iter()
         .zip(info)
         .enumerate()
         .map(|(i, (ring, text))| {
             let info_style = if i == 0 {
-                Style::default().add_modifier(Modifier::BOLD)
+                Style::new().add_modifier(Modifier::BOLD)
             } else if i == 1 || i == 4 {
-                Style::default().fg(Color::DarkGray)
+                Style::new().fg(MUTED)
             } else {
                 Style::default()
             };
@@ -131,49 +192,42 @@ fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
     let [tasks_area, lanes_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(lanes_len)]).areas(area);
 
-    let task_lines = panel_task_lines(chat);
-    let task_title = match chat.active_run.as_ref().and_then(|r| r.lane.as_deref()) {
-        Some(lane) => format!(" Tasks ({lane}) "),
-        None if chat.waiting_plan.is_some() => " Tasks (proposed) ".to_string(),
-        None => " Tasks ".to_string(),
-    };
-    frame.render_widget(
-        Paragraph::new(task_lines).block(Block::bordered().title(task_title)),
-        tasks_area,
-    );
+    let tasks = Paragraph::new(panel_task_lines(chat, tasks_area)).block(tasks_block(chat));
+    frame.render_widget(tasks, tasks_area);
 
-    let mut lane_lines: Vec<Line<'_>> = chat
-        .role_summary
-        .iter()
-        .map(|s| Line::from(format!(" {s}")))
-        .collect();
-    lane_lines.push(Line::from(""));
-    for lane in &chat.lanes {
-        lane_lines.push(Line::from(format!(
-            " {:<10} {:<6} {}",
-            lane.name, lane.harness, lane.status
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(lane_lines).block(Block::bordered().title(" Roles & Lanes ")),
-        lanes_area,
-    );
+    let lanes = Paragraph::new(panel_lane_lines(chat, lanes_area))
+        .block(style::frame().title(Line::from(" Lanes ").bold()));
+    frame.render_widget(lanes, lanes_area);
 }
 
-fn panel_task_lines(chat: &Chat) -> Vec<Line<'_>> {
+fn tasks_block(chat: &Chat) -> Block<'static> {
+    let block = style::frame().title(Line::from(" Tasks ").bold());
+    if let Some(run) = &chat.active_run {
+        let done = run
+            .tasks
+            .iter()
+            .filter(|(_, mark)| *mark == TaskMark::Done)
+            .count();
+        return block.title(Line::from(format!(" {done}/{} ", run.tasks.len())).right_aligned());
+    }
+    if chat.waiting_plan.is_some() {
+        return block.title(Line::from(" proposed ").right_aligned());
+    }
+    block
+}
+
+fn panel_columns(area: Rect) -> usize {
+    usize::from(area.width.saturating_sub(2)).saturating_sub(1)
+}
+
+fn panel_task_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
+    let width = panel_columns(area);
     if let Some(run) = &chat.active_run {
         return run
             .tasks
             .iter()
             .enumerate()
-            .map(|(i, (title, mark))| {
-                let icon = match mark {
-                    TaskMark::Done => "✓",
-                    TaskMark::Current => "▸",
-                    TaskMark::Waiting => "·",
-                };
-                Line::from(format!(" {icon} t{} {title}", i + 1))
-            })
+            .map(|(i, (title, mark))| task_row(i + 1, title, mark, width))
             .collect();
     }
     if let Some(waiting) = &chat.waiting_plan {
@@ -182,18 +236,77 @@ fn panel_task_lines(chat: &Chat) -> Vec<Line<'_>> {
             .tasks
             .iter()
             .enumerate()
-            .map(|(i, t)| Line::from(format!(" · t{} {}", i + 1, t.title)))
+            .map(|(i, task)| {
+                task_line(
+                    "·",
+                    Style::new().fg(MUTED),
+                    &format!(" t{} {}", i + 1, task.title),
+                    Style::default(),
+                    width,
+                )
+            })
             .collect();
     }
-    vec![Line::from(" (no active plan)")]
+    vec![Line::styled(" (no active plan)", Style::new().fg(MUTED))]
+}
+
+fn task_row(number: usize, title: &str, mark: &TaskMark, width: usize) -> Line<'static> {
+    let (icon, icon_style, text_style) = match mark {
+        TaskMark::Done => ("✓", Style::new().fg(Color::Green), Style::new().fg(MUTED)),
+        TaskMark::Current => (
+            "▸",
+            Style::new().fg(ACCENT),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        TaskMark::Waiting => ("·", Style::new().fg(MUTED), Style::new().fg(MUTED)),
+    };
+    task_line(
+        icon,
+        icon_style,
+        &format!(" t{number} {title}"),
+        text_style,
+        width,
+    )
+}
+
+fn task_line(
+    icon: &str,
+    icon_style: Style,
+    text: &str,
+    text_style: Style,
+    width: usize,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(icon.to_string(), icon_style),
+        Span::styled(fit(text, width.saturating_sub(1)), text_style),
+    ])
+}
+
+fn panel_lane_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
+    let width = panel_columns(area);
+    let summary_style = Style::new().fg(MUTED);
+    let mut lines: Vec<Line<'static>> = chat
+        .role_summary
+        .iter()
+        .map(|summary| Line::styled(format!(" {}", fit(summary, width)), summary_style))
+        .collect();
+    lines.push(Line::default());
+    for lane in &chat.lanes {
+        let row = lane_row(lane, who_color(&lane.name, &chat.lanes), width);
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(row.spans);
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 fn render_input(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let line = format!("> {}", chat.input);
-    frame.render_widget(
-        Paragraph::new(line).block(Block::bordered().title(" Message ")),
-        area,
-    );
+    let line = Line::from(vec![
+        Span::styled("› ", Style::new().fg(ACCENT)),
+        Span::raw(chat.input.clone()),
+    ]);
+    frame.render_widget(Paragraph::new(line).block(style::frame()), area);
     if chat.picker.is_none() && area.width > 4 && area.height > 2 {
         let prefix = 2u16;
         let offset = u16::try_from(chat.cursor).unwrap_or(u16::MAX);
@@ -204,14 +317,43 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect) {
 }
 
 fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let text = if chat.main_busy.is_some() {
-        " /btw <q> ask meanwhile  /stop cancel  /quit exit  PgUp/PgDn scroll"
+    let hints: &[(&str, &str)] = if chat.main_busy.is_some() {
+        &[
+            ("/btw <q>", "ask meanwhile"),
+            ("/stop", "cancel"),
+            ("/quit", "exit"),
+            ("PgUp/PgDn", "scroll"),
+        ]
     } else if chat.waiting_plan.is_some() {
-        " /go approve plan  /model providers  @lane <task>  /quit exit"
+        &[
+            ("/go", "approve plan"),
+            ("/model", "providers"),
+            ("@lane <task>", "one lane"),
+            ("/quit", "exit"),
+        ]
     } else {
-        " Enter send  /model providers  @lane <task>  PgUp/PgDn scroll  /quit exit"
+        &[
+            ("Enter", "send"),
+            ("/model", "providers"),
+            ("@lane <task>", "one lane"),
+            ("PgUp/PgDn", "scroll"),
+            ("/quit", "exit"),
+        ]
     };
-    frame.render_widget(Paragraph::new(text), area);
+    frame.render_widget(Paragraph::new(Line::from(hint_spans(hints))), area);
+}
+
+fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, (key, description)) in hints.iter().enumerate() {
+        let gap = if i == 0 { " " } else { "   " };
+        spans.push(Span::raw(format!("{gap}{key}")));
+        spans.push(Span::styled(
+            format!(" {description}"),
+            Style::new().fg(MUTED),
+        ));
+    }
+    spans
 }
 
 fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
@@ -250,7 +392,7 @@ fn render_picker(picker: &ModelPicker, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(format!(" {}", view.footer)));
 
     let widget = Paragraph::new(lines)
-        .block(Block::bordered().title(view.title))
+        .block(style::frame().title(view.title))
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
 }
@@ -272,7 +414,7 @@ fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
     };
     frame.render_widget(Clear, popup);
     let lines = slash_popup_lines(&matches, selected);
-    let block = Block::bordered().title(" Commands (Tab fill · Enter run) ");
+    let block = style::frame().title(" Commands (Tab fill · Enter run) ");
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
@@ -295,47 +437,40 @@ fn slash_popup_lines<'a>(matches: &[&'static SlashCommand], selected: usize) -> 
         .collect()
 }
 
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut count = 0usize;
-    for ch in text.chars() {
-        if count >= width {
-            out.push(std::mem::take(&mut current));
-            count = 0;
-        }
-        current.push(ch);
-        count += 1;
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::state::RunPanel;
     use onerig_core::config::{EXAMPLE, parse};
     use onerig_core::plan::{Plan, Task};
     use onerig_core::session::TranscriptEntry;
     use onerig_core::turn::Proposal;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
 
-    fn screen_text(chat: &Chat, width: u16, height: u16) -> String {
+    fn screen_buffer(chat: &Chat, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| render(chat, frame)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The column where `needle` starts in a row, counted in characters.
+    fn column_of(row: &str, needle: &str) -> u16 {
+        let byte = row.find(needle).expect("the needle is in the row");
+        u16::try_from(row[..byte].chars().count()).expect("the column fits")
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    fn screen_text(chat: &Chat, width: u16, height: u16) -> String {
+        let buffer = screen_buffer(chat, width, height);
         (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
+            .map(|y| row_text(&buffer, y))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -369,11 +504,76 @@ mod tests {
         let wide = screen_text(&chat, 100, 22);
         let narrow = screen_text(&chat, 70, 22);
 
-        assert!(wide.contains("Tasks (proposed)"));
-        assert!(wide.contains("Roles & Lanes"));
+        assert!(wide.contains("proposed"));
+        assert!(wide.contains("Lanes"));
         assert!(wide.contains("t1 Add subtract"));
-        assert!(!narrow.contains("Roles & Lanes"));
+        assert!(!narrow.contains("Lanes"));
         assert!(narrow.contains("owner → planner: add sub"));
+    }
+
+    #[test]
+    fn the_screen_has_rounded_frames_a_status_chip_and_coloured_bars() {
+        for width in [80u16, 120] {
+            let cfg = parse(EXAMPLE, false).unwrap();
+            let mut chat = Chat::new(&cfg);
+            chat.apply_transcript(&TranscriptEntry::Owner {
+                text: "add sub".into(),
+                btw: false,
+            });
+            chat.main_busy = Some("run".into());
+
+            let buffer = screen_buffer(&chat, width, 30);
+            let screen = (0..buffer.area.height)
+                .map(|y| row_text(&buffer, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(screen.contains('╭'));
+            assert!(screen.contains("● run"));
+            assert!(!screen.contains("○ ready"));
+
+            let y = (0..buffer.area.height)
+                .find(|&y| row_text(&buffer, y).contains("owner → planner"))
+                .expect("the owner message is on screen");
+            let x = (0..buffer.area.width)
+                .find(|&x| buffer[(x, y)].symbol() == "┃")
+                .expect("the message has a bar");
+            assert_eq!(buffer[(x, y)].fg, Color::Green);
+
+            chat.main_busy = None;
+            assert!(screen_text(&chat, width, 30).contains("○ ready"));
+        }
+    }
+
+    #[test]
+    fn scrolled_up_shows_more_below() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..60).map(|i| format!("onerig  line {i}")));
+
+        chat.scroll_from_bottom = 1;
+        let screen = screen_text(&chat, 100, 30);
+        assert!(screen.contains("↓ more below"));
+        let rows: Vec<&str> = screen.lines().collect();
+        let note = rows
+            .iter()
+            .position(|row| row.contains("↓ more below"))
+            .expect("the note is on screen");
+        assert!(rows[note - 1].contains("line 58"));
+        assert!(!screen.contains("line 59"));
+
+        chat.scroll_from_bottom = 0;
+        assert!(!screen_text(&chat, 100, 30).contains("↓ more below"));
+    }
+
+    #[test]
+    fn the_panel_ends_long_role_lines_with_an_ellipsis() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        assert!(chat.role_summary[0].chars().count() > 33);
+        let expected = fit(&chat.role_summary[0], 33);
+        assert!(expected.ends_with('…'));
+        assert!(screen_text(&chat, 80, 30).contains(&expected));
     }
 
     #[test]
@@ -410,5 +610,151 @@ mod tests {
         chat.open_picker(&cfg);
         let tiny_picker = screen_text(&chat, 24, 9);
         assert!(tiny_picker.contains("Models"));
+    }
+
+    #[test]
+    fn the_panel_needs_80_columns_and_8_body_rows() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        assert!(screen_text(&chat, 80, 30).contains("Lanes"));
+        assert!(!screen_text(&chat, 79, 30).contains("Lanes"));
+        assert!(screen_text(&chat, 100, 13).contains("Lanes"));
+        assert!(!screen_text(&chat, 100, 12).contains("Lanes"));
+    }
+
+    #[test]
+    fn a_waiting_plan_shows_in_the_status_bar() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.apply_transcript(&TranscriptEntry::Owner {
+            text: "add sub".into(),
+            btw: false,
+        });
+        chat.apply_transcript(&TranscriptEntry::Planner {
+            text: "Proposed.".into(),
+            plan: Some(Proposal {
+                goal: "Add sub".into(),
+                plan: Plan {
+                    tasks: vec![Task {
+                        id: "t1".into(),
+                        title: "Add subtract".into(),
+                        instructions: "do".into(),
+                        acceptance: vec!["ok".into()],
+                        lane: None,
+                        from_owner: false,
+                    }],
+                },
+            }),
+            btw: false,
+        });
+
+        let screen = screen_text(&chat, 100, 22);
+
+        assert!(screen.contains("◇ plan waiting · /go"));
+        assert!(!screen.contains("○ ready"));
+    }
+
+    #[test]
+    fn the_panel_lists_every_lane_and_numbers_run_tasks() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.active_run = Some(RunPanel {
+            run_id: Some("r".into()),
+            goal: "g".into(),
+            tasks: vec![
+                ("Add a helper".into(), TaskMark::Done),
+                ("Use it".into(), TaskMark::Current),
+            ],
+            lane: None,
+            attempt: None,
+        });
+
+        let screen = screen_text(&chat, 100, 30);
+
+        assert!(screen.contains("✓ t1 Add a helper"));
+        assert!(screen.contains("▸ t2 Use it"));
+        assert!(screen.contains(" 1/2 "));
+        assert!(!chat.lanes.is_empty());
+        for lane in &chat.lanes {
+            assert!(
+                screen.contains(&format!("● {}", lane.name)),
+                "lane {} is listed",
+                lane.name
+            );
+        }
+    }
+
+    #[test]
+    fn footer_hints_are_spaced_and_start_with_one_space() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        let screen = screen_text(&chat, 100, 30);
+        let last = screen.lines().last().expect("a footer row");
+
+        assert!(last.starts_with(" Enter send"));
+        assert!(screen.contains("send   /model providers"));
+    }
+
+    #[test]
+    fn the_input_cursor_sits_after_the_prompt() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "ab".into();
+        chat.cursor = 2;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(&chat, frame)).unwrap();
+
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(5, 27)
+        );
+    }
+
+    #[test]
+    fn the_banner_title_is_bold_and_its_hints_are_dark_grey() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let buffer = screen_buffer(&chat, 100, 30);
+
+        let title_y = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("o n e r i g"))
+            .expect("the banner title is on screen");
+        let title_x = column_of(&row_text(&buffer, title_y), "o n e r i g");
+        assert!(buffer[(title_x, title_y)].modifier.contains(Modifier::BOLD));
+
+        let hint_y = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("one rig for every agent harness"))
+            .expect("the banner hint is on screen");
+        let hint_x = column_of(&row_text(&buffer, hint_y), "one rig");
+        assert_eq!(buffer[(hint_x, hint_y)].fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn the_slash_popup_marks_exactly_one_row_and_clamps_the_selection() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "/".into();
+        chat.cursor = 1;
+
+        let screen = screen_text(&chat, 100, 24);
+        assert_eq!(screen.matches(" ▸ /").count(), 1);
+
+        chat.slash_selected = 99;
+        assert!(screen_text(&chat, 100, 24).contains("▸ /quit"));
+    }
+
+    #[test]
+    fn the_picker_opens_from_12_columns_and_5_rows() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.open_picker(&cfg);
+
+        assert!(screen_text(&chat, 12, 9).contains("Models"));
+        assert!(!screen_text(&chat, 11, 9).contains("Models"));
+        assert!(screen_text(&chat, 30, 5).contains("Models"));
+        assert!(!screen_text(&chat, 30, 4).contains("Models"));
     }
 }

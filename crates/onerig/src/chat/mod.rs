@@ -5,6 +5,7 @@ pub mod format;
 pub mod picker;
 pub mod render;
 pub mod state;
+mod style;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
