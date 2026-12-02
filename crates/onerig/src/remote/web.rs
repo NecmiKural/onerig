@@ -52,7 +52,6 @@ const CONTENT_JSON: &str = "application/json";
 const CONTENT_TEXT: &str = "text/plain; charset=utf-8";
 
 /// Checks `listen` against design section 3.1.
-#[allow(dead_code)] // PART 2: the screen validates the configuration before starting
 pub(crate) fn check_listen(listen: &str, allow_any_address: bool) -> Result<SocketAddr, String> {
     let addr = SocketAddr::from_str(listen.trim()).map_err(|_| {
         format!("{listen} is not an address with a port (for example 127.0.0.1:8765)")
@@ -328,7 +327,6 @@ fn json_string(body: &[u8], field: &str) -> Option<String> {
 }
 
 /// One line the page sent, parsed with the shared allowlist.
-#[allow(dead_code)] // PART 2: the screen drains the queue and handles the command
 pub(crate) struct WebLine {
     pub(crate) raw: String,
     pub(crate) command: RemoteCommand,
@@ -409,7 +407,6 @@ pub(crate) struct WebState {
 impl WebState {
     /// Validates the configuration and starts empty. `data_dir` holds
     /// `web-sessions.json`.
-    #[allow(dead_code)] // PART 2: the screen builds the state
     pub(crate) fn new(config: WebConfig, data_dir: &Path) -> Result<Self, String> {
         let listen = check_listen(&config.listen, config.allow_any_address)?;
         Ok(Self {
@@ -428,7 +425,6 @@ impl WebState {
     }
 
     /// Shows a fresh pairing code and returns it for the screen.
-    #[allow(dead_code)] // PART 2: `/remote pair web`
     pub(crate) fn offer_pairing(&mut self, now: u64) -> String {
         let offer = WebOffer::offer(now);
         let code = offer.code().to_string();
@@ -437,7 +433,6 @@ impl WebState {
     }
 
     /// Adds an outbound message, keeping only the last 200.
-    #[allow(dead_code)] // PART 2: the outbound fan-out feeds this
     pub(crate) fn push_outbound(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -454,27 +449,41 @@ impl WebState {
     }
 
     /// The status line the page shows.
-    #[allow(dead_code)] // PART 2: the screen keeps it current
     pub(crate) fn set_status(&mut self, status: &str) {
         self.status = status.to_string();
     }
 
     /// Takes the lines `POST /send` queued.
-    #[allow(dead_code)] // PART 2: the screen drains them
     pub(crate) fn take_inbound(&mut self) -> Vec<WebLine> {
         self.inbound.drain(..).collect()
     }
 
     /// `/remote unpair web`: forgets every session.
-    #[allow(dead_code)] // PART 2: `/remote unpair web`
     pub(crate) fn revoke_sessions(&mut self) {
         self.sessions.revoke_all();
     }
 
+    /// True while at least one unexpired session exists, for `/remote`.
+    pub(crate) fn has_sessions(&mut self, now: u64) -> bool {
+        self.sessions.entries.retain(|entry| entry.expires_at > now);
+        !self.sessions.entries.is_empty()
+    }
+
     /// The bound address; port 0 becomes the real port after `serve` binds.
-    #[allow(dead_code)] // PART 2: the screen reports the address
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// The code a page may still use, for the screen's tests.
+    #[cfg(test)]
+    pub(crate) fn pairing_code(&self) -> Option<String> {
+        self.offer.as_ref().map(|offer| offer.code().to_string())
+    }
+
+    /// A session without the pairing handshake, for the screen's tests.
+    #[cfg(test)]
+    pub(crate) fn test_session(&mut self, now: u64) -> String {
+        self.sessions.create(now)
     }
 
     fn set_listen(&mut self, listen: SocketAddr) {
@@ -713,18 +722,46 @@ impl Sessions {
 }
 
 /// The thin `tiny_http` shell: binds, then serves until `quit` is set.
-#[allow(dead_code)] // PART 2: the chat screen starts the server
+#[allow(dead_code)] // the real-server tests start this wrapper
 pub(crate) fn serve(
     listen: SocketAddr,
     state: Arc<Mutex<WebState>>,
     quit: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let server = tiny_http::Server::http(listen)
-        .map_err(|error| format!("cannot serve on {listen}: {error}"))?;
-    if let Some(bound) = server.server_addr().to_ip()
-        && let Ok(mut state) = state.lock()
-    {
+    serve_reporting(listen, state, quit, None)
+}
+
+/// `serve` that reports the bound address, or the bind error, before it loops.
+/// The chat screen waits for that report, so `/remote` can name the address or
+/// say another screen has the port.
+pub(crate) fn serve_reporting(
+    listen: SocketAddr,
+    state: Arc<Mutex<WebState>>,
+    quit: Arc<AtomicBool>,
+    started: Option<std::sync::mpsc::Sender<Result<SocketAddr, String>>>,
+) -> Result<(), String> {
+    let server = match tiny_http::Server::http(listen) {
+        Ok(server) => server,
+        Err(error) => {
+            let message = format!("cannot serve on {listen}: {error}");
+            if let Some(started) = &started {
+                let _ = started.send(Err(message.clone()));
+            }
+            return Err(message);
+        }
+    };
+    let Some(bound) = server.server_addr().to_ip() else {
+        let message = format!("cannot serve on {listen}: not a TCP address");
+        if let Some(started) = &started {
+            let _ = started.send(Err(message.clone()));
+        }
+        return Err(message);
+    };
+    if let Ok(mut state) = state.lock() {
         state.set_listen(bound);
+    }
+    if let Some(started) = started {
+        let _ = started.send(Ok(bound));
     }
     serve_on(server, &state, &quit);
     Ok(())

@@ -39,6 +39,8 @@ pub struct TabLabel {
 pub enum RemoteBadge {
     Telegram,
     Retrying,
+    Web,
+    TelegramWeb,
 }
 
 /// What a click on the tab bar hits.
@@ -325,6 +327,8 @@ fn status_spans(view: &View) -> Vec<Span<'static>> {
         let (text, color) = match remote {
             RemoteBadge::Telegram => ("remote: telegram", ACCENT),
             RemoteBadge::Retrying => ("remote: retrying", Color::Yellow),
+            RemoteBadge::Web => ("remote: web", ACCENT),
+            RemoteBadge::TelegramWeb => ("remote: telegram+web", ACCENT),
         };
         spans.push(Span::styled(format!("  {text}"), Style::new().fg(color)));
     }

@@ -4,6 +4,7 @@
 pub mod format;
 pub mod picker;
 mod remote;
+mod remote_web;
 pub mod render;
 pub mod sessions;
 pub mod state;
@@ -13,6 +14,7 @@ mod terminal;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -113,11 +115,48 @@ fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow:
         .collect()
 }
 
-/// Where the remote target tab sends what happens in it.
+/// Where the remote target tab sends what happens in it: the Telegram sender
+/// when it is live, and the web page's buffer when it is live.
 #[derive(Clone)]
 struct OutboundTap {
-    chat_id: i64,
-    tx: Sender<crate::remote::Outbound>,
+    telegram: Option<(i64, Sender<crate::remote::Outbound>)>,
+    web: Option<Arc<Mutex<crate::remote::web::WebState>>>,
+}
+
+impl OutboundTap {
+    fn send(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((chat_id, tx)) = &self.telegram {
+            let _ = tx.send(crate::remote::Outbound {
+                chat_id: *chat_id,
+                text: text.to_string(),
+            });
+        }
+        self.send_web(text);
+    }
+
+    /// Telegram needs a long text in parts; the web page takes it whole.
+    fn send_parts(&self, text: &str) {
+        if let Some((chat_id, tx)) = &self.telegram {
+            for part in crate::remote::split_outbound(text) {
+                let _ = tx.send(crate::remote::Outbound {
+                    chat_id: *chat_id,
+                    text: part,
+                });
+            }
+        }
+        self.send_web(text);
+    }
+
+    fn send_web(&self, text: &str) {
+        if let Some(state) = &self.web
+            && let Ok(mut state) = state.lock()
+        {
+            state.push_outbound(text);
+        }
+    }
 }
 
 /// One session and its workers, with the session lock held for its life.
@@ -697,25 +736,14 @@ impl Tab {
     }
 
     fn tap(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
         if let Some(tap) = &self.outbound {
-            let _ = tap.tx.send(crate::remote::Outbound {
-                chat_id: tap.chat_id,
-                text: text.to_string(),
-            });
+            tap.send(text);
         }
     }
 
     fn tap_parts(&self, text: &str) {
         if let Some(tap) = &self.outbound {
-            for part in crate::remote::split_outbound(text) {
-                let _ = tap.tx.send(crate::remote::Outbound {
-                    chat_id: tap.chat_id,
-                    text: part,
-                });
-            }
+            tap.send_parts(text);
         }
     }
 

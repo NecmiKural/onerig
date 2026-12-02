@@ -206,6 +206,24 @@ and a run's milestones, never diffs, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
 
+### Or a page on your own network (Tailscale)
+
+Without Telegram, the chat screen can serve a small page that your phone
+opens over Tailscale (or on the same computer). Add to `remote.toml`:
+
+```toml
+[web]
+listen = "100.101.102.103:8765"        # your computer's Tailscale address
+host_names = ["mybox.tailnet.ts.net"]  # optional
+lanes = []
+```
+
+Only loopback and Tailscale addresses are accepted. Type `/remote pair web`
+in a tab, open `http://100.101.102.103:8765` on the phone and enter the code
+within five minutes; the phone keeps a session for 30 days, and
+`/remote unpair web` ends every session. The page takes the same commands as
+the bot. Both can run at once.
+
 ## Working with copass
 
 [copass](https://github.com/NecmiKural/copass) hands a coding session from one
