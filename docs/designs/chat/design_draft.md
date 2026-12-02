@@ -841,9 +841,9 @@ Also needed on Windows:
   Microsoft's terms may forbid this."
 - **The transcript** stores the owner's messages and the planner's answers
   under `.onerig/`, which onerig already excludes from git.
-- copass labels every task as written by the planner; it should read
-  `from_owner` and say "written by the owner" for those tasks. That change
-  is made in the copass repository, by its own adapter.
+- copass's onerig adapter reads `from_owner` and labels those tasks as
+  typed by the user, not written by the planner (build step 12, copass
+  PR #8). Only the boolean `true` counts.
 
 ## 11a. Worker guard and plain-folder snapshots (build step 17)
 
@@ -1115,7 +1115,7 @@ Decisions after a readiness review (2026-11-30):
 | 9 | Chat screen: input, conversation, panel, commands, `/btw` side turns, `/model` role/provider/model/worker-chain picker, `--continue`. | A scripted session, with a `/btw` answered while a run works and `/model` config persistence, renders with `TestBackend`; manual check in a terminal. | no |
 | 10 | Windows (section 10a). | Built 2026-11-30 (PR #1): Windows code behind cfg, CI on windows-latest; the PATH guard stays Unix-only and Windows workers keep their harness rules. CI is green on Windows; on the owner's Windows computer `onerig doctor` probes the lanes and one fake-lane run ends done. | no (owner's machine) |
 | 11 | `pi` adapter and the M365 lane. | Built 2026-11-30 from pi's documented JSON events (prompt on stdin, per-lane models.json); the live task is still to do. One real task through the proxy, run by the owner on Windows, captured as a fixture. Needs the owner's pi, proxy and sign-in, and an explicit go-ahead. | yes |
-| 12 | copass reads `from_owner` (copass repository). | copass test with an owner task passes. | no |
+| 12 | copass reads `from_owner` (copass repository). | Done 2026-12-02 (copass PR #8): copass's test with an owner task passes; the task is labelled as typed by the user and stays a reply. | no |
 | 13 | Multi-account isolation per provider (`profile` / isolated home directories per lane). | Two accounts of the same harness sit in one failover chain without signing out; tests verify isolated env/home resolution and failover. | no |
 | 14 | Proactive quota & reset-time telemetry in the right-hand panel (extend `QuotaReport` to local Claude/Codex usage windows where observable). Also a cost brake (from paperclip): token and cost figures the harnesses report are summed per run and shown in the panel, and `[run] max_cost_usd` pauses a run that reaches it. | Fixtures for local Claude/Codex usage windows parse into `QuotaReport` and render remaining % / reset time in the panel before hitting 429s. | no |
 | 15 | One-command Chat ↔ Raw CLI handover (launch/attach a raw interactive harness CLI in the run workspace with hand-over context or `copass` handoff). | Single command/shortcut launches the harness in the task worktree with hand-over context attached without copy/paste; terminal restore test passes. | no |
