@@ -804,6 +804,7 @@ mod tests {
                 user_id: 800,
                 lanes: Vec::new(),
             }),
+            web: None,
         }
     }
 

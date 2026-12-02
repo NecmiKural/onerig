@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>onerig remote</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+<h1>onerig</h1>
+<p id="status">starting</p>
+<form id="pair" hidden>
+  <label for="code">pairing code</label>
+  <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+  <button type="submit">pair</button>
+</form>
+<section id="messages" aria-live="polite"></section>
+<form id="send" hidden>
+  <label for="text">message</label>
+  <input id="text" autocomplete="off" placeholder="message, /status, /go abcd">
+  <button type="submit">send</button>
+</form>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

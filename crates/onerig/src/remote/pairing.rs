@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::random_u64;
+use super::{code_matches, random_u64};
 
 /// How long a shown code stays valid.
 const VALID_MS: u64 = 5 * 60 * 1000;
@@ -74,7 +74,7 @@ impl Pairing {
             .to_string();
 
         if private
-            && code == self.code
+            && code_matches(code, &self.code)
             && let (Some(chat_id), Some(user_id)) = (chat_id, user_id)
         {
             return PairResult::Paired {
