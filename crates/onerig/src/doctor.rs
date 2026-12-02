@@ -122,6 +122,37 @@ mod tests {
         assert!(!lines[0].to_lowercase().contains("key"), "{:?}", lines);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_gateway_opencode_lane_is_ok_and_asks_for_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::lanes::Lanes;
+        use onerig_core::halt::Halt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("opencode");
+        std::fs::write(&bin, "#!/bin/sh\necho 'opencode 2.4.1'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = config::parse(
+            &format!(
+                "[roles]\nplanner = [\"pool\"]\nreviewer = [\"pool\"]\nworker = [\"pool\"]\n\n\
+                 [lanes.pool]\nharness = \"opencode\"\n\
+                 model = \"group/coder-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n\
+                 bin = '{}'\n",
+                bin.display()
+            ),
+            false,
+        )
+        .unwrap();
+        let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
+
+        let (lines, ready) = report(&config, &mut lanes);
+
+        assert_eq!(lines, ["pool       opencode ok opencode 2.4.1"]);
+        assert!(ready);
+    }
+
     #[test]
     fn every_lane_gets_one_line_and_a_failed_probe_makes_the_report_unready() {
         let config = config::parse(

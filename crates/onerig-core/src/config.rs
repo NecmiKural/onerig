@@ -118,8 +118,8 @@ pub struct Lane {
     pub provider: Option<CodexProvider>,
     /// Required for every harness except `Fake`.
     pub model: Option<String>,
-    /// Endpoint of a `Pi` lane's OpenAI-compatible proxy, or of a `Claude` or
-    /// gateway `Codex` lane's model gateway on this computer.
+    /// Endpoint of a `Pi` lane's OpenAI-compatible proxy, or of a `Claude`,
+    /// `OpenCode` or gateway `Codex` lane's model gateway on this computer.
     pub base_url: Option<String>,
     pub effort: Effort,
     pub ultracode: bool,
@@ -424,6 +424,7 @@ fn base_url_of(
     match (harness, provider) {
         (HarnessKind::Claude, _) => raw.map(normalise_gateway),
         (HarnessKind::Codex, Some(CodexProvider::Gateway)) => raw.map(normalise_gateway_v1),
+        (HarnessKind::OpenCode, _) => raw.map(normalise_gateway_v1),
         (HarnessKind::Pi, _) => raw.map(str::to_string),
         _ => None,
     }
@@ -472,7 +473,11 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             raw.model.is_some(),
             &[Claude, Agy, Codex, OpenCode, Pi],
         ),
-        ("base_url", raw.base_url.is_some(), &[Claude, Codex, Pi]),
+        (
+            "base_url",
+            raw.base_url.is_some(),
+            &[Claude, Codex, OpenCode, Pi],
+        ),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -562,14 +567,24 @@ fn check_direct_agy(
     required(name, "quota_group", raw.quota_group.as_ref(), true).map(|_| ())
 }
 
-/// A `claude` or gateway `codex` lane may only sit behind a model gateway on
-/// this computer; the fixed key means a project file can never send a token
-/// elsewhere. Other `codex` providers have no gateway.
+/// A `claude`, `opencode` or gateway `codex` lane may only sit behind a model
+/// gateway on this computer; the fixed key means a project file can never send
+/// a token elsewhere. A gateway `opencode` lane also refuses a `#` variant
+/// suffix, since its model is the gateway's name for it. Other `codex`
+/// providers have no gateway.
 fn check_gateway_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
     let key = || format!("lanes.{name}.base_url");
     match harness {
         HarnessKind::Claude => match raw.base_url.as_deref() {
             Some(url) if !local_gateway(url) => Err(remote_gateway(key())),
+            _ => Ok(()),
+        },
+        HarnessKind::OpenCode => match raw.base_url.as_deref() {
+            Some(url) if !local_gateway(url) => Err(remote_gateway(key())),
+            Some(_) if raw.model.as_deref().is_some_and(|m| m.contains('#')) => Err(invalid(
+                format!("lanes.{name}.model"),
+                "a gateway lane uses the gateway's model name as it is; drop the # variant",
+            )),
             _ => Ok(()),
         },
         HarnessKind::Codex => match raw.provider.as_deref().unwrap_or("deepseek") {
@@ -844,9 +859,12 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         model: (!is(HarnessKind::Fake))
             .then_some(lane.model.as_deref())
             .flatten(),
-        base_url: (is(HarnessKind::Pi) || is(HarnessKind::Claude) || is(HarnessKind::Codex))
-            .then_some(lane.base_url.as_deref())
-            .flatten(),
+        base_url: (is(HarnessKind::Pi)
+            || is(HarnessKind::Claude)
+            || is(HarnessKind::Codex)
+            || is(HarnessKind::OpenCode))
+        .then_some(lane.base_url.as_deref())
+        .flatten(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
         ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
         mode: is(HarnessKind::Agy).then_some(lane.mode),
@@ -1621,5 +1639,75 @@ script = "s.json"
                 "{message}"
             );
         }
+    }
+
+    /// BASE with an `opencode` worker lane named `oc`.
+    fn opencode_lane(model: &str, url: Option<&str>) -> String {
+        let base_url = url
+            .map(|url| format!("base_url = \"{url}\"\n"))
+            .unwrap_or_default();
+        with(&format!(
+            "\n[lanes.oc]\nharness = \"opencode\"\nmodel = \"{model}\"\n{base_url}"
+        ))
+        .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "oc"]"#)
+    }
+
+    #[test]
+    fn an_opencode_lane_takes_a_gateway_on_this_computer() {
+        for (url, kept) in [
+            ("http://127.0.0.1:3425", "http://127.0.0.1:3425/v1"),
+            ("http://localhost:4000/v1/", "http://localhost:4000/v1"),
+            ("https://[::1]:8443", "https://[::1]:8443/v1"),
+        ] {
+            let config = parse(&opencode_lane("group/coder-anywhere", Some(url)), false).unwrap();
+            let lane = &config.lanes["oc"];
+
+            assert_eq!(lane.harness, HarnessKind::OpenCode, "{url}");
+            assert_eq!(lane.base_url.as_deref(), Some(kept), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_opencode_lane_refuses_a_gateway_elsewhere() {
+        for url in [
+            "http://example.com",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "ftp://127.0.0.1",
+        ] {
+            let text = opencode_lane("group/coder-anywhere", Some(url));
+            assert_eq!(invalid_key(&text), "lanes.oc.base_url", "{url}");
+            let error = parse(&text, false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("only a gateway on this computer"),
+                "{url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_opencode_lane_refuses_a_variant_suffix() {
+        let text = opencode_lane("group/coder#high", Some("http://127.0.0.1:3425"));
+
+        assert_eq!(invalid_key(&text), "lanes.oc.model");
+        assert!(parse(&opencode_lane("opencode-go/coder#high", None), false).is_ok());
+    }
+
+    #[test]
+    fn to_toml_writes_and_parses_an_opencode_lanes_gateway() {
+        let config = parse(
+            &opencode_lane("group/coder-anywhere", Some("http://localhost:4000/v1/")),
+            false,
+        )
+        .unwrap();
+        let written = to_toml(&config);
+
+        assert!(
+            written.contains("base_url = \"http://localhost:4000/v1\""),
+            "{written}"
+        );
+        assert_eq!(parse(&written, false).unwrap(), config);
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     Adapter, Output, Spawn, append_schema_instruction, classify_error_text, exit_message,
@@ -11,6 +11,12 @@ use super::{
 };
 use crate::config::Lane;
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
+
+/// The provider name onerig adds to OpenCode's configuration for a gateway.
+const GATEWAY_PROVIDER: &str = "onerig-gateway";
+
+/// The fixed key of a gateway lane; onerig reads no secret.
+const GATEWAY_KEY: &str = "onerig";
 
 const QUOTA_SIGNS: [&str; 9] = [
     "429",
@@ -37,11 +43,49 @@ const AUTH_SIGNS: [&str; 8] = [
 
 /// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
 /// the shared guard, whose rule depends on the targets.
-const WORKER_CONFIG: &str = "{\"permission\":{\"bash\":{\"*\":\"allow\",\"sudo *\":\"deny\",\"git push*\":\"deny\",\"git reset --hard*\":\"deny\",\"git clean -f*\":\"deny\"}}}";
+fn worker_permissions() -> Value {
+    json!({
+        "permission": {
+            "bash": {
+                "*": "allow",
+                "sudo *": "deny",
+                "git push*": "deny",
+                "git reset --hard*": "deny",
+                "git clean -f*": "deny"
+            }
+        }
+    })
+}
+
+/// The `OPENCODE_CONFIG_CONTENT` of a gateway lane: onerig's own OpenAI-
+/// compatible provider, carrying the gateway's model, plus a worker's bash
+/// permissions. Built with `serde_json` so a model name cannot break it.
+fn gateway_config(base_url: &str, model: &str, worker: bool) -> Value {
+    let mut config = json!({
+        "enabled_providers": [GATEWAY_PROVIDER],
+        "small_model": format!("{GATEWAY_PROVIDER}/{model}"),
+        "provider": {
+            GATEWAY_PROVIDER: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "onerig gateway",
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": GATEWAY_KEY
+                },
+                "models": { (model): {} }
+            }
+        }
+    });
+    if worker {
+        config["permission"] = worker_permissions()["permission"].clone();
+    }
+    config
+}
 
 pub struct OpenCode {
     bin: String,
     model: String,
+    base_url: Option<String>,
 }
 
 impl OpenCode {
@@ -49,6 +93,7 @@ impl OpenCode {
         OpenCode {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
+            base_url: lane.base_url.clone(),
         }
     }
 
@@ -59,14 +104,39 @@ impl OpenCode {
             ..Spawn::default()
         }
     }
+
+    /// The model id OpenCode is asked for: onerig's provider on a gateway lane.
+    fn model_arg(&self) -> String {
+        match self.base_url {
+            Some(_) => format!("{GATEWAY_PROVIDER}/{}", self.model),
+            None => self.model.clone(),
+        }
+    }
+
+    /// The `OPENCODE_CONFIG_CONTENT` for `role`: every role on a gateway lane,
+    /// only the worker's permissions otherwise.
+    fn config_content(&self, role: Role) -> Option<String> {
+        match &self.base_url {
+            Some(url) => Some(gateway_config(url, &self.model, role == Role::Worker).to_string()),
+            None if role == Role::Worker => Some(worker_permissions().to_string()),
+            None => None,
+        }
+    }
 }
 
 impl Adapter for OpenCode {
     fn probe_spawns(&self) -> Vec<Spawn> {
-        vec![self.command(&["--version"]), self.command(&["models"])]
+        let version = self.command(&["--version"]);
+        if self.base_url.is_some() {
+            return vec![version];
+        }
+        vec![version, self.command(&["models"])]
     }
 
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
+        if self.base_url.is_some() {
+            return single_version_probe(&self.bin, outputs);
+        }
         let [version, models] = outputs else {
             return Err(ProbeError::Unsupported(
                 "unexpected probe outputs".to_string(),
@@ -116,6 +186,7 @@ impl Adapter for OpenCode {
             Role::Planner | Role::Reviewer => "plan",
             Role::Worker => "build",
         };
+        let model = self.model_arg();
         let mut args = vec![
             "run",
             "--format",
@@ -125,7 +196,7 @@ impl Adapter for OpenCode {
             "--agent",
             agent,
             "-m",
-            &self.model,
+            &model,
         ];
         if job.role == Role::Worker {
             args.push("--auto");
@@ -138,11 +209,10 @@ impl Adapter for OpenCode {
             stdin: Some(prompt),
             ..self.command(&args)
         };
-        if job.role == Role::Worker {
-            spawn.env_set.push((
-                "OPENCODE_CONFIG_CONTENT".to_string(),
-                WORKER_CONFIG.to_string(),
-            ));
+        if let Some(config) = self.config_content(job.role) {
+            spawn
+                .env_set
+                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
         }
         spawn
     }
@@ -184,6 +254,22 @@ impl Adapter for OpenCode {
             exit_message("opencode ended without finishing its turn", output),
         )
     }
+}
+
+/// A gateway lane asks the gateway nothing: only `--version` ran, and the
+/// gateway's model list would only echo onerig's own configuration.
+fn single_version_probe(bin: &str, outputs: &[Output]) -> Result<Probe, ProbeError> {
+    let [version] = outputs else {
+        return Err(ProbeError::Unsupported(
+            "unexpected probe outputs".to_string(),
+        ));
+    };
+    if version.exit_code != Some(0) {
+        return Err(ProbeError::Unsupported(format!("`{bin} --version` failed")));
+    }
+    Ok(Probe {
+        version: version.stdout.first().cloned().unwrap_or_default(),
+    })
 }
 
 /// Parses `opencode models` output lines into `(model_id, model_id)` pairs,
@@ -278,6 +364,35 @@ mod tests {
             accept_vendor_terms_risk: false,
             script: None,
         })
+    }
+
+    fn gateway_with(model: &str) -> OpenCode {
+        OpenCode::new(&Lane {
+            harness: HarnessKind::OpenCode,
+            bin: "opencode".into(),
+            provider: None,
+            model: Some(model.into()),
+            base_url: Some("http://127.0.0.1:3425/v1".into()),
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        })
+    }
+
+    fn gateway() -> OpenCode {
+        gateway_with("group/coder-anywhere")
+    }
+
+    fn config_of(spawn: &Spawn) -> Value {
+        let (_, value) = spawn
+            .env_set
+            .iter()
+            .find(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+            .expect("the spawn carries OPENCODE_CONFIG_CONTENT");
+        serde_json::from_str(value).expect("OPENCODE_CONFIG_CONTENT is valid JSON")
     }
 
     fn opencode() -> OpenCode {
@@ -400,14 +515,12 @@ mod tests {
 
     #[test]
     fn worker_spawns_carry_the_bash_permission_config_and_planners_do_not() {
-        const CONFIG: &str = "{\"permission\":{\"bash\":{\"*\":\"allow\",\"sudo *\":\"deny\",\"git push*\":\"deny\",\"git reset --hard*\":\"deny\",\"git clean -f*\":\"deny\"}}}";
         let worker = opencode().spawn(&job(Role::Worker, None));
-        assert!(
-            worker
-                .env_set
-                .iter()
-                .any(|(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value == CONFIG)
-        );
+        let config = config_of(&worker);
+        assert_eq!(config["permission"]["bash"]["sudo *"], "deny");
+        assert_eq!(config["permission"]["bash"]["git push*"], "deny");
+        assert_eq!(config["permission"]["bash"]["*"], "allow");
+        assert_eq!(config.get("provider"), None);
 
         let planner = opencode().spawn(&job(Role::Planner, None));
         assert!(
@@ -416,6 +529,81 @@ mod tests {
                 .iter()
                 .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
         );
+    }
+
+    #[test]
+    fn a_gateway_lane_gets_its_provider_for_every_role_and_workers_also_a_permission() {
+        let adapter = gateway();
+        for role in [Role::Planner, Role::Reviewer, Role::Worker] {
+            let spawn = adapter.spawn(&job(role, None));
+            assert!(
+                spawn
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["-m", "onerig-gateway/group/coder-anywhere"]),
+                "{role:?}"
+            );
+            let config = config_of(&spawn);
+            assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
+            assert_eq!(config["small_model"], "onerig-gateway/group/coder-anywhere");
+            let provider = &config["provider"]["onerig-gateway"];
+            assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+            assert_eq!(provider["name"], "onerig gateway");
+            assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:3425/v1");
+            assert_eq!(provider["options"]["apiKey"], "onerig");
+            assert_eq!(provider["models"]["group/coder-anywhere"], json!({}));
+            assert_eq!(config.get("permission").is_some(), role == Role::Worker);
+        }
+        let worker = adapter.spawn(&job(Role::Worker, None));
+        assert_eq!(
+            config_of(&worker)["permission"],
+            worker_permissions()["permission"]
+        );
+    }
+
+    #[test]
+    fn a_gateway_lane_keeps_the_json_valid_for_a_model_with_a_quote() {
+        let spawn = gateway_with(r#"group/we"ird"#).spawn(&job(Role::Planner, None));
+        let config = config_of(&spawn);
+
+        assert_eq!(
+            config["provider"]["onerig-gateway"]["models"][r#"group/we"ird"#],
+            json!({})
+        );
+        assert!(
+            spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["-m", r#"onerig-gateway/group/we"ird"#])
+        );
+    }
+
+    #[test]
+    fn a_gateway_probe_runs_only_the_version_spawn_and_passes_on_it() {
+        let adapter = gateway();
+        let spawns = adapter.probe_spawns();
+
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].args, ["--version"]);
+        assert_eq!(
+            adapter
+                .probe_result(&[out("opencode v2.4.1", Some(0))])
+                .unwrap()
+                .version,
+            "opencode v2.4.1"
+        );
+        assert!(matches!(
+            adapter.probe_result(&[]),
+            Err(ProbeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[out("", Some(1))]),
+            Err(ProbeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[out("v1", Some(0)), out("opencode-go/m", Some(0))]),
+            Err(ProbeError::Unsupported(_))
+        ));
     }
 
     #[test]
