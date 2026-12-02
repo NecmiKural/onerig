@@ -1,7 +1,8 @@
 # Remote control from a phone (build steps 26 and 26b)
 
-Draft 2, 2026-12-02, after a security review and an implementation-readiness
-review of draft 1 (section 5 lists what changed). The owner's decisions:
+Draft 3, 2026-12-02. Draft 2 followed a security review and an
+implementation-readiness review of draft 1 (section 5 lists what changed);
+draft 3 adds step 26b in full (section 3). The owner's decisions:
 `concepts_brief.md` beside this file.
 
 ## 1. Goal and limits
@@ -209,29 +210,136 @@ a bot, pairs the phone, and from it: reads a planner answer, approves a plan
 with `/go <id>`, sees the run end, and sees a message from another account
 ignored.
 
-## 3. Step 26b: a local web page (outline)
+## 3. Step 26b: a local web page
 
-To be designed in full after step 26 is in use. The rules it must keep:
+Draft 3 adds this section in full (2026-12-02), after step 26 landed. The
+phone opens a small page served by the running chat screen, over the
+owner's own private network (Tailscale or the like) or on the same
+computer. No third party carries the messages.
 
-- `listen` in `remote.toml` `[web]`, with no default. Only a loopback
-  address or one in Tailscale's range (100.64.0.0/10, fd7a:115c:a1e0::/48)
-  is accepted unless the owner also sets `allow_any_address = true`.
-- Every request checks `Host` against the listen address and, for requests
-  that change something, `Origin`, against DNS rebinding and cross-site
-  requests.
-- Pairing: a one-time code shown on the screen, valid five minutes, three
-  tries; the phone gets a random session cookie (`HttpOnly`, `Secure` when
-  served over HTTPS, `SameSite=Strict`); only its hash is kept, in a file of
-  mode 0600 under the data home; `/remote unpair` revokes every cookie.
-- The same allowlist, `/go <id>`, lane list and outbound filter as step 26,
-  through the same channels.
+### 3.1 Configuration
+
+In `remote.toml`, beside `[telegram]` (2.1); the same file rules apply:
+
+```toml
+[web]
+listen = "100.101.102.103:8765"          # required; no default
+host_names = ["mybox.tailnet.ts.net"]    # optional names the page is reached by
+lanes = []                               # as [telegram] lanes
+# allow_any_address = false
+```
+
+- Without `[web]` or without `listen`, no server starts.
+- `listen` must be a loopback address (`127.0.0.0/8`, `::1`) or in
+  Tailscale's ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Anything else,
+  including `0.0.0.0` and `::`, is refused with a message naming
+  `allow_any_address = true`, which lifts the range rule (never the
+  unspecified addresses) for an owner with another private network.
+- `[web]` works without `[telegram]` and without a token. Both can run at
+  once; the phone's lines from either reach the same target tab.
+
+### 3.2 Server
+
+- `tiny_http` (synchronous, no async runtime, a few hundred KB), on one
+  thread per chat screen. It wakes every 250 ms (`recv_timeout`) to check
+  the shared quit flag and is not joined at shutdown, like the poller.
+- Plain HTTP: Tailscale already encrypts the traffic, and loopback never
+  leaves the computer. So the cookie cannot be `Secure`; the address rule of
+  3.1 is what keeps it off open networks.
+- A request is answered only if its `Host` header is exactly the `listen`
+  address or one of `host_names`, each with the port (against DNS
+  rebinding); any other gets 421.
+- Every `POST` must also carry an `Origin` of `http://` plus an allowed
+  host and the port (against cross-site requests); any other gets 403.
+- Every response carries `Content-Security-Policy: default-src 'self'`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`.
+- Request bodies are limited to 16 KiB; a larger one gets 413.
+
+### 3.3 Pairing and sessions
+
+- `/remote pair web` in a tab shows a six-digit code, valid five minutes.
+  (`/remote pair` alone stays Telegram's.) The page, opened without a
+  session, shows one field for the code. `POST /pair` with the right code
+  creates a session; three wrong codes end the offer.
+- A session is 32 random bytes from the operating system (`getrandom`), sent
+  as cookie `onerig_session` with `HttpOnly`, `SameSite=Strict`, `Path=/` and
+  `Max-Age` of 30 days. Only its SHA-256 is kept, with its expiry, in
+  `web-sessions.json` under onerig's data home (mode 0600 on Unix); a
+  session is checked by hashing the cookie and comparing in constant time.
+- `/remote unpair web` deletes every session. `/remote unpair` alone stays
+  Telegram's.
+- Draft 2's pairing codes and proposal ids came from the clock; codes and
+  session ids now come from `getrandom` for Telegram too.
+
+### 3.4 Endpoints
+
+| Request | Session | Does |
+|---|---|---|
+| `GET /` | no | the page (HTML, CSS and script inline, from the binary) |
+| `POST /pair` `{"code"}` | no | 3.3 |
+| `GET /events?after=<n>` | yes | the outbound messages after number `n`, waiting up to 20 s for one (long poll); `{"messages":[{"n","text"}], "status"}` |
+| `POST /send` `{"text"}` | yes | one line, parsed with `parse_command(text, web.lanes)` and handled as a Telegram line is (2.4), with `you (remote)` in the tab |
+| anything else | | 404 |
+
+Without a valid session, `/events` and `/send` get 401 and the page shows
+the pairing field. The server keeps the last 200 outbound messages, numbered,
+so a phone that wakes up gets what it missed.
+
+### 3.5 Shared with step 26
+
+- The command allowlist, `/go <id>`, the target tab, the outbound filter and
+  the answers are the same code. The message checks of 2.4 are Telegram's
+  own; the web's are the session, `Host` and `Origin`.
+- Outbound goes to every live channel: the Telegram sender and the web
+  buffer.
+- `/remote` lists each channel's state; the status bar shows
+  `remote: telegram`, `remote: web` or `remote: telegram+web`.
+- `/remote off` stops both.
+
+### 3.6 Code
+
+- `crates/onerig/src/remote/web.rs`: config checks (address ranges), the
+  `Host` and `Origin` checks, sessions (create, hash, check, expire, revoke,
+  file), the outbound buffer, and request routing as a pure function from
+  (method, path, headers, body, now) to a response, so tests need no socket.
+  The `tiny_http` loop is a thin shell around it.
+- `crates/onerig/src/remote/page.html`: the page, included with
+  `include_str!`; no external resource.
+- `crates/onerig/src/remote/mod.rs`: `getrandom` for codes and ids.
+- `crates/onerig/src/chat/remote.rs`: start the server, drain its lines,
+  fan outbound out, `/remote pair web`, `/remote unpair web`, the badge.
+
+### 3.7 Tests
+
+- Config: each range accepted and refused as in 3.1; `allow_any_address`
+  lifts the range rule but not `0.0.0.0` or `::`.
+- Routing, no socket: a wrong `Host` gets 421; a `POST` with a missing or
+  wrong `Origin` gets 403; no session gets 401; a good session reaches
+  `/send` and `/events`; a large body gets 413; the security headers are on
+  every response.
+- Sessions: pairing with the right code sets the cookie attributes of 3.3;
+  wrong codes, expiry and the fourth try; only the hash is in the file;
+  unpair removes every session; an expired session is refused.
+- `/events` returns messages after `n`, waits when there are none, and keeps
+  the last 200.
+- Screen: a web line reaches the target tab like a Telegram line; outbound
+  reaches both channels; the badge names both.
+- One test starts the real server on `127.0.0.1:0`, pairs and sends a line,
+  so the `tiny_http` shell is covered; no test leaves the computer.
+
+### 3.8 Done when
+
+The tests pass, and the owner, with the go-ahead for that live test, opens
+the page from the phone over Tailscale, pairs it, approves a plan with
+`/go <id>`, and sees the run end.
 
 ## 4. Build order
 
 | Step | Content |
 |---|---|
 | 26 | Section 2 |
-| 26b | Section 3, after its own full design and review |
+| 26b | Section 3 |
 
 ## 5. Changes from draft 1
 
