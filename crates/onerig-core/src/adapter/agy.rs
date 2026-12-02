@@ -344,6 +344,7 @@ mod tests {
             provider: None,
             model: Some("gemini-4-hydrogen-medium".into()),
             base_url: None,
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,

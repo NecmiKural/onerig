@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, Lane};
 use crate::halt::Halt;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
@@ -810,6 +810,11 @@ impl<'a> Machine<'a> {
             self.state.session = Some(TaskSession {
                 lane: lane.to_string(),
                 id,
+                account: self
+                    .config
+                    .lanes
+                    .get(lane)
+                    .and_then(|lane| lane.account.clone()),
             });
             self.save()?;
         }

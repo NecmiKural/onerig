@@ -2,14 +2,15 @@
 //! and reviewers using OpenCode Go or configured providers.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::{
-    Adapter, Output, Spawn, append_schema_instruction, classify_error_text, exit_message,
-    json_lines, prepend_role, structured_or_done,
+    Adapter, Output, Spawn, add_account_env, append_schema_instruction, classify_error_text,
+    exit_message, json_lines, prepend_role, structured_or_done,
 };
-use crate::config::Lane;
+use crate::config::{HarnessKind, Lane};
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
 
 /// The provider name onerig adds to OpenCode's configuration for a gateway.
@@ -89,23 +90,35 @@ pub struct OpenCode {
     bin: String,
     model: String,
     base_url: Option<String>,
+    /// The lane's own `XDG_DATA_HOME` on an account lane.
+    account_home: Option<PathBuf>,
 }
 
 impl OpenCode {
-    pub fn new(lane: &Lane) -> OpenCode {
+    /// `data_home` is onerig's data directory; an account's login goes below it.
+    pub fn new(lane: &Lane, data_home: &Path) -> OpenCode {
         OpenCode {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
+            account_home: lane.account.as_deref().map(|account| {
+                crate::config::account_home(data_home, HarnessKind::OpenCode, account)
+            }),
         }
     }
 
     fn command(&self, args: &[&str]) -> Spawn {
-        Spawn {
+        let mut spawn = Spawn {
             program: self.bin.as_str().into(),
             args: args.iter().map(|s| (*s).to_string()).collect(),
             ..Spawn::default()
-        }
+        };
+        add_account_env(
+            &mut spawn,
+            HarnessKind::OpenCode,
+            self.account_home.as_deref(),
+        );
+        spawn
     }
 
     /// The model id OpenCode is asked for: onerig's provider on a gateway lane.
@@ -364,35 +377,63 @@ mod tests {
     const ERROR: &str = include_str!("../../tests/fixtures/opencode/error.jsonl");
 
     fn opencode_with(model: &str) -> OpenCode {
-        OpenCode::new(&Lane {
-            harness: HarnessKind::OpenCode,
-            bin: "opencode".into(),
-            provider: None,
-            model: Some(model.into()),
-            base_url: None,
-            effort: Effort::Medium,
-            ultracode: false,
-            mode: Mode::Direct,
-            quota_group: None,
-            accept_vendor_terms_risk: false,
-            script: None,
-        })
+        OpenCode::new(
+            &Lane {
+                harness: HarnessKind::OpenCode,
+                bin: "opencode".into(),
+                provider: None,
+                model: Some(model.into()),
+                base_url: None,
+                account: None,
+                effort: Effort::Medium,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
     }
 
     fn gateway_with(model: &str) -> OpenCode {
-        OpenCode::new(&Lane {
-            harness: HarnessKind::OpenCode,
-            bin: "opencode".into(),
-            provider: None,
-            model: Some(model.into()),
-            base_url: Some("http://127.0.0.1:3425/v1".into()),
-            effort: Effort::Medium,
-            ultracode: false,
-            mode: Mode::Direct,
-            quota_group: None,
-            accept_vendor_terms_risk: false,
-            script: None,
-        })
+        OpenCode::new(
+            &Lane {
+                harness: HarnessKind::OpenCode,
+                bin: "opencode".into(),
+                provider: None,
+                model: Some(model.into()),
+                base_url: Some("http://127.0.0.1:3425/v1".into()),
+                account: None,
+                effort: Effort::Medium,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
+    }
+
+    fn opencode_account(account: &str) -> OpenCode {
+        OpenCode::new(
+            &Lane {
+                harness: HarnessKind::OpenCode,
+                bin: "opencode".into(),
+                provider: None,
+                model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                base_url: None,
+                account: Some(account.into()),
+                effort: Effort::Medium,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
     }
 
     fn gateway() -> OpenCode {
@@ -530,6 +571,40 @@ mod tests {
         let stdin = planner.stdin.unwrap();
         assert!(stdin.starts_with("You are the planner"));
         assert!(stdin.contains("JSON Schema"));
+    }
+
+    #[test]
+    fn an_account_lane_points_jobs_and_probes_at_its_own_data_home() {
+        let adapter = opencode_account("work");
+        let home = Path::new("/data").join("onerig/accounts/opencode/work");
+        let value = home.display().to_string();
+
+        let job_spawn = adapter.spawn(&job(Role::Worker, None));
+        assert_eq!(
+            job_spawn.env_set[0],
+            ("XDG_DATA_HOME".to_string(), value.clone())
+        );
+        assert_eq!(
+            job_spawn.env_remove,
+            [
+                "ANTHROPIC_API_KEY".to_string(),
+                "OPENAI_API_KEY".to_string()
+            ]
+        );
+        assert_eq!(job_spawn.dirs, std::slice::from_ref(&home));
+        for spawn in adapter.probe_spawns() {
+            assert_eq!(
+                spawn.env_set[0],
+                ("XDG_DATA_HOME".to_string(), value.clone())
+            );
+        }
+        assert!(
+            !opencode()
+                .spawn(&job(Role::Worker, None))
+                .dirs
+                .iter()
+                .any(|d| d == &home)
+        );
     }
 
     #[test]

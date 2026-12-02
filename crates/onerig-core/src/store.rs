@@ -72,6 +72,10 @@ pub struct State {
 pub struct TaskSession {
     pub lane: String,
     pub id: String,
+    /// The lane's account when the session was stored; `None` for the
+    /// harness's usual login (step 13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,6 +792,14 @@ mod tests {
         assert!(state.session.is_none());
     }
 
+    #[test]
+    fn a_session_stored_before_accounts_still_loads() {
+        let session: TaskSession =
+            serde_json::from_value(json!({ "lane": "w1", "id": "ses_1" })).unwrap();
+
+        assert_eq!(session.account, None);
+    }
+
     fn sample_state(run_id: &str, phase: Phase) -> State {
         State {
             v: STATE_VERSION,
@@ -899,6 +911,7 @@ mod tests {
         state.session = Some(TaskSession {
             lane: "deepseek".into(),
             id: "ses_1".into(),
+            account: Some("work".into()),
         });
         let plan = Plan { tasks: vec![] };
 

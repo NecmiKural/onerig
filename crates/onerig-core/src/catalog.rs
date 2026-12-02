@@ -186,6 +186,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         provider,
         model: Some(spec.model.clone()),
         base_url: None,
+        account: None,
         effort: spec.effort,
         ultracode: harness == HarnessKind::Claude && spec.ultracode,
         mode,
@@ -227,6 +228,7 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
     let bin = preserved_bin(config.lanes.get(&target), spec.provider);
     let mut lane = lane_from_spec(&spec, bin);
     keep_gateway(config.lanes.get(&target), &mut lane);
+    keep_account(config.lanes.get(&target), &mut lane);
     config.lanes.insert(target.clone(), lane);
     role_lanes_mut(config, slot)[index] = target;
 }
@@ -251,6 +253,26 @@ fn keep_gateway(previous: Option<&Lane>, lane: &mut Lane) {
         }
         _ => {}
     }
+}
+
+/// A picker edit keeps a lane's `account` only when the new lane can sign in
+/// to one: the same harness, and for Codex the OpenAI provider. A gateway URL
+/// (`keep_gateway`) cannot take an account either.
+fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let same_harness = previous.harness == lane.harness;
+    let takes_account = match lane.harness {
+        HarnessKind::Claude | HarnessKind::OpenCode => true,
+        HarnessKind::Codex => lane.provider == Some(CodexProvider::Openai),
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => false,
+    };
+    lane.account = if same_harness && takes_account && lane.base_url.is_none() {
+        previous.account.clone()
+    } else {
+        None
+    };
 }
 
 /// Appends a new lane built from `spec` to `slot` and returns its name.
@@ -408,6 +430,7 @@ mod tests {
                 provider: None,
                 model: Some("group/coder-anywhere".into()),
                 base_url: Some(gateway.into()),
+                account: None,
                 effort: Effort::Medium,
                 ultracode: false,
                 mode: Mode::Direct,
@@ -434,6 +457,82 @@ mod tests {
         let lane = &config.lanes["oc"];
         assert_eq!(lane.model.as_deref(), Some("group/coder-next"));
         assert_eq!(lane.base_url.as_deref(), Some(gateway));
+    }
+
+    #[test]
+    fn a_model_change_keeps_an_account_when_the_new_lane_can_sign_in() {
+        let mut claude = base_config();
+        claude.lanes.get_mut("plan").unwrap().account = Some("work".into());
+        set_chain_lane(
+            &mut claude,
+            RoleSlot::Planner,
+            0,
+            LaneSpec {
+                provider: ProviderId::Claude,
+                model: "haiku".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+        assert_eq!(claude.lanes["plan"].account.as_deref(), Some("work"));
+
+        let mut codex = base_config();
+        let lane = codex.lanes.get_mut("deepseek").unwrap();
+        lane.provider = Some(CodexProvider::Openai);
+        lane.model = Some("gpt-5.4".into());
+        lane.account = Some("home".into());
+        set_chain_lane(
+            &mut codex,
+            RoleSlot::Worker,
+            1,
+            LaneSpec {
+                provider: ProviderId::CodexOpenai,
+                model: "o3".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+        assert_eq!(codex.lanes["deepseek"].account.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn a_model_change_drops_an_account_when_the_new_lane_cannot_sign_in() {
+        let mut config = base_config();
+        config.lanes.get_mut("plan").unwrap().account = Some("work".into());
+        set_chain_lane(
+            &mut config,
+            RoleSlot::Planner,
+            0,
+            LaneSpec {
+                provider: ProviderId::CodexOpenai,
+                model: "gpt-5.4".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+        assert_eq!(config.lanes["plan"].account, None);
+
+        let mut codex = base_config();
+        let lane = codex.lanes.get_mut("deepseek").unwrap();
+        lane.provider = Some(CodexProvider::Openai);
+        lane.model = Some("gpt-5.4".into());
+        lane.account = Some("home".into());
+        set_chain_lane(
+            &mut codex,
+            RoleSlot::Worker,
+            1,
+            LaneSpec {
+                provider: ProviderId::CodexDeepseek,
+                model: "deepseek-chat".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+        assert_eq!(codex.lanes["deepseek"].account, None);
     }
 
     #[test]

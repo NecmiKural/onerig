@@ -53,6 +53,9 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         if let Some(url) = &lane.base_url {
             line.push_str(&format!(" - base_url {url}"));
         }
+        if let Some(account) = &lane.account {
+            line.push_str(&format!(" - account {account}"));
+        }
         lines.push(line);
     }
     if let Some(command) = &config.run.check {
@@ -157,6 +160,22 @@ accept_vendor_terms_risk = true
                 "  lane review: claude (bin claude)",
                 "  check: cargo test",
             ]
+        );
+    }
+
+    #[test]
+    fn the_summary_shows_a_lanes_account() {
+        let text = format!(
+            "{BASE}\n[lanes.work2]\nharness = \"claude\"\nmodel = \"opus\"\naccount = \"work\"\n"
+        );
+        let config = crate::config::parse(&text, true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert!(
+            lines.contains(&"  lane work2: claude (bin claude) - account work".to_string()),
+            "{lines:?}"
         );
     }
 

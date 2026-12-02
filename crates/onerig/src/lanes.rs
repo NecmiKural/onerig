@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use onerig_core::adapter::Adapter;
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
-use onerig_core::config::{Config, HarnessKind, Lane};
+use onerig_core::adapter::{self, Adapter};
+use onerig_core::config::{self, Config, HarnessKind, Lane};
 use onerig_core::fake::FakeRunner;
 use onerig_core::halt::Halt;
 use onerig_core::harness::HarnessRunner;
@@ -151,13 +151,60 @@ pub fn lanes_in_roles(config: &Config) -> Vec<&String> {
 
 fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<dyn Adapter>> {
     match lane.harness {
-        HarnessKind::Claude => Ok(Box::new(Claude::new(lane))),
+        HarnessKind::Claude => Ok(Box::new(Claude::new(lane, data_home))),
         HarnessKind::Codex => Ok(Box::new(Codex::new(name, lane, data_home))),
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
-        HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane))),
+        HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane, data_home))),
         HarnessKind::Pi => Ok(Box::new(Pi::new(name, lane, data_home))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
+}
+
+/// One `onerig login` command, described but not started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env_set: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    /// The account folder the command signs in to.
+    pub home: PathBuf,
+}
+
+/// What `onerig login <lane>` runs for `lane`, or why it cannot sign it in.
+/// It starts nothing, so it is tested without a terminal or a harness.
+pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginCommand, String> {
+    let args: &[&str] = match lane.harness {
+        HarnessKind::Claude => &["auth", "login"],
+        HarnessKind::Codex => &["login"],
+        HarnessKind::OpenCode => &["auth", "login"],
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => {
+            let harness = lane.harness.name();
+            return Err(format!(
+                "lane {name}: {harness} has no login command onerig can run; sign in with \
+                 {harness} itself"
+            ));
+        }
+    };
+    let Some(account) = lane.account.as_deref() else {
+        let harness = lane.harness.name();
+        return Err(format!(
+            "lane {name} uses {harness}'s usual login; sign in with {harness} itself"
+        ));
+    };
+    let home = config::account_home(data_home, lane.harness, account);
+    let variable =
+        adapter::account_variable(lane.harness).expect("a login harness names its variable");
+    Ok(LoginCommand {
+        program: lane.bin.clone().into(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        env_set: vec![(variable.to_string(), home.display().to_string())],
+        env_remove: adapter::account_removals(lane.harness)
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        home,
+    })
 }
 
 /// The warnings section 10 and section 15 of the design ask for: one when
@@ -216,7 +263,7 @@ impl Runner for Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onerig_core::config;
+    use onerig_core::config::{self, CodexProvider, Effort, Mode};
 
     fn config_with(worker: &str, extra: &str, script: &Path) -> Config {
         let text = format!(
@@ -366,6 +413,90 @@ mod tests {
 
         assert_eq!(lanes.quota("m365"), None);
         assert_eq!(vendor_terms_warning(&config).as_deref(), Some(PI_WARNING));
+    }
+
+    fn login_lane(harness: HarnessKind, account: Option<&str>) -> Lane {
+        Lane {
+            harness,
+            bin: harness.name().into(),
+            provider: (harness == HarnessKind::Codex).then_some(CodexProvider::Openai),
+            model: Some("m".into()),
+            base_url: None,
+            account: account.map(str::to_string),
+            effort: Effort::Low,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        }
+    }
+
+    #[test]
+    fn login_runs_each_harnesss_own_command_with_the_account_folder() {
+        let cases = [
+            (
+                HarnessKind::Claude,
+                vec!["auth", "login"],
+                "CLAUDE_CONFIG_DIR",
+                vec!["CLAUDE_CODE_OAUTH_TOKEN"],
+            ),
+            (
+                HarnessKind::Codex,
+                vec!["login"],
+                "CODEX_HOME",
+                vec!["CODEX_API_KEY", "OPENAI_API_KEY"],
+            ),
+            (
+                HarnessKind::OpenCode,
+                vec!["auth", "login"],
+                "XDG_DATA_HOME",
+                vec!["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+            ),
+        ];
+        for (harness, args, variable, removed) in cases {
+            let lane = login_lane(harness, Some("work"));
+
+            let command = login_command("work", &lane, Path::new("/data")).unwrap();
+
+            assert_eq!(command.program, PathBuf::from(harness.name()));
+            assert_eq!(command.args, args, "{}", harness.name());
+            assert_eq!(
+                command.home,
+                Path::new("/data")
+                    .join("onerig/accounts")
+                    .join(harness.name())
+                    .join("work")
+            );
+            assert_eq!(
+                command.env_set,
+                [(variable.to_string(), command.home.display().to_string())]
+            );
+            assert_eq!(command.env_remove, removed, "{}", harness.name());
+        }
+    }
+
+    #[test]
+    fn login_refuses_a_lane_without_an_account_and_a_harness_without_a_login() {
+        let error = login_command(
+            "plain",
+            &login_lane(HarnessKind::Claude, None),
+            Path::new("/data"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "lane plain uses claude's usual login; sign in with claude itself"
+        );
+
+        for harness in [HarnessKind::Agy, HarnessKind::Pi] {
+            let error =
+                login_command("x", &login_lane(harness, None), Path::new("/data")).unwrap_err();
+            assert!(
+                error.contains("has no login command"),
+                "{harness:?}: {error}"
+            );
+        }
     }
 
     #[test]

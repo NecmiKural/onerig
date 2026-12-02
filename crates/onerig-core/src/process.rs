@@ -54,7 +54,7 @@ pub fn run(
     on_spawn: &mut dyn FnMut(i32),
     on_line: &mut dyn FnMut(&str),
 ) -> Ended {
-    if let Err(message) = write_files(spawn, cwd) {
+    if let Err(message) = prepare(spawn, cwd) {
         return Ended::SpawnFailed(message);
     }
     let mut job = match Job::start(spawn, cwd) {
@@ -80,6 +80,15 @@ fn finish(mut job: Job, reason: Reason, on_line: &mut dyn FnMut(&str)) -> Ended 
         Reason::Total => Ended::JobTimeout(output),
         Reason::Stopped => Ended::Stopped(output),
     }
+}
+
+/// Creates the process's own folders (private on Unix), then the files it needs.
+fn prepare(spawn: &Spawn, cwd: &Path) -> Result<(), String> {
+    for dir in &spawn.dirs {
+        crate::config::create_private_dir(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    write_files(spawn, cwd)
 }
 
 /// Relative paths are taken from `cwd`.

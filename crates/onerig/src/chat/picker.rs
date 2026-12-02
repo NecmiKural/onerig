@@ -1126,6 +1126,7 @@ mod tests {
                 mode: onerig_core::config::Mode::Off,
                 model: Some("m".into()),
                 base_url: None,
+                account: None,
                 effort: Effort::Medium,
                 ultracode: false,
                 provider: None,

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use onerig_core::adapter::Spawn;
 use onerig_core::config::Config;
-use onerig_core::runner::Runner;
+use onerig_core::runner::{ProbeError, Runner};
 
 use crate::harness_update::{self, Install, InstallMethod};
 use crate::lanes::lanes_in_roles;
@@ -50,7 +50,7 @@ pub fn report(
                     }
                     Err(error) => {
                         ready = false;
-                        format!("failed: {error}")
+                        probe_failure(name, lane, &error)
                     }
                 }
             };
@@ -65,6 +65,15 @@ pub fn report(
         }
     }
     (lines, ready)
+}
+
+/// A lane's probe failure. An account lane that is not signed in names the
+/// command that signs it in, instead of the harness's own login.
+fn probe_failure(name: &str, lane: &onerig_core::config::Lane, error: &ProbeError) -> String {
+    if lane.account.is_some() && matches!(error, ProbeError::NotLoggedIn(_)) {
+        return format!("failed: not logged in; run `onerig login {name}`");
+    }
+    format!("failed: {error}")
 }
 
 /// A lane whose probe succeeded, kept for the update lines.
@@ -323,9 +332,59 @@ mode = "off"
         assert!(!ready);
     }
 
+    struct LoggedOut;
+
+    impl Runner for LoggedOut {
+        fn preflight(&mut self, _: &str) -> Result<Probe, ProbeError> {
+            Err(ProbeError::NotLoggedIn(
+                "Claude Code is not logged in; run `claude auth login`".into(),
+            ))
+        }
+
+        fn quota(&mut self, _: &str) -> Option<QuotaReport> {
+            None
+        }
+
+        fn run(
+            &mut self,
+            _: &str,
+            _: &Job,
+            _: &mut dyn FnMut(i32),
+            _: &mut dyn FnMut(HarnessEvent),
+        ) -> Outcome {
+            unreachable!("doctor never runs a job")
+        }
+    }
+
+    #[test]
+    fn an_account_lane_that_is_not_signed_in_names_onerig_login() {
+        let config = config::parse(
+            r#"
+[roles]
+planner = ["work"]
+reviewer = ["work"]
+worker = ["work"]
+
+[lanes.work]
+harness = "claude"
+model = "opus"
+account = "work"
+"#,
+            false,
+        )
+        .unwrap();
+
+        let (lines, ready) = report(&config, &mut LoggedOut, None);
+
+        assert_eq!(
+            lines,
+            ["work       claude failed: not logged in; run `onerig login work`"]
+        );
+        assert!(!ready);
+    }
+
     /// Probes answer by lane name; `broken` fails.
     struct Probes;
-
     impl Runner for Probes {
         fn preflight(&mut self, lane: &str) -> Result<Probe, ProbeError> {
             let version = match lane {
