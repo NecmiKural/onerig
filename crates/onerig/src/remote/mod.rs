@@ -7,11 +7,10 @@
 
 pub(crate) mod pairing;
 pub(crate) mod telegram;
+pub(crate) mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,7 +27,6 @@ pub(crate) const MAX_OUTBOUND_CHARS: usize = 3500;
 const MAX_AGE_MS: u64 = 60_000;
 
 static TOKEN: OnceLock<Option<String>> = OnceLock::new();
-static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Reads `ONERIG_TELEGRAM_TOKEN` once and removes it from this process's
 /// environment. Call it at the very start of `main`.
@@ -56,12 +54,15 @@ pub(crate) fn remote_path(global_config: &Path) -> PathBuf {
         .join("remote.toml")
 }
 
-/// `remote.toml`: the paired Telegram chat and the lanes the phone may use.
+/// `remote.toml`: the paired Telegram chat, the local web page, and the lanes
+/// either channel may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoteConfig {
     #[serde(default)]
     pub(crate) telegram: Option<TelegramConfig>,
+    #[serde(default)]
+    pub(crate) web: Option<WebConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,20 @@ pub(crate) struct TelegramConfig {
     pub(crate) user_id: i64,
     #[serde(default)]
     pub(crate) lanes: Vec<String>,
+}
+
+/// The local web page's configuration (design section 3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WebConfig {
+    #[serde(default)]
+    pub(crate) listen: String,
+    #[serde(default)]
+    pub(crate) host_names: Vec<String>,
+    #[serde(default)]
+    pub(crate) lanes: Vec<String>,
+    #[serde(default)]
+    pub(crate) allow_any_address: bool,
 }
 
 /// Reads `remote.toml`; a missing file is an empty configuration.
@@ -330,22 +345,22 @@ pub(crate) struct Outbound {
     pub(crate) text: String,
 }
 
-/// Small process-local random source: the clock, the process id and a counter,
-/// mixed so concurrent calls do not repeat a value.
+/// An operating-system random number. Codes, proposal ids and session ids
+/// all come from here (design section 3.3).
 pub(crate) fn random_u64() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos() as u64);
-    let counter = RANDOM_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    let mut value = nanos
-        ^ counter
-        ^ (u64::from(std::process::id()) << 32)
-        ^ std::ptr::from_ref(&TOKEN) as usize as u64;
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("the operating system random source failed");
+    u64::from_le_bytes(bytes)
+}
+
+/// Compares two pairing codes in constant time, whatever their lengths.
+pub(crate) fn code_matches(left: &str, right: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    let left = Sha256::digest(left.as_bytes());
+    let right = Sha256::digest(right.as_bytes());
+    left.as_slice().ct_eq(right.as_slice()).into()
 }
 
 #[cfg(test)]
@@ -393,6 +408,7 @@ mod tests {
         let path = dir.path().join("remote.toml");
         let config = RemoteConfig {
             telegram: Some(telegram()),
+            web: None,
         };
 
         save(&path, &config).unwrap();
@@ -414,6 +430,7 @@ mod tests {
             &path,
             &RemoteConfig {
                 telegram: Some(telegram()),
+                web: None,
             },
         )
         .unwrap();
@@ -438,6 +455,47 @@ mod tests {
             "[telegram]\nchat_id = 1\nuser_id = 2\nsurprise = true\n",
         )
         .unwrap();
+
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn the_remote_configuration_keeps_a_web_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.toml");
+        std::fs::write(
+            &path,
+            "[web]\nlisten = \"100.101.102.103:8765\"\nhost_names = [\"mybox.tailnet.ts.net\"]\nlanes = [\"work\"]\nallow_any_address = true\n",
+        )
+        .unwrap();
+
+        let config = load(&path).unwrap();
+        let web = config.web.as_ref().unwrap();
+        assert_eq!(web.listen, "100.101.102.103:8765");
+        assert_eq!(web.host_names, ["mybox.tailnet.ts.net"]);
+        assert_eq!(web.lanes, ["work"]);
+        assert!(web.allow_any_address);
+
+        save(&path, &config).unwrap();
+        assert_eq!(load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn a_web_table_without_listen_loads_but_names_no_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.toml");
+        std::fs::write(&path, "[web]\nhost_names = [\"box.example\"]\n").unwrap();
+
+        let web = load(&path).unwrap().web.unwrap();
+        assert!(web.listen.is_empty());
+        assert!(crate::remote::web::check_listen(&web.listen, web.allow_any_address).is_err());
+    }
+
+    #[test]
+    fn unknown_web_fields_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.toml");
+        std::fs::write(&path, "[web]\nlisten = \"127.0.0.1:8765\"\nsurprise = 1\n").unwrap();
 
         assert!(load(&path).is_err());
     }

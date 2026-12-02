@@ -1,0 +1,87 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background: #101014;
+  color: #e8e8ec;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0.75rem;
+  box-sizing: border-box;
+}
+
+h1 {
+  font-size: 1.1rem;
+  margin: 0 0 0.25rem;
+}
+
+#status {
+  margin: 0 0 0.75rem;
+  font-size: 0.9rem;
+  color: #9a9aa8;
+}
+
+#messages {
+  flex: 1;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#messages li {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0 0 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.6rem;
+  background: #1c1c24;
+}
+
+form {
+  margin: 0.5rem 0 0;
+  display: flex;
+  gap: 0.5rem;
+}
+
+label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.7rem;
+  border: 1px solid #33333f;
+  border-radius: 0.5rem;
+  background: #181820;
+  color: inherit;
+  font-size: 1rem;
+}
+
+button {
+  padding: 0.7rem 1rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: #5b8def;
+  color: #fff;
+  font-size: 1rem;
+}
+
+button:active {
+  background: #4473d4;
+}

@@ -1,0 +1,650 @@
+//! The web channel beside the Telegram one (design sections 3.3 to 3.5):
+//! starting the server, draining the page's lines, fanning outbound out to
+//! both channels, the `/remote pair web` and `/remote unpair web` commands,
+//! and the channel's place in `/remote`.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::remote::WebConfig;
+use crate::remote::web::{self, WebState};
+
+use super::now_ms;
+use super::remote::{RemoteControl, tab_remote_status};
+use super::tabs::Screen;
+
+/// The web server's state as `/remote` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WebStatus {
+    Serving(std::net::SocketAddr),
+    Failed(String),
+    Off,
+}
+
+pub(super) struct WebControl {
+    pub(super) state: Option<Arc<Mutex<WebState>>>,
+    pub(super) status: WebStatus,
+    pub(super) stop: Arc<AtomicBool>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl RemoteControl {
+    pub(super) fn web_live(&self) -> bool {
+        self.web
+            .as_ref()
+            .is_some_and(|web| matches!(web.status, WebStatus::Serving(_)))
+    }
+
+    pub(super) fn web_state(&self) -> Option<Arc<Mutex<WebState>>> {
+        let web = self.web.as_ref()?;
+        if !matches!(web.status, WebStatus::Serving(_)) {
+            return None;
+        }
+        web.state.clone()
+    }
+}
+
+impl Screen {
+    /// Starts the web server for a `[web]` table; the bind result is kept for
+    /// `/remote`. Never called from `new`, so tests never bind by accident.
+    pub(super) fn start_web(&mut self, config: WebConfig) {
+        let data_dir = self.base.data_home.join("onerig");
+        let control = build_web(&config, &data_dir);
+        if let Some(remote) = &mut self.remote {
+            remote.web = Some(control);
+        }
+        self.refresh_remote_taps();
+        self.sync_web_status();
+    }
+
+    /// Drains `POST /send` lines and handles them exactly like Telegram lines.
+    pub(super) fn drain_web(&mut self) -> bool {
+        let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state) else {
+            return false;
+        };
+        let lines = match state.lock() {
+            Ok(mut state) => state.take_inbound(),
+            Err(_) => return false,
+        };
+        if lines.is_empty() {
+            return false;
+        }
+        for line in lines {
+            self.handle_remote_command(line.command, &line.raw);
+        }
+        true
+    }
+
+    /// The page's status line: the target tab and what it is doing.
+    pub(super) fn sync_web_status(&self) {
+        let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state) else {
+            return;
+        };
+        let text = match self.tabs.get(self.remote_target) {
+            Some(tab) => format!("tab {}: {}", self.remote_target + 1, tab_remote_status(tab)),
+            None => String::new(),
+        };
+        if let Ok(mut state) = state.lock() {
+            state.set_status(&text);
+        }
+    }
+
+    /// The web channel's lines in `/remote`.
+    pub(super) fn web_status_lines(&self) -> Vec<String> {
+        let Some(web) = self.remote.as_ref().and_then(|remote| remote.web.as_ref()) else {
+            return Vec::new();
+        };
+        match &web.status {
+            WebStatus::Serving(addr) => {
+                let paired = web
+                    .state
+                    .as_ref()
+                    .and_then(|state| {
+                        state
+                            .lock()
+                            .ok()
+                            .map(|mut state| state.has_sessions(now_ms()))
+                    })
+                    .unwrap_or(false);
+                let pairing = if paired { "paired" } else { "not paired" };
+                vec![format!("web: serving {addr} ({pairing})")]
+            }
+            WebStatus::Failed(reason) => vec![format!("web: {reason}")],
+            WebStatus::Off => vec!["web: off".to_string()],
+        }
+    }
+
+    /// `/remote pair web`: a six-digit code in the running server's state.
+    pub(super) fn remote_pair_web(&mut self, index: usize) {
+        let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state) else {
+            let reason = self.web_unavailable_reason();
+            self.say_to(index, &format!("web pairing is not available: {reason}"));
+            return;
+        };
+        let code = match state.lock() {
+            Ok(mut state) => state.offer_pairing(now_ms()),
+            Err(_) => {
+                self.say_to(index, "web pairing is not available");
+                return;
+            }
+        };
+        self.say_to(
+            index,
+            &format!("web pairing code: {code} (valid for 5 minutes)"),
+        );
+    }
+
+    /// `/remote unpair web`: forgets every session on disk and in memory.
+    pub(super) fn remote_unpair_web(&mut self, index: usize) {
+        let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state) else {
+            let reason = self.web_unavailable_reason();
+            self.say_to(index, &format!("web is not serving: {reason}"));
+            return;
+        };
+        match state.lock() {
+            Ok(mut state) => {
+                state.revoke_sessions();
+                self.say_to(index, "web sessions removed");
+            }
+            Err(_) => self.say_to(index, "cannot remove web sessions"),
+        }
+    }
+
+    fn web_unavailable_reason(&self) -> String {
+        match self.remote.as_ref().and_then(|remote| remote.web.as_ref()) {
+            Some(web) => match &web.status {
+                WebStatus::Failed(reason) => reason.clone(),
+                WebStatus::Off => "web is off".to_string(),
+                WebStatus::Serving(_) => "the web state is unavailable".to_string(),
+            },
+            None => "web is not configured".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_test_web(
+        &mut self,
+        config: WebConfig,
+        data_dir: &Path,
+    ) -> Arc<Mutex<WebState>> {
+        if self.remote.is_none() {
+            let _ = self.install_test_remote(
+                crate::remote::RemoteConfig::default(),
+                self.base.remote_path.clone(),
+            );
+        }
+        let listen = web::check_listen(&config.listen, config.allow_any_address).unwrap();
+        let state = Arc::new(Mutex::new(WebState::new(config, data_dir).unwrap()));
+        if let Some(remote) = &mut self.remote {
+            remote.web = Some(WebControl {
+                state: Some(Arc::clone(&state)),
+                status: WebStatus::Serving(listen),
+                stop: Arc::new(AtomicBool::new(false)),
+                _thread: None,
+            });
+        }
+        self.refresh_remote_taps();
+        self.sync_web_status();
+        state
+    }
+
+    #[cfg(test)]
+    pub(super) fn remote_web_pairing_code(&self) -> Option<String> {
+        let state = self.remote.as_ref()?.web_state()?;
+        state.lock().ok()?.pairing_code()
+    }
+}
+
+fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
+    let listen = config.listen.clone();
+    if listen.is_empty() {
+        return WebControl::failed("[web] has no listen".to_string());
+    }
+    if let Err(error) = web::check_listen(&listen, config.allow_any_address) {
+        return WebControl::failed(error);
+    }
+    let state = match WebState::new(config.clone(), data_dir) {
+        Ok(state) => state,
+        Err(error) => return WebControl::failed(error),
+    };
+    let addr = state.local_addr();
+    let state = Arc::new(Mutex::new(state));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (report_tx, report_rx) = mpsc::channel();
+    let thread_state = Arc::clone(&state);
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = web::serve_reporting(addr, thread_state, thread_stop, Some(report_tx));
+    });
+    match report_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(bound)) => WebControl {
+            state: Some(state),
+            status: WebStatus::Serving(bound),
+            stop,
+            _thread: Some(handle),
+        },
+        Ok(Err(error)) => {
+            let _ = handle.join();
+            WebControl {
+                state: None,
+                status: WebStatus::Failed(friendly_bind_error(error, &listen)),
+                stop,
+                _thread: None,
+            }
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            WebControl {
+                state: None,
+                status: WebStatus::Failed(format!("web did not start on {listen}")),
+                stop,
+                _thread: None,
+            }
+        }
+    }
+}
+
+impl WebControl {
+    fn failed(reason: String) -> Self {
+        Self {
+            state: None,
+            status: WebStatus::Failed(reason),
+            stop: Arc::new(AtomicBool::new(false)),
+            _thread: None,
+        }
+    }
+}
+
+fn friendly_bind_error(error: String, listen: &str) -> String {
+    if error.ends_with("the port is in use") {
+        format!("another onerig screen is serving {listen}")
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::render::RemoteBadge;
+    use crate::chat::state::{CommandAction, RemoteAction};
+    use crate::chat::test_support::fixture;
+    use crate::remote::TelegramConfig;
+    use crate::remote::web::{WebRequest, route};
+    use onerig_core::session::SessionDir;
+    use serde_json::Value;
+    use std::net::TcpListener;
+
+    fn open(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Vec<super::super::Tab> {
+        ids.iter()
+            .map(|id| {
+                let session = SessionDir::create(&case.base.main_repo, id).unwrap();
+                super::super::Tab::new(&case.base, session, false).unwrap()
+            })
+            .collect()
+    }
+
+    fn paired_remote() -> crate::remote::RemoteConfig {
+        crate::remote::RemoteConfig {
+            telegram: Some(TelegramConfig {
+                chat_id: 700,
+                user_id: 800,
+                lanes: Vec::new(),
+            }),
+            web: None,
+        }
+    }
+
+    fn web_config(listen: &str) -> WebConfig {
+        WebConfig {
+            listen: listen.to_string(),
+            host_names: Vec::new(),
+            lanes: vec!["work".to_string()],
+            allow_any_address: false,
+        }
+    }
+
+    fn request(
+        state: &Arc<Mutex<WebState>>,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> crate::remote::web::WebResponse {
+        let host = state.lock().unwrap().local_addr().to_string();
+        let origin = format!("http://{host}");
+        let mut headers = vec![
+            ("Host".to_string(), host),
+            ("Origin".to_string(), origin),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Content-Length".to_string(), body.len().to_string()),
+        ];
+        if let Some(cookie) = cookie {
+            headers.push(("Cookie".to_string(), cookie.to_string()));
+        }
+        let web_request = WebRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        };
+        let mut state = state.lock().unwrap();
+        match route(&web_request, &mut state, now_ms()) {
+            crate::remote::web::Routed::Respond(response) => response,
+            crate::remote::web::Routed::Wait { .. } => panic!("expected a response"),
+        }
+    }
+
+    fn send_line(state: &Arc<Mutex<WebState>>, session: &str, text: &str) {
+        let body = format!("{{\"text\":{}}}", serde_json::to_string(text).unwrap());
+        let response = request(
+            state,
+            "POST",
+            "/send",
+            Some(&format!("onerig_session={session}")),
+            &body,
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+
+    fn events_texts(state: &Arc<Mutex<WebState>>, session: &str) -> Vec<String> {
+        let response = request(
+            state,
+            "GET",
+            "/events?after=0",
+            Some(&format!("onerig_session={session}")),
+            "",
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_web_line_reaches_the_target_tab_like_a_telegram_line() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        screen.active = 1;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        let session = state.lock().unwrap().test_session(now_ms());
+
+        send_line(&state, &session, "/status");
+        send_line(&state, &session, "@pi run it");
+        screen.drain_all();
+
+        let target = screen.tabs[0].chat.lines.join("\n");
+        let active = screen.tabs[1].chat.lines.join("\n");
+        assert!(target.contains("you (remote): /status"), "{target}");
+        assert!(target.contains("tabs:"), "{target}");
+        assert!(
+            target.contains("@pi is not open to remote control"),
+            "{target}"
+        );
+        assert!(!active.contains("@pi is not open"), "{active}");
+    }
+
+    #[test]
+    fn outbound_reaches_telegram_and_the_web_buffer() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let session = state.lock().unwrap().test_session(now_ms());
+
+        screen.tabs[0].append_record(onerig_core::session::TranscriptEntry::Planner {
+            text: "an answer".to_string(),
+            plan: None,
+            btw: false,
+        });
+
+        let sent: Vec<String> = out.try_iter().map(|outbound| outbound.text).collect();
+        assert_eq!(sent, ["an answer"]);
+        assert_eq!(events_texts(&state, &session), ["an answer"]);
+    }
+
+    #[test]
+    fn the_badge_and_status_name_both_channels() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+
+        assert_eq!(screen.remote_badge(), Some(RemoteBadge::TelegramWeb));
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("remote: telegram+web"), "{lines}");
+        assert!(lines.contains("web: serving 127.0.0.1:8765"), "{lines}");
+
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.install_test_remote(
+            crate::remote::RemoteConfig::default(),
+            case.base.remote_path.clone(),
+        );
+        screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        assert_eq!(screen.remote_badge(), Some(RemoteBadge::Web));
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("remote: web"), "{lines}");
+        assert!(lines.contains("web: serving 127.0.0.1:8765"), "{lines}");
+    }
+
+    #[test]
+    fn pair_web_offers_a_code_and_the_router_pairs_the_page() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::PairWeb))
+            .unwrap();
+        let code = screen.remote_web_pairing_code().unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("web pairing code:"),
+            "{}",
+            screen.tabs[0].chat.lines.join("\n")
+        );
+
+        let body = format!("{{\"code\":\"{code}\"}}");
+        let response = request(&state, "POST", "/pair", None, &body);
+        assert_eq!(response.status, 200);
+        let set_cookie = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Set-Cookie"))
+            .unwrap()
+            .1
+            .clone();
+        let cookie = set_cookie
+            .strip_prefix("onerig_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.lock().unwrap().pairing_code(), None);
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("web: serving 127.0.0.1:8765 (paired)"),
+            "{}",
+            screen.tabs[0].chat.lines.join("\n")
+        );
+
+        let response = request(
+            &state,
+            "POST",
+            "/send",
+            Some(&format!("onerig_session={cookie}")),
+            "{\"text\":\"/status\"}",
+        );
+        assert_eq!(response.status, 200);
+        screen.drain_all();
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("you (remote): /status"),
+            "{}",
+            screen.tabs[0].chat.lines.join("\n")
+        );
+    }
+
+    #[test]
+    fn unpair_web_revokes_every_session() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let session = state.lock().unwrap().test_session(now_ms());
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::UnpairWeb))
+            .unwrap();
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("web sessions removed")
+        );
+        let response = request(
+            &state,
+            "GET",
+            "/events?after=0",
+            Some(&format!("onerig_session={session}")),
+            "",
+        );
+        assert_eq!(response.status, 401);
+    }
+
+    #[test]
+    fn web_starts_without_telegram_or_a_token() {
+        let case = fixture(vec![]);
+        std::fs::write(&case.base.remote_path, "[web]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen.start_remote();
+
+        assert!(screen.remote.is_some());
+        assert!(screen.remote.as_ref().unwrap().web_live());
+        assert_eq!(screen.remote_badge(), Some(RemoteBadge::Web));
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("web: serving 127.0.0.1:"), "{lines}");
+        assert!(!lines.contains("ONERIG_TELEGRAM_TOKEN"), "{lines}");
+        screen.stop_remote();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_bind_error_is_shown_in_remote() {
+        let case = fixture(vec![]);
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = blocker.local_addr().unwrap();
+        std::fs::write(
+            &case.base.remote_path,
+            format!("[web]\nlisten = \"{addr}\"\n"),
+        )
+        .unwrap();
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen.start_remote();
+
+        let web = screen.remote.as_ref().unwrap().web.as_ref().unwrap();
+        assert!(matches!(web.status, WebStatus::Failed(_)));
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains(&format!("web: another onerig screen is serving {addr}")),
+            "{lines}"
+        );
+        drop(blocker);
+    }
+
+    #[test]
+    fn remote_off_stops_both_channels() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let web_stop = screen
+            .remote
+            .as_ref()
+            .unwrap()
+            .web
+            .as_ref()
+            .unwrap()
+            .stop
+            .clone();
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Off))
+            .unwrap();
+
+        assert_eq!(screen.remote_badge(), None);
+        assert!(screen.remote.as_ref().unwrap().web_state().is_none());
+        assert!(!screen.remote.as_ref().unwrap().web_live());
+        assert!(web_stop.load(Ordering::Relaxed));
+        assert!(screen.tabs.iter().all(|tab| tab.outbound.is_none()));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("remote control off until onerig restarts")
+        );
+    }
+
+    #[test]
+    fn a_web_table_with_a_bad_address_names_the_reason() {
+        let case = fixture(vec![]);
+        std::fs::write(&case.base.remote_path, "[web]\nlisten = \"8.8.8.8:80\"\n").unwrap();
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen.start_remote();
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("web: "), "{lines}");
+        assert!(lines.contains("allow_any_address"), "{lines}");
+        assert!(!screen.remote.as_ref().unwrap().web_live());
+    }
+}

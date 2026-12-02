@@ -79,7 +79,7 @@ const SLASH_COMMANDS: [SlashCommand; 12] = [
     },
     SlashCommand {
         name: "/remote",
-        usage: "/remote [off|pair|unpair]",
+        usage: "/remote [off|pair [web]|unpair [web]]",
         description: "remote control: status, off, pair or unpair",
         takes_arg: false,
     },
@@ -120,7 +120,9 @@ pub enum RemoteAction {
     Status,
     Off,
     Pair,
+    PairWeb,
     Unpair,
+    UnpairWeb,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -802,14 +804,16 @@ fn mouse_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     }
 }
 
-/// `/remote` and its four forms; it works while a tab is busy, like `/new`.
+/// `/remote` and its six forms; it works while a tab is busy, like `/new`.
 fn remote_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     match rest {
         None => Ok(CommandAction::Remote(RemoteAction::Status)),
         Some("off") => Ok(CommandAction::Remote(RemoteAction::Off)),
         Some("pair") => Ok(CommandAction::Remote(RemoteAction::Pair)),
+        Some("pair web") => Ok(CommandAction::Remote(RemoteAction::PairWeb)),
         Some("unpair") => Ok(CommandAction::Remote(RemoteAction::Unpair)),
-        Some(_) => Err("usage: /remote [off|pair|unpair]"),
+        Some("unpair web") => Ok(CommandAction::Remote(RemoteAction::UnpairWeb)),
+        Some(_) => Err("usage: /remote [off|pair [web]|unpair [web]]"),
     }
 }
 
@@ -1192,7 +1196,9 @@ mod tests {
             ("/remote", RemoteAction::Status),
             ("/remote off", RemoteAction::Off),
             ("/remote pair", RemoteAction::Pair),
+            ("/remote pair web", RemoteAction::PairWeb),
             ("/remote unpair", RemoteAction::Unpair),
+            ("/remote unpair web", RemoteAction::UnpairWeb),
         ] {
             assert_eq!(chat.submit_text(line, &cfg), CommandAction::Remote(action));
             assert_eq!(chat.input, "/draft");

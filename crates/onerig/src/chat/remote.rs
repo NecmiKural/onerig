@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 
 use serde_json::Value;
 
+use super::remote_web::{WebControl, WebStatus};
 use super::render::RemoteBadge;
 use super::state::RemoteAction;
 use super::tabs::Screen;
@@ -22,7 +23,7 @@ use crate::remote::telegram::{
 use crate::remote::{self, Outbound, RemoteCommand, RemoteConfig, TelegramConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RemoteStatus {
+pub(super) enum RemoteStatus {
     Telegram,
     Retrying,
     Stopped(String),
@@ -31,15 +32,15 @@ enum RemoteStatus {
 }
 
 /// The screen's side of remote control: the paired configuration, the two
-/// channels, and the pairing offer. The threads are kept only so they are not
-/// joined at shutdown; they stop on the shared flag by themselves.
+/// channels, and the pairing offers. The threads are kept only so they are
+/// not joined at shutdown; they stop on their shared flags by themselves.
 pub(super) struct RemoteControl {
-    config: RemoteConfig,
+    pub(super) config: RemoteConfig,
     path: PathBuf,
-    status: RemoteStatus,
-    pairing: Option<Pairing>,
-    first_name: Option<String>,
-    ignored: usize,
+    pub(super) status: RemoteStatus,
+    pub(super) pairing: Option<Pairing>,
+    pub(super) first_name: Option<String>,
+    pub(super) ignored: usize,
     #[allow(dead_code)] // tests inject updates through it
     update_tx: Sender<Value>,
     update_rx: Receiver<Value>,
@@ -47,37 +48,66 @@ pub(super) struct RemoteControl {
     state_tx: Sender<String>,
     state_rx: Receiver<String>,
     out_tx: Sender<Outbound>,
+    out_rx: Option<Receiver<Outbound>>,
     stop: Arc<AtomicBool>,
     _threads: Vec<JoinHandle<()>>,
+    pub(super) web: Option<WebControl>,
+    telegram_started: bool,
 }
 
 impl RemoteControl {
-    fn badge(&self) -> Option<RemoteBadge> {
-        match self.status {
-            RemoteStatus::Telegram => Some(RemoteBadge::Telegram),
-            RemoteStatus::Retrying => Some(RemoteBadge::Retrying),
-            RemoteStatus::Stopped(_) | RemoteStatus::Off | RemoteStatus::Unpaired => None,
+    pub(super) fn badge(&self) -> Option<RemoteBadge> {
+        if matches!(self.status, RemoteStatus::Off) {
+            return None;
+        }
+        match (self.telegram_live(), self.web_live()) {
+            (true, true) => Some(RemoteBadge::TelegramWeb),
+            (true, false) if matches!(self.status, RemoteStatus::Retrying) => {
+                Some(RemoteBadge::Retrying)
+            }
+            (true, false) => Some(RemoteBadge::Telegram),
+            (false, true) => Some(RemoteBadge::Web),
+            (false, false) => None,
         }
     }
 
-    fn is_live(&self) -> bool {
+    fn telegram_live(&self) -> bool {
         matches!(self.status, RemoteStatus::Telegram | RemoteStatus::Retrying)
     }
 
-    fn chat_id(&self) -> Option<i64> {
+    fn telegram_tap(&self) -> Option<(i64, Sender<Outbound>)> {
+        if !self.telegram_live() {
+            return None;
+        }
         self.config
             .telegram
             .as_ref()
-            .map(|telegram| telegram.chat_id)
+            .map(|telegram| (telegram.chat_id, self.out_tx.clone()))
     }
 
     fn status_text(&self) -> String {
+        if matches!(self.status, RemoteStatus::Off) {
+            return "off".to_string();
+        }
+        match (self.telegram_live(), self.web_live()) {
+            (true, true) => "telegram+web".to_string(),
+            (true, false) if matches!(self.status, RemoteStatus::Retrying) => {
+                "retrying".to_string()
+            }
+            (true, false) => "telegram".to_string(),
+            (false, true) => "web".to_string(),
+            (false, false) => self.telegram_state_text(),
+        }
+    }
+
+    fn telegram_state_text(&self) -> String {
         match &self.status {
-            RemoteStatus::Telegram => "telegram".to_string(),
+            RemoteStatus::Telegram => "polling".to_string(),
             RemoteStatus::Retrying => "retrying".to_string(),
             RemoteStatus::Stopped(reason) => format!("stopped: {reason}"),
             RemoteStatus::Off => "off".to_string(),
-            RemoteStatus::Unpaired => "not paired".to_string(),
+            RemoteStatus::Unpaired if self.config.telegram.is_some() => "not paired".to_string(),
+            RemoteStatus::Unpaired => "not configured".to_string(),
         }
     }
 }
@@ -97,27 +127,42 @@ impl Screen {
                 return;
             }
         };
-        if config.telegram.is_none() {
+        let telegram = config.telegram.is_some();
+        let web = config.web.is_some();
+        if !telegram && !web {
             return;
         }
-        let Some(token) = token else {
-            self.say("remote control is off: ONERIG_TELEGRAM_TOKEN is not set");
-            return;
-        };
-        self.install_remote(config, token);
+        let telegram_token = if telegram { token } else { None };
+        if telegram && telegram_token.is_none() {
+            let message = if web {
+                "telegram control is off: ONERIG_TELEGRAM_TOKEN is not set"
+            } else {
+                "remote control is off: ONERIG_TELEGRAM_TOKEN is not set"
+            };
+            self.say(message);
+            if !web {
+                return;
+            }
+        }
+        self.install_remote(config, telegram_token);
     }
 
     fn read_remote_config(&self) -> anyhow::Result<RemoteConfig> {
         remote::load(&self.base.remote_path)
     }
 
-    fn install_remote(&mut self, config: RemoteConfig, token: String) {
+    fn install_remote(&mut self, config: RemoteConfig, token: Option<String>) {
         let (update_tx, update_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let web_config = config.web.clone();
         let status = if config.telegram.is_some() {
-            RemoteStatus::Telegram
+            if token.is_some() {
+                RemoteStatus::Telegram
+            } else {
+                RemoteStatus::Stopped("ONERIG_TELEGRAM_TOKEN is not set".to_string())
+            }
         } else {
             RemoteStatus::Unpaired
         };
@@ -128,28 +173,44 @@ impl Screen {
             pairing: None,
             first_name: None,
             ignored: 0,
-            update_tx: update_tx.clone(),
+            update_tx,
             update_rx,
-            state_tx: state_tx.clone(),
+            state_tx,
             state_rx,
             out_tx,
-            stop: stop.clone(),
+            out_rx: Some(out_rx),
+            stop,
             _threads: Vec::new(),
+            web: None,
+            telegram_started: false,
         });
         self.remote_target = self.active;
-        self.spawn_remote_threads(token, update_tx, state_tx, out_rx, stop);
+        if let Some(web_config) = web_config {
+            self.start_web(web_config);
+        }
+        if let Some(token) = token {
+            self.spawn_telegram_threads(token);
+        }
         self.refresh_remote_taps();
+        self.sync_web_status();
     }
 
-    fn spawn_remote_threads(
-        &mut self,
-        token: String,
-        update_tx: Sender<Value>,
-        state_tx: Sender<String>,
-        out_rx: Receiver<Outbound>,
-        stop: Arc<AtomicBool>,
-    ) {
+    /// Starts the Telegram poller and sender, once. `/remote pair` may call it
+    /// after a screen that began with the web page alone.
+    fn spawn_telegram_threads(&mut self, token: String) {
         let halt = self.base.stop.clone();
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        if remote.telegram_started {
+            return;
+        }
+        let Some(out_rx) = remote.out_rx.take() else {
+            return;
+        };
+        let update_tx = remote.update_tx.clone();
+        let state_tx = remote.state_tx.clone();
+        let stop = remote.stop.clone();
         let poller_stop = stop.clone();
         let poller_update = update_tx.clone();
         let poller_state = state_tx.clone();
@@ -178,10 +239,9 @@ impl Screen {
                 move || stop.load(Ordering::Relaxed) || halt.quit_flag().load(Ordering::Relaxed);
             run_sender(&mut api, &out_rx, &RealClock, &quit);
         });
-        if let Some(remote) = &mut self.remote {
-            remote._threads.push(poller);
-            remote._threads.push(sender);
-        }
+        remote._threads.push(poller);
+        remote._threads.push(sender);
+        remote.telegram_started = true;
     }
 
     /// `/remote pair` may start the poller for the first time: before pairing
@@ -202,6 +262,20 @@ impl Screen {
             return false;
         }
         if self.remote.is_some() {
+            let started = self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.telegram_started);
+            if !started {
+                match remote::telegram_token() {
+                    Some(token) => self.spawn_telegram_threads(token),
+                    None if self.remote.as_ref().is_some_and(RemoteControl::web_live) => {
+                        self.say_to(index, "telegram is not configured");
+                        return false;
+                    }
+                    None => {}
+                }
+            }
             return true;
         }
         let config = match self.read_remote_config() {
@@ -218,21 +292,16 @@ impl Screen {
             );
             return false;
         };
-        self.install_remote(config, token);
+        self.install_remote(config, Some(token));
         true
     }
 
-    fn refresh_remote_taps(&mut self) {
-        let tap = self
-            .remote
-            .as_ref()
-            .filter(|remote| remote.is_live())
-            .and_then(|remote| {
-                remote.chat_id().map(|chat_id| OutboundTap {
-                    chat_id,
-                    tx: remote.out_tx.clone(),
-                })
-            });
+    pub(super) fn refresh_remote_taps(&mut self) {
+        let tap = self.remote.as_ref().and_then(|remote| {
+            let telegram = remote.telegram_tap();
+            let web = remote.web_state();
+            (telegram.is_some() || web.is_some()).then_some(OutboundTap { telegram, web })
+        });
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             tab.outbound = if index == self.remote_target {
                 tap.clone()
@@ -260,11 +329,14 @@ impl Screen {
             changed = true;
             self.on_remote_state(&state);
         }
+        changed |= self.drain_web();
+        self.sync_web_status();
         changed
     }
 
     fn on_remote_state(&mut self, state: &str) {
         let mut stopped = None;
+        let web_live = self.remote.as_ref().is_some_and(RemoteControl::web_live);
         if let Some(remote) = &mut self.remote {
             if matches!(remote.status, RemoteStatus::Off | RemoteStatus::Stopped(_)) {
                 return;
@@ -281,7 +353,11 @@ impl Screen {
                 other => {
                     remote.status = RemoteStatus::Stopped(other.to_string());
                     remote.stop.store(true, Ordering::Relaxed);
-                    stopped = Some(format!("remote control stopped: {other}"));
+                    stopped = Some(if web_live {
+                        format!("telegram control stopped: {other}")
+                    } else {
+                        format!("remote control stopped: {other}")
+                    });
                 }
             }
         }
@@ -397,7 +473,7 @@ impl Screen {
         }
     }
 
-    fn handle_remote_command(&mut self, command: RemoteCommand, raw: &str) {
+    pub(super) fn handle_remote_command(&mut self, command: RemoteCommand, raw: &str) {
         if self.tabs.is_empty() {
             return;
         }
@@ -439,6 +515,7 @@ impl Screen {
         let before = self.tabs[index].chat.push_count;
         self.remote_target = target;
         self.refresh_remote_taps();
+        self.sync_web_status();
         self.say_to(index, &format!("remote target: tab {number}"));
         self.send_pushed(index, before);
     }
@@ -502,14 +579,19 @@ impl Screen {
         if text.is_empty() {
             return;
         }
-        if let Some(remote) = &self.remote
-            && remote.is_live()
-            && let Some(chat_id) = remote.chat_id()
-        {
-            let _ = remote.out_tx.send(Outbound {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        if let Some((chat_id, tx)) = remote.telegram_tap() {
+            let _ = tx.send(Outbound {
                 chat_id,
                 text: text.to_string(),
             });
+        }
+        if let Some(state) = remote.web_state()
+            && let Ok(mut state) = state.lock()
+        {
+            state.push_outbound(text);
         }
     }
 
@@ -539,17 +621,23 @@ impl Screen {
                 if let Some(first_name) = &remote.first_name {
                     lines.push(format!("remote paired: {first_name}"));
                 }
+                if remote.config.telegram.is_some() {
+                    lines.push(format!("telegram: {}", remote.telegram_state_text()));
+                }
+                lines.extend(self.web_status_lines());
                 lines.push(format!("remote target: tab {}", self.remote_target + 1));
                 lines.push(format!("remote: {} messages ignored", remote.ignored));
                 lines
             }
             None => {
-                let configured = self
-                    .read_remote_config()
-                    .ok()
-                    .and_then(|config| config.telegram)
-                    .is_some();
-                let state = if configured && remote::telegram_token().is_none() {
+                let config = self.read_remote_config().ok();
+                let configured = config
+                    .as_ref()
+                    .is_some_and(|config| config.telegram.is_some() || config.web.is_some());
+                let telegram = config
+                    .as_ref()
+                    .is_some_and(|config| config.telegram.is_some());
+                let state = if configured && telegram && remote::telegram_token().is_none() {
                     "remote control is off: ONERIG_TELEGRAM_TOKEN is not set"
                 } else if configured {
                     "remote control is off"
@@ -569,7 +657,9 @@ impl Screen {
             }
             RemoteAction::Off => self.remote_off(index),
             RemoteAction::Pair => self.remote_pair(index),
+            RemoteAction::PairWeb => self.remote_pair_web(index),
             RemoteAction::Unpair => self.remote_unpair(index),
+            RemoteAction::UnpairWeb => self.remote_unpair_web(index),
         }
     }
 
@@ -579,6 +669,10 @@ impl Screen {
             return;
         };
         remote.stop.store(true, Ordering::Relaxed);
+        if let Some(web) = &mut remote.web {
+            web.stop.store(true, Ordering::Relaxed);
+            web.status = WebStatus::Off;
+        }
         remote.status = RemoteStatus::Off;
         remote.pairing = None;
         self.refresh_remote_taps();
@@ -638,6 +732,7 @@ impl Screen {
         }
         self.remote_target = self.active.min(self.tabs.len() - 1);
         self.refresh_remote_taps();
+        self.sync_web_status();
         self.tell_phone(&format!(
             "remote target closed; now tab {}",
             self.remote_target + 1
@@ -671,13 +766,16 @@ impl Screen {
             pairing: None,
             first_name: None,
             ignored: 0,
-            update_tx: update_tx.clone(),
+            update_tx,
             update_rx,
-            state_tx: state_tx.clone(),
+            state_tx,
             state_rx,
             out_tx,
+            out_rx: None,
             stop: Arc::new(AtomicBool::new(false)),
             _threads: Vec::new(),
+            web: None,
+            telegram_started: false,
         });
         self.remote_target = self.active;
         self.refresh_remote_taps();
@@ -713,6 +811,9 @@ impl Screen {
     pub(super) fn stop_remote(&self) {
         if let Some(remote) = &self.remote {
             remote.stop.store(true, Ordering::Relaxed);
+            if let Some(web) = &remote.web {
+                web.stop.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -721,6 +822,7 @@ impl Screen {
         if was_target {
             self.remote_target = self.active;
             self.refresh_remote_taps();
+            self.sync_web_status();
             self.tell_phone(&format!(
                 "remote target closed; now tab {}",
                 self.remote_target + 1
@@ -744,7 +846,7 @@ fn pair_code(update: &Value) -> Option<String> {
     Some(code.to_string())
 }
 
-fn tab_remote_status(tab: &Tab) -> String {
+pub(super) fn tab_remote_status(tab: &Tab) -> String {
     let busy = tab
         .chat
         .main_busy
@@ -804,6 +906,7 @@ mod tests {
                 user_id: 800,
                 lanes: Vec::new(),
             }),
+            web: None,
         }
     }
 
