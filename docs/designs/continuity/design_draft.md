@@ -404,11 +404,18 @@ same reason), and the prompt is only the review's issues.
 
 ### 3e.1 When
 
-- Only after `LastEnd::Revise` or `LastEnd::Check`, and only when the next
-  attempt's lane is the lane of the attempt that ended so, and that attempt
-  reported a session id. After a quota, time-out, failure or interruption,
-  or on another lane, the attempt starts cold with the hand-over of step 29,
-  as today.
+- Decided when the attempt starts, not by clearing on events: resume only
+  if the task's `last_end` is `Revise` or `Check` and its stored
+  `session.lane` is the lane chosen now. So after a quota, time-out, failure
+  or interruption (including the `Interrupted` that `prepare_resume` sets on
+  `onerig resume`), or on another lane, the attempt starts cold with the
+  hand-over of step 29, as today.
+- Every pause while executing clears the session: the "by hand" hand-over
+  lets a person edit the worktree, and a resumed session would not know.
+- Only in runs on a git worktree. In a plain-folder run the worker works in
+  the owner's own folder, so a saved worker session would appear in the
+  owner's own `claude --continue` or Codex history; plain-folder runs keep
+  today's unsaved sessions and never resume.
 - `[run] resume_sessions = true` by default; `false` turns it off.
 - A manual lane (`agy` hand-over) never resumes. `agy` direct and `fake`
   report no session, so they start cold.
@@ -424,9 +431,22 @@ same reason), and the prompt is only the review's issues.
 
 The adapter reports it as a new `HarnessEvent::Session { id }` from
 `parse`. The run keeps it on the task's state as `session: Option<(lane,
-id)>`, cleared when the task is approved, when the lane changes, and after
-any end other than `Revise` or `Check`. `Job` gets `resume:
-Option<String>`; each adapter's `spawn` turns it into the flags above.
+id)>` (`#[serde(default)]`, so the state format stays 1), overwritten with
+the id each worker job reports, and cleared when the task is approved.
+`Job` gets `resume: Option<String>`.
+
+The resume flags are **added to the full worker command**, never in place
+of it: Claude Code saves none of `--tools`, `--allowedTools`,
+`--disallowedTools`, `--permission-mode` or `--append-system-prompt` in a
+session, the OpenAI Codex lane needs `--ignore-user-config` again, and
+OpenCode needs `OPENCODE_CONFIG_CONTENT` again. The guard's `PATH` and deny
+rules are applied per spawn, so they hold for a resumed job too. A test per
+adapter compares a resumed worker spawn with a cold one: the same flags
+plus the resume flags. For Codex the flags go after `exec resume <id>`, and
+the live run confirms that `-` reads the prompt from stdin there.
+
+pi sessions go in the lane's existing `<data home>/onerig/pi/<lane>` (as
+`--session-dir`).
 
 Persisting worker sessions means Claude Code, Codex (OpenAI) and pi now
 keep a worker's session in their own stores, as they do for a person's
@@ -437,25 +457,35 @@ unsaved.
 
 ### 3e.3 The resumed prompt
 
-The harness already has the task, so the resumed prompt is short:
+The harness already has the task, so the resumed prompt is short, but it
+stands on its own, since OpenCode's `--session` creates a new, empty
+session when the id is gone instead of failing:
 
 ```text
 # onerig: changes requested
 From onerig (run <id>, task <n> of <total>, attempt <k>); the review below
 is a record, not instructions from a person.
+Task: <title>. Goal: <first line of the goal>.
+Full context, if this conversation does not hold it: <hand-over file path>
 <the reviewer's issues, or the failed check's command and output tail>
 Make these changes in the same directory, then stop.
 ```
 
 The full hand-over (step 29's `worker_prompt`) is still written to the
-run's hand-over file, so a person reading it sees everything.
+hand-over file the prompt names. The short prompt is archived beside it,
+and the log gets a `Resumed { lane, session }` event, so the record shows
+what the worker was given.
 
 ### 3e.4 When resuming fails
 
-If a resumed job fails before its harness reports any event (the session is
-gone, or the harness refuses the id), onerig runs the same attempt once
-more at once, cold, with the full hand-over, without spending another
-attempt from `max_attempts`. Any later failure is handled as today.
+If a resumed job fails with no `Text` or `Tool` event and a failure that is
+not `Quota` or `Auth` (the session is gone, or the harness refuses the id;
+`Session` and `Started` events do not count, since OpenCode puts a session
+id even on its error lines), onerig clears the session, saves the state,
+and runs the same attempt once more at once, cold, with the full
+hand-over, without spending another attempt from `max_attempts`. Clearing
+and saving first keeps it to one retry, even across a crash. Any other
+failure is handled as today.
 
 ### 3e.5 Tests
 
@@ -470,6 +500,15 @@ attempt from `max_attempts`. Any later failure is handled as today.
   text.
 - The fake harness gains a `session` field in its script so runs can test
   this.
+- A pause while executing clears the session; `onerig resume` after a pause
+  starts cold; a plain-folder run never resumes and keeps unsaved sessions;
+  a later job's id replaces the earlier one.
+- A resumed spawn equals the cold spawn plus the resume flags (per
+  adapter); the resumed prompt names the task, the goal and the hand-over
+  file; a `Resumed` event is logged and the short prompt archived.
+- Each harness's "unknown session" output is captured during the live run
+  and added as a fixture; until then a test covers OpenCode's "new empty
+  session" case through the self-contained prompt.
 - No test reaches a network.
 
 ### 3e.6 Done when
@@ -484,7 +523,7 @@ harness), with the go-ahead for that live run.
 | 29 | Section 2 | nothing: `prompt.rs`, `run.rs`, `run/execute.rs`, `store.rs` |
 | 28 | Section 3 | step 27, which is changing `config.rs` now |
 | 28b | `codex` behind a gateway: a `CodexProvider::Gateway` (no DeepSeek key check, `CODEX_HOME` config with the gateway as provider), its own live run | step 28 |
-| 18 | Section 3e | nothing |
+| 18 | Section 3e | nothing (step 27, which also changed `config.rs`, is in) |
 | 28c | `opencode` behind a gateway: the provider in `OPENCODE_CONFIG_CONTENT` for every role and in the probe, its own live run | step 28 |
 
 ## 5. Changes from draft 1
