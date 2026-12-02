@@ -195,6 +195,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
             && mode == Mode::Direct
             && spec.accept_vendor_terms_risk,
         script: None,
+        price: None,
     }
 }
 
@@ -229,6 +230,7 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
     let mut lane = lane_from_spec(&spec, bin);
     keep_gateway(config.lanes.get(&target), &mut lane);
     keep_account(config.lanes.get(&target), &mut lane);
+    keep_price(config.lanes.get(&target), &mut lane);
     config.lanes.insert(target.clone(), lane);
     role_lanes_mut(config, slot)[index] = target;
 }
@@ -270,6 +272,19 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
     };
     lane.account = if same_harness && takes_account && lane.base_url.is_none() {
         previous.account.clone()
+    } else {
+        None
+    };
+}
+
+/// A picker edit keeps a lane's `price` only while the model stays the same:
+/// the rates describe that one model, not a neighbour in the picker.
+fn keep_price(previous: Option<&Lane>, lane: &mut Lane) {
+    let Some(previous) = previous else {
+        return;
+    };
+    lane.price = if previous.harness == lane.harness && previous.model == lane.model {
+        previous.price
     } else {
         None
     };
@@ -361,7 +376,7 @@ fn allocate_lane_name(config: &Config, base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EXAMPLE, parse, to_toml};
+    use crate::config::{EXAMPLE, Price, parse, to_toml};
 
     fn base_config() -> Config {
         parse(EXAMPLE, false).unwrap()
@@ -437,6 +452,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
         );
         config.roles.worker.push("oc".into());
@@ -533,6 +549,33 @@ mod tests {
             },
         );
         assert_eq!(codex.lanes["deepseek"].account, None);
+    }
+
+    #[test]
+    fn a_model_change_keeps_a_price_only_when_the_model_stays_the_same() {
+        let price = Price {
+            input: Some(0.27),
+            output: Some(1.10),
+            cache_read: None,
+            cache_write: None,
+        };
+        let spec = |model: &str| LaneSpec {
+            provider: ProviderId::CodexDeepseek,
+            model: model.into(),
+            effort: Effort::Medium,
+            ultracode: false,
+            accept_vendor_terms_risk: false,
+        };
+
+        let mut same = base_config();
+        same.lanes.get_mut("deepseek").unwrap().price = Some(price);
+        set_chain_lane(&mut same, RoleSlot::Worker, 1, spec("deepseek-flash"));
+        assert_eq!(same.lanes["deepseek"].price, Some(price));
+
+        let mut changed = base_config();
+        changed.lanes.get_mut("deepseek").unwrap().price = Some(price);
+        set_chain_lane(&mut changed, RoleSlot::Worker, 1, spec("deepseek-chat"));
+        assert_eq!(changed.lanes["deepseek"].price, None);
     }
 
     #[test]

@@ -22,7 +22,7 @@ const PARSER: TagParser = TagParser {
 };
 use crate::config::Lane;
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
 };
 use crate::store::parse_utc_ms;
 
@@ -183,6 +183,13 @@ impl Adapter for Agy {
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        // The result line's usage sums the step_update usages; only it counts.
+        if value["event"] == "result" {
+            return result_usage(&value["result"]).into_iter().collect();
+        }
         PARSER.parse(&self.model, line)
     }
 
@@ -234,6 +241,21 @@ fn parse_version(line: &str) -> Option<(u64, u64, u64)> {
         .split('.')
         .map(|p| p.parse().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// Tokens only: agy reports no cost. Thinking tokens count as output.
+fn result_usage(result: &Value) -> Option<HarnessEvent> {
+    result["usage"].as_object()?;
+    let usage = &result["usage"];
+    let output = usage["output_tokens"].as_u64().unwrap_or(0);
+    let thinking = usage["thinking_tokens"].as_u64().unwrap_or(0);
+    Some(HarnessEvent::Usage(Usage {
+        input: usage["input_tokens"].as_u64().unwrap_or(0),
+        output: output.saturating_add(thinking),
+        cache_read: usage["cache_read_tokens"].as_u64().unwrap_or(0),
+        cache_write: 0,
+        cost_micros: None,
+    }))
 }
 
 /// A tool step is reported again on every update; it is shown once, when done.
@@ -351,6 +373,7 @@ mod tests {
             quota_group: Some(group.into()),
             accept_vendor_terms_risk: true,
             script: None,
+            price: None,
         })
     }
 
@@ -607,7 +630,11 @@ mod tests {
     fn the_captured_task_shows_each_finished_tool_once_and_ends_done() {
         let adapter = agy("Gemini Models");
 
-        let events: Vec<HarnessEvent> = TASK.lines().flat_map(|l| adapter.parse(l)).collect();
+        let events: Vec<HarnessEvent> = TASK
+            .lines()
+            .flat_map(|l| adapter.parse(l))
+            .filter(|event| !matches!(event, HarnessEvent::Usage(_)))
+            .collect();
         let outcome = adapter.outcome(&job(), &output(TASK, "", Some(0)));
 
         let tools: Vec<(&str, &str)> = events[1..]
@@ -631,6 +658,39 @@ mod tests {
         assert!(
             matches!(outcome, Outcome::Done { ref text, .. } if text.starts_with("Added `subtract(a, b)`"))
         );
+    }
+
+    #[test]
+    fn only_the_result_line_reports_usage_and_thinking_counts_as_output() {
+        let adapter = agy("G");
+        let result = TASK
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["event"] == "result")
+            .unwrap();
+        let step = TASK
+            .lines()
+            .find(|l| {
+                let value: Value = serde_json::from_str(l).unwrap();
+                value["event"] == "step_update" && !value["step_update"]["usage"].is_null()
+            })
+            .unwrap();
+
+        assert_eq!(
+            adapter.parse(result),
+            [HarnessEvent::Usage(Usage {
+                input: 35_224,
+                output: 1_531,
+                cache_read: 78_362,
+                cache_write: 0,
+                cost_micros: None,
+            })]
+        );
+        assert!(!adapter.parse(step).iter().any(usage_event));
+        assert!(!adapter.reports_cost());
+    }
+
+    fn usage_event(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::Usage(_))
     }
 
     #[test]

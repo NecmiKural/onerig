@@ -1070,6 +1070,7 @@ fn a_manual_lane_pauses_for_a_person_and_stays_after_a_revise() {
     let first = f.start();
     assert_eq!(paused(&first).reason, PauseReason::Handover);
     assert_eq!(paused(&first).resume_phase, Phase::Reviewing);
+    assert!(!first.state.usage.contains_key("gemini"));
     assert!(
         paused(&first)
             .message
@@ -1565,9 +1566,10 @@ fn sample_state(phase: Phase) -> State {
 fn resume_treats_a_working_phase_as_interrupted_and_clears_the_counters() {
     let mut executing = sample_state(Phase::Executing);
     let mut reviewing = sample_state(Phase::Reviewing);
+    let cfg = config::parse(config::EXAMPLE, false).unwrap();
 
-    prepare_resume(&mut executing);
-    prepare_resume(&mut reviewing);
+    prepare_resume(&mut executing, &cfg);
+    prepare_resume(&mut reviewing, &cfg);
 
     assert_eq!(
         (executing.phase, executing.last_end),
@@ -1594,7 +1596,7 @@ fn resume_of_a_paused_run_returns_to_the_stored_phase() {
         until: None,
     });
 
-    prepare_resume(&mut state);
+    prepare_resume(&mut state, &config::parse(config::EXAMPLE, false).unwrap());
 
     assert_eq!(state.phase, Phase::Reviewing);
     assert_eq!(state.paused, None);
@@ -1935,4 +1937,411 @@ fn planner_and_reviewer_fail_over_when_the_first_lane_hits_quota() {
     let finished = start(&cfg, &f.main, "failover", env).unwrap();
 
     assert_eq!(finished.exit, Exit::Done);
+}
+
+// ---- step 14a part 2: usage totals and the cost brake
+
+fn usage_of(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost_micros: Option<u64>,
+) -> Value {
+    json!({
+        "input": input,
+        "output": output,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "cost_micros": cost_micros,
+    })
+}
+
+fn with_usage(mut step: Value, usage: Value) -> Value {
+    step["usage"] = usage;
+    step
+}
+
+fn plan_usage(tasks: usize, usage: Value) -> Value {
+    with_usage(plan(tasks), usage)
+}
+
+fn work_usage(lane: &str, file: &str, usage: Value) -> Value {
+    with_usage(work(lane, file), usage)
+}
+
+fn work_session_usage(lane: &str, file: &str, session: &str, usage: Value) -> Value {
+    with_usage(work_session(lane, file, session), usage)
+}
+
+fn approvals_with_usage(usage: Value) -> Value {
+    with_usage(approve(), usage)
+}
+
+fn job_usages(records: &[LogRecord]) -> Vec<(String, crate::runner::Role, Option<u64>)> {
+    records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::State(StateEvent::JobUsage {
+                lane,
+                role,
+                cost_micros,
+                ..
+            }) => Some((lane.clone(), *role, *cost_micros)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn each_job_writes_one_usage_entry_and_totals_go_to_its_lane_and_role() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(10, 20, 5, 1, Some(1_000))),
+            work_usage("w1", "a.txt", usage_of(30, 40, 6, 2, Some(2_000))),
+            approvals_with_usage(usage_of(1, 2, 0, 0, None)),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        job_usages(&records),
+        [
+            (
+                "plan".to_string(),
+                crate::runner::Role::Planner,
+                Some(1_000)
+            ),
+            ("w1".to_string(), crate::runner::Role::Worker, Some(2_000)),
+            ("review".to_string(), crate::runner::Role::Reviewer, None),
+        ]
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record.entry, LogEntry::Harness(HarnessEvent::Usage(_))))
+    );
+
+    let plan = finished.state.usage["plan"];
+    assert_eq!(
+        (plan.input, plan.output, plan.cache_read, plan.cost_micros),
+        (10, 20, 5, 1_000)
+    );
+    let worker = finished.state.usage["w1"];
+    assert_eq!(
+        (worker.input, worker.cache_write, worker.cost_micros),
+        (30, 2, 2_000)
+    );
+    let review = finished.state.usage["review"];
+    assert_eq!(
+        (review.input, review.cost_micros, review.unpriced),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        finished
+            .state
+            .usage
+            .values()
+            .map(|usage| usage.cost_micros)
+            .sum::<u64>(),
+        3_000
+    );
+}
+
+#[test]
+fn a_lane_price_wins_over_a_reported_cost_and_a_missing_price_counts_unpriced() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_usage("w1", "a.txt", usage_of(1_000, 2_000, 0, 0, Some(999_999))),
+            approve(),
+        ],
+    );
+    f.config.lanes.get_mut("w1").unwrap().price = Some(config::Price {
+        input: Some(1.0),
+        output: Some(1.0),
+        cache_read: None,
+        cache_write: None,
+    });
+
+    let finished = f.start();
+
+    let worker = finished.state.usage["w1"];
+    assert_eq!((worker.cost_micros, worker.unpriced), (3_000, 0));
+    // The planner and reviewer never reported usage here.
+    assert_eq!(finished.state.usage["plan"].unpriced, 1);
+    assert_eq!(finished.state.usage["review"].unpriced, 1);
+}
+
+#[test]
+fn a_job_without_usage_or_with_all_zero_usage_is_unpriced() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_usage("w1", "a.txt", usage_of(0, 0, 0, 0, Some(0))),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.state.usage["plan"].unpriced, 1);
+    assert_eq!(finished.state.usage["w1"].unpriced, 1);
+    assert_eq!(finished.state.usage["w1"].cost_micros, 0);
+    assert_eq!(finished.state.usage["review"].unpriced, 1);
+}
+
+#[test]
+fn a_stopped_job_still_adds_its_usage_to_the_totals() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "hang": true, "writes": [["half.txt", "x\n"]],
+                    "usage": usage_of(7, 8, 9, 10, Some(500)) }),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+    let stopper = f.stop_once_written("half.txt");
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    stopper.join().unwrap();
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::Interrupted);
+    let worker = finished.state.usage["w1"];
+    assert_eq!(
+        (worker.input, worker.output, worker.cost_micros),
+        (7, 8, 500)
+    );
+    assert!(job_usages(&records).iter().any(|(lane, role, cost)| {
+        lane == "w1" && *role == crate::runner::Role::Worker && *cost == Some(500)
+    }));
+}
+
+#[test]
+fn a_resumed_job_with_larger_figures_counts_only_the_difference() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session_usage(
+                "w1",
+                "a.txt",
+                "ses_one",
+                usage_of(100, 10, 0, 0, Some(1_000)),
+            ),
+            revise("Use b."),
+            work_session_usage(
+                "w1",
+                "b.txt",
+                "ses_one",
+                usage_of(150, 20, 0, 0, Some(1_500)),
+            ),
+            approve(),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let worker = finished.state.usage["w1"];
+    assert_eq!(
+        (worker.input, worker.output, worker.cost_micros),
+        (150, 20, 1_500)
+    );
+    let worker_usages: Vec<Option<u64>> = job_usages(&records)
+        .into_iter()
+        .filter(|(lane, role, _)| lane == "w1" && *role == crate::runner::Role::Worker)
+        .map(|(_, _, cost)| cost)
+        .collect();
+    assert_eq!(worker_usages, [Some(1_000), Some(500)]);
+}
+
+#[test]
+fn a_resumed_job_with_smaller_figures_counts_as_it_is() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session_usage(
+                "w1",
+                "a.txt",
+                "ses_one",
+                usage_of(100, 0, 0, 0, Some(1_000)),
+            ),
+            revise("Use b."),
+            work_session_usage("w1", "b.txt", "ses_one", usage_of(60, 0, 0, 0, Some(600))),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    let worker = finished.state.usage["w1"];
+    assert_eq!((worker.input, worker.cost_micros), (160, 1_600));
+}
+
+#[test]
+fn the_brake_pauses_before_the_next_job_without_spending_an_attempt() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(0, 0, 0, 0, Some(1_500_000))),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+    f.config.run.max_cost_usd = Some(1.0);
+
+    let finished = f.start();
+
+    let pause = paused(&finished);
+    assert_eq!(pause.reason, PauseReason::CostLimit);
+    assert_eq!(pause.resume_phase, Phase::Executing);
+    assert_eq!(finished.state.attempts_used, 0);
+    assert_eq!(finished.state.attempt, None);
+    assert!(
+        pause.message.contains("known cost $1.50"),
+        "{}",
+        pause.message
+    );
+    assert!(
+        pause.message.contains("allowance of $1.00"),
+        "{}",
+        pause.message
+    );
+    assert!(pause.message.contains("onerig resume"), "{}", pause.message);
+}
+
+#[test]
+fn the_brake_is_checked_before_planning_and_before_review() {
+    let mut before_plan = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            with_usage(
+                json!({ "lane": "plan", "outcome": { "type": "failed", "kind": "quota",
+                        "message": "quota happened", "reset_at": null } }),
+                usage_of(0, 0, 0, 0, Some(1_500_000)),
+            ),
+            plan(1),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+    before_plan.config.run.max_cost_usd = Some(1.0);
+    let first = before_plan.start();
+    assert_eq!(paused(&first).reason, PauseReason::Quota);
+    before_plan.stop.clear_stop();
+    let second = before_plan.resume();
+    let pause = paused(&second);
+    assert_eq!(pause.reason, PauseReason::CostLimit);
+    assert_eq!(pause.resume_phase, Phase::Planning);
+
+    let mut before_review = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_usage("w1", "a.txt", usage_of(0, 0, 0, 0, Some(1_500_000))),
+            approve(),
+        ],
+    );
+    before_review.config.run.max_cost_usd = Some(1.0);
+    let finished = before_review.start();
+    let pause = paused(&finished);
+    assert_eq!(pause.reason, PauseReason::CostLimit);
+    assert_eq!(pause.resume_phase, Phase::Reviewing);
+}
+
+#[test]
+fn resuming_a_cost_limit_pause_allows_one_more_budget() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(0, 0, 0, 0, Some(1_500_000))),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+    f.config.run.max_cost_usd = Some(1.0);
+    let first = f.start();
+    assert_eq!(paused(&first).reason, PauseReason::CostLimit);
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    assert_eq!(second.state.cost_allowance_micros, Some(2_000_000));
+    assert_eq!(second.state.usage["w1"].unpriced, 1);
+}
+
+#[test]
+fn without_max_cost_usd_the_brake_never_pauses() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(0, 0, 0, 0, Some(10_000_000))),
+            work("w1", "a.txt"),
+            approvals_with_usage(usage_of(0, 0, 0, 0, Some(10_000_000))),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.cost_allowance_micros, None);
+}
+
+#[test]
+fn the_brake_is_not_checked_between_a_lost_session_and_its_cold_retry() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(0, 0, 0, 0, Some(200_000))),
+            work_session_usage(
+                "w1",
+                "a.txt",
+                "ses_one",
+                usage_of(0, 0, 0, 0, Some(400_000)),
+            ),
+            revise("Use b."),
+            with_usage(
+                json!({ "lane": "w1", "outcome": { "type": "failed", "kind": "unknown",
+                        "message": "no session", "reset_at": null } }),
+                usage_of(0, 0, 0, 0, Some(900_000)),
+            ),
+            work_session_usage("w1", "b.txt", "ses_two", usage_of(0, 0, 0, 0, None)),
+            approve(),
+        ],
+    );
+    f.config.run.max_cost_usd = Some(1.0);
+
+    let (result, _records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    // The resumed job's running total pushed the run over its allowance, and
+    // the cold retry still ran before the next brake check.
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2]["resume"], Value::Null);
+    assert_eq!(paused(&finished).reason, PauseReason::CostLimit);
 }

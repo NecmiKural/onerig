@@ -56,12 +56,23 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         if let Some(account) = &lane.account {
             line.push_str(&format!(" - account {account}"));
         }
+        if let Some(price) = &lane.price {
+            line.push_str(&format!(
+                " - price {}/{} per Mtok",
+                per_mtok(price.input),
+                per_mtok(price.output)
+            ));
+        }
         lines.push(line);
     }
     if let Some(command) = &config.run.check {
         lines.push(format!("  check: {command}"));
     }
     lines
+}
+
+fn per_mtok(rate: Option<f64>) -> String {
+    rate.map_or_else(|| "-".to_string(), |rate| rate.to_string())
 }
 
 #[cfg(test)]
@@ -175,6 +186,25 @@ accept_vendor_terms_risk = true
 
         assert!(
             lines.contains(&"  lane work2: claude (bin claude) - account work".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_summary_shows_a_lanes_price_per_million_tokens() {
+        let text = format!(
+            "{BASE}\n[lanes.priced]\nharness = \"codex\"\nmodel = \"deepseek-flash\"\n\
+             price = {{ input = 0.27, output = 1.10, cache_read = 0.07 }}\n"
+        );
+        let config = crate::config::parse(&text, true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert!(
+            lines.contains(
+                &"  lane priced: codex (bin codex) - price 0.27/1.1 per Mtok".to_string()
+            ),
             "{lines:?}"
         );
     }

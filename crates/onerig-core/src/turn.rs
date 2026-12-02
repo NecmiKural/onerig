@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::halt::Halt;
 use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks};
-use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, Role, Runner};
+use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, Role, Runner, Usage};
 use crate::store::format_time;
 
 pub const MAX_CONTEXT_MESSAGES: usize = 40;
@@ -53,6 +53,8 @@ pub struct Proposal {
 pub struct TurnAnswer {
     pub reply: String,
     pub proposal: Option<Proposal>,
+    /// Usage this turn's jobs reported (filled by `run_turn`).
+    pub usage: Usage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +110,7 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
         return Ok(TurnAnswer {
             reply: raw.reply,
             proposal: None,
+            usage: Usage::default(),
         });
     }
     let goal = raw.goal.trim();
@@ -123,6 +126,7 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
             goal: goal.to_string(),
             plan: Plan { tasks: raw.tasks },
         }),
+        usage: Usage::default(),
     })
 }
 
@@ -228,9 +232,15 @@ pub fn run_turn(
     on_event: &mut dyn FnMut(HarnessEvent),
 ) -> TurnResult {
     let mut last_err = "planner turn failed".to_string();
+    let mut usage = Usage::default();
     for lane in &config.roles.planner {
-        match run_turn_on_lane(lane, runner, stop, cwd, raw_dir, raw_seq, input, on_event) {
-            TurnResult::Answered(answer) => return TurnResult::Answered(answer),
+        match run_turn_on_lane(
+            lane, runner, stop, cwd, raw_dir, raw_seq, input, on_event, &mut usage,
+        ) {
+            TurnResult::Answered(mut answer) => {
+                answer.usage = usage;
+                return TurnResult::Answered(answer);
+            }
             TurnResult::Stopped => return TurnResult::Stopped,
             TurnResult::Failed(msg) => last_err = msg,
         }
@@ -248,6 +258,7 @@ fn run_turn_on_lane(
     raw_seq: &mut u64,
     input: &TurnPrompt<'_>,
     on_event: &mut dyn FnMut(HarnessEvent),
+    usage: &mut Usage,
 ) -> TurnResult {
     let mut retry_error: Option<String> = None;
     for _ in 0..2 {
@@ -255,7 +266,13 @@ fn run_turn_on_lane(
             return TurnResult::Stopped;
         }
         let job = build_job(cwd, raw_dir, raw_seq, input, retry_error.as_deref());
-        let outcome = runner.run(lane, &job, &mut |_| {}, on_event);
+        let mut collect = |event: HarnessEvent| {
+            if let HarnessEvent::Usage(reported) = &event {
+                usage.add(*reported);
+            }
+            on_event(event);
+        };
+        let outcome = runner.run(lane, &job, &mut |_| {}, &mut collect);
         if stop.is_set() {
             return TurnResult::Stopped;
         }
@@ -576,6 +593,7 @@ mod tests {
             TurnResult::Answered(TurnAnswer {
                 reply: "Side reply.".into(),
                 proposal: None,
+                usage: Usage::default(),
             })
         );
     }
@@ -667,6 +685,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             std::path::Path::new("/data"),
         );
@@ -708,6 +727,119 @@ mod tests {
         let proposal = prop.proposal.expect("proposal should be present");
         assert!(proposal.goal.contains("subtract"));
         assert_eq!(proposal.plan.tasks.len(), 1);
+    }
+
+    struct UsageRunner {
+        outcomes: VecDeque<Outcome>,
+        usages: VecDeque<Usage>,
+    }
+
+    impl Runner for UsageRunner {
+        fn preflight(&mut self, _: &str) -> Result<Probe, ProbeError> {
+            unreachable!()
+        }
+        fn quota(&mut self, _: &str) -> Option<QuotaReport> {
+            None
+        }
+        fn run(
+            &mut self,
+            _: &str,
+            _job: &Job,
+            _: &mut dyn FnMut(i32),
+            on_event: &mut dyn FnMut(HarnessEvent),
+        ) -> Outcome {
+            if let Some(usage) = self.usages.pop_front() {
+                on_event(HarnessEvent::Usage(usage));
+            }
+            self.outcomes.pop_front().unwrap()
+        }
+    }
+
+    fn used(input: u64, cost: Option<u64>) -> Usage {
+        Usage {
+            input,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_micros: cost,
+        }
+    }
+
+    fn valid_turn(reply: &str) -> Outcome {
+        Outcome::Done {
+            text: String::new(),
+            structured: Some(json!({ "reply": reply, "goal": "", "tasks": [] })),
+        }
+    }
+
+    #[test]
+    fn run_turn_adds_usage_across_its_retry_and_lane_fail_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Halt::new();
+        let mut seq = 1;
+        let prompt = TurnPrompt {
+            messages: &[],
+            waiting: None,
+            active_run: None,
+            retry_error: None,
+        };
+        let mut retried = UsageRunner {
+            outcomes: VecDeque::from([valid_turn(""), valid_turn("Fixed.")]),
+            usages: VecDeque::from([used(100, Some(1_000)), used(50, Some(500))]),
+        };
+        let retried = run_turn(
+            &cfg(),
+            &mut retried,
+            &stop,
+            dir.path(),
+            dir.path(),
+            &mut seq,
+            &prompt,
+            &mut |_| {},
+        );
+        let TurnResult::Answered(answer) = retried else {
+            panic!("{retried:?}")
+        };
+        assert_eq!(answer.reply, "Fixed.");
+        assert_eq!(answer.usage, used_with_cost(150, 1_500));
+
+        let mut config = cfg();
+        config.roles.planner.push("deepseek".into());
+        let mut failed_over = UsageRunner {
+            outcomes: VecDeque::from([
+                Outcome::Failed {
+                    kind: FailureKind::Quota,
+                    message: "quota hit".into(),
+                    reset_at: None,
+                },
+                valid_turn("From the backup."),
+            ]),
+            usages: VecDeque::from([used(200, Some(2_000)), used(300, Some(3_000))]),
+        };
+        let failed_over = run_turn(
+            &config,
+            &mut failed_over,
+            &stop,
+            dir.path(),
+            dir.path(),
+            &mut seq,
+            &prompt,
+            &mut |_| {},
+        );
+        let TurnResult::Answered(answer) = failed_over else {
+            panic!("{failed_over:?}")
+        };
+        assert_eq!(answer.usage, used_with_cost(500, 5_000));
+    }
+
+    fn used_with_cost(input: u64, cost_micros: u64) -> Usage {
+        Usage {
+            input,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_micros: Some(cost_micros),
+        }
     }
 
     #[test]
@@ -754,6 +886,7 @@ mod tests {
             TurnResult::Answered(TurnAnswer {
                 reply: "From backup planner.".into(),
                 proposal: None,
+                usage: Usage::default(),
             })
         );
     }

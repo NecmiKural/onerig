@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::plan::is_valid_id;
+use crate::runner::Usage;
 use crate::store::write_text_atomically;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +26,7 @@ pub struct UiSettings {
     pub mouse: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunSettings {
     pub max_attempts: u32,
     pub idle_timeout: Duration,
@@ -34,6 +35,8 @@ pub struct RunSettings {
     pub check: Option<String>,
     /// Continue the same worker session on the same lane after a review.
     pub resume_sessions: bool,
+    /// Stop the run before it spends more than this, in US dollars.
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,7 +114,7 @@ impl Effort {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Lane {
     pub harness: HarnessKind,
     /// Binary name or path; defaults to the harness's usual name.
@@ -133,6 +136,24 @@ pub struct Lane {
     pub accept_vendor_terms_risk: bool,
     /// Script file of a `Fake` lane.
     pub script: Option<PathBuf>,
+    /// The lane's own rates for its model, in USD per million tokens; it
+    /// wins over a harness's reported cost when both are known.
+    pub price: Option<Price>,
+}
+
+/// What a lane's model costs, in US dollars per million tokens. At least one
+/// rate is given; each is finite and not negative.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
 }
 
 impl Lane {
@@ -284,6 +305,7 @@ struct RawRun {
     job_timeout: Option<String>,
     check: Option<String>,
     resume_sessions: Option<bool>,
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -321,6 +343,7 @@ struct RawLane {
     quota_group: Option<String>,
     accept_vendor_terms_risk: Option<bool>,
     script: Option<PathBuf>,
+    price: Option<Price>,
 }
 
 fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
@@ -334,7 +357,19 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
         check: check_setting(raw.check.as_deref())?,
         resume_sessions: raw.resume_sessions.unwrap_or(true),
+        max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
     })
+}
+
+/// A positive, finite dollar amount.
+fn max_cost_setting(value: Option<f64>) -> Result<Option<f64>, ConfigError> {
+    match value {
+        Some(value) if !value.is_finite() || value <= 0.0 => Err(invalid(
+            "run.max_cost_usd",
+            "use a positive, finite dollar amount",
+        )),
+        value => Ok(value),
+    }
 }
 
 fn check_setting(command: Option<&str>) -> Result<Option<String>, ConfigError> {
@@ -423,7 +458,38 @@ fn build_lane(
             raw.script.clone(),
             harness == HarnessKind::Fake,
         )?,
+        price: price_of(name, raw)?,
     })
+}
+
+fn price_of(name: &str, raw: &RawLane) -> Result<Option<Price>, ConfigError> {
+    let Some(price) = raw.price else {
+        return Ok(None);
+    };
+    let key = || format!("lanes.{name}.price");
+    let rates = [
+        ("input", price.input),
+        ("output", price.output),
+        ("cache_read", price.cache_read),
+        ("cache_write", price.cache_write),
+    ];
+    if rates.iter().all(|(_, rate)| rate.is_none()) {
+        return Err(invalid(
+            key(),
+            "give at least one rate, in USD per million tokens",
+        ));
+    }
+    for (field, rate) in rates {
+        if let Some(rate) = rate
+            && (!rate.is_finite() || rate < 0.0)
+        {
+            return Err(invalid(
+                format!("{}.{field}", key()),
+                "use a finite, non-negative rate in USD per million tokens",
+            ));
+        }
+    }
+    Ok(Some(price))
 }
 
 fn base_url_of(
@@ -808,6 +874,7 @@ pub fn to_toml(config: &Config) -> String {
             job_timeout: format_duration(config.run.job_timeout),
             check: config.run.check.clone(),
             resume_sessions: (!config.run.resume_sessions).then_some(false),
+            max_cost_usd: config.run.max_cost_usd,
         },
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -839,6 +906,44 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
     write_text_atomically(path, &to_toml(config)).map_err(err)
 }
 
+/// Millionths of a dollar from a dollar amount, rounded. A negative or
+/// non-finite amount yields `None`.
+pub fn usd_micros(usd: f64) -> Option<u64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    Some((usd * 1_000_000.0).round() as u64)
+}
+
+/// Millionths of a dollar for `usage` at `price`.
+///
+/// The rates are US dollars per million tokens, so a token count times its
+/// rate is already millionths of a dollar.
+pub fn cost_micros(usage: &Usage, price: &Price) -> u64 {
+    let part = |tokens: u64, rate: Option<f64>| tokens as f64 * rate.unwrap_or(0.0);
+    let micros = part(usage.input, price.input)
+        + part(usage.output, price.output)
+        + part(usage.cache_read, price.cache_read)
+        + part(usage.cache_write, price.cache_write);
+    micros.round().max(0.0) as u64
+}
+
+/// A job's cost in millionths of a dollar, or `None` when it is unknown.
+///
+/// A lane's price wins over the harness's own cost, since a proxy may report
+/// $0 while its tokens are real. Usage that is all zero tells onerig nothing
+/// and is unknown, as is usage without a cost when the lane has no price.
+pub fn job_cost(usage: Option<&Usage>, price: Option<&Price>) -> Option<u64> {
+    let usage = usage?;
+    if usage.is_all_zero() {
+        return None;
+    }
+    match price {
+        Some(price) => Some(cost_micros(usage, price)),
+        None => usage.cost_micros,
+    }
+}
+
 #[derive(Serialize)]
 struct OutConfig<'a> {
     run: OutRun,
@@ -858,6 +963,8 @@ struct OutRun {
     check: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_sessions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -902,6 +1009,8 @@ struct OutLane<'a> {
     accept_vendor_terms_risk: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     script: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price: Option<&'a Price>,
 }
 
 fn out_lane(lane: &Lane) -> OutLane<'_> {
@@ -932,6 +1041,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         script: is(HarnessKind::Fake)
             .then(|| lane.script.as_ref().map(|p| p.display().to_string()))
             .flatten(),
+        price: lane.price.as_ref(),
     }
 }
 
@@ -1574,6 +1684,7 @@ script = "s.json"
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         config.lanes.insert("openai".into(), openai_lane);
         config.roles.worker.push("openai".into());
@@ -1590,6 +1701,7 @@ script = "s.json"
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         config.lanes.insert("opencode".into(), opencode_lane);
         config.roles.worker.push("opencode".into());
@@ -1611,6 +1723,138 @@ script = "s.json"
         assert_eq!(reloaded, config);
         assert_eq!(format_duration(Duration::from_secs(3601)), "3601s");
         assert_eq!(format_duration(Duration::from_secs(60)), "1m");
+    }
+
+    #[test]
+    fn max_cost_usd_loads_saves_and_needs_a_positive_finite_amount() {
+        let config = parse(&with("\n[run]\nmax_cost_usd = 5.0"), false).unwrap();
+        assert_eq!(config.run.max_cost_usd, Some(5.0));
+        let saved = to_toml(&config);
+        assert!(saved.contains("max_cost_usd = 5.0"), "{saved}");
+        assert_eq!(parse(&saved, false).unwrap(), config);
+
+        for bad in ["0.0", "-1.0", "inf"] {
+            assert_eq!(
+                invalid_key(&with(&format!("\n[run]\nmax_cost_usd = {bad}"))),
+                "run.max_cost_usd"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lane_price_loads_and_saves_in_usd_per_million_tokens() {
+        let text = with("\nprice = { input = 0.27, output = 1.10, cache_read = 0.07 }");
+        let config = parse(&text, false).unwrap();
+        let price = config.lanes["deepseek"].price.unwrap();
+
+        assert_eq!(
+            price,
+            Price {
+                input: Some(0.27),
+                output: Some(1.10),
+                cache_read: Some(0.07),
+                cache_write: None,
+            }
+        );
+        let saved = to_toml(&config);
+        assert!(saved.contains("price"), "{saved}");
+        assert_eq!(parse(&saved, false).unwrap(), config);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        save(&path, &config).unwrap();
+        assert_eq!(
+            load(&path, false).unwrap().lanes["deepseek"].price,
+            config.lanes["deepseek"].price
+        );
+    }
+
+    #[test]
+    fn a_price_needs_at_least_one_finite_non_negative_rate() {
+        assert_eq!(invalid_key(&with("\nprice = {}")), "lanes.deepseek.price");
+        assert_eq!(
+            invalid_key(&with("\nprice = { input = -0.1 }")),
+            "lanes.deepseek.price.input"
+        );
+        assert_eq!(
+            invalid_key(&with("\nprice = { output = inf }")),
+            "lanes.deepseek.price.output"
+        );
+        assert_eq!(
+            invalid_key(&with("\nprice = { cache_read = nan }")),
+            "lanes.deepseek.price.cache_read"
+        );
+    }
+
+    #[test]
+    fn a_lane_price_multiplies_each_kind_of_token() {
+        let usage = Usage {
+            input: 1_000_000,
+            output: 500_000,
+            cache_read: 2_000_000,
+            cache_write: 0,
+            cost_micros: None,
+        };
+        let price = Price {
+            input: Some(2.0),
+            output: Some(4.0),
+            cache_read: Some(0.5),
+            cache_write: None,
+        };
+
+        assert_eq!(cost_micros(&usage, &price), 5_000_000);
+    }
+
+    #[test]
+    fn a_job_cost_is_unknown_without_usage_or_with_all_zero_usage() {
+        let price = Price {
+            input: Some(1.0),
+            output: None,
+            cache_read: None,
+            cache_write: None,
+        };
+
+        assert_eq!(job_cost(None, None), None);
+        assert_eq!(job_cost(None, Some(&price)), None);
+        assert_eq!(job_cost(Some(&Usage::default()), None), None);
+        assert_eq!(job_cost(Some(&Usage::default()), Some(&price)), None);
+    }
+
+    #[test]
+    fn a_lane_price_wins_over_a_reported_cost() {
+        let usage = Usage {
+            input: 1_000,
+            output: 2_000,
+            cache_read: 0,
+            cache_write: 0,
+            cost_micros: Some(999),
+        };
+        let price = Price {
+            input: Some(1.0),
+            output: Some(2.0),
+            cache_read: None,
+            cache_write: None,
+        };
+
+        assert_eq!(job_cost(Some(&usage), Some(&price)), Some(5_000));
+    }
+
+    #[test]
+    fn a_harness_cost_is_used_when_the_lane_has_no_price() {
+        let reported = Usage {
+            input: 10,
+            output: 20,
+            cache_read: 0,
+            cache_write: 0,
+            cost_micros: Some(42),
+        };
+        let unpriced = Usage {
+            cost_micros: None,
+            ..reported
+        };
+
+        assert_eq!(job_cost(Some(&reported), None), Some(42));
+        assert_eq!(job_cost(Some(&unpriced), None), None);
     }
 
     #[test]

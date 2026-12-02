@@ -449,7 +449,7 @@ fn update_banner_line(note: &str, indent: bool) -> Line<'static> {
 }
 
 fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let desired = u16::try_from(chat.lanes.len() + chat.role_summary.len() + 3).unwrap_or(10);
+    let desired = u16::try_from(chat.lanes.len() + chat.role_summary.len() + 5).unwrap_or(10);
     let lanes_len = desired.min(area.height.saturating_sub(4));
     let [tasks_area, lanes_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(lanes_len)]).areas(area);
@@ -485,12 +485,26 @@ fn panel_columns(area: Rect) -> usize {
 fn panel_task_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
     let width = panel_columns(area);
     if let Some(run) = &chat.active_run {
-        return run
+        let mut lines: Vec<Line<'static>> = run
             .tasks
             .iter()
             .enumerate()
             .map(|(i, (title, mark))| task_row(i + 1, title, mark, width))
             .collect();
+        if !run.usage.is_empty() {
+            lines.push(Line::styled(
+                format!(
+                    " {}",
+                    fit(&format!("run {}", run.usage.tokens_line()), width)
+                ),
+                Style::new().fg(MUTED),
+            ));
+            lines.push(Line::styled(
+                format!(" {}", fit(&run.usage.cost_line(), width)),
+                Style::new().fg(MUTED),
+            ));
+        }
+        return lines;
     }
     if let Some(waiting) = &chat.waiting_plan {
         return waiting
@@ -553,6 +567,22 @@ fn panel_lane_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
         .iter()
         .map(|summary| Line::styled(format!(" {}", fit(summary, width)), summary_style))
         .collect();
+    if !chat.session_usage.is_empty() {
+        lines.push(Line::styled(
+            format!(
+                " {}",
+                fit(
+                    &format!("session {}", chat.session_usage.tokens_line()),
+                    width
+                )
+            ),
+            summary_style,
+        ));
+        lines.push(Line::styled(
+            format!(" {}", fit(&chat.session_usage.cost_line(), width)),
+            summary_style,
+        ));
+    }
     lines.push(Line::default());
     for lane in &chat.lanes {
         let row = lane_row(lane, who_color(&lane.name, &chat.lanes), width);
@@ -712,6 +742,7 @@ mod tests {
     use onerig_core::config::{EXAMPLE, parse};
     use onerig_core::plan::{Plan, Task};
     use onerig_core::session::TranscriptEntry;
+    use onerig_core::store::UsageTotals;
     use onerig_core::turn::Proposal;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1088,6 +1119,7 @@ mod tests {
             lane: None,
             attempt: None,
             phase: None,
+            usage: UsageTotals::default(),
         });
 
         let screen = screen_text(&chat, 100, 30);
@@ -1534,6 +1566,49 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_shows_the_run_and_session_usage_totals() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.active_run = Some(RunPanel {
+            run_id: Some("r".into()),
+            goal: "g".into(),
+            tasks: vec![("one".into(), TaskMark::Current)],
+            lane: None,
+            attempt: None,
+            phase: None,
+            usage: UsageTotals {
+                input: 10,
+                output: 20,
+                cache_read: 5,
+                cache_write: 0,
+                cost_micros: 12_300,
+                unpriced: 1,
+            },
+        });
+        chat.session_usage = UsageTotals {
+            input: 2,
+            output: 3,
+            cache_read: 5,
+            cache_write: 0,
+            cost_micros: 420_000,
+            unpriced: 2,
+        };
+
+        let screen = screen_text(&chat, 100, 30);
+
+        assert!(
+            screen.contains("run in 10 out 20 (cache 5 read)"),
+            "{screen}"
+        );
+        assert!(screen.contains("$0.01 + 1 job unpriced"), "{screen}");
+        assert!(
+            screen.contains("session in 2 out 3 (cache 5 read)"),
+            "{screen}"
+        );
+        assert!(screen.contains("$0.42 + 2 jobs unpriced"), "{screen}");
+    }
+
+    #[test]
     fn the_status_bar_counts_run_tasks_only_when_the_run_has_some() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut chat = Chat::new(&cfg);
@@ -1547,6 +1622,7 @@ mod tests {
             lane: None,
             attempt: None,
             phase: None,
+            usage: UsageTotals::default(),
         });
 
         let row = row_text(&screen_buffer(&chat, 100, 30), 1);
@@ -1625,6 +1701,7 @@ mod tests {
             lane: None,
             attempt: None,
             phase: None,
+            usage: UsageTotals::default(),
         });
 
         let screen = screen_text(&chat, 100, 30);
@@ -1643,6 +1720,7 @@ mod tests {
             lane: None,
             attempt: None,
             phase: None,
+            usage: UsageTotals::default(),
         });
 
         let buffer = screen_buffer(&chat, 100, 30);

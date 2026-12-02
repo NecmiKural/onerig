@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::halt::Halt;
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner, Usage,
 };
 
 const HANG_SLICE: Duration = Duration::from_millis(20);
@@ -53,6 +53,9 @@ struct Step {
     /// A harness session the step opens, reported before its events.
     #[serde(default)]
     session: Option<String>,
+    /// Usage the step reports, as a harness would.
+    #[serde(default)]
+    usage: Option<Usage>,
     #[serde(default)]
     hang: bool,
     outcome: Option<Outcome>,
@@ -230,10 +233,11 @@ impl Runner for FakeRunner {
                 step.lane
             ));
         }
-        let (writes, events, session, hang, outcome) = (
+        let (writes, events, session, usage, hang, outcome) = (
             step.writes.clone(),
             step.events.clone(),
             step.session.clone(),
+            step.usage,
             step.hang,
             step.outcome.clone(),
         );
@@ -244,6 +248,9 @@ impl Runner for FakeRunner {
         }
         if let Some(id) = session {
             on_event(HarnessEvent::Session { id });
+        }
+        if let Some(usage) = usage {
+            on_event(HarnessEvent::Usage(usage));
         }
         events.into_iter().for_each(&mut *on_event);
         match outcome {
@@ -441,6 +448,37 @@ mod tests {
                 "resume": "ses_old",
                 "persist": true,
             })]
+        );
+    }
+
+    #[test]
+    fn a_step_usage_is_reported_as_a_usage_event_before_its_events() {
+        let setup = setup(json!({ "steps": [
+            { "lane": "w",
+              "usage": { "input": 10, "output": 20, "cache_read": 30, "cache_write": 40,
+                         "cost_micros": 500 },
+              "events": [{ "type": "text", "text": "working" }],
+              "outcome": done("ok") }
+        ]}));
+        let mut runner = setup.runner();
+
+        let (outcome, events) = run(&mut runner, "w", &setup.job());
+
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        assert_eq!(
+            events,
+            [
+                HarnessEvent::Usage(Usage {
+                    input: 10,
+                    output: 20,
+                    cache_read: 30,
+                    cache_write: 40,
+                    cost_micros: Some(500),
+                }),
+                HarnessEvent::Text {
+                    text: "working".into()
+                },
+            ]
         );
     }
 

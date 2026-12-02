@@ -1,30 +1,89 @@
 //! One line of plain output per log record (design section 12).
 
-use onerig_core::runner::{HarnessEvent, Outcome};
-use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, format_time};
+use onerig_core::runner::{HarnessEvent, Outcome, Role, Usage};
+use onerig_core::store::{
+    LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTotals, format_time, money,
+};
 use serde::Serialize;
 
 const TEXT_WIDTH: usize = 100;
 
-/// The line a record prints, or `None` for records that print nothing.
+/// A line of plain output, with the run's running totals for job lines.
+#[derive(Debug, Default)]
+pub struct Printer {
+    totals: UsageTotals,
+}
+
+impl Printer {
+    /// The run's totals so far.
+    pub fn totals(&self) -> &UsageTotals {
+        &self.totals
+    }
+
+    /// The line a record prints, or `None` for records that print nothing.
+    pub fn line(&mut self, record: &LogRecord) -> Option<String> {
+        let body = match &record.entry {
+            LogEntry::State(StateEvent::JobUsage {
+                lane,
+                role,
+                usage,
+                cost_micros,
+            }) => {
+                self.totals.add_job(usage, *cost_micros);
+                format!(
+                    "{} usage {}  | run {}",
+                    job_who(record, lane, *role),
+                    job_usage(usage, *cost_micros),
+                    self.totals.summary()
+                )
+            }
+            LogEntry::State(event) => state_line(record, event)?,
+            LogEntry::Policy(event) => policy_line(record, event),
+            LogEntry::Harness(HarnessEvent::Blocked { command }) => format!(
+                "blocked   {}: {command}",
+                record.lane.as_deref().unwrap_or("?")
+            ),
+            // A session id is state, not something a person reads in the stream.
+            LogEntry::Harness(HarnessEvent::Session { .. }) => return None,
+            // Usage is counted in the `JobUsage` line, not printed event by event.
+            LogEntry::Harness(HarnessEvent::Usage(_)) => return None,
+            LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
+            LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
+        };
+        Some(format!("{} {body}", format_time(record.ts)))
+    }
+}
+
+/// The line a record prints, or `None` for records that print nothing. A job
+/// line's run total starts again here, so callers with a run use `Printer`.
+#[cfg(test)]
 pub fn line(record: &LogRecord) -> Option<String> {
-    let body = match &record.entry {
-        LogEntry::State(event) => state_line(record, event)?,
-        LogEntry::Policy(event) => policy_line(record, event),
-        LogEntry::Harness(HarnessEvent::Blocked { command }) => format!(
-            "blocked   {}: {command}",
-            record.lane.as_deref().unwrap_or("?")
-        ),
-        // A session id is state, not something a person reads in the stream.
-        LogEntry::Harness(HarnessEvent::Session { .. }) => return None,
-        LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
-        LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
+    Printer::default().line(record)
+}
+
+fn job_who(record: &LogRecord, lane: &str, role: Role) -> String {
+    let task = record.task.map(|n| format!("t{n} ")).unwrap_or_default();
+    let attempt = record.attempt.map(|n| format!("a{n} ")).unwrap_or_default();
+    let role = match role {
+        Role::Planner => "planner",
+        Role::Worker => "worker",
+        Role::Reviewer => "reviewer",
     };
-    Some(format!("{} {body}", format_time(record.ts)))
+    format!("{task}{attempt}{lane} {role}")
+}
+
+fn job_usage(usage: &Usage, cost_micros: Option<u64>) -> String {
+    let cost = cost_micros.map_or_else(|| "cost unknown".to_string(), money);
+    format!(
+        "in {} out {} (cache {} read) {cost}",
+        usage.input, usage.output, usage.cache_read
+    )
 }
 
 fn state_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
     match event {
+        // Printed by `Printer::line`, which keeps the run totals.
+        StateEvent::JobUsage { .. } => None,
         StateEvent::Phase { .. } => None,
         StateEvent::Run { run_id, goal, .. } => Some(format!("run       {run_id}: {goal}")),
         StateEvent::Plan { tasks, .. } => Some(plan_text(*tasks)),
@@ -135,8 +194,8 @@ fn harness_text(event: &HarnessEvent) -> String {
             .collect(),
         HarnessEvent::Tool { name, detail } => format!("tool {name} {detail}"),
         HarnessEvent::Blocked { command } => format!("blocked   {command}"),
-        // Printed by no caller: `line` stops at a session event above.
-        HarnessEvent::Session { .. } => String::new(),
+        // Printed by no caller: `line` stops at a session or usage event above.
+        HarnessEvent::Session { .. } | HarnessEvent::Usage(_) => String::new(),
     }
 }
 
@@ -205,6 +264,72 @@ mod tests {
         );
 
         assert_eq!(line(&session), None);
+    }
+
+    #[test]
+    fn a_job_usage_line_carries_its_tokens_cost_and_the_run_total() {
+        let mut printer = Printer::default();
+        let job = record(
+            Some(1),
+            Some(1),
+            Some("w1"),
+            LogEntry::State(StateEvent::JobUsage {
+                lane: "w1".into(),
+                role: Role::Worker,
+                usage: Usage {
+                    input: 10,
+                    output: 20,
+                    cache_read: 5,
+                    cache_write: 0,
+                    cost_micros: Some(12_300),
+                },
+                cost_micros: Some(12_300),
+            }),
+        );
+        let unpriced = record(
+            Some(1),
+            Some(1),
+            Some("review"),
+            LogEntry::State(StateEvent::JobUsage {
+                lane: "review".into(),
+                role: Role::Reviewer,
+                usage: Usage {
+                    input: 1,
+                    output: 2,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost_micros: None,
+                },
+                cost_micros: None,
+            }),
+        );
+
+        let first = printer.line(&job).unwrap();
+        assert!(
+            first.contains("t1 a1 w1 worker usage in 10 out 20 (cache 5 read) $0.01"),
+            "{first}"
+        );
+        assert!(
+            first.contains("| run in 10 out 20 (cache 5 read) $0.01"),
+            "{first}"
+        );
+
+        let second = printer.line(&unpriced).unwrap();
+        assert!(second.contains("cost unknown"), "{second}");
+        assert!(second.contains("+ 1 job unpriced"), "{second}");
+        assert_eq!(printer.totals().unpriced, 1);
+    }
+
+    #[test]
+    fn a_usage_harness_event_prints_nothing() {
+        let usage = record(
+            Some(1),
+            Some(1),
+            Some("w1"),
+            LogEntry::Harness(HarnessEvent::Usage(Usage::default())),
+        );
+
+        assert_eq!(line(&usage), None);
     }
 
     #[test]

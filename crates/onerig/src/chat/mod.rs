@@ -196,6 +196,7 @@ impl Tab {
         let runner = Lanes::build(&base.config, &main_halt, &base.main_repo, &base.data_home)?;
         let guard_warning = runner.guard_warning().map(str::to_string);
         let raw_seq = session.next_raw_log_seq();
+        let session_usage = session.read_usage()?;
         let mut tab = Tab {
             chat: Chat::new(&base.config),
             config: base.config.clone(),
@@ -219,10 +220,14 @@ impl Tab {
             owner_recorded: false,
             outbound: None,
         };
+        tab.chat.session_usage = session_usage;
         if resume {
             tab.replay_session()?;
         }
         if let Some(warning) = vendor_terms_warning(&tab.config) {
+            tab.chat.push_system(&warning);
+        }
+        if let Some(warning) = crate::lanes::cost_warning(&tab.config, &tab.data_home) {
             tab.chat.push_system(&warning);
         }
         if let Some(warning) = guard_warning {
@@ -289,6 +294,13 @@ impl Tab {
             });
         }
         self.chat.apply_log(record, &mut self.formatter);
+        if let LogEntry::State(StateEvent::JobUsage {
+            usage, cost_micros, ..
+        }) = &record.entry
+        {
+            self.chat.add_session_usage(usage, *cost_micros);
+            self.save_session_usage();
+        }
         self.tap_milestone(record);
     }
 
@@ -308,11 +320,17 @@ impl Tab {
     fn finish_turn(&mut self, result: TurnResult, btw: bool) {
         match result {
             TurnResult::Answered(answer) => {
+                let usage = answer.usage;
                 self.append_record(TranscriptEntry::Planner {
                     text: answer.reply,
                     plan: answer.proposal,
                     btw,
                 });
+                if !usage.is_all_zero() {
+                    let cost = onerig_core::config::job_cost(Some(&usage), None);
+                    self.chat.add_session_usage(&usage, cost);
+                    self.save_session_usage();
+                }
             }
             TurnResult::Failed(err) => {
                 self.append_record(TranscriptEntry::System {
@@ -324,6 +342,13 @@ impl Tab {
                     text: "planner turn stopped".into(),
                 });
             }
+        }
+    }
+
+    fn save_session_usage(&mut self) {
+        if let Err(error) = self.session.write_usage(&self.chat.session_usage) {
+            self.chat
+                .push_system(&format!("cannot save session usage: {error}"));
         }
     }
 

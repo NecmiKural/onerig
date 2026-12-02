@@ -221,6 +221,8 @@ mod tests {
             session: None,
             job_seq: 0,
             lanes: BTreeMap::<String, LaneMark>::new(),
+            usage: BTreeMap::new(),
+            cost_allowance_micros: None,
         }
     }
 

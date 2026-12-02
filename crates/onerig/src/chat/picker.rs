@@ -59,6 +59,7 @@ enum Step {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // `Apply` carries one configuration per picker choice.
 pub enum PickerAction {
     None,
     Close,
@@ -1134,6 +1135,7 @@ mod tests {
                 accept_vendor_terms_risk: false,
                 bin: "agy".into(),
                 script: None,
+                price: None,
             },
         );
         assert!(lane_summary(&cfg, "off").contains("agy/off"));

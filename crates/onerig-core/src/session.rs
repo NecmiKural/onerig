@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::store::{
-    Lock, LockError, Phase, RunDir, StoreError, append_jsonl, create_sub_dir, open_dir, read_jsonl,
-    sorted_entries,
+    Lock, LockError, Phase, RunDir, StoreError, UsageTotals, append_jsonl, create_sub_dir,
+    format_error, io_error, open_dir, read_jsonl, sorted_entries, write_text_atomically,
 };
 use crate::turn::{ChatMessage, Proposal};
 
@@ -78,8 +78,28 @@ impl SessionDir {
         read_jsonl(&self.transcript_path())
     }
 
+    /// The session's usage totals; absent or unreadable totals start empty.
+    pub fn read_usage(&self) -> Result<UsageTotals, StoreError> {
+        let path = self.usage_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| format_error(&path, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UsageTotals::default()),
+            Err(e) => Err(io_error(&path, e)),
+        }
+    }
+
+    pub fn write_usage(&self, totals: &UsageTotals) -> Result<(), StoreError> {
+        let path = self.usage_path();
+        let text = serde_json::to_string_pretty(totals).map_err(|e| format_error(&path, e))?;
+        write_text_atomically(&path, &text).map_err(|e| io_error(&path, e))
+    }
+
     fn transcript_path(&self) -> PathBuf {
         self.path.join("transcript.jsonl")
+    }
+
+    fn usage_path(&self) -> PathBuf {
+        self.path.join("usage.json")
     }
 }
 
@@ -346,6 +366,31 @@ mod tests {
     }
 
     #[test]
+    fn usage_totals_survive_a_reopen_and_start_empty() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create(repo.path(), "s1").unwrap();
+        assert_eq!(dir.read_usage().unwrap(), UsageTotals::default());
+
+        let totals = UsageTotals {
+            input: 10,
+            output: 20,
+            cache_read: 5,
+            cache_write: 1,
+            cost_micros: 420,
+            unpriced: 2,
+        };
+        dir.write_usage(&totals).unwrap();
+
+        assert_eq!(
+            SessionDir::open(repo.path(), "s1")
+                .unwrap()
+                .read_usage()
+                .unwrap(),
+            totals
+        );
+    }
+
+    #[test]
     fn messages_waiting_plan_and_session_runs_derive_state_from_transcript() {
         let repo = tempfile::tempdir().unwrap();
         let wt = repo.path().join("wt-done");
@@ -377,6 +422,8 @@ mod tests {
             session: None,
             job_seq: 0,
             lanes: BTreeMap::<String, LaneMark>::new(),
+            usage: BTreeMap::new(),
+            cost_allowance_micros: None,
         };
         RunDir::create(repo.path(), "r1")
             .unwrap()

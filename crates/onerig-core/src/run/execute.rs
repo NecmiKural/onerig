@@ -165,6 +165,9 @@ impl Machine<'_> {
     }
 
     fn attempt(&mut self, name: String, manual: bool) -> Result<(), RunError> {
+        if !manual && !self.brake(Phase::Executing)? {
+            return Ok(());
+        }
         if self.state.lane.as_deref() != Some(name.as_str()) {
             self.state.unknown_streak = 0;
         }
