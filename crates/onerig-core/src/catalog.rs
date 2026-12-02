@@ -231,15 +231,16 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
     role_lanes_mut(config, slot)[index] = target;
 }
 
-/// A picker edit keeps a Claude lane's gateway, and a codex lane's gateway
-/// provider and URL; without this a save would send the lane back to a
+/// A picker edit keeps a Claude or OpenCode lane's gateway, and a codex lane's
+/// gateway provider and URL; without this a save would send the lane back to a
 /// subscription, or a gateway lane to DeepSeek or OpenAI.
 fn keep_gateway(previous: Option<&Lane>, lane: &mut Lane) {
     let Some(previous) = previous else {
         return;
     };
     match (previous.harness, lane.harness) {
-        (HarnessKind::Claude, HarnessKind::Claude) => {
+        (HarnessKind::Claude, HarnessKind::Claude)
+        | (HarnessKind::OpenCode, HarnessKind::OpenCode) => {
             lane.base_url = previous.base_url.clone();
         }
         (HarnessKind::Codex, HarnessKind::Codex)
@@ -393,6 +394,46 @@ mod tests {
         assert_eq!(lane.provider, Some(CodexProvider::Gateway));
         assert_eq!(lane.base_url.as_deref(), Some(gateway));
         assert_eq!(lane.model.as_deref(), Some("deepseek-chat"));
+    }
+
+    #[test]
+    fn changing_a_gateway_opencode_lanes_model_keeps_its_base_url() {
+        let mut config = base_config();
+        let gateway = "http://127.0.0.1:3425/v1";
+        config.lanes.insert(
+            "oc".into(),
+            Lane {
+                harness: HarnessKind::OpenCode,
+                bin: "opencode".into(),
+                provider: None,
+                model: Some("group/coder-anywhere".into()),
+                base_url: Some(gateway.into()),
+                effort: Effort::Medium,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+        );
+        config.roles.worker.push("oc".into());
+
+        set_chain_lane(
+            &mut config,
+            RoleSlot::Worker,
+            2,
+            LaneSpec {
+                provider: ProviderId::OpenCode,
+                model: "group/coder-next".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+
+        let lane = &config.lanes["oc"];
+        assert_eq!(lane.model.as_deref(), Some("group/coder-next"));
+        assert_eq!(lane.base_url.as_deref(), Some(gateway));
     }
 
     #[test]

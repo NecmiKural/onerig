@@ -302,13 +302,18 @@ impl ModelPicker {
                     .and_then(|l| l.model.as_deref())
                     .and_then(|m| models.iter().position(|(id, _)| id == m))
                     .unwrap_or(0);
+                // A gateway OpenCode lane's model is the gateway's name for it,
+                // so the list of OpenCode model ids cannot offer it.
+                let custom = current_lane
+                    .filter(|l| l.harness == HarnessKind::OpenCode && l.base_url.is_some())
+                    .map(|_| String::new());
                 self.step = Step::ChooseModel {
                     target,
                     provider,
                     effort,
                     ultracode,
                     selected: model_sel,
-                    custom: None,
+                    custom,
                 };
                 PickerAction::None
             }
@@ -865,6 +870,9 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::Claude => format!("claude · {model} ({})", lane.effort.as_str()),
         HarnessKind::Codex => format!("codex/{} · {model}", codex_provider(lane)),
         HarnessKind::Agy => format!("agy/{} · {model}", agy_mode(lane)),
+        HarnessKind::OpenCode if lane.base_url.is_some() => {
+            format!("opencode/gateway · {model}")
+        }
         HarnessKind::OpenCode => format!("opencode · {model}"),
         HarnessKind::Pi => format!("pi · {model}"),
         HarnessKind::Fake => "fake".to_string(),
@@ -958,6 +966,46 @@ mod tests {
         assert_eq!(
             lane_summary(&cfg, "pool"),
             "pool [codex/gateway · group/gpt-anywhere]"
+        );
+    }
+
+    #[test]
+    fn a_gateway_opencode_lane_is_labelled_gateway_and_its_model_step_is_typed() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"pool\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+             [lanes.pool]\nharness = \"opencode\"\n\
+             model = \"group/coder-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lane_summary(&cfg, "pool"),
+            "pool [opencode/gateway · group/coder-anywhere]"
+        );
+
+        let mut picker = ModelPicker::new(cfg, Vec::new());
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // Worker chain
+        picker.handle_key(key(KeyCode::Enter)); // Edit pool -> provider
+        picker.handle_key(key(KeyCode::Enter)); // OpenCode -> typed model entry
+        assert!(picker.view().footer.contains("Type model name"));
+        for c in "group/coder-next".chars() {
+            picker.handle_key(key(KeyCode::Char(c)));
+        }
+        let PickerAction::Apply(updated, _) = picker.handle_key(key(KeyCode::Enter)) else {
+            panic!("expected Apply");
+        };
+
+        assert_eq!(
+            updated.lanes["pool"].model.as_deref(),
+            Some("group/coder-next")
+        );
+        assert_eq!(
+            updated.lanes["pool"].base_url.as_deref(),
+            Some("http://127.0.0.1:3425/v1")
         );
     }
 
