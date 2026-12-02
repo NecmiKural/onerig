@@ -9,8 +9,10 @@ use onerig_core::store::{LogEntry, LogRecord, PauseReason, PolicyEvent, StateEve
 /// Formats one transcript record into display lines.
 pub fn format_transcript_entry(entry: &TranscriptEntry) -> Vec<String> {
     match entry {
-        TranscriptEntry::Owner { text, btw } => {
-            let head = if *btw {
+        TranscriptEntry::Owner { text, btw, remote } => {
+            let head = if *remote {
+                "you (remote)"
+            } else if *btw {
                 "owner → planner (btw)"
             } else {
                 "owner → planner"
@@ -181,7 +183,7 @@ fn first_and_rest(prefix: &str, message: &str) -> Vec<String> {
     out
 }
 
-fn pause_reason_word(reason: PauseReason) -> &'static str {
+pub(crate) fn pause_reason_word(reason: PauseReason) -> &'static str {
     match reason {
         PauseReason::NoLane => "no_lane",
         PauseReason::Handover => "handover",
@@ -205,6 +207,7 @@ mod tests {
         let owner_btw = TranscriptEntry::Owner {
             text: "status?".into(),
             btw: true,
+            remote: false,
         };
         let proposal = TranscriptEntry::Planner {
             text: "Ready.".into(),

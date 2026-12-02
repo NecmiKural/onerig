@@ -15,6 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyEvent};
 
+use super::remote::RemoteControl;
 use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
 use super::state::CommandAction;
@@ -55,6 +56,8 @@ pub(super) struct Screen {
     pub(super) update_tx: Sender<String>,
     update_note: Option<String>,
     pub(super) sessions: Option<SessionPicker>,
+    pub(super) remote: Option<RemoteControl>,
+    pub(super) remote_target: usize,
 }
 
 impl Screen {
@@ -76,6 +79,8 @@ impl Screen {
             update_tx,
             update_note: None,
             sessions: None,
+            remote: None,
+            remote_target: active,
         }
     }
 
@@ -83,6 +88,7 @@ impl Screen {
     /// loop, and the shutdown joins every tab before the terminal is restored.
     pub(super) fn run(mut self) -> anyhow::Result<ChatExit> {
         self.start_update_check();
+        self.start_remote();
         let result = self.with_terminal();
         result.map(|()| self.exit)
     }
@@ -285,29 +291,38 @@ impl Screen {
         }
     }
 
-    fn handle_action(&mut self, action: CommandAction) -> anyhow::Result<bool> {
-        if let Some(quit) = self.tab_command(&action) {
+    pub(super) fn handle_action(&mut self, action: CommandAction) -> anyhow::Result<bool> {
+        self.handle_action_on(self.active, action)
+    }
+
+    /// Keyboard actions use the active tab; the phone names its target tab.
+    pub(super) fn handle_action_on(
+        &mut self,
+        index: usize,
+        action: CommandAction,
+    ) -> anyhow::Result<bool> {
+        if let Some(quit) = self.tab_command_on(index, &action) {
             return Ok(quit);
         }
-        if self.refused(&action) {
+        if self.refused_on(index, &action) {
             return Ok(false);
         }
         match action {
             CommandAction::Update => Ok(self.request_update()),
             CommandAction::SaveConfig(config, summary) => {
-                self.save_config(config, &summary);
+                self.save_config_on(index, config, &summary);
                 Ok(false)
             }
             CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
-            other => self.tabs[self.active].handle_action(other),
+            other => self.tabs[index].handle_action(other),
         }
     }
 
     /// The screen's own commands, `Some(quit)` when the action was one of them.
-    fn tab_command(&mut self, action: &CommandAction) -> Option<bool> {
+    fn tab_command_on(&mut self, index: usize, action: &CommandAction) -> Option<bool> {
         match action {
             CommandAction::Quit => Some(true),
-            CommandAction::CloseTab => Some(self.close_tab(self.active).quits()),
+            CommandAction::CloseTab => Some(self.close_tab(index).quits()),
             CommandAction::NewTab => {
                 self.new_tab();
                 Some(false)
@@ -328,15 +343,21 @@ impl Screen {
                 self.open_sessions();
                 Some(false)
             }
+            CommandAction::Remote(remote) => {
+                self.handle_remote_action_on(index, *remote);
+                Some(false)
+            }
             _ => None,
         }
     }
 
     /// Actions another tab's work rules out, the refusal is already said.
-    fn refused(&mut self, action: &CommandAction) -> bool {
+    fn refused_on(&mut self, index: usize, action: &CommandAction) -> bool {
         match action {
-            CommandAction::OpenModelPicker | CommandAction::Update => self.refuse_other_tab_work(),
-            CommandAction::Go | CommandAction::DirectLane { .. } => self.folder_in_use(),
+            CommandAction::OpenModelPicker | CommandAction::Update => {
+                self.refuse_other_tab_work(index)
+            }
+            CommandAction::Go | CommandAction::DirectLane { .. } => self.folder_in_use(index),
             _ => false,
         }
     }
@@ -388,7 +409,7 @@ impl Screen {
         }
     }
 
-    fn close_tab(&mut self, index: usize) -> CloseOutcome {
+    pub(super) fn close_tab(&mut self, index: usize) -> CloseOutcome {
         if index >= self.tabs.len() {
             return CloseOutcome::Refused;
         }
@@ -409,6 +430,7 @@ impl Screen {
             }
             return CloseOutcome::Refused;
         }
+        let was_target = index == self.remote_target;
         self.tabs[index].close();
         self.tabs.remove(index);
         if self.tabs.is_empty() {
@@ -419,6 +441,7 @@ impl Screen {
         } else {
             self.active = self.active.min(self.tabs.len() - 1);
         }
+        self.remote_after_close(index, was_target);
         CloseOutcome::Closed
     }
 
@@ -453,12 +476,12 @@ impl Screen {
         self.sessions = Some(SessionPicker::new(list_sessions(&self.base.main_repo)));
     }
 
-    fn save_config(&mut self, config: Config, summary: &str) {
-        if !self.tabs[self.active].apply_new_config(config.clone(), summary) {
+    fn save_config_on(&mut self, index: usize, config: Config, summary: &str) {
+        if !self.tabs[index].apply_new_config(config.clone(), summary) {
             return;
         }
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index != self.active {
+        for (other, tab) in self.tabs.iter_mut().enumerate() {
+            if other != index {
                 tab.reload_config(&config);
             }
         }
@@ -466,60 +489,66 @@ impl Screen {
     }
 
     /// True when another tab is working; the message names it.
-    fn refuse_other_tab_work(&mut self) -> bool {
-        match self.other_working_tab() {
+    fn refuse_other_tab_work(&mut self, index: usize) -> bool {
+        match self.other_working_tab(index) {
             Some(number) => {
-                self.say(&format!("busy: tab {number} works — wait or /stop it"));
+                self.say_to(
+                    index,
+                    &format!("busy: tab {number} works — wait or /stop it"),
+                );
                 true
             }
             None => false,
         }
     }
 
-    fn other_working_tab(&self) -> Option<usize> {
+    fn other_working_tab(&self, index: usize) -> Option<usize> {
         self.tabs
             .iter()
             .enumerate()
-            .find(|(index, tab)| *index != self.active && tab.works())
-            .map(|(index, _)| index + 1)
+            .find(|(other, tab)| *other != index && tab.works())
+            .map(|(other, _)| other + 1)
     }
 
     /// True when a plain folder's only run is in another tab; the message
     /// names it and the action is dropped.
-    fn folder_in_use(&mut self) -> bool {
+    fn folder_in_use(&mut self, index: usize) -> bool {
         if !self.base.plain_folder {
             return false;
         }
-        match self.other_run_tab() {
+        match self.other_run_tab(index) {
             Some(number) => {
-                self.say(&format!("the folder is in use by tab {number}'s run"));
+                self.say_to(
+                    index,
+                    &format!("the folder is in use by tab {number}'s run"),
+                );
                 true
             }
             None => false,
         }
     }
 
-    fn other_run_tab(&self) -> Option<usize> {
+    fn other_run_tab(&self, index: usize) -> Option<usize> {
         self.tabs
             .iter()
             .enumerate()
-            .find(|(index, tab)| {
-                *index != self.active
+            .find(|(other, tab)| {
+                *other != index
                     && matches!(tab.chat.main_busy.as_deref(), Some("run" | "resuming run"))
             })
-            .map(|(index, _)| index + 1)
+            .map(|(other, _)| other + 1)
     }
 
-    fn say(&mut self, text: &str) {
-        self.tabs[self.active].chat.push_system(text);
+    pub(super) fn say(&mut self, text: &str) {
+        self.say_to(self.active, text);
     }
 
-    fn drain_all(&mut self) -> bool {
+    pub(super) fn drain_all(&mut self) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs {
             changed |= tab.drain_bg();
         }
-        changed | self.drain_updates()
+        changed | self.drain_updates() | self.drain_remote()
     }
 
     /// A newer release is a note on every tab, whatever it was doing.
@@ -561,10 +590,13 @@ impl Screen {
     /// then the update check. Locks go with the tabs.
     pub(super) fn shutdown(&mut self) {
         self.base.stop.quit_flag().store(true, Ordering::Relaxed);
+        self.stop_remote();
         for tab in &mut self.tabs {
             tab.close();
         }
         join_thread(&mut self.update_thread);
+        // The Telegram threads are not joined: a long poll may still be in
+        // flight, and they see the quit flag before their next request.
     }
 
     fn view(&self, width: u16) -> (View<'_>, Vec<(Range<u16>, TabTarget)>) {
@@ -581,6 +613,7 @@ impl Screen {
             chat: &self.tabs[self.active].chat,
             bar: bar.line,
             modal: self.sessions.as_ref().map(SessionPicker::view),
+            remote: self.remote_badge(),
         };
         (view, bar.targets)
     }
@@ -637,6 +670,7 @@ mod tests {
             entry: TranscriptEntry::Owner {
                 text: text.to_string(),
                 btw: false,
+                remote: false,
             },
         }
     }
@@ -664,6 +698,7 @@ mod tests {
         ChatContext {
             config: base.config.clone(),
             config_path: base.config_path.clone(),
+            remote_path: base.remote_path.clone(),
             main_repo: base.main_repo.clone(),
             data_home: base.data_home.clone(),
             stop: base.stop.clone(),
@@ -1383,7 +1418,7 @@ mod tests {
         screen.active = 0;
         screen.tabs[0].chat.main_busy = Some("run".into());
 
-        assert!(!screen.folder_in_use());
+        assert!(!screen.folder_in_use(screen.active));
     }
 
     #[test]

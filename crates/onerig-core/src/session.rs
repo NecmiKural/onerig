@@ -102,6 +102,9 @@ pub enum TranscriptEntry {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         btw: bool,
+        /// The line came from the phone, not the owner's keyboard.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote: bool,
     },
     Planner {
         text: String,
@@ -125,10 +128,22 @@ pub fn messages(records: &[TranscriptRecord]) -> Vec<ChatMessage> {
     records
         .iter()
         .filter_map(|record| match &record.entry {
-            TranscriptEntry::Owner { text, .. } => Some(ChatMessage {
-                from_owner: true,
-                text: text.clone(),
-            }),
+            TranscriptEntry::Owner { text, remote, .. } => {
+                if *remote && (text.starts_with('/') || text.starts_with('@')) {
+                    let text = text.strip_prefix("/btw ").unwrap_or(text);
+                    if text.is_empty() || text.starts_with('/') || text.starts_with('@') {
+                        return None;
+                    }
+                    return Some(ChatMessage {
+                        from_owner: true,
+                        text: text.to_string(),
+                    });
+                }
+                Some(ChatMessage {
+                    from_owner: true,
+                    text: text.clone(),
+                })
+            }
             TranscriptEntry::Planner { text, .. } => Some(ChatMessage {
                 from_owner: false,
                 text: text.clone(),
@@ -224,6 +239,7 @@ mod tests {
                 entry: TranscriptEntry::Owner {
                     text: "add retries".into(),
                     btw: false,
+                    remote: false,
                 },
             },
             TranscriptRecord {
@@ -272,6 +288,7 @@ mod tests {
             entry: TranscriptEntry::Owner {
                 text: "hello".into(),
                 btw: false,
+                remote: false,
             },
         }
     }
@@ -379,6 +396,7 @@ mod tests {
                 entry: TranscriptEntry::Owner {
                     text: "q".into(),
                     btw: false,
+                    remote: false,
                 },
             },
             TranscriptRecord {
@@ -457,5 +475,58 @@ mod tests {
         assert_eq!(runs.latest_done_branch.as_deref(), Some("onerig/r1"));
         assert_eq!(runs.planner_cwd, wt);
         assert_eq!(runs.latest_resumable.as_deref(), Some("r2"));
+    }
+    #[test]
+    fn remote_commands_stay_out_of_the_planner_conversation_but_remote_questions_do_not() {
+        let records = [
+            TranscriptRecord {
+                ts: 1,
+                entry: TranscriptEntry::Owner {
+                    text: "/status".into(),
+                    btw: false,
+                    remote: true,
+                },
+            },
+            TranscriptRecord {
+                ts: 2,
+                entry: TranscriptEntry::Owner {
+                    text: "@deepseek fix the typo".into(),
+                    btw: false,
+                    remote: true,
+                },
+            },
+            TranscriptRecord {
+                ts: 3,
+                entry: TranscriptEntry::Owner {
+                    text: "/btw which file?".into(),
+                    btw: false,
+                    remote: true,
+                },
+            },
+            TranscriptRecord {
+                ts: 4,
+                entry: TranscriptEntry::Owner {
+                    text: "add retries".into(),
+                    btw: false,
+                    remote: true,
+                },
+            },
+        ];
+
+        let messages = messages(&records);
+
+        assert_eq!(
+            messages,
+            [
+                ChatMessage {
+                    from_owner: true,
+                    text: "which file?".into(),
+                },
+                ChatMessage {
+                    from_owner: true,
+                    text: "add retries".into(),
+                },
+            ]
+        );
     }
 }

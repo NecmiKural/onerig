@@ -34,7 +34,6 @@ pub(crate) const STATE_OTHER_READER: &str = "another program is reading this bot
 
 /// A failure reduced to its kind. Display never includes a URL or a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 shows these kinds on the screen.
 pub(crate) enum ApiError {
     Network,
     Http(u16),
@@ -54,7 +53,6 @@ impl fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 /// The two calls onerig makes. Tests supply a fake.
-#[allow(dead_code)] // PART 2 uses the trait so tests can fake Telegram.
 pub(crate) trait BotApi {
     fn get_updates(
         &mut self,
@@ -65,13 +63,11 @@ pub(crate) trait BotApi {
 }
 
 /// The only code that knows the token.
-#[allow(dead_code)] // PART 2 builds the only implementation at start.
 pub(crate) struct UreqBot {
     token: String,
     agent: ureq::Agent,
 }
 
-#[allow(dead_code)] // PART 2 builds the bot that polls and sends.
 impl UreqBot {
     pub(crate) fn new(token: impl Into<String>) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
@@ -147,14 +143,12 @@ impl BotApi for UreqBot {
 }
 
 /// Time and sleep, injectable so the thread tests run instantly.
-#[allow(dead_code)] // PART 2 passes the real clock to the two threads.
 pub(crate) trait Clock {
     /// Unix milliseconds.
     fn now_ms(&self) -> u64;
     fn sleep_ms(&self, milliseconds: u64);
 }
 
-#[allow(dead_code)] // PART 2 passes the real clock to the two threads.
 pub(crate) struct RealClock;
 
 impl Clock for RealClock {
@@ -172,7 +166,6 @@ impl Clock for RealClock {
 /// Polls Telegram until the screen quits or a permanent error stops it.
 /// Old updates are skipped first, so messages sent while onerig was closed
 /// are not replayed.
-#[allow(dead_code)] // PART 2 starts the poller thread.
 pub(crate) fn run_poller(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
@@ -261,7 +254,6 @@ fn change_state(current: &mut &'static str, on_state: &mut dyn FnMut(&str), next
 
 /// Sends outbound messages, joining the ones already waiting and keeping at
 /// most one message per second.
-#[allow(dead_code)] // PART 2 starts the sender thread.
 pub(crate) fn run_sender(
     api: &mut dyn BotApi,
     rx: &Receiver<Outbound>,
@@ -296,7 +288,13 @@ pub(crate) fn run_sender(
                 break;
             }
         }
-        let joined = texts.join("\n");
+        let mut joined = texts.remove(0);
+        for text in texts {
+            if !joined.ends_with('\n') {
+                joined.push('\n');
+            }
+            joined.push_str(&text);
+        }
         for part in split_outbound(&joined) {
             wait_for_slot(&mut last_sent, clock);
             let _ = api.send_message(chat_id, &part);

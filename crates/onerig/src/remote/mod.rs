@@ -44,13 +44,11 @@ pub(crate) fn capture_token() -> Option<String> {
 }
 
 /// The captured token, for the Telegram threads.
-#[allow(dead_code)] // PART 2 (chat integration) starts the Telegram threads.
 pub(crate) fn telegram_token() -> Option<String> {
     TOKEN.get().cloned().flatten()
 }
 
 /// `remote.toml` beside the global `config.toml`.
-#[allow(dead_code)] // PART 2 loads remote.toml beside the global config.
 pub(crate) fn remote_path(global_config: &Path) -> PathBuf {
     global_config
         .parent()
@@ -61,7 +59,6 @@ pub(crate) fn remote_path(global_config: &Path) -> PathBuf {
 /// `remote.toml`: the paired Telegram chat and the lanes the phone may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // PART 2 reads and writes remote.toml.
 pub(crate) struct RemoteConfig {
     #[serde(default)]
     pub(crate) telegram: Option<TelegramConfig>,
@@ -69,7 +66,6 @@ pub(crate) struct RemoteConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // PART 2 pairs the phone and stores its ids.
 pub(crate) struct TelegramConfig {
     pub(crate) chat_id: i64,
     pub(crate) user_id: i64,
@@ -78,7 +74,6 @@ pub(crate) struct TelegramConfig {
 }
 
 /// Reads `remote.toml`; a missing file is an empty configuration.
-#[allow(dead_code)] // PART 2 loads remote.toml when the screen starts.
 pub(crate) fn load(path: &Path) -> Result<RemoteConfig> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -91,7 +86,6 @@ pub(crate) fn load(path: &Path) -> Result<RemoteConfig> {
 }
 
 /// Writes `remote.toml`, private to the owner on Unix.
-#[allow(dead_code)] // PART 2 writes remote.toml after pairing.
 pub(crate) fn save(path: &Path, config: &RemoteConfig) -> Result<()> {
     let text = toml::to_string_pretty(config).context("cannot encode the remote configuration")?;
     if let Some(parent) = path.parent() {
@@ -124,7 +118,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Why an update was not accepted. The screen only counts these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 counts messages the phone sent that were dropped.
 pub(crate) enum Dropped {
     NoMessage,
     NotPrivate,
@@ -140,7 +133,6 @@ pub(crate) enum Dropped {
 
 /// An accepted update: the owner's text in the paired private chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 turns an accepted update into a remote command.
 pub(crate) struct Accepted {
     pub(crate) update_id: i64,
     pub(crate) chat_id: i64,
@@ -150,7 +142,6 @@ pub(crate) struct Accepted {
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
-#[allow(dead_code)] // PART 2 checks every inbound update.
 pub(crate) fn accept(
     update: &Value,
     config: &TelegramConfig,
@@ -225,7 +216,6 @@ pub(crate) fn accept(
 
 /// What an accepted message asks the screen to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 handles the parsed command in the chat screen.
 pub(crate) enum RemoteCommand {
     Status,
     Tab(u32),
@@ -239,7 +229,6 @@ pub(crate) enum RemoteCommand {
 }
 
 /// The allowlist of design section 2.4.
-#[allow(dead_code)] // PART 2 applies the allowlist to inbound text.
 pub(crate) fn parse_command(text: &str, open_lanes: &[String]) -> RemoteCommand {
     let text = text.trim();
     if text.is_empty() {
@@ -296,7 +285,6 @@ fn refused() -> RemoteCommand {
 /// Splits an outbound text into Telegram-sized messages, preferring line
 /// boundaries and never splitting a character. Joining the parts gives the
 /// original text back.
-#[allow(dead_code)] // PART 2 splits planner answers and proposals before sending.
 pub(crate) fn split_outbound(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -324,7 +312,6 @@ pub(crate) fn split_outbound(text: &str) -> Vec<String> {
 
 /// A four-letter id for a proposal. Remote `/go` names the id, so it must be
 /// hard to guess by accident and different for every proposal.
-#[allow(dead_code)] // PART 2 gives each proposal an id for /go.
 pub(crate) fn proposal_id() -> String {
     let mut value = random_u64();
     (0..4)
@@ -338,7 +325,6 @@ pub(crate) fn proposal_id() -> String {
 
 /// A message for the sender thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 queues planner answers and run milestones for the sender.
 pub(crate) struct Outbound {
     pub(crate) chat_id: i64,
     pub(crate) text: String,

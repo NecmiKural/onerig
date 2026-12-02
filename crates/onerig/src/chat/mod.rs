@@ -3,6 +3,7 @@
 
 pub mod format;
 pub mod picker;
+mod remote;
 pub mod render;
 pub mod sessions;
 pub mod state;
@@ -21,13 +22,13 @@ use onerig_core::plan::owner_plan;
 use onerig_core::run::{self, Env, NewRun};
 use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord, messages, session_runs};
 use onerig_core::store::{Lock, LogEntry, LogRecord, RunDir, StateEvent};
-use onerig_core::turn::{ActiveRun, TurnPrompt, TurnResult, run_turn};
+use onerig_core::turn::{ActiveRun, Proposal, TurnPrompt, TurnResult, run_turn};
 use onerig_core::worktree::Git;
 use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::chat::format::LogFormatter;
+use crate::chat::format::{LogFormatter, pause_reason_word};
 use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
 use crate::chat::state::{Chat, CommandAction};
 use crate::chat::tabs::Screen;
@@ -38,6 +39,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub struct ChatContext {
     pub config: Config,
     pub config_path: PathBuf,
+    /// `remote.toml` beside the global configuration, whatever file the
+    /// screen's own configuration came from.
+    pub remote_path: PathBuf,
     pub main_repo: PathBuf,
     pub data_home: PathBuf,
     pub stop: Halt,
@@ -73,6 +77,7 @@ enum BgEvent {
 struct TabBase {
     config: Config,
     config_path: PathBuf,
+    remote_path: PathBuf,
     main_repo: PathBuf,
     data_home: PathBuf,
     stop: Halt,
@@ -90,6 +95,7 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
     let base = TabBase {
         config: ctx.config,
         config_path: ctx.config_path,
+        remote_path: ctx.remote_path,
         main_repo: ctx.main_repo,
         data_home: ctx.data_home,
         stop: ctx.stop,
@@ -105,6 +111,13 @@ fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow:
         .into_iter()
         .map(|session| Tab::new(base, session, resume))
         .collect()
+}
+
+/// Where the remote target tab sends what happens in it.
+#[derive(Clone)]
+struct OutboundTap {
+    chat_id: i64,
+    tx: Sender<crate::remote::Outbound>,
 }
 
 /// One session and its workers, with the session lock held for its life.
@@ -129,6 +142,11 @@ struct Tab {
     opencode_fetched: bool,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
+    /// The remote line already recorded, so starting its planner turn must
+    /// not record a second owner message.
+    owner_recorded: bool,
+    /// Set only on the remote target tab; what it does is sent to the phone.
+    outbound: Option<OutboundTap>,
 }
 
 impl Tab {
@@ -159,6 +177,8 @@ impl Tab {
             opencode_fetched: false,
             tx,
             rx,
+            owner_recorded: false,
+            outbound: None,
         };
         if resume {
             tab.replay_session()?;
@@ -230,6 +250,7 @@ impl Tab {
             });
         }
         self.chat.apply_log(record, &mut self.formatter);
+        self.tap_milestone(record);
     }
 
     fn on_main_turn_done(&mut self, runner: Lanes, result: TurnResult) {
@@ -295,6 +316,14 @@ impl Tab {
         });
     }
 
+    fn append_remote_line(&mut self, text: &str) {
+        self.append_record(TranscriptEntry::Owner {
+            text: text.to_string(),
+            btw: false,
+            remote: true,
+        });
+    }
+
     fn handle_action(&mut self, action: CommandAction) -> anyhow::Result<bool> {
         match action {
             CommandAction::None => {}
@@ -331,7 +360,8 @@ impl Tab {
             | CommandAction::SwitchTab(_)
             | CommandAction::CloseTab
             | CommandAction::OpenSessions
-            | CommandAction::ToggleMouse => {}
+            | CommandAction::ToggleMouse
+            | CommandAction::Remote(_) => {}
         }
     }
 
@@ -405,7 +435,13 @@ impl Tab {
         if !btw && self.runner.is_none() {
             return;
         }
-        self.append_record(TranscriptEntry::Owner { text, btw });
+        if !std::mem::take(&mut self.owner_recorded) {
+            self.append_record(TranscriptEntry::Owner {
+                text,
+                btw,
+                remote: false,
+            });
+        }
         let runs = session_runs(&self.main_repo, &self.transcript);
         let msgs = messages(&self.transcript);
         let waiting = if btw {
@@ -490,9 +526,11 @@ impl Tab {
 
     fn handle_go(&mut self) {
         if let Some(proposal) = self.chat.waiting_plan.take() {
+            self.chat.waiting_plan_id = None;
             self.start_run(proposal.goal, proposal.plan, false);
             return;
         }
+        self.chat.waiting_plan_id = None;
         let runs = session_runs(&self.main_repo, &self.transcript);
         if let Some(run_id) = runs.latest_resumable {
             self.resume_run(run_id);
@@ -614,6 +652,71 @@ impl Tab {
         }
         self.transcript.push(rec);
         self.chat.apply_transcript(&entry);
+        self.tap_record(&entry);
+    }
+
+    fn tap_record(&self, entry: &TranscriptEntry) {
+        let TranscriptEntry::Planner { text, plan, btw } = entry else {
+            return;
+        };
+        if let Some(proposal) = plan
+            && !*btw
+        {
+            let id = self.chat.waiting_plan_id.clone().unwrap_or_default();
+            self.tap_parts(&proposal_text(text, proposal, &id));
+            return;
+        }
+        self.tap(text);
+    }
+
+    fn tap_milestone(&self, record: &LogRecord) {
+        let LogEntry::State(event) = &record.entry else {
+            return;
+        };
+        let line = match event {
+            StateEvent::Run { run_id, goal, .. } => {
+                format!("run {run_id} started: {goal}")
+            }
+            StateEvent::Verdict {
+                verdict, summary, ..
+            } => {
+                let word = match verdict {
+                    onerig_core::plan::VerdictKind::Approve => "approve",
+                    onerig_core::plan::VerdictKind::Revise => "revise",
+                };
+                format!("reviewer: {word} — {summary}")
+            }
+            StateEvent::Paused { reason, message } => {
+                format!("paused ({}): {message}", pause_reason_word(*reason))
+            }
+            StateEvent::Done { branch } => format!("run done: {branch}"),
+            StateEvent::Failed { message } => format!("run failed: {message}"),
+            _ => return,
+        };
+        self.tap(&line);
+    }
+
+    fn tap(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(tap) = &self.outbound {
+            let _ = tap.tx.send(crate::remote::Outbound {
+                chat_id: tap.chat_id,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    fn tap_parts(&self, text: &str) {
+        if let Some(tap) = &self.outbound {
+            for part in crate::remote::split_outbound(text) {
+                let _ = tap.tx.send(crate::remote::Outbound {
+                    chat_id: tap.chat_id,
+                    text: part,
+                });
+            }
+        }
     }
 
     fn rebuild_runner(&mut self) {
@@ -751,6 +854,20 @@ pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {
     Ok((main, is_git))
 }
 
+fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
+    let mut text = String::new();
+    if !answer.trim().is_empty() {
+        text.push_str(answer.trim_end());
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("plan: {}", proposal.goal));
+    for (index, task) in proposal.plan.tasks.iter().enumerate() {
+        text.push_str(&format!("\nt{}: {}", index + 1, task.title));
+    }
+    text.push_str(&format!("\nreply /go {id} to approve"));
+    text
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -807,6 +924,7 @@ pub(super) mod test_support {
         let base = TabBase {
             config: config::load(&cfg_path, true).unwrap(),
             config_path: cfg_path,
+            remote_path: root.join("remote.toml"),
             main_repo: repo,
             data_home: data,
             stop: Halt::new(),
@@ -823,9 +941,26 @@ mod tests {
     use super::*;
     use crate::chat::render::View;
     use crate::chat::tabs::Screen;
+    use onerig_core::plan::{Plan, Task};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    fn proposal(goal: &str) -> Proposal {
+        Proposal {
+            goal: goal.into(),
+            plan: Plan {
+                tasks: vec![Task {
+                    id: "t1".into(),
+                    title: "Do it".into(),
+                    instructions: "Do it.".into(),
+                    acceptance: vec!["Done".into()],
+                    lane: None,
+                    from_owner: false,
+                }],
+            },
+        }
+    }
 
     struct Harness {
         _tmp: tempfile::TempDir,
@@ -992,6 +1127,7 @@ mod tests {
             chat: &h.tab.chat,
             bar: bar.line,
             modal: None,
+            remote: None,
         };
         term.draw(|f| render::render(&view, f)).unwrap();
 
@@ -1181,6 +1317,34 @@ mod tests {
             &h.tab.main_repo,
             &bytes
         ));
+    }
+
+    #[test]
+    fn each_proposal_gets_a_four_letter_id_and_a_revision_a_new_one() {
+        let mut h = make_harness(vec![], false, "p1");
+
+        h.tab.append_record(TranscriptEntry::Planner {
+            text: "first".into(),
+            plan: Some(proposal("one")),
+            btw: false,
+        });
+        let first = h.tab.chat.waiting_plan_id.clone().unwrap();
+        assert_eq!(first.len(), 4);
+        assert!(first.bytes().all(|byte| byte.is_ascii_lowercase()));
+
+        h.tab.append_record(TranscriptEntry::Planner {
+            text: "revised".into(),
+            plan: Some(proposal("two")),
+            btw: false,
+        });
+        let revised = h.tab.chat.waiting_plan_id.clone().unwrap();
+        assert_ne!(revised, first);
+
+        h.tab.append_record(TranscriptEntry::Run {
+            run: "r1".into(),
+            from_owner: false,
+        });
+        assert!(h.tab.chat.waiting_plan_id.is_none());
     }
 
     #[test]

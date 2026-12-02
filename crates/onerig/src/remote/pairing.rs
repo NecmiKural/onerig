@@ -12,7 +12,6 @@ const TRIES: u8 = 3;
 
 /// One pairing attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 offers a code from /remote pair.
 pub(crate) struct Pairing {
     code: String,
     shown_at: u64,
@@ -21,7 +20,6 @@ pub(crate) struct Pairing {
 
 /// The outcome of a `/pair <code>` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // PART 2 confirms, refuses or ends a pairing attempt.
 pub(crate) enum PairResult {
     Paired {
         chat_id: i64,
@@ -33,7 +31,6 @@ pub(crate) enum PairResult {
     Exhausted,
 }
 
-#[allow(dead_code)] // PART 2 offers and checks the pairing code.
 impl Pairing {
     /// Starts an attempt now; `now` is Unix milliseconds.
     pub(crate) fn offer(now: u64) -> Self {

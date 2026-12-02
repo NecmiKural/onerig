@@ -252,9 +252,11 @@ fn run_chat(
     let sessions = open_chat_session(&main_repo, &reopen)?;
     ensure_interactive_terminal()?;
     let resume = reopen.is_resume();
+    let remote_path = remote::remote_path(&default_config_path()?);
     let exit = chat::run(chat::ChatContext {
         config,
         config_path,
+        remote_path,
         main_repo,
         data_home: data_home.clone(),
         stop,
