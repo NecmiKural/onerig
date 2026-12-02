@@ -1,11 +1,16 @@
 # Status: where the work stands
 
-Last updated 2026-12-01 (v0.2.6). Update this file in the same
+Last updated 2026-12-02 (v0.2.7). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.2.6 is on crates.io (`onerig`, `onerig-core`), adding tabs
+- onerig 0.2.7 is on crates.io (`onerig`, `onerig-core`), adding the tab
+  bar and the mouse (step 27: click a tab, its `×` or `+ New`; the wheel
+  scrolls; `/mouse` or `[ui] mouse = false` gives text selection back) and
+  the continuation hand-over (step 29: after an attempt cut short, the next
+  hand-over lists the steps it took).
+- onerig 0.2.6 added tabs
   (step 25: several sessions in one screen, working at the same time, with
   `/new`, `/tab`, `/close`, `/sessions` and Ctrl-T/N/P) and the rig logo in the
   README and the chat banner (step 23b). It is the first version `/update`
