@@ -742,6 +742,25 @@ fn stored_report(f: &Fixture, remaining: f64, reset_at: Option<u64>, seen_at: u6
     store.save(&f.data).unwrap();
 }
 
+/// Writes one stored report per lane, each in the lane's own pool.
+fn stored_reports(f: &Fixture, reports: &[(&str, f64, u64)]) {
+    let mut store = crate::quota::QuotaStore::default();
+    for &(lane, remaining, reset_at) in reports {
+        let key = crate::quota::pool_key(&f.config.lanes[lane]);
+        store.record(
+            &key,
+            &[crate::runner::QuotaWindowReport {
+                window: crate::runner::QuotaWindow::SevenDay,
+                remaining_fraction: remaining,
+                reset_at: Some(reset_at),
+            }],
+            false,
+            NOW,
+        );
+    }
+    store.save(&f.data).unwrap();
+}
+
 #[test]
 fn two_lanes_without_an_account_share_an_exhausted_mark() {
     let mut f = fixture(r#"["w1", "w2"]"#, 5, vec![plan(1), fail("w1", "quota")]);
@@ -872,6 +891,73 @@ fn a_jobs_quota_event_is_written_to_the_store() {
     assert_eq!(report.remaining_fraction, 0.14);
     assert_eq!(report.reset_at, Some(reset));
     assert_eq!(report.window, Some(crate::runner::QuotaWindow::SevenDay));
+}
+
+// ---- step 14c: routing modes
+
+const HOUR: u64 = 3_600_000;
+
+#[test]
+fn smart_routing_sends_the_first_attempt_to_the_lane_that_resets_soonest() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w2", "a.txt"), approve()],
+    );
+    f.config.policy.routing = crate::config::Routing::Smart;
+    stored_reports(&f, &[("w1", 0.9, NOW + 7 * HOUR), ("w2", 0.8, NOW + HOUR)]);
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["lane"], "w2");
+    assert!(records.iter().any(|record| matches!(
+        &record.entry,
+        LogEntry::Policy(PolicyEvent::LaneSelected { lane, routing, .. })
+            if lane == "w2" && *routing == Some(crate::config::Routing::Smart)
+    )));
+}
+
+#[test]
+fn order_routing_is_the_default_and_leaves_the_mode_out_of_the_log() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    let modes: Vec<Option<crate::config::Routing>> = records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::Policy(PolicyEvent::LaneSelected { routing, .. }) => Some(*routing),
+            _ => None,
+        })
+        .collect();
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(Option::is_none));
+}
+
+#[test]
+fn a_pinned_task_ignores_routing() {
+    let mut f = fixture(r#"["w1", "w2"]"#, 5, vec![work("w1", "a.txt"), approve()]);
+    f.config.policy.routing = crate::config::Routing::Smart;
+    stored_reports(&f, &[("w1", 0.9, NOW + 7 * HOUR), ("w2", 0.8, NOW + HOUR)]);
+    let new = NewRun {
+        goal: "write a",
+        plan: Some(crate::plan::owner_plan("w1", "write a").unwrap()),
+        base: None,
+    };
+
+    let finished = f.start_with(new);
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(f.worker_jobs()[0]["lane"], "w1");
 }
 
 #[test]

@@ -108,6 +108,11 @@ model = "deepseek-flash"
 price = { input = 0.27, output = 1.10, cache_read = 0.07 }
 ```
 
+With quota reports from Claude Code and Antigravity, `[policy] routing`
+chooses worker lanes by quota instead of chain order: `"smart"` spends the
+lane whose window resets soonest, `"pace"` the one with the most left per
+hour until its reset. The default `"order"` keeps chain order.
+
 `[run] max_cost_usd = 5.0` pauses a run before its next job once the known
 cost reaches $5; `onerig resume` (or `/go`) allows another $5. Jobs whose
 cost is unknown do not count toward the limit, and the pause says how many
