@@ -153,27 +153,53 @@ impl Machine<'_> {
             return self.pause_for_human(&name);
         }
         let result = self.job(&name, Role::Worker, prompt, None);
-        self.note_guard_blocks();
+        let blocked = self.note_guard_blocks();
         self.note_left_folder();
-        let Some((outcome, text)) = result? else {
+        let stopped = result.as_ref().is_ok_and(|outcome| outcome.is_none());
+        let result = result?;
+        self.remember_attempt(&blocked, stopped)?;
+        let Some((outcome, text)) = result else {
             return Ok(());
         };
         self.after_worker(&name, outcome, &text)
     }
 
+    /// Keeps what the attempt did for the next lane's hand-over: its tool
+    /// calls, the commands the guard blocked, and the text of a stopped job.
+    fn remember_attempt(&mut self, blocked: &[String], stopped: bool) -> Result<(), RunError> {
+        let mut steps = std::mem::take(&mut self.job_steps);
+        steps.extend(blocked.iter().map(|command| Step {
+            name: "blocked".to_string(),
+            detail: command.clone(),
+        }));
+        if !steps.is_empty() {
+            self.state.last_steps = steps;
+        }
+        if stopped && !self.job_text.trim().is_empty() {
+            self.state.last_output_tail = prompt::output_tail(&self.job_text).to_string();
+        }
+        self.save()
+    }
+
     /// Each line the worker guard wrote becomes a blocked record; the file is
     /// removed so the next attempt starts clean.
-    fn note_guard_blocks(&mut self) {
+    fn note_guard_blocks(&mut self) -> Vec<String> {
         let path = self.state.worktree.join(".onerig").join("guard.log");
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
+            return Vec::new();
         };
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        let commands: Vec<String> = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        for command in &commands {
             self.note(LogEntry::Harness(HarnessEvent::Blocked {
-                command: line.to_string(),
+                command: command.clone(),
             }));
         }
         let _ = std::fs::remove_file(&path);
+        commands
     }
 
     /// Saves what the attempt left in a plain folder under a ref of its own, so
@@ -209,6 +235,7 @@ impl Machine<'_> {
                 diff_stat: &diff.stat,
                 diff: &diff.diff,
                 last_output: &state.last_output_tail,
+                steps: &state.last_steps,
             });
         Ok(prompt::worker_prompt(&WorkerPrompt {
             run_id: &state.run_id,
@@ -280,12 +307,17 @@ impl Machine<'_> {
                 message,
                 reset_at,
             } => {
-                let shown = if text.is_empty() {
-                    message.as_str()
-                } else {
-                    text
-                };
-                self.state.last_output_tail = prompt::output_tail(shown).to_string();
+                // A lane that said nothing says no more than the earlier one
+                // did; the reason alone already goes into the hand-over.
+                let keeps_earlier = text.is_empty() && !self.state.last_output_tail.is_empty();
+                if !keeps_earlier {
+                    let shown = if text.is_empty() {
+                        message.as_str()
+                    } else {
+                        text
+                    };
+                    self.state.last_output_tail = prompt::output_tail(shown).to_string();
+                }
                 self.state.last_end = Some(policy::last_end(kind));
                 self.after_failure(lane, kind, reset_at, message)
             }

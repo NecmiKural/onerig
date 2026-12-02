@@ -12,7 +12,7 @@ use crate::plan::{
     parse_verdict,
 };
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
-use crate::prompt::{self, Previous, WorkerPrompt};
+use crate::prompt::{self, Previous, Step, WorkerPrompt};
 use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, Runner};
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
@@ -289,6 +289,7 @@ fn new_state(
         approved: false,
         issues: Vec::new(),
         last_output_tail: String::new(),
+        last_steps: Vec::new(),
         job_seq: 0,
         lanes: BTreeMap::new(),
     }
@@ -456,6 +457,10 @@ struct Machine<'a> {
     probes: Probes,
     plan: Option<Plan>,
     state: State,
+    /// The text the last job sent, kept for a stop that discards its outcome.
+    job_text: String,
+    /// The tool calls the last job reported, for the next hand-over.
+    job_steps: Vec<Step>,
 }
 
 impl<'a> Machine<'a> {
@@ -490,6 +495,8 @@ impl<'a> Machine<'a> {
             probes,
             plan,
             state,
+            job_text: String::new(),
+            job_steps: Vec::new(),
         };
         machine.log_probes();
         machine
@@ -647,6 +654,7 @@ impl<'a> Machine<'a> {
         state.skipped.clear();
         state.issues.clear();
         state.last_output_tail.clear();
+        state.last_steps.clear();
         state.last_end = None;
         state.approved = false;
         self.set_phase(Phase::Executing);
@@ -746,6 +754,7 @@ impl<'a> Machine<'a> {
         };
         let (task, attempt) = (self.state.task_index, self.state.attempt);
         let mut texts: Vec<String> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
         let log = &mut self.log;
         let lock = &mut self.lock;
         // A lock that cannot be updated only weakens the orphan check of the
@@ -757,13 +766,21 @@ impl<'a> Machine<'a> {
                 let _ = lock.set_pgid(Some(pgid));
             },
             &mut |event| {
-                if let HarnessEvent::Text { text } = &event {
-                    texts.push(text.clone());
+                match &event {
+                    HarnessEvent::Text { text } => texts.push(text.clone()),
+                    HarnessEvent::Tool { name, detail } => steps.push(Step {
+                        name: name.clone(),
+                        detail: detail.clone(),
+                    }),
+                    _ => {}
                 }
                 log.record(task, attempt, Some(lane), LogEntry::Harness(event));
             },
         );
         let _ = self.lock.set_pgid(None);
+        let text = texts.join("\n");
+        self.job_text = text.clone();
+        self.job_steps = steps;
         if self.stop.is_set() {
             return Ok(None);
         }
@@ -773,7 +790,7 @@ impl<'a> Machine<'a> {
             Some(lane),
             LogEntry::Outcome(outcome.clone()),
         );
-        Ok(Some((outcome, texts.join("\n"))))
+        Ok(Some((outcome, text)))
     }
 
     // ---- ending

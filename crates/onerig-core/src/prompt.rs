@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::plan::{Issue, MAX_TASKS, Task};
 use crate::store::LastEnd;
 
@@ -56,7 +58,20 @@ pub struct Previous<'a> {
     pub diff_stat: &'a str,
     pub diff: &'a str,
     pub last_output: &'a str,
+    pub steps: &'a [Step],
 }
+
+/// One tool call or blocked command of an attempt, as the harness named it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub name: String,
+    pub detail: String,
+}
+
+/// The most steps a hand-over lists; older ones are left out.
+pub const MAX_STEPS: usize = 40;
+/// The most characters one step line may take, its `…` included.
+pub const MAX_STEP_CHARS: usize = 160;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerPrompt<'a> {
@@ -145,6 +160,12 @@ fn previous_parts(previous: &Previous<'_>) -> Vec<String> {
     if let Some(changes) = changes_text(previous.diff_stat, previous.diff) {
         parts.push(format!("# Changes so far\n{changes}"));
     }
+    if shows_steps(previous.reason) && !previous.steps.is_empty() {
+        parts.push(format!(
+            "# Steps the previous agent took\n{}",
+            steps_part(previous.steps)
+        ));
+    }
     if !previous.last_output.trim().is_empty() {
         parts.push(format!(
             "# Last output of the previous agent\n{}",
@@ -152,6 +173,53 @@ fn previous_parts(previous: &Previous<'_>) -> Vec<String> {
         ));
     }
     parts
+}
+
+/// A step list only helps a lane that takes over mid-task; after a review or a
+/// failed check the diff and the notes already say what was touched.
+fn shows_steps(reason: LastEnd) -> bool {
+    matches!(
+        reason,
+        LastEnd::Quota | LastEnd::Timeout | LastEnd::Failed | LastEnd::Interrupted
+    )
+}
+
+fn steps_part(steps: &[Step]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if steps.len() > MAX_STEPS {
+        lines.push("(earlier steps left out)".to_string());
+    }
+    lines.extend(
+        steps[steps.len().saturating_sub(MAX_STEPS)..]
+            .iter()
+            .map(step_line),
+    );
+    lines.join("\n")
+}
+
+fn step_line(step: &Step) -> String {
+    let name = one_line(&step.name);
+    let detail = one_line(&step.detail);
+    let line = if detail.is_empty() {
+        format!("- {name}")
+    } else {
+        format!("- {name} {detail}")
+    };
+    cut_step(&line)
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// Keeps a line at `MAX_STEP_CHARS` characters, marking the cut with `…`.
+fn cut_step(line: &str) -> String {
+    if line.chars().count() <= MAX_STEP_CHARS {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(MAX_STEP_CHARS - 1).collect();
+    cut.push('…');
+    cut
 }
 
 fn issues_part(issues: &[Issue]) -> String {
@@ -334,6 +402,31 @@ Do not run git commit.
         );
     }
 
+    fn step(name: &str, detail: &str) -> Step {
+        Step {
+            name: name.into(),
+            detail: detail.into(),
+        }
+    }
+
+    fn with_previous<'a>(
+        steps: &'a [Step],
+        reason: LastEnd,
+        last_output: &'a str,
+        task: &'a Task,
+    ) -> WorkerPrompt<'a> {
+        WorkerPrompt {
+            previous: Some(Previous {
+                reason,
+                diff_stat: "",
+                diff: "",
+                last_output,
+                steps,
+            }),
+            ..first_attempt(task)
+        }
+    }
+
     #[test]
     fn a_full_hand_over_has_every_part_in_order() {
         let task = task();
@@ -341,6 +434,7 @@ Do not run git commit.
             file: "src/http.rs".into(),
             note: "Retry also fires on 4xx.".into(),
         }];
+        let steps = [step("Read", "src/http.rs"), step("shell", "cargo test")];
         let input = WorkerPrompt {
             attempt: 1,
             previous: Some(Previous {
@@ -348,6 +442,7 @@ Do not run git commit.
                 diff_stat: " src/http.rs | 4 ++++\n",
                 diff: "+retry\n",
                 last_output: "I added the loop.\n",
+                steps: &steps,
             }),
             issues: &issues,
             tell_user_to_resume: true,
@@ -362,12 +457,129 @@ Do not run git commit.
              Another agent started this task and stopped (quota exhausted).\n\
              Its changes are already in this directory. Continue from them; do not start over.\n\n\
              # Changes so far\n src/http.rs | 4 ++++\n\n+retry\n\n\
+             # Steps the previous agent took\n\
+             - Read src/http.rs\n- shell cargo test\n\n\
              # Last output of the previous agent\nI added the loop.\n\n\
              # Review issues to fix\n- src/http.rs: Retry also fires on 4xx.\n\n\
              {INSTRUCTION}\
              When you are finished, tell the user to run: onerig resume 20261123-201500-a1f3\n"
         );
         assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn no_steps_means_no_steps_part() {
+        let task = task();
+
+        let prompt = worker_prompt(&with_previous(&[], LastEnd::Quota, "out", &task));
+
+        assert!(!prompt.contains("# Steps the previous agent took"));
+    }
+
+    #[test]
+    fn a_revise_or_failed_check_shows_no_steps() {
+        let task = task();
+        let steps = [step("Read", "src/http.rs")];
+
+        for reason in [LastEnd::Revise, LastEnd::Check] {
+            let prompt = worker_prompt(&with_previous(&steps, reason, "out", &task));
+
+            assert!(
+                !prompt.contains("# Steps the previous agent took"),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_steps_after_quota_are_listed_oldest_first() {
+        let task = task();
+        let steps = [
+            step("Read", "src/http.rs"),
+            step("Edit", "src/http.rs"),
+            step("shell", "cargo test"),
+        ];
+
+        let prompt = worker_prompt(&with_previous(&steps, LastEnd::Quota, "out", &task));
+
+        assert!(
+            prompt.contains(
+                "# Steps the previous agent took\n\
+                 - Read src/http.rs\n- Edit src/http.rs\n- shell cargo test\n\n\
+                 # Last output of the previous agent"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("(earlier steps left out)"));
+    }
+
+    #[test]
+    fn more_than_forty_steps_keep_the_last_forty_and_say_so() {
+        let steps: Vec<Step> = (0..=MAX_STEPS)
+            .map(|i| step(&format!("s{i}"), ""))
+            .collect();
+
+        let part = steps_part(&steps);
+
+        let lines: Vec<&str> = part.lines().collect();
+        assert_eq!(lines[0], "(earlier steps left out)");
+        assert_eq!(lines[1], "- s1");
+        assert_eq!(lines.last(), Some(&"- s40"));
+        assert_eq!(lines.len(), 1 + MAX_STEPS);
+        assert!(!part.contains("- s0\n"));
+    }
+
+    #[test]
+    fn exactly_forty_steps_after_quota_are_all_listed() {
+        let task = task();
+        let steps: Vec<Step> = (1..=MAX_STEPS)
+            .map(|i| step(&format!("s{i}"), ""))
+            .collect();
+
+        let prompt = worker_prompt(&with_previous(&steps, LastEnd::Quota, "out", &task));
+
+        assert!(!prompt.contains("(earlier steps left out)"), "{prompt}");
+        assert!(prompt.contains("- s1\n"), "{prompt}");
+        assert!(prompt.contains("- s40\n"), "{prompt}");
+        let listed = prompt
+            .lines()
+            .filter(|line| line.starts_with("- s"))
+            .count();
+        assert_eq!(listed, MAX_STEPS);
+    }
+
+    #[test]
+    fn a_step_line_of_exactly_160_chars_is_printed_whole() {
+        let detail = "x".repeat(MAX_STEP_CHARS - "- Read ".chars().count());
+        let whole = format!("- Read {detail}");
+        assert_eq!(whole.chars().count(), MAX_STEP_CHARS);
+
+        let line = step_line(&step("Read", &detail));
+
+        assert_eq!(line, whole);
+        assert!(!line.contains('…'), "{line}");
+    }
+
+    #[test]
+    fn a_long_step_is_cut_to_160_chars_with_an_ellipsis() {
+        let detail = "x".repeat(200);
+
+        let line = step_line(&step("Read", &detail));
+
+        assert_eq!(line.chars().count(), MAX_STEP_CHARS);
+        assert!(line.ends_with('…'), "{line}");
+    }
+
+    #[test]
+    fn a_detail_with_a_newline_stays_one_line() {
+        let line = step_line(&step("shell", "cargo test\ncargo build"));
+
+        assert_eq!(line, "- shell cargo test cargo build");
+    }
+
+    #[test]
+    fn an_empty_detail_prints_the_name_alone() {
+        assert_eq!(step_line(&step("Read", "")), "- Read");
     }
 
     #[test]
@@ -379,6 +591,7 @@ Do not run git commit.
                 diff_stat: "",
                 diff: "",
                 last_output: "  \n",
+                steps: &[],
             }),
             ..first_attempt(&task)
         };

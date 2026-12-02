@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::plan::{Issue, Plan, VerdictKind};
+use crate::prompt::Step;
 use crate::runner::{HarnessEvent, Outcome};
 
 /// Version of the `state.json` and `plan.json` format other tools may read.
@@ -55,6 +56,9 @@ pub struct State {
     pub approved: bool,
     pub issues: Vec<Issue>,
     pub last_output_tail: String,
+    /// What the last worker attempt did, for the next hand-over.
+    #[serde(default)]
+    pub last_steps: Vec<Step>,
     /// Numbers every job of the run; names the raw log files.
     pub job_seq: u64,
     pub lanes: BTreeMap<String, LaneMark>,
@@ -745,6 +749,23 @@ mod tests {
         assert_eq!(state.lanes["gemini"], LaneMark::default());
     }
 
+    #[test]
+    fn a_state_without_last_steps_still_loads() {
+        let text = json!({
+            "v": 1, "run_id": "20261123-201500-a1f3", "goal": "g", "updated_at": 1,
+            "repo": "/r", "worktree": "/w", "branch": "onerig/20261123-201500-a1f3",
+            "phase": "executing",
+            "task_index": 1, "task_base": "3f2a", "attempt": 1, "attempts_used": 1,
+            "lane": "deepseek", "unknown_streak": 0, "skipped": [], "last_end": "quota",
+            "approved": false, "issues": [], "last_output_tail": "", "job_seq": 1,
+            "lanes": {}
+        });
+
+        let state: State = serde_json::from_value(text).unwrap();
+
+        assert!(state.last_steps.is_empty());
+    }
+
     fn sample_state(run_id: &str, phase: Phase) -> State {
         State {
             v: STATE_VERSION,
@@ -769,6 +790,7 @@ mod tests {
             approved: false,
             issues: vec![],
             last_output_tail: String::new(),
+            last_steps: vec![],
             job_seq: 0,
             lanes: BTreeMap::new(),
         }

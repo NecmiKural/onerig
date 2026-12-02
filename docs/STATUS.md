@@ -66,7 +66,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 28 | Gateway lanes, first the `claude` harness: a lane may sit behind a model gateway on this computer (magpie, LiteLLM…) by `base_url`, so model and account changes inside it keep the conversation (design docs/designs/continuity/design_draft.md section 3) | to do, after step 27 (both change `config.rs`) |
 | 28b | `codex` behind a gateway (design section 4) | to do |
 | 28c | `opencode` behind a gateway (design section 4) | to do |
-| 29 | Continuation hand-over: after an attempt cut short (quota, time-out, failure, interruption), the next hand-over lists the steps that attempt took; an attempt without output no longer erases the earlier one's steps and text (design docs/designs/continuity/design_draft.md section 2) | in progress |
+| 29 | Continuation hand-over: after an attempt cut short (quota, time-out, failure, interruption), the next hand-over lists the steps that attempt took; an attempt without output no longer erases the earlier one's steps and text (design docs/designs/continuity/design_draft.md section 2) | done |
 | 30 | `doctor` says when a harness CLI has a newer version and how to update it the way it was installed (from magpie) | to do |
 | 31 | An onerig gateway of our own: a separate, optional companion (its own crate and binary, "an onerig plugin") that speaks the model APIs and works with onerig's lanes, so the core still never calls a model API (owner's idea, 2026-12-02; docs/designs/inspirations/magpie.md) | later |
 

@@ -186,6 +186,23 @@ impl Fixture {
         let dir = RunDir::open(&self.main, &finished.run_id).unwrap();
         std::fs::read_to_string(dir.handover_path(task, attempt)).unwrap()
     }
+
+    /// Stops the run once the hanging step has written `file` in the run's
+    /// worktree, so the stop lands inside the worker job and not during planning.
+    fn stop_once_written(&self, file: &str) -> thread::JoinHandle<()> {
+        let path = self
+            .data
+            .join("onerig/worktrees/shop")
+            .join(crate::store::run_id(NOW, 7))
+            .join(file);
+        let stop = self.stop.clone();
+        thread::spawn(move || {
+            while !path.exists() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            stop.stop();
+        })
+    }
 }
 
 fn plan(tasks: usize) -> Value {
@@ -207,6 +224,16 @@ fn work(lane: &str, file: &str) -> Value {
 fn fail(lane: &str, kind: &str) -> Value {
     json!({ "lane": lane, "outcome": { "type": "failed", "kind": kind,
             "message": format!("{kind} happened"), "reset_at": null } })
+}
+
+fn tool(name: &str, detail: &str) -> Value {
+    json!({ "type": "tool", "name": name, "detail": detail })
+}
+
+fn events_then_fail(lane: &str, events: Vec<Value>, kind: &str) -> Value {
+    json!({ "lane": lane, "events": events,
+            "outcome": { "type": "failed", "kind": kind,
+                         "message": format!("{kind} happened"), "reset_at": null } })
 }
 
 fn approve() -> Value {
@@ -319,6 +346,125 @@ fn quota_on_the_first_worker_moves_the_task_to_the_next_lane() {
 
     assert_eq!(finished.exit, Exit::Done);
     assert!(f.handover(&finished, 1, 2).contains("(quota exhausted)"));
+}
+
+#[test]
+fn the_next_lane_sees_the_steps_of_an_attempt_cut_short_by_quota() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![tool("read", "src/http.rs"), tool("edit", "src/http.rs")],
+                "quota",
+            ),
+            work("w2", "a.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let second = f.handover(&finished, 1, 2);
+    assert!(
+        second.contains("# Steps the previous agent took"),
+        "{second}"
+    );
+    assert!(second.contains("- read src/http.rs"), "{second}");
+    assert!(second.contains("- edit src/http.rs"), "{second}");
+}
+
+#[test]
+fn a_lane_without_output_keeps_the_earlier_steps_and_text() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![
+                    tool("read", "a.txt"),
+                    json!({ "type": "text", "text": "half done" }),
+                ],
+                "quota",
+            ),
+            fail("w2", "quota"),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let third = f.handover(&finished, 1, 3);
+    assert!(third.contains("- read a.txt"), "{third}");
+    assert!(third.contains("half done"), "{third}");
+}
+
+#[test]
+fn a_revise_shows_no_steps_and_keeps_out_the_reviewers_reads() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "writes": [["a.txt", "content\n"]],
+                    "events": [tool("Edit", "a.txt")],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            json!({ "lane": "review", "events": [tool("Grep", "retry")],
+                    "outcome": { "type": "done", "text": "", "structured":
+                                 { "verdict": "revise", "summary": "No.",
+                                   "issues": [{ "file": "a.txt", "note": "Again." }] } } }),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let second = f.handover(&finished, 1, 2);
+    assert!(
+        !second.contains("# Steps the previous agent took"),
+        "{second}"
+    );
+    assert_eq!(
+        finished.state.last_steps,
+        [Step {
+            name: "Edit".into(),
+            detail: "a.txt".into(),
+        }]
+    );
+}
+
+#[test]
+fn a_blocked_command_is_listed_after_the_tool_steps() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [[".onerig/guard.log", "git push\n"]],
+                    "events": [tool("read", "a.txt")],
+                    "outcome": { "type": "failed", "kind": "quota",
+                                 "message": "quota happened", "reset_at": null } }),
+            work("w2", "a.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let second = f.handover(&finished, 1, 2);
+    assert!(
+        second.contains("- read a.txt\n- blocked git push\n"),
+        "{second}"
+    );
 }
 
 #[test]
@@ -647,20 +793,7 @@ fn a_stop_during_a_worker_pauses_as_interrupted_and_resume_starts_a_new_attempt(
             approve(),
         ],
     );
-    // Stop only once the hanging step has written its file, so the stop lands
-    // inside the worker job and not during planning.
-    let half = f
-        .data
-        .join("onerig/worktrees/shop")
-        .join(crate::store::run_id(NOW, 7))
-        .join("half.txt");
-    let stop = f.stop.clone();
-    let stopper = thread::spawn(move || {
-        while !half.exists() {
-            thread::sleep(Duration::from_millis(10));
-        }
-        stop.stop();
-    });
+    let stopper = f.stop_once_written("half.txt");
 
     let first = f.start();
     stopper.join().unwrap();
@@ -671,6 +804,83 @@ fn a_stop_during_a_worker_pauses_as_interrupted_and_resume_starts_a_new_attempt(
 
     let second = f.resume();
     assert_eq!(second.exit, Exit::Done);
+}
+
+#[test]
+fn a_stopped_attempt_keeps_its_text_and_steps_for_the_next_hand_over() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "hang": true,
+                    "writes": [["half.txt", "x\n"]],
+                    "events": [tool("read", "a.txt"),
+                               json!({ "type": "text", "text": "partial work" })] }),
+        ],
+    );
+    let stopper = f.stop_once_written("half.txt");
+
+    let finished = f.start();
+    stopper.join().unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::Interrupted);
+    let handover = f.handover(&finished, 1, 2);
+    assert!(handover.contains("partial work"), "{handover}");
+    assert!(handover.contains("- read a.txt"), "{handover}");
+}
+
+#[test]
+fn a_stopped_attempt_without_text_keeps_the_earlier_tail() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "text", "text": "earlier text" })],
+                "quota",
+            ),
+            json!({ "lane": "w2", "hang": true, "writes": [["half.txt", "x\n"]] }),
+        ],
+    );
+    let stopper = f.stop_once_written("half.txt");
+
+    let finished = f.start();
+    stopper.join().unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::Interrupted);
+    let handover = f.handover(&finished, 1, 3);
+    assert!(handover.contains("earlier text"), "{handover}");
+}
+
+#[test]
+fn a_newer_text_replaces_the_older_one() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "text", "text": "first" })],
+                "quota",
+            ),
+            events_then_fail(
+                "w2",
+                vec![json!({ "type": "text", "text": "second" })],
+                "quota",
+            ),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let third = f.handover(&finished, 1, 3);
+    assert!(third.contains("second"), "{third}");
+    assert!(!third.contains("first"), "{third}");
 }
 
 #[test]

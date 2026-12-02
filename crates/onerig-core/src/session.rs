@@ -356,6 +356,7 @@ mod tests {
             approved: false,
             issues: vec![],
             last_output_tail: String::new(),
+            last_steps: Vec::new(),
             job_seq: 0,
             lanes: BTreeMap::<String, LaneMark>::new(),
         };
