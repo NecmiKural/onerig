@@ -133,6 +133,24 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(temporary)
 }
 
+/// A spawn failure's message. Windows runs a `.cmd` or `.bat` program through
+/// `cmd.exe`, which refuses an argument it cannot quote; that becomes a
+/// message naming the argument instead of a bare "incorrect parameter".
+fn spawn_failure(program: &Path, args: &[String], error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::InvalidInput {
+        let problem = args.iter().position(|arg| arg.contains('"')).map_or_else(
+            || "an argument cannot be quoted".to_string(),
+            |index| format!("argument {} contains a quote character", index + 1),
+        );
+        return format!(
+            "cannot start {}: {problem}; Windows cannot pass it through cmd.exe for a .cmd or \
+             .bat program: {error}",
+            program.display()
+        );
+    }
+    format!("cannot start {}: {error}", program.display())
+}
+
 /// An exact variable name, or a prefix followed by `*`.
 fn is_removed(name: &OsStr, patterns: &[String]) -> bool {
     let Some(name) = name.to_str() else {
@@ -301,7 +319,7 @@ impl Job {
         command.envs(spawn.env_set.iter().map(|(k, v)| (k, v)));
         let mut child = command
             .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", spawn.program.display()))?;
+            .map_err(|e| spawn_failure(&spawn.program, &spawn.args, &e))?;
         feed_stdin(&mut child, spawn.stdin.clone());
         let pieces = read_pipes(&mut child);
         let now = Instant::now();
@@ -972,5 +990,33 @@ mod pathext_tests {
 
         assert_eq!(which(&file), Some(file.clone()));
         assert_eq!(which(&dir.path().join("missing")), None);
+    }
+}
+
+#[cfg(test)]
+mod spawn_failure_tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_input_names_the_argument_windows_cannot_quote() {
+        let error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad parameter");
+        let args = ["plain".to_string(), "\"quoted\"".to_string()];
+
+        let message = spawn_failure(Path::new("worker.cmd"), &args, &error);
+
+        assert!(message.contains("worker.cmd"), "{message}");
+        assert!(message.contains("argument 2"), "{message}");
+        assert!(message.contains("cmd.exe"), "{message}");
+        assert!(message.contains("bad parameter"), "{message}");
+    }
+
+    #[test]
+    fn another_spawn_error_keeps_the_program_and_the_system_message() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+
+        let message = spawn_failure(Path::new("/missing/tool"), &[], &error);
+
+        assert!(message.contains("/missing/tool"), "{message}");
+        assert!(!message.contains("cmd.exe"), "{message}");
     }
 }

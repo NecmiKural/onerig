@@ -93,6 +93,22 @@ reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
 
+### Any command line tool as a lane
+
+A tool that reads a prompt on stdin and writes its answer to stdout can be
+a lane without an adapter:
+
+```toml
+[lanes.local]
+harness = "command"
+command = ["llm", "-m", "qwen-coder"]   # run as written, no shell
+probe = ["llm", "--version"]            # optional
+quota_signs = ["rate limit"]            # optional: these failures move on
+idle_timeout = "10m"                    # optional, for tools that answer at the end
+```
+
+As a planner or reviewer it must answer with the JSON it is asked for.
+
 ### Tokens, cost and a cost brake
 
 The panel, the dashboard and `--plain` show each run's tokens and its

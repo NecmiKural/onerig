@@ -149,6 +149,7 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
         HarnessKind::Pi => None,
+        HarnessKind::Command => None,
         HarnessKind::Fake => None,
     }
 }
@@ -195,6 +196,11 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
             && mode == Mode::Direct
             && spec.accept_vendor_terms_risk,
         script: None,
+        command: Vec::new(),
+        probe: None,
+        quota_signs: Vec::new(),
+        auth_signs: Vec::new(),
+        idle_timeout: None,
         price: None,
     }
 }
@@ -268,7 +274,7 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
     let takes_account = match lane.harness {
         HarnessKind::Claude | HarnessKind::OpenCode => true,
         HarnessKind::Codex => lane.provider == Some(CodexProvider::Openai),
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => false,
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => false,
     };
     lane.account = if same_harness && takes_account && lane.base_url.is_none() {
         previous.account.clone()
@@ -452,6 +458,11 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                command: Vec::new(),
+                probe: None,
+                quota_signs: Vec::new(),
+                auth_signs: Vec::new(),
+                idle_timeout: None,
                 price: None,
             },
         );
@@ -757,6 +768,18 @@ mod tests {
             None
         );
         assert_eq!(move_chain_lane(&mut config, RoleSlot::Worker, 0, 0), None);
+    }
+
+    #[test]
+    fn a_command_lane_has_no_provider() {
+        let config = parse(
+            "[roles]\nplanner = [\"local\"]\nreviewer = [\"local\"]\nworker = [\"local\"]\n\n\
+             [lanes.local]\nharness = \"command\"\ncommand = [\"llm\"]\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(provider_of(&config.lanes["local"]), None);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::command::Command as CommandAdapter;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
@@ -156,6 +157,7 @@ fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
         HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane, data_home))),
         HarnessKind::Pi => Ok(Box::new(Pi::new(name, lane, data_home))),
+        HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
 }
@@ -178,7 +180,7 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         HarnessKind::Claude => &["auth", "login"],
         HarnessKind::Codex => &["login"],
         HarnessKind::OpenCode => &["auth", "login"],
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => {
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => {
             let harness = lane.harness.name();
             return Err(format!(
                 "lane {name}: {harness} has no login command onerig can run; sign in with \
@@ -366,6 +368,30 @@ mod tests {
         assert_eq!(lanes.quota("flash"), None);
     }
 
+    #[test]
+    fn a_command_lane_gets_its_adapter() {
+        let text = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["local"]
+
+[lanes.plan]
+harness = "claude"
+model = "sonnet"
+
+[lanes.local]
+harness = "command"
+command = ["llm", "-m", "qwen-coder"]
+"#;
+        let config = config::parse(text, false).unwrap();
+        let stop = Halt::new();
+
+        let mut lanes = Lanes::build(&config, &stop, Path::new("."), Path::new("/data")).unwrap();
+
+        assert_eq!(lanes.quota("local"), None);
+    }
+
     fn can_move_to_a_thread<T: Send>() {}
 
     #[cfg(unix)]
@@ -450,6 +476,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         }
     }

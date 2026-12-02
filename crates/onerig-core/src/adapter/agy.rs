@@ -386,6 +386,11 @@ mod tests {
             quota_group: Some(group.into()),
             accept_vendor_terms_risk: true,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         })
     }

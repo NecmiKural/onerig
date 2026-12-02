@@ -310,6 +310,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: true,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
             base_url: Some("http://127.0.0.1:4143/v1".into()),
         }

@@ -103,17 +103,21 @@ impl Runner for HarnessRunner {
             return Outcome::failed(FailureKind::Unknown, format!("lane {lane} has no adapter"));
         };
         let spawn = with_guard(adapter.spawn(job), self.guard.as_deref(), job);
+        let limits = Limits {
+            idle: adapter.idle_timeout().unwrap_or(self.limits.idle),
+            total: self.limits.total,
+        };
         let ended = process::run(
             &spawn,
             &job.cwd,
-            self.limits,
+            limits,
             &self.stop,
             on_spawn,
             &mut |line| {
                 adapter.parse(line).into_iter().for_each(&mut *on_event);
             },
         );
-        let (outcome, output) = judge(adapter.as_ref(), job, ended, self.limits);
+        let (outcome, output) = judge(adapter.as_ref(), job, ended, limits);
         let failed = matches!(&outcome, Outcome::Failed { .. });
         if let Some(output) = &output
             && (failed || self.keep_raw)
@@ -595,6 +599,54 @@ mod tests {
         fn outcome(&self, _: &Job, _: &Output) -> Outcome {
             Outcome::failed(FailureKind::Unknown, String::new())
         }
+    }
+
+    #[test]
+    fn a_lane_idle_timeout_overrides_the_runners_idle_limit() {
+        use crate::config::{Effort, HarnessKind, Lane, Mode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane = Lane {
+            harness: HarnessKind::Command,
+            bin: "/bin/sh".into(),
+            provider: None,
+            model: None,
+            base_url: None,
+            account: None,
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: Some(Duration::from_millis(200)),
+            price: None,
+        };
+        let adapters: BTreeMap<String, Box<dyn Adapter>> = BTreeMap::from([(
+            "lane".to_string(),
+            Box::new(crate::adapter::command::Command::new(&lane)) as Box<dyn Adapter>,
+        )]);
+        let mut runner = HarnessRunner::new(
+            adapters,
+            ROOMY,
+            Halt::new(),
+            std::env::temp_dir(),
+            None,
+            false,
+        );
+        let started = std::time::Instant::now();
+
+        let outcome = runner.run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {});
+
+        assert_eq!(
+            outcome,
+            Outcome::failed(FailureKind::Timeout, "no output for 0 s".to_string())
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     fn can_move_to_a_thread<T: Send>() {}
