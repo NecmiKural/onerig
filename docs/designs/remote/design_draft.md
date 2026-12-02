@@ -240,21 +240,40 @@ lanes = []                               # as [telegram] lanes
 
 ### 3.2 Server
 
-- `tiny_http` (synchronous, no async runtime, a few hundred KB), on one
-  thread per chat screen. It wakes every 250 ms (`recv_timeout`) to check
-  the shared quit flag and is not joined at shutdown, like the poller.
+- `tiny_http` 0.12 (synchronous, no async runtime), on one thread per chat
+  screen. It wakes every 250 ms (`recv_timeout`) to check the shared quit
+  flag and is not joined at shutdown, like the poller.
+- The routing function never blocks. For `/events` with nothing new it
+  returns `Wait { after }`, and the loop parks that request in a list; on
+  each tick, and when a new outbound message arrives, it answers every
+  parked request that is ready or has waited 20 s. At most 4 parked polls
+  per session and 16 in all; beyond that, 429. So `/send` and `/pair` are
+  answered while polls wait.
+- One port, several screens: the first chat screen that binds `listen`
+  serves the page; another shows "web: another onerig screen is serving
+  <listen>" in `/remote` and does not retry.
+- 100.64.0.0/10 is also carrier-grade NAT space, so the range rule is a
+  guard against mistakes, not proof the address is Tailscale's. Cookies are
+  not separated by port, so another service on the same host name would
+  receive `onerig_session`; accepted, since that host is the owner's.
 - Plain HTTP: Tailscale already encrypts the traffic, and loopback never
   leaves the computer. So the cookie cannot be `Secure`; the address rule of
   3.1 is what keeps it off open networks.
-- A request is answered only if its `Host` header is exactly the `listen`
-  address or one of `host_names`, each with the port (against DNS
-  rebinding); any other gets 421.
+- A request is answered only if its `Host` header is the `listen` address
+  or one of `host_names`, each with the port (against DNS rebinding); host
+  names compare without case, and an IPv6 address is matched in brackets
+  (`[fd7a:…]:8765`). Any other gets 421.
 - Every `POST` must also carry an `Origin` of `http://` plus an allowed
-  host and the port (against cross-site requests); any other gets 403.
-- Every response carries `Content-Security-Policy: default-src 'self'`,
-  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
-  `Cache-Control: no-store`.
-- Request bodies are limited to 16 KiB; a larger one gets 413.
+  host and the port (against cross-site requests); a missing `Origin`, the
+  value `null` or any other gets 403. Serving through `tailscale serve`
+  (HTTPS in front of loopback) is not supported in step 26b.
+- Every response carries `Content-Security-Policy: default-src 'self';
+  frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`; JSON replies are `application/json`.
+- Request bodies are limited to 16 KiB: a `Content-Length` above it gets
+  413 at once, and the body is read through a 16 KiB + 1 limit, so a
+  chunked body is capped too.
 
 ### 3.3 Pairing and sessions
 
@@ -269,6 +288,12 @@ lanes = []                               # as [telegram] lanes
   session is checked by hashing the cookie and comparing in constant time.
 - `/remote unpair web` deletes every session. `/remote unpair` alone stays
   Telegram's.
+- `web-sessions.json` is written atomically (a temporary file, then a
+  rename), read again when a cookie is not found (another onerig may have
+  paired), and holds at most 10 sessions; the oldest goes first. The
+  pairing code is compared in constant time too (`subtle`).
+- Direct dependencies at versions already in `Cargo.lock`: `getrandom` 0.3,
+  `sha2` 0.10, `subtle` 2.6.
 - Draft 2's pairing codes and proposal ids came from the clock; codes and
   session ids now come from `getrandom` for Telegram too.
 
@@ -276,7 +301,8 @@ lanes = []                               # as [telegram] lanes
 
 | Request | Session | Does |
 |---|---|---|
-| `GET /` | no | the page (HTML, CSS and script inline, from the binary) |
+| `GET /` | no | the page's HTML, from the binary |
+| `GET /app.js`, `GET /app.css` | no | its script and style, from the binary, so the CSP needs no inline exception |
 | `POST /pair` `{"code"}` | no | 3.3 |
 | `GET /events?after=<n>` | yes | the outbound messages after number `n`, waiting up to 20 s for one (long poll); `{"messages":[{"n","text"}], "status"}` |
 | `POST /send` `{"text"}` | yes | one line, parsed with `parse_command(text, web.lanes)` and handled as a Telegram line is (2.4), with `you (remote)` in the tab |
@@ -284,7 +310,14 @@ lanes = []                               # as [telegram] lanes
 
 Without a valid session, `/events` and `/send` get 401 and the page shows
 the pairing field. The server keeps the last 200 outbound messages, numbered,
-so a phone that wakes up gets what it missed.
+so a phone that wakes up gets what it missed. Each `/events` reply carries a
+`boot` id, random per server start; a page that sees a new `boot`, or an
+`after` larger than the last number, starts again from the oldest kept
+message.
+
+The page puts every message and status into the document with
+`textContent`, never `innerHTML`, since outbound text comes from model
+output and repository content.
 
 ### 3.5 Shared with step 26
 
@@ -321,8 +354,17 @@ so a phone that wakes up gets what it missed.
 - Sessions: pairing with the right code sets the cookie attributes of 3.3;
   wrong codes, expiry and the fourth try; only the hash is in the file;
   unpair removes every session; an expired session is refused.
-- `/events` returns messages after `n`, waits when there are none, and keeps
-  the last 200.
+- `/events` returns messages after `n`, parks when there are none, and keeps
+  the last 200; a new `boot` or a too-large `n` starts from the oldest.
+- Parking: `/send` is answered while polls are parked; the 5th poll of one
+  session and the 17th in all get 429; a parked poll is answered at 20 s.
+- Host and Origin: case, IPv6 in brackets, `Origin: null`.
+- Body: a large `Content-Length` and a large chunked body both get 413.
+- The page: `app.js` uses no `innerHTML`, `eval` or inline handlers (a test
+  reads the file); outbound text `<img src=x onerror=alert(1)>` is returned
+  as JSON text, not markup.
+- Sessions file: atomic write, reload on a miss, at most 10.
+- A second screen on the same `listen` reports the port in use.
 - Screen: a web line reaches the target tab like a Telegram line; outbound
   reaches both channels; the badge names both.
 - One test starts the real server on `127.0.0.1:0`, pairs and sends a line,
