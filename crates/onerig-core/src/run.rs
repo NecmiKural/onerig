@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Roles};
 use crate::halt::Halt;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
@@ -65,12 +65,18 @@ pub enum RunError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Lock(#[from] LockError),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
     #[error("lane {lane} cannot run: {message}")]
     Probe { lane: String, message: String },
     #[error("there is no run to resume in this repository")]
     NothingToResume,
     #[error("run {0} has already finished")]
     AlreadyFinished(String),
+    #[error("there is no profile named {0}")]
+    MissingProfile(String),
+    #[error("the run's profile names lane {lane}, which is no longer in the configuration")]
+    MissingRunLane { lane: String },
 }
 
 /// What a new run starts from.
@@ -98,6 +104,22 @@ pub fn start<'a>(
     start_with(config, cwd, new, env)
 }
 
+/// Starts a new run for `goal` using `profile`'s chains for this run only.
+pub fn start_profile<'a>(
+    config: &'a Config,
+    cwd: &Path,
+    goal: &str,
+    profile: &str,
+    env: Env<'a>,
+) -> Result<Finished, RunError> {
+    let new = NewRun {
+        goal,
+        plan: None,
+        base: None,
+    };
+    start_with_profile(config, cwd, new, Some(profile), env)
+}
+
 /// Starts a new run as `new` describes.
 pub fn start_with<'a>(
     config: &'a Config,
@@ -105,13 +127,27 @@ pub fn start_with<'a>(
     new: NewRun<'_>,
     env: Env<'a>,
 ) -> Result<Finished, RunError> {
+    start_with_profile(config, cwd, new, None, env)
+}
+
+fn start_with_profile<'a>(
+    config: &'a Config,
+    cwd: &Path,
+    new: NewRun<'_>,
+    profile: Option<&str>,
+    env: Env<'a>,
+) -> Result<Finished, RunError> {
     let (main, is_git) = env.git.workspace(cwd)?;
     if is_git {
         env.git.preflight(&main)?;
     }
-    let probes = probe_lanes(config, env.runner)?;
+    let run_roles = profile_roles(config, profile)?;
+    let roles = chains(config, run_roles.as_ref());
+    let probes = probe_lanes(config, roles, env.runner)?;
     let (dir, lock, mut state, git, folder_lock) =
         create_run(&env, main, is_git, new.goal, new.base)?;
+    state.run_roles = run_roles;
+    state.run_profile = profile.map(str::to_string);
     state.cost_allowance_micros = config.run.max_cost_usd.and_then(config::usd_micros);
     let mut machine = Machine::new(
         config,
@@ -204,7 +240,9 @@ pub fn resume<'a>(
 ) -> Result<Finished, RunError> {
     let (dir, lock, mut state) = open_run(env.git, cwd, run_id)?;
     let (git, folder_lock) = resume_git(&env, &state)?;
-    let probes = probe_lanes(config, env.runner)?;
+    check_run_roles(&state, config)?;
+    let roles = chains(config, state.run_roles.as_ref());
+    let probes = probe_lanes(config, roles, env.runner)?;
     let plan = state.task_index.map(|_| dir.read_plan()).transpose()?;
     prepare_resume(&mut state, config);
     let mut machine = Machine::new(
@@ -299,6 +337,8 @@ fn new_state(
         lanes: BTreeMap::new(),
         usage: BTreeMap::new(),
         cost_allowance_micros: None,
+        run_roles: None,
+        run_profile: None,
     }
 }
 
@@ -333,18 +373,62 @@ fn prepare_resume(state: &mut State, config: &Config) {
     state.attempts_used = 0;
 }
 
+/// The chains a run uses: the ones it kept from a profile, else `[roles]`.
+fn chains<'c>(config: &'c Config, run_roles: Option<&'c Roles>) -> &'c Roles {
+    run_roles.unwrap_or(&config.roles)
+}
+
+/// The chains a named profile gives, checked against the lanes; `None` when
+/// no profile was asked for.
+fn profile_roles(config: &Config, profile: Option<&str>) -> Result<Option<Roles>, RunError> {
+    let Some(name) = profile else {
+        return Ok(None);
+    };
+    let roles = config
+        .profiles
+        .get(name)
+        .cloned()
+        .ok_or_else(|| RunError::MissingProfile(name.to_string()))?;
+    let mut checked = config.clone();
+    checked.roles = roles.clone();
+    config::check_profiles(&checked)?;
+    Ok(Some(roles))
+}
+
+/// A run that kept its own chains refuses to resume when a lane it names is
+/// gone from the configuration.
+fn check_run_roles(state: &State, config: &Config) -> Result<(), RunError> {
+    let Some(roles) = &state.run_roles else {
+        return Ok(());
+    };
+    for lane in roles
+        .planner
+        .iter()
+        .chain(&roles.reviewer)
+        .chain(&roles.worker)
+    {
+        if !config.lanes.contains_key(lane) {
+            return Err(RunError::MissingRunLane { lane: lane.clone() });
+        }
+    }
+    Ok(())
+}
+
 /// At least one planner lane and one reviewer lane must pass preflight; a
 /// worker lane that fails its probe is only unavailable. Manual and off lanes
 /// are never probed.
-fn probe_lanes(config: &Config, runner: &mut dyn Runner) -> Result<Probes, RunError> {
+fn probe_lanes(
+    config: &Config,
+    roles: &Roles,
+    runner: &mut dyn Runner,
+) -> Result<Probes, RunError> {
     let mut probes = Probes::default();
     let mut seen = HashSet::new();
-    for name in config
-        .roles
+    for name in roles
         .planner
         .iter()
-        .chain(&config.roles.reviewer)
-        .chain(&config.roles.worker)
+        .chain(&roles.reviewer)
+        .chain(&roles.worker)
     {
         if !seen.insert(name.clone()) {
             continue;
@@ -359,8 +443,8 @@ fn probe_lanes(config: &Config, runner: &mut dyn Runner) -> Result<Probes, RunEr
         }
         probes.results.push((name.clone(), result));
     }
-    require_usable_role(&config.roles.planner, &probes)?;
-    require_usable_role(&config.roles.reviewer, &probes)?;
+    require_usable_role(&roles.planner, &probes)?;
+    require_usable_role(&roles.reviewer, &probes)?;
     Ok(probes)
 }
 
@@ -574,6 +658,11 @@ impl<'a> Machine<'a> {
         (self.clock)()
     }
 
+    /// The chains this run uses: its own from `--profile`, else `[roles]`.
+    fn roles(&self) -> &Roles {
+        chains(self.config, self.state.run_roles.as_ref())
+    }
+
     fn note(&mut self, entry: LogEntry) {
         let lane = self.state.lane.clone();
         self.log.record(
@@ -685,7 +774,7 @@ impl<'a> Machine<'a> {
         if !self.brake(Phase::Planning)? {
             return Ok(());
         }
-        let lanes = self.config.roles.planner.clone();
+        let lanes = self.roles().planner.clone();
         let prompt = prompt::planner_prompt(&self.state.goal);
         match self.ask(&lanes, Role::Planner, &prompt, PLAN_SCHEMA, parse_plan)? {
             Asked::Answer(plan) => self.accept_plan(plan),

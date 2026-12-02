@@ -1,6 +1,7 @@
 //! Interactive chat screen loop, session replay, background workers, and
 //! `/model` config persistence (design sections 5, 6, 8 and 9).
 
+mod config_cmd;
 pub mod format;
 pub mod picker;
 mod remote;
@@ -186,6 +187,8 @@ struct Tab {
     owner_recorded: bool,
     /// Set only on the remote target tab; what it does is sent to the phone.
     outbound: Option<OutboundTap>,
+    /// A project revision `/config undo` showed and `/config undo yes` restores.
+    pending_undo: Option<config_cmd::PendingUndo>,
 }
 
 impl Tab {
@@ -219,6 +222,7 @@ impl Tab {
             rx,
             owner_recorded: false,
             outbound: None,
+            pending_undo: None,
         };
         tab.chat.session_usage = session_usage;
         tab.chat
@@ -421,6 +425,12 @@ impl Tab {
             CommandAction::None
             | CommandAction::OpenModelPicker
             | CommandAction::SaveConfig(_, _)
+            | CommandAction::ConfigHistory
+            | CommandAction::ConfigUndo
+            | CommandAction::ConfigUndoYes
+            | CommandAction::Profiles
+            | CommandAction::ProfileApply(_)
+            | CommandAction::ProfileSave(_)
             | CommandAction::StopMain
             | CommandAction::Update
             | CommandAction::Quit
@@ -453,14 +463,26 @@ impl Tab {
         );
     }
 
-    /// Saves the configuration and rebuilds this tab's runner; true means both
-    /// happened, so the screen can rebuild the other tabs too.
+    /// Checks profiles, keeps the current file as a revision, and saves; true
+    /// means both the save and this tab's rebuild happened, so the screen can
+    /// rebuild the other tabs too.
     fn apply_new_config(&mut self, new_cfg: Config, summary: &str) -> bool {
+        if let Err(err) = config::check_profiles(&new_cfg) {
+            self.chat.push_system(&format!("cannot save config: {err}"));
+            return false;
+        }
+        if let Err(err) =
+            onerig_core::config_history::keep(&self.data_home, &self.config_path, summary)
+        {
+            self.chat
+                .push_system(&format!("cannot keep a config revision: {err}"));
+            return false;
+        }
         if let Err(err) = config::save(&self.config_path, &new_cfg) {
             self.chat.push_system(&format!("cannot save config: {err}"));
             return false;
         }
-        if self.config_path == onerig_core::project_config::local_path(&self.main_repo) {
+        if self.is_project_config() {
             let approved = std::fs::read(&self.config_path).and_then(|bytes| {
                 onerig_core::project_config::approve(&self.data_home, &self.main_repo, &bytes)
             });
@@ -474,6 +496,7 @@ impl Tab {
             Ok(runner) => {
                 self.config = new_cfg;
                 self.runner = Some(runner);
+                self.pending_undo = None;
                 self.chat.refresh_config(&self.config);
                 self.chat
                     .refresh_quota(&self.config, &self.data_home, now_ms());
@@ -490,14 +513,32 @@ impl Tab {
         }
     }
 
-    /// Takes a configuration saved by another tab: no file write, just this
-    /// tab's runner and panel.
-    fn reload_config(&mut self, config: &Config) {
-        self.config = config.clone();
+    fn is_project_config(&self) -> bool {
+        self.config_path == onerig_core::project_config::local_path(&self.main_repo)
+    }
+
+    /// Takes a configuration this tab wrote: no file write, just this tab's
+    /// runner and panel.
+    fn adopt_config(&mut self, config: Config) {
+        self.pending_undo = None;
+        self.config = config;
         self.rebuild_runner();
         self.chat.refresh_config(&self.config);
         self.chat
             .refresh_quota(&self.config, &self.data_home, now_ms());
+    }
+
+    /// Takes a configuration saved by another tab: an open `/model` picker
+    /// holds the old copy and must close, and the tab says why it changed.
+    fn reload_config(&mut self, config: &Config) {
+        let closed_picker = self.chat.picker.take().is_some();
+        self.adopt_config(config.clone());
+        let text = if closed_picker {
+            "the configuration changed in another tab; the /model picker was closed"
+        } else {
+            "the configuration changed in another tab"
+        };
+        self.chat.push_system(text);
     }
 
     /// The first line of the first non-btw owner message, or `new session`.
@@ -1245,6 +1286,9 @@ mod tests {
                 .unwrap()
                 .contains("saved config: max_attempts=7")
         );
+        let revisions =
+            onerig_core::config_history::list(&h.tab.data_home, &h.tab.config_path).unwrap();
+        assert_eq!(revisions[0].summary, "max_attempts=7");
     }
 
     #[test]

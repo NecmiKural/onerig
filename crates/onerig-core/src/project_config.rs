@@ -71,6 +71,14 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         }
         lines.push(line);
     }
+    for (name, roles) in &config.profiles {
+        lines.push(format!(
+            "  profile {name}: planner {}, reviewer {}, worker {}",
+            roles.planner.join(", "),
+            roles.reviewer.join(", "),
+            roles.worker.join(", ")
+        ));
+    }
     if let Some(command) = &config.run.check {
         lines.push(format!("  check: {command}"));
     }
@@ -265,6 +273,25 @@ accept_vendor_terms_risk = true
         assert!(
             lines.contains(
                 &"  lane pool: claude (bin claude) - base_url http://127.0.0.1:3425".to_string()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_summary_lists_the_profile_names_and_their_chains() {
+        let text = format!(
+            "{BASE}\n[profiles.cheap]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\n\
+             worker = [\"deepseek\"]\n"
+        );
+        let config = crate::config::parse(&text, true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert!(
+            lines.contains(
+                &"  profile cheap: planner plan, reviewer review, worker deepseek".to_string()
             ),
             "{lines:?}"
         );

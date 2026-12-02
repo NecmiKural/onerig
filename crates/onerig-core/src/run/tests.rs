@@ -126,6 +126,7 @@ enum Call<'c> {
     Start,
     Resume(Option<&'c str>),
     StartWith(NewRun<'c>),
+    StartProfile(&'c str),
 }
 
 impl Fixture {
@@ -171,6 +172,9 @@ impl Fixture {
             Call::Start => start(&self.config, cwd, "the goal", env),
             Call::Resume(id) => resume(&self.config, cwd, id, env),
             Call::StartWith(new) => start_with(&self.config, cwd, new, env),
+            Call::StartProfile(profile) => {
+                start_profile(&self.config, cwd, "the goal", profile, env)
+            }
         }
     }
 
@@ -180,6 +184,10 @@ impl Fixture {
 
     fn start(&self) -> Finished {
         self.go(Call::Start, &self.main).0.unwrap()
+    }
+
+    fn start_profile(&self, profile: &str) -> Finished {
+        self.go(Call::StartProfile(profile), &self.main).0.unwrap()
     }
 
     fn resume(&self) -> Finished {
@@ -238,13 +246,17 @@ impl Fixture {
 }
 
 fn plan(tasks: usize) -> Value {
+    plan_on("plan", tasks)
+}
+
+fn plan_on(lane: &str, tasks: usize) -> Value {
     let tasks: Vec<Value> = (1..=tasks)
         .map(|i| {
             json!({ "id": format!("t{i}"), "title": format!("Task {i}"),
                     "instructions": "Do it.", "acceptance": ["It is done"] })
         })
         .collect();
-    json!({ "lane": "plan", "outcome": { "type": "done", "text": "", "structured": { "tasks": tasks } } })
+    json!({ "lane": lane, "outcome": { "type": "done", "text": "", "structured": { "tasks": tasks } } })
 }
 
 fn work(lane: &str, file: &str) -> Value {
@@ -275,7 +287,11 @@ fn events_then_fail(lane: &str, events: Vec<Value>, kind: &str) -> Value {
 }
 
 fn approve() -> Value {
-    json!({ "lane": "review", "outcome": { "type": "done", "text": "", "structured":
+    approve_on("review")
+}
+
+fn approve_on(lane: &str) -> Value {
+    json!({ "lane": lane, "outcome": { "type": "done", "text": "", "structured":
             { "verdict": "approve", "summary": "Good." } } })
 }
 
@@ -2600,4 +2616,101 @@ fn the_brake_is_not_checked_between_a_lost_session_and_its_cold_retry() {
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[2]["resume"], Value::Null);
     assert_eq!(paused(&finished).reason, PauseReason::CostLimit);
+}
+
+// ---- step 22: runs with a profile
+
+fn chains(planner: &str, reviewer: &str, worker: &str) -> Roles {
+    Roles {
+        planner: vec![planner.into()],
+        reviewer: vec![reviewer.into()],
+        worker: vec![worker.into()],
+    }
+}
+
+#[test]
+fn a_profile_run_uses_its_chains_and_leaves_the_configuration_file_alone() {
+    let mut f = fixture(
+        r#"["w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    f.config
+        .profiles
+        .insert("cheap".into(), chains("plan", "review", "w1"));
+    let path = f._tmp.path().join("config.toml");
+    std::fs::write(&path, config::to_toml(&f.config)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let finished = f.start_profile("cheap");
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.run_profile.as_deref(), Some("cheap"));
+    assert_eq!(
+        finished.state.run_roles.as_ref(),
+        Some(&f.config.profiles["cheap"])
+    );
+    assert_eq!(f.worker_jobs()[0]["lane"], "w1");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn resume_keeps_a_profiles_chains_after_the_profile_was_deleted() {
+    let mut f = fixture(
+        r#"["w2"]"#,
+        5,
+        vec![plan_on("w1", 1), work("w1", "a.txt"), approve_on("w1")],
+    );
+    f.config
+        .profiles
+        .insert("cheap".into(), chains("w1", "w1", "w1"));
+    f.stop.stop();
+    let first = f.go(Call::StartProfile("cheap"), &f.main).0.unwrap();
+    assert_eq!(paused(&first).reason, PauseReason::Interrupted);
+    f.config.profiles.remove("cheap");
+    f.stop.clear_stop();
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    assert_eq!(second.state.run_profile.as_deref(), Some("cheap"));
+    let lanes: Vec<String> = f
+        .jobs()
+        .iter()
+        .map(|job| job["lane"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(lanes, ["w1", "w1", "w1"]);
+}
+
+#[test]
+fn resume_refuses_when_a_stored_profile_lane_is_gone() {
+    let mut f = fixture(r#"["w1"]"#, 5, vec![]);
+    f.config
+        .profiles
+        .insert("cheap".into(), chains("plan", "review", "w2"));
+    f.stop.stop();
+    let first = f.go(Call::StartProfile("cheap"), &f.main).0.unwrap();
+    assert_eq!(paused(&first).reason, PauseReason::Interrupted);
+    f.stop.clear_stop();
+    f.config.lanes.remove("w2");
+
+    let error = f.go(Call::Resume(None), &f.main).0.unwrap_err();
+
+    assert!(
+        matches!(&error, RunError::MissingRunLane { lane } if lane == "w2"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("w2"), "{error}");
+}
+
+#[test]
+fn a_missing_profile_is_refused_before_the_run_starts() {
+    let f = fixture(r#"["w1"]"#, 5, vec![]);
+
+    let error = f.go(Call::StartProfile("nope"), &f.main).0.unwrap_err();
+
+    assert!(
+        matches!(&error, RunError::MissingProfile(name) if name == "nope"),
+        "{error}"
+    );
 }

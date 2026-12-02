@@ -1854,9 +1854,9 @@ mod tests {
             .expect("the popup title is on screen");
         assert_eq!(column_of(&wide[y], "╭"), 1, "row: {}", wide[y]);
 
-        // Twelve commands plus the two borders: fourteen rows, the last one at
-        // `y + 13`.
-        let bottom_row = &wide[y + 13];
+        // Fourteen commands plus the two borders: sixteen rows, the last one at
+        // `y + 15`.
+        let bottom_row = &wide[y + 15];
         assert_eq!(column_of(bottom_row, "╰"), 1, "row: {bottom_row}");
         assert_eq!(column_of(bottom_row, "╯"), 19, "row: {bottom_row}");
     }

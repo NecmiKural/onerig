@@ -65,10 +65,8 @@ impl Machine<'_> {
         let store = crate::quota::QuotaStore::read(&self.data_home);
         // An owner's task pinned to a lane never falls back to another one.
         let pinned = self.task().and_then(|task| task.lane.clone());
-        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _, _)> = self
-            .config
-            .roles
-            .worker
+        let workers = self.roles().worker.clone();
+        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _, _)> = workers
             .iter()
             .filter(|name| pinned.as_ref().is_none_or(|lane| lane == *name))
             .map(|name| {

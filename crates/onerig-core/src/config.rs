@@ -17,6 +17,8 @@ pub struct Config {
     pub policy: PolicySettings,
     pub ui: UiSettings,
     pub roles: Roles,
+    /// Named sets of the three chains, switched in one move (step 22).
+    pub profiles: BTreeMap<String, Roles>,
     pub lanes: BTreeMap<String, Lane>,
 }
 
@@ -71,7 +73,7 @@ impl Routing {
 }
 
 /// Ordered lane names per role (fail-over order).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roles {
     pub planner: Vec<String>,
     pub reviewer: Vec<String>,
@@ -268,6 +270,8 @@ pub enum ConfigError {
     Syntax(String),
     #[error("{key}: {problem}")]
     Invalid { key: String, problem: String },
+    #[error("there is no profile named {0}")]
+    MissingProfile(String),
 }
 
 fn invalid(key: impl Into<String>, problem: impl Into<String>) -> ConfigError {
@@ -325,16 +329,27 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
         .iter()
         .map(|(name, lane)| Ok((name.clone(), lane_from(name, lane, allow_fake)?)))
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
-    let roles = roles_from(&raw.roles, &lanes)?;
-    Ok(Config {
+    let roles = roles_from(&raw.roles, &lanes, "roles")?;
+    let profiles = raw
+        .profiles
+        .iter()
+        .map(|(name, raw)| {
+            let key = format!("profiles.{name}");
+            Ok((name.clone(), roles_from(raw, &lanes, &key)?))
+        })
+        .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
+    let config = Config {
         run,
         policy,
         ui: UiSettings {
             mouse: raw.ui.mouse.unwrap_or(true),
         },
         roles,
+        profiles,
         lanes,
-    })
+    };
+    check_profiles(&config)?;
+    Ok(config)
 }
 
 #[derive(Deserialize)]
@@ -347,6 +362,8 @@ struct RawConfig {
     #[serde(default)]
     ui: RawUi,
     roles: RawRoles,
+    #[serde(default)]
+    profiles: BTreeMap<String, RawRoles>,
     lanes: BTreeMap<String, RawLane>,
 }
 
@@ -973,12 +990,54 @@ fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
     }
 }
 
-fn roles_from(raw: &RawRoles, lanes: &BTreeMap<String, Lane>) -> Result<Roles, ConfigError> {
-    Ok(Roles {
-        planner: auto_role_lanes("roles.planner", &raw.planner, lanes)?,
-        reviewer: auto_role_lanes("roles.reviewer", &raw.reviewer, lanes)?,
-        worker: worker_lanes(&raw.worker, lanes)?,
-    })
+fn roles_from(
+    raw: &RawRoles,
+    lanes: &BTreeMap<String, Lane>,
+    key: &str,
+) -> Result<Roles, ConfigError> {
+    let roles = Roles {
+        planner: raw.planner.clone(),
+        reviewer: raw.reviewer.clone(),
+        worker: raw.worker.clone(),
+    };
+    check_role_chains(key, &roles, lanes)?;
+    Ok(roles)
+}
+
+/// Checks a set of chains against the lanes and the role rules, naming `key`
+/// in an error (`roles`, or `profiles.<name>`).
+fn check_role_chains(
+    key: &str,
+    roles: &Roles,
+    lanes: &BTreeMap<String, Lane>,
+) -> Result<(), ConfigError> {
+    auto_role_lanes(&format!("{key}.planner"), &roles.planner, lanes)?;
+    auto_role_lanes(&format!("{key}.reviewer"), &roles.reviewer, lanes)?;
+    worker_lanes(&format!("{key}.worker"), &roles.worker, lanes)?;
+    Ok(())
+}
+
+/// Checks every profile against the configuration's lanes, for a save that
+/// changed them: the file must load after it is written.
+pub fn check_profiles(config: &Config) -> Result<(), ConfigError> {
+    for (name, roles) in &config.profiles {
+        check_role_chains(&format!("profiles.{name}"), roles, &config.lanes)?;
+    }
+    Ok(())
+}
+
+/// `config` with `name`'s chains copied into `[roles]`. A missing profile is
+/// an error; the given configuration is left unchanged.
+pub fn apply_profile(config: &Config, name: &str) -> Result<Config, ConfigError> {
+    let roles = config
+        .profiles
+        .get(name)
+        .cloned()
+        .ok_or_else(|| ConfigError::MissingProfile(name.to_string()))?;
+    let mut applied = config.clone();
+    applied.roles = roles;
+    check_profiles(&applied)?;
+    Ok(applied)
 }
 
 fn existing<'a>(
@@ -1035,13 +1094,13 @@ fn auto_role_lanes(
 }
 
 fn worker_lanes(
+    key: &str,
     names: &[String],
     lanes: &BTreeMap<String, Lane>,
 ) -> Result<Vec<String>, ConfigError> {
-    const KEY: &str = "roles.worker";
-    distinct_lanes(KEY, names, lanes)?;
+    distinct_lanes(key, names, lanes)?;
     if names.iter().all(|name| lanes[name].is_off()) {
-        return Err(invalid(KEY, "at least one worker lane must not be off"));
+        return Err(invalid(key, "at least one worker lane must not be off"));
     }
     Ok(names.to_vec())
 }
@@ -1067,6 +1126,20 @@ pub fn to_toml(config: &Config) -> String {
             reviewer: &config.roles.reviewer,
             worker: &config.roles.worker,
         },
+        profiles: config
+            .profiles
+            .iter()
+            .map(|(name, roles)| {
+                (
+                    name.clone(),
+                    OutRoles {
+                        planner: &roles.planner,
+                        reviewer: &roles.reviewer,
+                        worker: &roles.worker,
+                    },
+                )
+            })
+            .collect(),
         lanes: config
             .lanes
             .iter()
@@ -1133,6 +1206,8 @@ struct OutConfig<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     ui: Option<OutUi>,
     roles: OutRoles<'a>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    profiles: BTreeMap<String, OutRoles<'a>>,
     lanes: BTreeMap<String, OutLane<'a>>,
 }
 
@@ -2625,5 +2700,127 @@ script = "s.json"
             "{written}"
         );
         assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    /// BASE with one `[profiles.cheap]` table.
+    fn with_profile(chains: &str) -> String {
+        with(&format!("\n[profiles.cheap]\n{chains}"))
+    }
+
+    const PROFILE_CHAINS: &str =
+        "planner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"deepseek\"]\n";
+
+    #[test]
+    fn profiles_load_like_roles_and_round_trip_through_to_toml() {
+        let config = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
+
+        assert_eq!(
+            config.profiles["cheap"],
+            Roles {
+                planner: vec!["plan".into()],
+                reviewer: vec!["review".into()],
+                worker: vec!["deepseek".into()],
+            }
+        );
+        let written = to_toml(&config);
+        assert!(written.contains("[profiles.cheap]"), "{written}");
+        assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn no_profiles_means_no_profiles_table_in_to_toml() {
+        let config = parse(BASE, false).unwrap();
+
+        assert!(config.profiles.is_empty());
+        assert!(
+            !to_toml(&config).contains("[profiles"),
+            "{}",
+            to_toml(&config)
+        );
+    }
+
+    #[test]
+    fn a_profile_naming_an_unknown_lane_is_refused_at_load() {
+        let text =
+            with_profile("planner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"nope\"]\n");
+
+        assert_eq!(invalid_key(&text), "profiles.cheap.worker");
+    }
+
+    #[test]
+    fn a_pi_lane_may_not_be_in_a_profile_planner() {
+        let text = with_pi(
+            "\n[profiles.p]\nplanner = [\"m365\"]\nreviewer = [\"review\"]\n\
+             worker = [\"deepseek\"]\n",
+        );
+
+        assert_eq!(invalid_key(&text), "profiles.p.planner");
+        let error = parse(&text, false).unwrap_err();
+        assert!(error.to_string().contains("m365"), "{error}");
+    }
+
+    #[test]
+    fn a_profile_with_every_worker_off_is_refused() {
+        let text = with(
+            "\n[lanes.sleepy]\nharness = \"agy\"\nmodel = \"m\"\nmode = \"off\"\n\
+             \n[profiles.cheap]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\n\
+             worker = [\"sleepy\"]\n",
+        );
+
+        assert_eq!(invalid_key(&text), "profiles.cheap.worker");
+    }
+
+    #[test]
+    fn apply_profile_copies_its_chains_into_roles_and_leaves_the_original() {
+        let config = parse(
+            &with_gemini(&format!("\n[profiles.cheap]\n{PROFILE_CHAINS}")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.roles.worker, ["deepseek", "gemini"]);
+
+        let applied = apply_profile(&config, "cheap").unwrap();
+
+        assert_eq!(applied.roles, config.profiles["cheap"]);
+        assert_eq!(config.roles.worker, ["deepseek", "gemini"]);
+        assert_eq!(applied.profiles, config.profiles);
+        assert_eq!(applied.lanes, config.lanes);
+    }
+
+    #[test]
+    fn save_writes_profiles_and_load_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
+
+        save(&path, &config).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[profiles.cheap]"), "{text}");
+        assert_eq!(load(&path, false).unwrap(), config);
+    }
+
+    #[test]
+    fn apply_profile_refuses_a_missing_name() {
+        let config = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
+
+        assert_eq!(
+            apply_profile(&config, "fast").unwrap_err(),
+            ConfigError::MissingProfile("fast".into())
+        );
+    }
+
+    #[test]
+    fn check_profiles_refuses_a_profile_whose_lane_was_removed_before_a_save() {
+        let mut config = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
+        config.lanes.remove("deepseek");
+
+        let error = check_profiles(&config).unwrap_err();
+
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "profiles.cheap.worker"),
+            "{error}"
+        );
+        assert!(apply_profile(&config, "cheap").is_err());
     }
 }

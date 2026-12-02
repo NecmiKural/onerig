@@ -38,7 +38,7 @@ impl Machine<'_> {
     }
 
     fn ask_reviewer(&mut self, prompt: &str) -> Result<(), RunError> {
-        let lanes = self.config.roles.reviewer.clone();
+        let lanes = self.roles().reviewer.clone();
         match self.ask(
             &lanes,
             Role::Reviewer,

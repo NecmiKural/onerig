@@ -23,7 +23,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 12] = [
+const SLASH_COMMANDS: [SlashCommand; 14] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -34,6 +34,18 @@ const SLASH_COMMANDS: [SlashCommand; 12] = [
         name: "/model",
         usage: "/model",
         description: "configure roles, providers, thinking & worker chains",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/config",
+        usage: "/config history|undo",
+        description: "list or restore configuration revisions",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/profile",
+        usage: "/profile [<name>|save <name>]",
+        description: "list profiles, switch to one or save the current roles",
         takes_arg: false,
     },
     SlashCommand {
@@ -139,6 +151,12 @@ pub enum CommandAction {
     Btw(String),
     OpenModelPicker,
     SaveConfig(Config, String),
+    ConfigHistory,
+    ConfigUndo,
+    ConfigUndoYes,
+    Profiles,
+    ProfileApply(String),
+    ProfileSave(String),
     StopMain,
     Update,
     Quit,
@@ -726,6 +744,8 @@ impl Chat {
             "/go" => CommandAction::Go,
             "/model" => CommandAction::OpenModelPicker,
             "/update" => CommandAction::Update,
+            _ if raw == "/config" || raw.starts_with("/config ") => self.config_line(raw),
+            _ if raw == "/profile" || raw.starts_with("/profile ") => self.profile_line(raw),
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
             _ if raw.starts_with('/') => {
                 self.push_system(&format!("unknown command: {raw}"));
@@ -733,6 +753,43 @@ impl Chat {
             }
             _ => CommandAction::SendPlanner(raw.to_string()),
         }
+    }
+
+    fn config_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/config").unwrap_or(raw).trim();
+        match rest {
+            "history" => CommandAction::ConfigHistory,
+            "undo" => CommandAction::ConfigUndo,
+            "undo yes" => CommandAction::ConfigUndoYes,
+            _ => {
+                self.push_system("usage: /config history|undo");
+                CommandAction::None
+            }
+        }
+    }
+
+    fn profile_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/profile").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Profiles;
+        }
+        if rest == "save" {
+            self.push_system("usage: /profile save <name>");
+            return CommandAction::None;
+        }
+        if let Some(name) = rest.strip_prefix("save ") {
+            let name = name.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                self.push_system("usage: /profile save <name>");
+                return CommandAction::None;
+            }
+            return CommandAction::ProfileSave(name.to_string());
+        }
+        if rest.contains(char::is_whitespace) {
+            self.push_system("usage: /profile [<name>|save <name>]");
+            return CommandAction::None;
+        }
+        CommandAction::ProfileApply(rest.to_string())
     }
 
     fn parse_direct_lane(&mut self, raw: &str, config: &Config) -> CommandAction {
@@ -1183,6 +1240,112 @@ mod tests {
         chat.main_busy = Some("run".into());
         assert_eq!(type_line(&mut chat, &cfg, "/update"), CommandAction::None);
         assert!(chat.lines.last().unwrap().contains("busy: run"));
+    }
+
+    #[test]
+    fn config_and_profile_commands_parse() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/config history"),
+            CommandAction::ConfigHistory
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/config undo"),
+            CommandAction::ConfigUndo
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/config undo yes"),
+            CommandAction::ConfigUndoYes
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/profile"),
+            CommandAction::Profiles
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/profile cheap"),
+            CommandAction::ProfileApply("cheap".into())
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/profile save best"),
+            CommandAction::ProfileSave("best".into())
+        );
+
+        // A bare `/config` only completes the command; submitting it asks for
+        // the argument.
+        assert_eq!(chat.submit_text("/config", &cfg), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /config"));
+        for bad in ["/config nope", "/config undo later"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("usage: /config"),
+                "{bad}: {:?}",
+                chat.lines.last()
+            );
+        }
+        for bad in ["/profile save", "/profile two words"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("usage: /profile"),
+                "{bad}: {:?}",
+                chat.lines.last()
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_commands_wait_for_the_tab_to_be_idle() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.main_busy = Some("run".into());
+
+        for line in ["/config undo", "/profile", "/profile cheap"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, line),
+                CommandAction::None,
+                "{line}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("busy: run"),
+                "{line}: {:?}",
+                chat.lines.last()
+            );
+        }
+    }
+
+    #[test]
+    fn the_slash_menu_lists_and_completes_config_and_profile() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        chat.handle_key(key(KeyCode::Char('/')), &cfg);
+        let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
+        assert!(names.contains(&"/config"), "{names:?}");
+        assert!(names.contains(&"/profile"), "{names:?}");
+
+        chat.clear_input();
+        for ch in "/conf".chars() {
+            chat.handle_key(key(KeyCode::Char(ch)), &cfg);
+        }
+        let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
+        assert_eq!(names, ["/config"]);
+
+        chat.clear_input();
+        for ch in "/pro".chars() {
+            chat.handle_key(key(KeyCode::Char(ch)), &cfg);
+        }
+        let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
+        assert_eq!(names, ["/profile"]);
     }
 
     #[test]
