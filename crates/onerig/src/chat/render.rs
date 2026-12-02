@@ -1,5 +1,7 @@
 //! Ratatui rendering for the interactive chat screen and `/model` modal.
 
+use std::ops::Range;
+
 use onerig_core::turn::TaskMark;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -13,8 +15,6 @@ use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
-/// The logo and the gap before the tab strip.
-const LOGO_WIDTH: usize = 11;
 
 /// The rig: a mast in the text colour and a sail in the accent, drawn in half
 /// blocks on the pixel grid of `docs/assets/onerig-logo-*.svg`.
@@ -28,25 +28,227 @@ const RIG: [(&str, &str); 5] = [
 /// Columns the rig takes before the banner's text.
 const RIG_WIDTH: usize = 11;
 
-/// One tab in the strip.
+/// One tab in the tab bar.
 pub struct TabLabel {
     pub title: String,
     pub working: bool,
 }
 
-/// What a frame draws: the active tab's conversation, the strip's labels, and
-/// the session list when it is open.
+/// What a click on the tab bar hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabTarget {
+    Switch(usize),
+    Close(usize),
+    New,
+}
+
+/// The bar's first row and the column ranges a click there acts on.
+pub struct TabBar {
+    pub line: Line<'static>,
+    pub targets: Vec<(Range<u16>, TabTarget)>,
+}
+
+/// One piece of the bar: its spans and at most one target, whose range is
+/// counted from the piece's first column.
+struct BarPart {
+    spans: Vec<Span<'static>>,
+    target: Option<(u16, u16, TabTarget)>,
+}
+
+impl BarPart {
+    fn plain(spans: Vec<Span<'static>>) -> BarPart {
+        BarPart {
+            spans,
+            target: None,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.spans.iter().map(|span| span.width()).sum()
+    }
+}
+
+fn to_u16(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+fn spans_width(spans: &[Span<'static>]) -> u16 {
+    to_u16(spans.iter().map(|span| span.width()).sum())
+}
+
+/// What a frame draws: the active tab's conversation, the tab bar above it,
+/// and the session list when it is open.
 pub struct View<'a> {
     pub chat: &'a Chat,
-    pub tabs: Vec<TabLabel>,
-    pub active: usize,
+    pub bar: Line<'static>,
     pub modal: Option<PickerView>,
+}
+
+/// The tab bar of design section 6.10: one space, the labels, then the always
+/// shown `+ New`, with a target for every clickable column range.
+pub fn tab_bar(labels: &[TabLabel], active: usize, width: u16) -> TabBar {
+    let width = usize::from(width);
+    if width < 9 {
+        return narrow_bar(width);
+    }
+    let room = width - 9;
+    assemble(fitted_parts(labels, active, room), room)
+}
+
+/// The full labels at 18 then 8 title columns; else only the active label.
+fn fitted_parts(labels: &[TabLabel], active: usize, room: usize) -> Vec<BarPart> {
+    if labels.get(active).is_none() {
+        return Vec::new();
+    }
+    for title_width in [18usize, 8] {
+        let parts = label_parts(labels, active, title_width);
+        if parts.iter().map(BarPart::width).sum::<usize>() <= room {
+            return parts;
+        }
+    }
+    active_parts(labels, active, room)
+}
+
+fn label_parts(labels: &[TabLabel], active: usize, title_width: usize) -> Vec<BarPart> {
+    let mut parts = Vec::new();
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            parts.push(BarPart::plain(vec![Span::styled(
+                " │ ",
+                Style::new().fg(MUTED),
+            )]));
+        }
+        parts.push(switch_part(index, label, title_width, index == active));
+        parts.push(BarPart {
+            spans: vec![Span::styled(" ×", Style::new().fg(MUTED))],
+            target: Some((0, 2, TabTarget::Close(index))),
+        });
+    }
+    parts
+}
+
+fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool) -> BarPart {
+    let title = fit(&label.title, title_width);
+    let mut spans = if active {
+        vec![
+            Span::styled(
+                format!("{} ", index + 1),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        ]
+    } else {
+        vec![Span::styled(
+            format!("{0} {1}", index + 1, title),
+            Style::new().fg(MUTED),
+        )]
+    };
+    if label.working {
+        spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
+    }
+    let width = spans_width(&spans);
+    BarPart {
+        spans,
+        target: Some((0, width, TabTarget::Switch(index))),
+    }
+}
+
+/// The fallback with one label and the counts of the tabs hidden beside it.
+fn active_parts(labels: &[TabLabel], active: usize, room: usize) -> Vec<BarPart> {
+    let Some(label) = labels.get(active) else {
+        return Vec::new();
+    };
+    let before = active;
+    let after = labels.len().saturating_sub(active + 1);
+    let mut fixed = 2 + 2; // "<n> " and " ×"
+    fixed += if before > 0 { 3 } else { 0 };
+    fixed += if after > 0 { 3 } else { 0 };
+    fixed += if label.working { 2 } else { 0 };
+    let title_width = room.saturating_sub(fixed).max(1);
+
+    let mut parts = Vec::new();
+    if before > 0 {
+        parts.push(arrow_part(
+            &format!("‹{active} "),
+            TabTarget::Switch(active - 1),
+        ));
+    }
+    parts.push(switch_part(active, label, title_width, true));
+    parts.push(BarPart {
+        spans: vec![Span::styled(" ×", Style::new().fg(MUTED))],
+        target: Some((0, 2, TabTarget::Close(active))),
+    });
+    if after > 0 {
+        parts.push(arrow_part(
+            &format!(" {after}›"),
+            TabTarget::Switch(active + 1),
+        ));
+    }
+    parts
+}
+
+fn arrow_part(text: &str, target: TabTarget) -> BarPart {
+    let spans = vec![Span::styled(text.to_string(), Style::new().fg(MUTED))];
+    let width = spans_width(&spans);
+    BarPart {
+        spans,
+        target: Some((0, width, target)),
+    }
+}
+
+/// Lays the parts out after the leading space, dropping whole parts from the
+/// end while they overflow, and always appends `+ New`.
+fn assemble(mut parts: Vec<BarPart>, room: usize) -> TabBar {
+    while parts.iter().map(BarPart::width).sum::<usize>() > room {
+        parts.pop();
+    }
+    let mut spans = vec![Span::raw(" ")];
+    let mut targets = Vec::new();
+    let mut column = 1usize;
+    for part in parts {
+        if let Some((start, end, target)) = part.target {
+            targets.push((
+                to_u16(column + usize::from(start))..to_u16(column + usize::from(end)),
+                target,
+            ));
+        }
+        column += part.width();
+        spans.extend(part.spans);
+    }
+    targets.push((to_u16(column + 3)..to_u16(column + 8), TabTarget::New));
+    spans.push(Span::raw("   "));
+    spans.push(Span::styled("+", Style::new().fg(ACCENT)));
+    spans.push(Span::styled(" New", Style::new().fg(MUTED)));
+    TabBar {
+        line: Line::from(spans),
+        targets,
+    }
+}
+
+/// Below nine columns only ` + New` fits; there are no labels to click.
+fn narrow_bar(width: usize) -> TabBar {
+    if width >= 6 {
+        return TabBar {
+            line: Line::from(vec![
+                Span::raw(" "),
+                Span::styled("+", Style::new().fg(ACCENT)),
+                Span::styled(" New", Style::new().fg(MUTED)),
+            ]),
+            targets: vec![(1..6, TabTarget::New)],
+        };
+    }
+    let text: String = " + New".chars().take(width).collect();
+    TabBar {
+        line: Line::from(text),
+        targets: Vec::new(),
+    }
 }
 
 pub fn render(view: &View, frame: &mut Frame) {
     let chat = view.chat;
     let full = frame.area();
-    let [title, body, input, footer] = Layout::vertical([
+    let [bar, title, body, input, footer] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(3),
@@ -54,6 +256,7 @@ pub fn render(view: &View, frame: &mut Frame) {
     ])
     .areas(full);
 
+    frame.render_widget(Paragraph::new(view.bar.clone()), bar);
     render_title(view, frame, title);
     if body.width >= MIN_PANEL_COLS && body.height >= 8 {
         let [left, right] =
@@ -76,103 +279,21 @@ pub fn render(view: &View, frame: &mut Frame) {
 }
 
 fn render_title(view: &View, frame: &mut Frame, area: Rect) {
-    let mut right = status_spans(view.chat);
-    right.push(Span::raw(" "));
-    let right_width: usize = right.iter().map(|span| span.content.chars().count()).sum();
-
-    // The rig logo's sail, then the name; the strip follows when there is
-    // more than one tab, the version when there is not.
-    let mut left = vec![
+    let left = vec![
         Span::styled(" ◣", Style::new().fg(ACCENT)),
         Span::raw(" "),
         Span::styled("onerig", Style::new().add_modifier(Modifier::BOLD)),
-    ];
-    if view.tabs.len() > 1 {
-        let available = usize::from(area.width).saturating_sub(LOGO_WIDTH + right_width + 2);
-        left.push(Span::raw("  "));
-        left.extend(tab_strip(&view.tabs, view.active, available));
-    } else {
-        left.push(Span::styled(
+        Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::new().fg(MUTED),
-        ));
-    }
+        ),
+    ];
     frame.render_widget(Paragraph::new(Line::from(left)), area);
 
+    let mut right = status_spans(view.chat);
+    right.push(Span::raw(" "));
     let right = Paragraph::new(Line::from(right)).alignment(Alignment::Right);
     frame.render_widget(right, area);
-}
-
-fn tab_strip(labels: &[TabLabel], active: usize, available: usize) -> Vec<Span<'static>> {
-    if labels.get(active).is_none() {
-        return Vec::new();
-    }
-    let full = tab_labels(labels, active, 18);
-    if spans_width(&full) <= available {
-        return full;
-    }
-    let short = tab_labels(labels, active, 8);
-    if spans_width(&short) <= available {
-        return short;
-    }
-    active_label(labels, active)
-}
-
-fn tab_labels(labels: &[TabLabel], active: usize, title_width: usize) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for (index, label) in labels.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(" │ ", Style::new().fg(MUTED)));
-        }
-        if index == active {
-            spans.push(Span::styled(
-                format!("{} ", index + 1),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                fit(&label.title, title_width),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(
-                format!("{} {}", index + 1, fit(&label.title, title_width)),
-                Style::new().fg(MUTED),
-            ));
-        }
-        if label.working {
-            spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
-        }
-    }
-    spans
-}
-
-fn active_label(labels: &[TabLabel], active: usize) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    if active > 0 {
-        spans.push(Span::styled(format!("‹{active} "), Style::new().fg(MUTED)));
-    }
-    if let Some(label) = labels.get(active) {
-        spans.push(Span::styled(
-            format!("{} ", active + 1),
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            fit(&label.title, 18),
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
-        if label.working {
-            spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
-        }
-    }
-    let after = labels.len().saturating_sub(active + 1);
-    if after > 0 {
-        spans.push(Span::styled(format!(" {after}›"), Style::new().fg(MUTED)));
-    }
-    spans
-}
-
-fn spans_width(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(|span| span.content.chars().count()).sum()
 }
 
 fn status_spans(chat: &Chat) -> Vec<Span<'static>> {
@@ -528,12 +649,17 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
 
 fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
     let matches = chat.slash_matches();
-    if matches.is_empty() || input.y <= full.y + 3 || full.width < 20 {
+    if matches.is_empty() || full.width < 20 {
+        return;
+    }
+    // Below the tab bar and the status bar, so the two stay visible.
+    let top = full.y.saturating_add(2);
+    let available = input.y.saturating_sub(top);
+    if available < 3 {
         return;
     }
     let selected = chat.slash_selected.min(matches.len() - 1);
-    let max_h = input.y.saturating_sub(full.y);
-    let height = u16::try_from(matches.len() + 2).unwrap_or(7).min(max_h);
+    let height = u16::try_from(matches.len() + 2).unwrap_or(7).min(available);
     let width = full.width.saturating_sub(4).clamp(20, 68);
     let popup = Rect {
         x: full.x + 1,
@@ -583,13 +709,40 @@ mod tests {
     fn view(chat: &Chat) -> View<'_> {
         View {
             chat,
-            tabs: vec![TabLabel {
-                title: "s1".into(),
-                working: false,
-            }],
-            active: 0,
+            bar: tab_bar(&[label("s1", false)], 0, 80).line,
             modal: None,
         }
+    }
+
+    fn label(title: &str, working: bool) -> TabLabel {
+        TabLabel {
+            title: title.into(),
+            working,
+        }
+    }
+
+    /// The bar's text, its spans joined.
+    fn bar_text(bar: &TabBar) -> String {
+        bar.line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// The bar drawn alone in a one-row buffer, for the span colours.
+    fn bar_buffer(labels: &[TabLabel], active: usize, width: u16) -> ratatui::buffer::Buffer {
+        let bar = tab_bar(labels, active, width);
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(bar.line), frame.area()))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The display columns `text` takes, as the bar counts them.
+    fn cols(text: &str) -> u16 {
+        u16::try_from(Span::raw(text).width()).expect("the width fits")
     }
 
     fn screen_buffer(chat: &Chat, width: u16, height: u16) -> ratatui::buffer::Buffer {
@@ -848,8 +1001,8 @@ mod tests {
 
         assert!(screen_text(&chat, 80, 30).contains("Lanes"));
         assert!(!screen_text(&chat, 79, 30).contains("Lanes"));
-        assert!(screen_text(&chat, 100, 13).contains("Lanes"));
-        assert!(!screen_text(&chat, 100, 12).contains("Lanes"));
+        assert!(screen_text(&chat, 100, 14).contains("Lanes"));
+        assert!(!screen_text(&chat, 100, 13).contains("Lanes"));
     }
 
     #[test]
@@ -1001,29 +1154,13 @@ mod tests {
 
     #[test]
     fn three_tabs_show_their_titles_and_the_active_number_in_the_accent() {
-        let cfg = parse(EXAMPLE, false).unwrap();
-        let chat = Chat::new(&cfg);
-        let view = View {
-            chat: &chat,
-            tabs: vec![
-                TabLabel {
-                    title: "add retries to the HTTP client".into(),
-                    working: false,
-                },
-                TabLabel {
-                    title: "fix login".into(),
-                    working: true,
-                },
-                TabLabel {
-                    title: "new session".into(),
-                    working: false,
-                },
-            ],
-            active: 1,
-            modal: None,
-        };
+        let labels = [
+            label("add retries to the HTTP client", false),
+            label("fix login", true),
+            label("new session", false),
+        ];
 
-        let buffer = screen_buffer_of(&view, 80, 24);
+        let buffer = bar_buffer(&labels, 1, 80);
         let row = row_text(&buffer, 0);
 
         assert!(row.contains("1 add retries to th…"), "row: {row}");
@@ -1032,44 +1169,28 @@ mod tests {
         assert!(!row.contains("v0."), "row: {row}");
         let number = column_of(&row, "2 fix login");
         assert_eq!(buffer[(number, 0)].fg, ACCENT);
+        assert!(buffer[(number, 0)].modifier.contains(Modifier::BOLD));
+        let title = column_of(&row, "fix login");
+        assert!(buffer[(title, 0)].modifier.contains(Modifier::BOLD));
+        let inactive = column_of(&row, "1 add retries");
+        assert_eq!(buffer[(inactive, 0)].fg, MUTED);
+        let dot = column_of(&row, "●");
+        assert_eq!(buffer[(dot, 0)].fg, Color::Yellow);
     }
 
     #[test]
-    fn one_tab_keeps_the_sail_and_the_version() {
+    fn one_tab_keeps_the_sail_and_the_version_in_the_status_bar() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let chat = Chat::new(&cfg);
         let buffer = screen_buffer(&chat, 80, 24);
-        let row = row_text(&buffer, 0);
+        // The tab bar is row 0; the status bar moved down to row 1.
+        let row = row_text(&buffer, 1);
 
         assert!(row.contains(" ◣ onerig v"), "row: {row}");
         let sail = column_of(&row, "◣");
-        assert_eq!(buffer[(sail, 0)].fg, ACCENT);
+        assert_eq!(buffer[(sail, 1)].fg, ACCENT);
         let name = column_of(&row, "onerig");
-        assert!(buffer[(name, 0)].modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn many_tabs_fall_back_to_the_active_label_with_hidden_counts() {
-        let cfg = parse(EXAMPLE, false).unwrap();
-        let chat = Chat::new(&cfg);
-        let tabs = (0..12)
-            .map(|index| TabLabel {
-                title: format!("a very long tab title number {index}"),
-                working: false,
-            })
-            .collect();
-        let view = View {
-            chat: &chat,
-            tabs,
-            active: 5,
-            modal: None,
-        };
-
-        let row = row_text(&screen_buffer_of(&view, 60, 24), 0);
-
-        assert!(row.contains("‹5 "), "row: {row}");
-        assert!(row.contains(" 6›"), "row: {row}");
-        assert!(row.contains("6 "), "row: {row}");
+        assert!(buffer[(name, 1)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1088,11 +1209,7 @@ mod tests {
         ]);
         let view = View {
             chat: &chat,
-            tabs: vec![TabLabel {
-                title: "s1".into(),
-                working: false,
-            }],
-            active: 0,
+            bar: tab_bar(&[label("s1", false)], 0, 90).line,
             modal: Some(picker.view()),
         };
 
@@ -1103,120 +1220,155 @@ mod tests {
         assert!(screen.contains("Enter open · Esc close"));
     }
 
-    fn labels(titles: &[&str]) -> Vec<TabLabel> {
-        titles
-            .iter()
-            .map(|title| TabLabel {
-                title: (*title).to_string(),
-                working: false,
-            })
-            .collect()
-    }
-
-    fn tab_view<'a>(chat: &'a Chat, tabs: Vec<TabLabel>, active: usize) -> View<'a> {
-        View {
-            chat,
-            tabs,
-            active,
-            modal: None,
-        }
-    }
-
-    /// The columns the title's right-hand status takes, as `render_title` counts
-    /// them: its spans plus the trailing space it appends.
-    fn title_right_width(chat: &Chat) -> usize {
-        status_spans(chat)
-            .iter()
-            .map(|span| span.content.chars().count())
-            .sum::<usize>()
-            + 1
+    fn push_target(
+        expected: &mut Vec<(Range<u16>, TabTarget)>,
+        column: &mut u16,
+        text: &str,
+        target: TabTarget,
+    ) {
+        let end = *column + cols(text);
+        expected.push((*column..end, target));
+        *column = end;
     }
 
     #[test]
-    fn the_tab_strip_shows_full_titles_at_the_exact_width_and_short_ones_one_tighter() {
-        let cfg = parse(EXAMPLE, false).unwrap();
-        let chat = Chat::new(&cfg);
-        let full = tab_labels(&labels(&["a ten char", "a ten char"]), 0, 18);
-        let short = tab_labels(&labels(&["a ten char", "a ten char"]), 0, 8);
-        let margin = LOGO_WIDTH + title_right_width(&chat) + 2;
-
-        // Exactly the full labels: they are shown, with a separator only
-        // between tabs.
-        let exact_full = u16::try_from(margin + spans_width(&full)).unwrap();
-        let row = row_text(
-            &screen_buffer_of(
-                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
-                exact_full,
-                24,
-            ),
-            0,
-        );
-        assert!(row.contains("1 a ten char"), "row: {row}");
-        assert!(row.contains("│ 2 a ten char"), "row: {row}");
-        assert!(!row.contains("│ 1 "), "row: {row}");
-
-        // One column tighter and the short labels take over.
-        let one_tighter = row_text(
-            &screen_buffer_of(
-                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
-                exact_full - 1,
-                24,
-            ),
-            0,
-        );
-        assert!(one_tighter.contains("1 a ten c…"), "row: {one_tighter}");
-        assert!(!one_tighter.contains("a ten char"), "row: {one_tighter}");
-
-        // Exactly the short labels: still the short ones, not the active-only
-        // fallback.
-        let exact_short = u16::try_from(margin + spans_width(&short)).unwrap();
-        let short_row = row_text(
-            &screen_buffer_of(
-                &tab_view(&chat, labels(&["a ten char", "a ten char"]), 0),
-                exact_short,
-                24,
-            ),
-            0,
-        );
-        assert!(short_row.contains("1 a ten c…"), "row: {short_row}");
-        assert!(short_row.contains("│ 2 a ten c…"), "row: {short_row}");
-        assert!(!short_row.contains('‹'), "row: {short_row}");
-    }
-
-    #[test]
-    fn the_active_label_marks_hidden_tabs_only_on_the_side_that_has_them() {
-        let cfg = parse(EXAMPLE, false).unwrap();
-        let chat = Chat::new(&cfg);
-        let titles = [
-            "a long tab title here",
-            "b long tab title here",
-            "c long tab title here",
-            "d long tab title here",
-            "e long tab title here",
-            "f long tab title here",
+    fn the_designs_example_fills_the_tab_bar_and_its_targets_cover_those_columns() {
+        let labels = [
+            label("add retries to the HTTP client", false),
+            label("fix login", true),
+            label("new session", false),
         ];
-        let row_at = |active: usize| {
-            row_text(
-                &screen_buffer_of(&tab_view(&chat, labels(&titles), active), 60, 24),
-                0,
-            )
-        };
 
-        let first = row_at(0);
-        assert!(first.contains("1 a long tab title"), "row: {first}");
-        assert!(!first.contains('‹'), "row: {first}");
-        assert!(first.contains(" 5›"), "row: {first}");
+        let bar = tab_bar(&labels, 1, 80);
 
-        let second = row_at(1);
-        assert!(second.contains("‹1 "), "row: {second}");
-        assert!(second.contains(" 4›"), "row: {second}");
+        assert_eq!(
+            bar_text(&bar),
+            " 1 add retries to th… × │ 2 fix login ● × │ 3 new session ×   + New"
+        );
 
-        let second_last = row_at(4);
-        assert!(second_last.contains(" 1›"), "row: {second_last}");
+        let mut column = cols(" ");
+        let mut expected = Vec::new();
+        push_target(
+            &mut expected,
+            &mut column,
+            "1 add retries to th…",
+            TabTarget::Switch(0),
+        );
+        push_target(&mut expected, &mut column, " ×", TabTarget::Close(0));
+        column += cols(" │ ");
+        push_target(
+            &mut expected,
+            &mut column,
+            "2 fix login ●",
+            TabTarget::Switch(1),
+        );
+        push_target(&mut expected, &mut column, " ×", TabTarget::Close(1));
+        column += cols(" │ ");
+        push_target(
+            &mut expected,
+            &mut column,
+            "3 new session",
+            TabTarget::Switch(2),
+        );
+        push_target(&mut expected, &mut column, " ×", TabTarget::Close(2));
+        column += cols("   ");
+        push_target(&mut expected, &mut column, "+ New", TabTarget::New);
 
-        let last = row_at(5);
-        assert!(last.contains("‹5 "), "row: {last}");
-        assert!(!last.contains('›'), "row: {last}");
+        assert_eq!(bar.targets, expected);
+    }
+
+    #[test]
+    fn one_tab_at_forty_columns_ends_with_new_and_offers_its_targets() {
+        let bar = tab_bar(&[label("s1", false)], 0, 40);
+        let text = bar_text(&bar);
+
+        assert!(text.ends_with("+ New"), "row: {text}");
+        let kinds: Vec<TabTarget> = bar.targets.iter().map(|(_, target)| *target).collect();
+        assert_eq!(
+            kinds,
+            [TabTarget::Switch(0), TabTarget::Close(0), TabTarget::New]
+        );
+        assert!(bar.targets.iter().all(|(range, _)| range.end <= 40));
+    }
+
+    #[test]
+    fn twelve_tabs_at_sixty_columns_show_both_hidden_counts_and_their_targets() {
+        let labels: Vec<TabLabel> = (0..12)
+            .map(|index| label(&format!("a very long tab title number {index}"), false))
+            .collect();
+
+        let bar = tab_bar(&labels, 5, 60);
+        let text = bar_text(&bar);
+
+        assert!(text.contains('‹'), "row: {text}");
+        assert!(text.contains('›'), "row: {text}");
+        assert!(text.ends_with("+ New"), "row: {text}");
+        for target in [
+            TabTarget::Switch(4),
+            TabTarget::Switch(5),
+            TabTarget::Close(5),
+            TabTarget::Switch(6),
+            TabTarget::New,
+        ] {
+            assert!(
+                bar.targets.iter().any(|(_, found)| *found == target),
+                "{target:?} missing"
+            );
+        }
+        assert!(bar.targets.iter().all(|(range, _)| range.end <= 60));
+    }
+
+    #[test]
+    fn thirty_columns_keep_the_new_button_and_never_pass_the_width() {
+        let labels: Vec<TabLabel> = (0..12)
+            .map(|index| label(&format!("a very long tab title number {index}"), index == 5))
+            .collect();
+
+        let bar = tab_bar(&labels, 5, 30);
+
+        assert!(bar.line.width() <= 30, "row width: {}", bar.line.width());
+        assert!(bar_text(&bar).ends_with("+ New"), "row: {}", bar_text(&bar));
+        assert!(bar.targets.iter().all(|(range, _)| range.end <= 30));
+    }
+
+    #[test]
+    fn a_wide_title_shifts_the_following_targets_by_its_display_width() {
+        let labels = [label("日本語", false), label("b", false)];
+
+        let bar = tab_bar(&labels, 0, 60);
+
+        assert_eq!(bar_text(&bar), " 1 日本語 × │ 2 b ×   + New");
+        let start = cols(" ") + cols("1 日本語");
+        assert!(
+            bar.targets
+                .contains(&(start..start + cols(" ×"), TabTarget::Close(0))),
+            "targets: {:?}",
+            bar.targets
+        );
+        let next = bar
+            .targets
+            .iter()
+            .find(|(_, target)| *target == TabTarget::Switch(1));
+        assert_eq!(
+            next.map(|(range, _)| range.start),
+            Some(start + cols(" × │ "))
+        );
+    }
+
+    #[test]
+    fn no_target_range_reaches_past_the_width() {
+        let labels: Vec<TabLabel> = (0..12)
+            .map(|index| label(&format!("tab {index} with a long title"), index % 3 == 0))
+            .collect();
+
+        for width in [1u16, 5, 9, 20, 30, 40, 60, 80, 120] {
+            let bar = tab_bar(&labels, 4, width);
+            for (range, _) in &bar.targets {
+                assert!(range.start <= range.end, "{range:?} at {width}");
+                assert!(range.end <= width, "{range:?} past {width}");
+            }
+            assert!(bar.line.width() <= usize::from(width), "row past {width}");
+        }
     }
 
     #[test]
@@ -1234,11 +1386,11 @@ mod tests {
             attempt: None,
         });
 
-        let row = row_text(&screen_buffer(&chat, 100, 30), 0);
+        let row = row_text(&screen_buffer(&chat, 100, 30), 1);
         assert!(row.contains("t1/2"), "row: {row}");
 
         chat.active_run.as_mut().unwrap().tasks.clear();
-        let row = row_text(&screen_buffer(&chat, 100, 30), 0);
+        let row = row_text(&screen_buffer(&chat, 100, 30), 1);
         assert!(!row.contains("t0/0"), "row: {row}");
     }
 
@@ -1264,7 +1416,8 @@ mod tests {
 
         let buffer = screen_buffer(&chat, 3, 10);
 
-        assert_eq!(buffer[(1, 1)].symbol(), "▌");
+        // Row 0 is the tab bar and row 1 the status bar; the body starts at 2.
+        assert_eq!(buffer[(1, 2)].symbol(), "▌");
     }
 
     #[test]
@@ -1274,8 +1427,8 @@ mod tests {
         chat.push_lines((0..10).map(|i| format!("onerig  line {i}")));
         chat.scroll_from_bottom = 1;
 
-        // Six rows leave the conversation a single row, which the note takes.
-        let screen = screen_text(&chat, 100, 6);
+        // Seven rows leave the conversation a single row, which the note takes.
+        let screen = screen_text(&chat, 100, 7);
         assert!(screen.contains("↓ more below"), "screen: {screen}");
     }
 
@@ -1362,11 +1515,7 @@ mod tests {
         };
         let with_modal = View {
             chat: &chat,
-            tabs: vec![TabLabel {
-                title: "s1".into(),
-                working: false,
-            }],
-            active: 0,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
             modal: Some(modal),
         };
         terminal.draw(|frame| render(&with_modal, frame)).unwrap();
@@ -1409,11 +1558,7 @@ mod tests {
         };
         let view = View {
             chat: &chat,
-            tabs: vec![TabLabel {
-                title: "s1".into(),
-                working: false,
-            }],
-            active: 0,
+            bar: tab_bar(&[label("s1", false)], 0, 90).line,
             modal: Some(modal),
         };
 
@@ -1429,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn the_slash_popup_needs_four_rows_below_the_title_and_twenty_columns() {
+    fn the_slash_popup_needs_three_rows_below_the_two_bars_and_twenty_columns() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut chat = Chat::new(&cfg);
         chat.input = "/".into();
@@ -1445,11 +1590,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // The input must start four rows below the title: at row three the
-        // popup has nowhere to go.
-        let high = render_popup(Rect::new(0, 3, 100, 3), Rect::new(0, 0, 100, 24));
+        // The two bars take rows 0 and 1, so the popup needs three rows from
+        // row two: at row four there is not enough room.
+        let high = render_popup(Rect::new(0, 4, 100, 3), Rect::new(0, 0, 100, 24));
         assert!(!high.join("\n").contains("Commands"));
-        let low = render_popup(Rect::new(0, 4, 100, 3), Rect::new(0, 0, 100, 24));
+        let low = render_popup(Rect::new(0, 5, 100, 3), Rect::new(0, 0, 100, 24));
         assert!(low.join("\n").contains("Commands"));
 
         // Nineteen columns is one too few; twenty draws it from column one to
@@ -1463,7 +1608,9 @@ mod tests {
             .expect("the popup title is on screen");
         assert_eq!(column_of(&wide[y], "╭"), 1, "row: {}", wide[y]);
 
-        let bottom_row = &wide[y + 11];
+        // Eleven commands plus the two borders: thirteen rows, the last one at
+        // `y + 12`.
+        let bottom_row = &wide[y + 12];
         assert_eq!(column_of(bottom_row, "╰"), 1, "row: {bottom_row}");
         assert_eq!(column_of(bottom_row, "╯"), 19, "row: {bottom_row}");
     }

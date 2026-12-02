@@ -166,6 +166,11 @@ Inside interactive chat:
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
   of this project in a tab.
+- The tab bar at the top takes the mouse: click a tab to switch to it, its
+  `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
+  `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
+  starts with them off. While clicks are on, hold Shift to select text
+  (Option in iTerm2, Fn in macOS Terminal).
 - `/update` installs a newer onerig with `cargo install` and reopens your tabs;
   the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
   daily check off).

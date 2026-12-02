@@ -8,6 +8,7 @@ pub mod sessions;
 pub mod state;
 mod style;
 mod tabs;
+mod terminal;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,7 +23,9 @@ use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord, messag
 use onerig_core::store::{Lock, LogEntry, LogRecord, RunDir, StateEvent};
 use onerig_core::turn::{ActiveRun, TurnPrompt, TurnResult, run_turn};
 use onerig_core::worktree::Git;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::chat::format::LogFormatter;
 use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
@@ -327,7 +330,8 @@ impl Tab {
             | CommandAction::PrevTab
             | CommandAction::SwitchTab(_)
             | CommandAction::CloseTab
-            | CommandAction::OpenSessions => {}
+            | CommandAction::OpenSessions
+            | CommandAction::ToggleMouse => {}
         }
     }
 
@@ -668,6 +672,8 @@ fn read_next_event() -> anyhow::Result<Event> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalEvent {
     Key(ratatui::crossterm::event::KeyEvent),
+    Click { column: u16, row: u16 },
+    Scroll { up: bool },
     Resize,
     Ignore,
 }
@@ -675,7 +681,20 @@ enum TerminalEvent {
 fn classify_event(ev: Event) -> TerminalEvent {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => TerminalEvent::Key(key),
+        Event::Mouse(mouse) => mouse_event(mouse),
         Event::Resize(_, _) => TerminalEvent::Resize,
+        _ => TerminalEvent::Ignore,
+    }
+}
+
+fn mouse_event(mouse: MouseEvent) -> TerminalEvent {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => TerminalEvent::Click {
+            column: mouse.column,
+            row: mouse.row,
+        },
+        MouseEventKind::ScrollUp => TerminalEvent::Scroll { up: true },
+        MouseEventKind::ScrollDown => TerminalEvent::Scroll { up: false },
         _ => TerminalEvent::Ignore,
     }
 }
@@ -961,13 +980,17 @@ mod tests {
 
         // Render with TestBackend.
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        let view = View {
-            chat: &h.tab.chat,
-            tabs: vec![crate::chat::render::TabLabel {
+        let bar = crate::chat::render::tab_bar(
+            &[crate::chat::render::TabLabel {
                 title: "s1".into(),
                 working: false,
             }],
-            active: 0,
+            0,
+            100,
+        );
+        let view = View {
+            chat: &h.tab.chat,
+            bar: bar.line,
             modal: None,
         };
         term.draw(|f| render::render(&view, f)).unwrap();
@@ -1095,7 +1118,7 @@ mod tests {
             Some(Event::Key(quit_key)),
         ]);
         screen
-            .run_loop(&mut term, || Ok(events.pop_front().flatten()))
+            .run_loop(&mut term, |_| Ok(events.pop_front().flatten()))
             .unwrap();
         screen.tabs[0].on_main_panic("boom");
         screen.tabs[0].on_side_panic("side boom");
@@ -1104,6 +1127,40 @@ mod tests {
         assert_eq!(panic_text(Box::new(42usize)), "worker thread panicked");
         assert_eq!(classify_event(Event::FocusGained), TerminalEvent::Ignore);
         assert_eq!(classify_event(Event::Resize(80, 24)), TerminalEvent::Resize);
+    }
+
+    #[test]
+    fn a_left_click_and_the_wheel_become_a_click_and_a_scroll() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+
+        let mouse = |kind| ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 7,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let classify = |kind| classify_event(Event::Mouse(mouse(kind)));
+
+        assert_eq!(
+            classify(MouseEventKind::Down(MouseButton::Left)),
+            TerminalEvent::Click { column: 7, row: 0 }
+        );
+        assert_eq!(
+            classify(MouseEventKind::ScrollUp),
+            TerminalEvent::Scroll { up: true }
+        );
+        assert_eq!(
+            classify(MouseEventKind::ScrollDown),
+            TerminalEvent::Scroll { up: false }
+        );
+        for kind in [
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::Moved,
+        ] {
+            assert_eq!(classify(kind), TerminalEvent::Ignore);
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 10] = [
+const SLASH_COMMANDS: [SlashCommand; 11] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -62,6 +62,12 @@ const SLASH_COMMANDS: [SlashCommand; 10] = [
         name: "/sessions",
         usage: "/sessions",
         description: "open an earlier session in a tab",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/mouse",
+        usage: "/mouse",
+        description: "turn mouse clicks on or off",
         takes_arg: false,
     },
     SlashCommand {
@@ -118,6 +124,7 @@ pub enum CommandAction {
     SwitchTab(usize),
     CloseTab,
     OpenSessions,
+    ToggleMouse,
 }
 
 #[derive(Debug)]
@@ -225,6 +232,17 @@ impl Chat {
         if self.scroll_from_bottom > 0 {
             self.scroll_from_bottom = self.scroll_from_bottom.min(self.lines.len());
         }
+    }
+
+    /// Scrolls the transcript by `rows` from the bottom, within its bounds.
+    pub fn scroll_by(&mut self, rows: usize, up: bool) {
+        self.scroll_from_bottom = if up {
+            self.scroll_from_bottom
+                .saturating_add(rows)
+                .min(self.lines.len())
+        } else {
+            self.scroll_from_bottom.saturating_sub(rows)
+        };
     }
 
     pub fn push_system(&mut self, text: &str) {
@@ -446,14 +464,11 @@ impl Chat {
         }
         match key.code {
             KeyCode::PageUp => {
-                self.scroll_from_bottom = self
-                    .scroll_from_bottom
-                    .saturating_add(8)
-                    .min(self.lines.len());
+                self.scroll_by(8, true);
                 Some(CommandAction::None)
             }
             KeyCode::PageDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(8);
+                self.scroll_by(8, false);
                 Some(CommandAction::None)
             }
             KeyCode::Up => {
@@ -694,6 +709,7 @@ fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
         "/close" => Some(Ok(CommandAction::CloseTab)),
         "/sessions" => Some(Ok(CommandAction::OpenSessions)),
         "/tab" => Some(switch_command(rest)),
+        "/mouse" => Some(mouse_command(rest)),
         _ => None,
     }
 }
@@ -709,6 +725,14 @@ fn switch_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
 /// A whole number of one or more, as `/tab` takes it.
 fn whole_number(text: &str) -> Option<usize> {
     text.parse::<usize>().ok().filter(|number| *number >= 1)
+}
+
+/// A bare `/mouse` turns clicks on or off; any argument is a usage error.
+fn mouse_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
+    match rest {
+        None => Ok(CommandAction::ToggleMouse),
+        Some(_) => Err("usage: /mouse"),
+    }
 }
 
 #[cfg(test)]
@@ -1027,6 +1051,38 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_toggles_with_a_bare_command_and_works_while_the_tab_works() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.main_busy = Some("run".into());
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/mouse"),
+            CommandAction::ToggleMouse
+        );
+
+        assert_eq!(type_line(&mut chat, &cfg, "/mouse x"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /mouse"));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_by_three_within_the_transcript() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..20).map(|i| format!("line {i}")));
+
+        chat.scroll_by(3, true);
+        chat.scroll_by(3, true);
+        assert_eq!(chat.scroll_from_bottom, 6);
+
+        chat.scroll_by(3, false);
+        assert_eq!(chat.scroll_from_bottom, 3);
+
+        chat.scroll_by(1000, true);
+        assert_eq!(chat.scroll_from_bottom, chat.lines.len());
+    }
+
+    #[test]
     fn the_slash_popup_lists_the_new_tab_commands() {
         let cfg = cfg();
         let mut chat = Chat::new(&cfg);
@@ -1037,5 +1093,6 @@ mod tests {
         assert!(names.contains(&"/tab"));
         assert!(names.contains(&"/close"));
         assert!(names.contains(&"/sessions"));
+        assert!(names.contains(&"/mouse"));
     }
 }

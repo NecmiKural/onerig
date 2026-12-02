@@ -14,8 +14,15 @@ use crate::store::write_text_atomically;
 pub struct Config {
     pub run: RunSettings,
     pub policy: PolicySettings,
+    pub ui: UiSettings,
     pub roles: Roles,
     pub lanes: BTreeMap<String, Lane>,
+}
+
+/// How the interactive screen behaves (design section 6.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSettings {
+    pub mouse: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +247,9 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
     Ok(Config {
         run,
         policy,
+        ui: UiSettings {
+            mouse: raw.ui.mouse.unwrap_or(true),
+        },
         roles,
         lanes,
     })
@@ -252,6 +262,8 @@ struct RawConfig {
     run: RawRun,
     #[serde(default)]
     policy: RawPolicy,
+    #[serde(default)]
+    ui: RawUi,
     roles: RawRoles,
     lanes: BTreeMap<String, RawLane>,
 }
@@ -269,6 +281,12 @@ struct RawRun {
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
     min_remaining: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawUi {
+    mouse: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -630,6 +648,7 @@ pub fn to_toml(config: &Config) -> String {
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
         },
+        ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
         roles: OutRoles {
             planner: &config.roles.planner,
             reviewer: &config.roles.reviewer,
@@ -660,6 +679,8 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
 struct OutConfig<'a> {
     run: OutRun,
     policy: OutPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui: Option<OutUi>,
     roles: OutRoles<'a>,
     lanes: BTreeMap<String, OutLane<'a>>,
 }
@@ -676,6 +697,11 @@ struct OutRun {
 #[derive(Serialize)]
 struct OutPolicy {
     min_remaining: f64,
+}
+
+#[derive(Serialize)]
+struct OutUi {
+    mouse: bool,
 }
 
 #[derive(Serialize)]
@@ -831,6 +857,38 @@ model = "deepseek-flash"
         assert_eq!(config.lanes["deepseek"].bin, "codex");
         assert_eq!(config.lanes["plan"].effort, Effort::Medium);
         assert_eq!(config.roles.planner, ["plan"]);
+    }
+
+    #[test]
+    fn the_mouse_is_on_by_default_and_can_be_turned_off() {
+        let default = parse(BASE, false).unwrap();
+        assert!(default.ui.mouse);
+
+        let off = parse(&with("\n[ui]\nmouse = false"), false).unwrap();
+        assert!(!off.ui.mouse);
+
+        let on = parse(&with("\n[ui]\nmouse = true"), false).unwrap();
+        assert!(on.ui.mouse);
+    }
+
+    #[test]
+    fn an_unknown_ui_key_is_rejected() {
+        let error = parse(&with("\n[ui]\nwheel = 1"), false).unwrap_err();
+
+        assert!(matches!(error, ConfigError::Syntax(_)), "{error}");
+    }
+
+    #[test]
+    fn to_toml_writes_ui_only_when_the_mouse_is_off() {
+        let config = parse(EXAMPLE, false).unwrap();
+        assert!(!to_toml(&config).contains("[ui]"));
+
+        let mut off = config.clone();
+        off.ui.mouse = false;
+        let text = to_toml(&off);
+        assert!(text.contains("[ui]"), "{text}");
+        assert!(text.contains("mouse = false"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), off);
     }
 
     #[test]
@@ -1006,6 +1064,21 @@ model = "deepseek-flash"
             parse(&both, false).unwrap().lanes["gemini"].mode,
             Mode::Direct
         );
+    }
+
+    #[test]
+    fn to_toml_writes_the_accepted_vendor_risk_of_a_direct_agy_lane() {
+        let text =
+            with_gemini("mode = \"direct\"\nquota_group = \"G\"\naccept_vendor_terms_risk = true");
+        let config = parse(&text, false).unwrap();
+        let written = to_toml(&config);
+
+        assert!(
+            written.contains("accept_vendor_terms_risk = true"),
+            "{written}"
+        );
+        let reloaded = parse(&written, false).unwrap();
+        assert!(reloaded.lanes["gemini"].accept_vendor_terms_risk);
     }
 
     #[test]

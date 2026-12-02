@@ -2,31 +2,54 @@
 //! background work, the update check, and the shutdown that releases every
 //! session lock (design section 6.9). The tab strip itself is part B.
 
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use onerig_core::config::Config;
 use onerig_core::session::SessionDir;
 use onerig_core::store::LockError;
 use ratatui::Terminal;
-use ratatui::backend::Backend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyEvent};
 
-use super::render::{TabLabel, View};
+use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
 use super::state::CommandAction;
+use super::terminal::TerminalGuard;
 use super::{
     ChatExit, Tab, TabBase, TerminalEvent, classify_event, join_thread, new_session_id,
     read_terminal_event, render,
 };
 use crate::update;
 
+/// How long a second `×` click is taken as the same double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+/// The result of closing a tab, for `/close` and a `×` click alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseOutcome {
+    Refused,
+    Closed,
+    Quit,
+}
+
+impl CloseOutcome {
+    fn quits(self) -> bool {
+        self == CloseOutcome::Quit
+    }
+}
+
 pub(super) struct Screen {
     pub(super) base: TabBase,
     pub(super) tabs: Vec<Tab>,
     pub(super) active: usize,
     pub(super) exit: ChatExit,
+    pub(super) mouse: bool,
+    pub(super) targets: Vec<(Range<u16>, TabTarget)>,
+    pub(super) last_mouse_close: Option<Instant>,
     update_thread: Option<JoinHandle<()>>,
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
@@ -38,12 +61,16 @@ impl Screen {
     /// The last tab is the active one: it is the one the command line opened.
     pub(super) fn new(base: TabBase, tabs: Vec<Tab>) -> Screen {
         let active = tabs.len().saturating_sub(1);
+        let mouse = base.config.ui.mouse;
         let (update_tx, update_rx) = mpsc::channel();
         Screen {
             base,
             tabs,
             active,
             exit: ChatExit::Quit,
+            mouse,
+            targets: Vec::new(),
+            last_mouse_close: None,
             update_thread: None,
             update_rx,
             update_tx,
@@ -56,12 +83,28 @@ impl Screen {
     /// loop, and the shutdown joins every tab before the terminal is restored.
     pub(super) fn run(mut self) -> anyhow::Result<ChatExit> {
         self.start_update_check();
-        let mut terminal = ratatui::init();
-        let result = self.event_loop(&mut terminal);
+        let result = self.with_terminal();
+        result.map(|()| self.exit)
+    }
+
+    /// Sets the terminal up, runs the loop, and always stops the mouse reports
+    /// and the tabs before the terminal is restored.
+    fn with_terminal(&mut self) -> anyhow::Result<()> {
+        let mut guard = TerminalGuard::enter(self.mouse)?;
+        let result = Terminal::new(CrosstermBackend::new(std::io::stdout()))
+            .map_err(anyhow::Error::from)
+            .and_then(|mut terminal| {
+                self.run_loop(&mut terminal, |wanted| {
+                    guard.set_mouse(wanted);
+                    read_terminal_event()
+                })
+            });
+        // Mouse reports must stop before the tabs are joined: a report must not
+        // reach the shell or the onerig `/update` starts.
+        guard.release_mouse();
         self.shutdown();
-        ratatui::restore();
-        result?;
-        Ok(self.exit)
+        drop(guard);
+        result
     }
 
     /// The daily check; started from `run`, not `new`, so tests never touch
@@ -81,26 +124,39 @@ impl Screen {
         ));
     }
 
+    #[cfg(test)]
     pub(super) fn event_loop<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
     ) -> anyhow::Result<()> {
-        self.run_loop(terminal, read_terminal_event)
+        self.run_loop(terminal, |_| read_terminal_event())
     }
 
     pub(super) fn run_loop<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
-        mut next_event: impl FnMut() -> anyhow::Result<Option<Event>>,
+        mut next_event: impl FnMut(bool) -> anyhow::Result<Option<Event>>,
     ) -> anyhow::Result<()> {
-        let _ = terminal.draw(|frame| render::render(&self.view(), frame));
+        self.draw(terminal);
         while !self.quit_requested() {
-            let ev = next_event()?;
+            let ev = next_event(self.mouse)?;
             if !self.apply_frame(terminal, ev)? {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Draws one frame, building the tab bar from that frame's width and
+    /// keeping its targets for the next click.
+    pub(super) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) {
+        let mut targets = Vec::new();
+        let _ = terminal.draw(|frame| {
+            let (view, bar_targets) = self.view(frame.area().width);
+            targets = bar_targets;
+            render::render(&view, frame);
+        });
+        self.targets = targets;
     }
 
     pub(super) fn quit_requested(&self) -> bool {
@@ -112,22 +168,87 @@ impl Screen {
         terminal: &mut Terminal<B>,
         ev: Option<Event>,
     ) -> anyhow::Result<bool> {
-        let mut dirty = self.drain_all();
-        let quit = match ev.map(classify_event).unwrap_or(TerminalEvent::Ignore) {
-            TerminalEvent::Key(key) => {
-                dirty = true;
-                self.on_key(key)?
-            }
-            TerminalEvent::Resize => {
-                dirty = true;
-                false
-            }
-            TerminalEvent::Ignore => false,
-        };
-        if dirty && !quit {
-            let _ = terminal.draw(|frame| render::render(&self.view(), frame));
+        let drained = self.drain_all();
+        let (changed, quit) =
+            self.on_event(ev.map(classify_event).unwrap_or(TerminalEvent::Ignore))?;
+        if (drained || changed) && !quit {
+            self.draw(terminal);
         }
         Ok(!quit && !self.quit_requested())
+    }
+
+    /// Handles one terminal event. Returns (redraw, quit).
+    fn on_event(&mut self, event: TerminalEvent) -> anyhow::Result<(bool, bool)> {
+        match event {
+            TerminalEvent::Key(key) => Ok((true, self.on_key(key)?)),
+            TerminalEvent::Click { column, row } => Ok(self.on_click(column, row)),
+            TerminalEvent::Scroll { up } => Ok((self.on_scroll(up), false)),
+            TerminalEvent::Resize => Ok((true, false)),
+            TerminalEvent::Ignore => Ok((false, false)),
+        }
+    }
+
+    /// A click acts only on row 0, only on a target of the last draw, and
+    /// never while a modal is open. Returns (redraw, quit).
+    fn on_click(&mut self, column: u16, row: u16) -> (bool, bool) {
+        if self.modal_open() || row != 0 {
+            return (false, false);
+        }
+        let Some(target) = self
+            .targets
+            .iter()
+            .find(|(range, _)| range.contains(&column))
+            .map(|(_, target)| *target)
+        else {
+            return (false, false);
+        };
+        match target {
+            TabTarget::Switch(index) if index < self.tabs.len() => {
+                self.active = index;
+                (true, false)
+            }
+            TabTarget::New => {
+                self.new_tab();
+                (true, false)
+            }
+            TabTarget::Close(index) => self.click_close(index),
+            TabTarget::Switch(_) => (false, false),
+        }
+    }
+
+    fn click_close(&mut self, index: usize) -> (bool, bool) {
+        if self
+            .last_mouse_close
+            .is_some_and(|last| last.elapsed() < DOUBLE_CLICK)
+        {
+            return (false, false);
+        }
+        match self.close_tab(index) {
+            CloseOutcome::Refused => (false, false),
+            CloseOutcome::Closed => {
+                self.last_mouse_close = Some(Instant::now());
+                (true, false)
+            }
+            CloseOutcome::Quit => {
+                self.last_mouse_close = Some(Instant::now());
+                (true, true)
+            }
+        }
+    }
+
+    /// The wheel scrolls the active conversation by three rows, unless a modal
+    /// has the keys.
+    fn on_scroll(&mut self, up: bool) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        self.tabs[self.active].chat.scroll_by(3, up);
+        true
+    }
+
+    /// The session list and the `/model` picker take all clicks and the wheel.
+    fn modal_open(&self) -> bool {
+        self.sessions.is_some() || self.tabs[self.active].chat.picker.is_some()
     }
 
     /// Keys reach the session list while it is open and the active tab
@@ -176,6 +297,7 @@ impl Screen {
                 self.save_config(config, &summary);
                 Ok(false)
             }
+            CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
             other => self.tabs[self.active].handle_action(other),
         }
     }
@@ -184,7 +306,7 @@ impl Screen {
     fn tab_command(&mut self, action: &CommandAction) -> Option<bool> {
         match action {
             CommandAction::Quit => Some(true),
-            CommandAction::CloseTab => Some(self.close_tab()),
+            CommandAction::CloseTab => Some(self.close_tab(self.active).quits()),
             CommandAction::NewTab => {
                 self.new_tab();
                 Some(false)
@@ -265,23 +387,49 @@ impl Screen {
         }
     }
 
-    fn close_tab(&mut self) -> bool {
+    fn close_tab(&mut self, index: usize) -> CloseOutcome {
+        if index >= self.tabs.len() {
+            return CloseOutcome::Refused;
+        }
         let busy = {
-            let chat = &self.tabs[self.active].chat;
+            let chat = &self.tabs[index].chat;
             chat.main_busy
                 .clone()
                 .or_else(|| chat.side_busy.then(|| "btw".to_string()))
         };
         if let Some(action) = busy {
-            self.say(&format!("busy: {action} — /stop it first"));
-            return false;
+            if index == self.active {
+                self.say(&format!("busy: {action} — /stop it first"));
+            } else {
+                self.say(&format!(
+                    "busy: tab {} works — switch to it and /stop it",
+                    index + 1
+                ));
+            }
+            return CloseOutcome::Refused;
         }
-        self.tabs[self.active].close();
-        self.tabs.remove(self.active);
+        self.tabs[index].close();
+        self.tabs.remove(index);
         if self.tabs.is_empty() {
-            return true;
+            return CloseOutcome::Quit;
         }
-        self.active = self.active.min(self.tabs.len() - 1);
+        if index < self.active {
+            self.active -= 1;
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
+        }
+        CloseOutcome::Closed
+    }
+
+    /// `/mouse`: flips the running screen's reporting and says what changed.
+    fn toggle_mouse(&mut self) -> bool {
+        self.mouse = !self.mouse;
+        let text = if self.mouse {
+            "mouse on: clicks reach onerig; hold Shift to select text (Option in iTerm2, Fn in macOS Terminal)"
+        } else {
+            "mouse off: the terminal selects text again; /mouse turns clicks back on"
+        };
+        self.say(text);
         false
     }
 
@@ -424,20 +572,22 @@ impl Screen {
         join_thread(&mut self.update_thread);
     }
 
-    fn view(&self) -> View<'_> {
-        View {
+    fn view(&self, width: u16) -> (View<'_>, Vec<(Range<u16>, TabTarget)>) {
+        let labels: Vec<TabLabel> = self
+            .tabs
+            .iter()
+            .map(|tab| TabLabel {
+                title: tab.title(),
+                working: tab.works(),
+            })
+            .collect();
+        let bar = tab_bar(&labels, self.active, width);
+        let view = View {
             chat: &self.tabs[self.active].chat,
-            tabs: self
-                .tabs
-                .iter()
-                .map(|tab| TabLabel {
-                    title: tab.title(),
-                    working: tab.works(),
-                })
-                .collect(),
-            active: self.active,
+            bar: bar.line,
             modal: self.sessions.as_ref().map(SessionPicker::view),
-        }
+        };
+        (view, bar.targets)
     }
 }
 
@@ -451,7 +601,9 @@ mod tests {
     use onerig_core::store::{Lock, LockError};
     use onerig_core::turn::Proposal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
@@ -966,7 +1118,10 @@ mod tests {
         let drawn = screen_rows(terminal.backend().buffer());
         let mut fresh = Terminal::new(TestBackend::new(60, 20)).unwrap();
         fresh
-            .draw(|frame| render::render(&screen.view(), frame))
+            .draw(|frame| {
+                let (view, _) = screen.view(60);
+                render::render(&view, frame);
+            })
             .unwrap();
         assert_eq!(drawn, screen_rows(fresh.backend().buffer()));
     }
@@ -1006,7 +1161,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
 
         screen
-            .run_loop(&mut terminal, || {
+            .run_loop(&mut terminal, |_| {
                 calls.set(calls.get() + 1);
                 assert_eq!(calls.get(), 1, "the loop polled after the quit key");
                 Ok(Some(Event::Key(ctrl('d'))))
@@ -1024,12 +1179,12 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
 
         screen
-            .run_loop(&mut terminal, || {
+            .run_loop(&mut terminal, |_| {
                 panic!("the loop polled after the quit flag")
             })
             .unwrap();
 
-        assert!(row_text(terminal.backend().buffer(), 0).contains("onerig"));
+        assert!(row_text(terminal.backend().buffer(), 1).contains("onerig"));
     }
 
     #[test]
@@ -1263,5 +1418,269 @@ mod tests {
         screen.cycle_tab(-1);
 
         assert!(screen.tabs.is_empty());
+    }
+
+    fn click(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn wheel(up: bool) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: if up {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            },
+            column: 0,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn target_column(screen: &Screen, target: TabTarget) -> u16 {
+        screen
+            .targets
+            .iter()
+            .find(|(_, found)| *found == target)
+            .map(|(range, _)| range.start)
+            .unwrap_or_else(|| panic!("{target:?} is not in the last draw's targets"))
+    }
+
+    #[test]
+    fn a_click_switches_closes_and_opens_tabs_from_the_last_draw() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        screen.draw(&mut terminal);
+
+        let column = target_column(&screen, TabTarget::Switch(0));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.active, 0);
+
+        screen.draw(&mut terminal);
+        let column = target_column(&screen, TabTarget::New);
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.active, 2);
+
+        screen.draw(&mut terminal);
+        let column = target_column(&screen, TabTarget::Close(1));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 1);
+    }
+
+    #[test]
+    fn a_close_click_before_the_active_tab_keeps_the_same_session_active() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        screen.draw(&mut terminal);
+
+        let column = target_column(&screen, TabTarget::Close(0));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+
+        assert_eq!(screen.tabs.len(), 1);
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.tabs[0].session_id(), "s2");
+    }
+
+    #[test]
+    fn a_close_click_on_a_working_tab_says_to_switch_and_closes_nothing() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.tabs[0].chat.main_busy = Some("run".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        screen.draw(&mut terminal);
+        let column = target_column(&screen, TabTarget::Close(0));
+
+        let keep = screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+
+        assert!(keep);
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 1);
+        let last = screen.tabs[1].chat.lines.last().unwrap();
+        assert!(
+            last.contains("busy: tab 1 works — switch to it and /stop it"),
+            "line: {last}"
+        );
+    }
+
+    #[test]
+    fn a_second_close_click_right_after_a_close_is_ignored() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2", "s3"]));
+        screen.active = 2;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        screen.draw(&mut terminal);
+
+        let column = target_column(&screen, TabTarget::Close(1));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.tabs.len(), 2);
+
+        screen.draw(&mut terminal);
+        let column = target_column(&screen, TabTarget::Close(0));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.tabs.len(), 2, "a double click closed two tabs");
+
+        screen.last_mouse_close = Some(Instant::now() - Duration::from_secs(1));
+        let column = target_column(&screen, TabTarget::Close(0));
+        screen
+            .apply_frame(&mut terminal, Some(click(column, 0)))
+            .unwrap();
+        assert_eq!(screen.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_click_off_the_bar_or_while_a_list_is_open_does_nothing_and_redraws_nothing() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        screen.draw(&mut terminal);
+        let before = screen_rows(terminal.backend().buffer());
+
+        let label = target_column(&screen, TabTarget::Switch(1));
+        screen
+            .apply_frame(&mut terminal, Some(click(label, 1)))
+            .unwrap();
+        assert_eq!(screen.active, 0, "a click on row 1 switched tabs");
+        assert_eq!(screen_rows(terminal.backend().buffer()), before);
+
+        screen
+            .apply_frame(&mut terminal, Some(click(0, 0)))
+            .unwrap();
+        assert_eq!(screen.active, 0, "a click on the leading gap switched tabs");
+        assert_eq!(screen_rows(terminal.backend().buffer()), before);
+
+        screen.sessions = Some(SessionPicker::new(Vec::new()));
+        screen
+            .apply_frame(&mut terminal, Some(click(label, 0)))
+            .unwrap();
+        assert_eq!(screen.active, 0, "a click reached the bar under the list");
+        assert_eq!(screen_rows(terminal.backend().buffer()), before);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_by_three_and_waits_while_a_modal_is_open() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0]
+            .chat
+            .push_lines((0..20).map(|i| format!("line {i}")));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        assert!(
+            screen
+                .apply_frame(&mut terminal, Some(wheel(true)))
+                .unwrap()
+        );
+        assert_eq!(screen.tabs[0].chat.scroll_from_bottom, 3);
+
+        screen.tabs[0].chat.open_picker(&screen.base.config);
+        screen
+            .apply_frame(&mut terminal, Some(wheel(true)))
+            .unwrap();
+        assert_eq!(screen.tabs[0].chat.scroll_from_bottom, 3);
+
+        screen.tabs[0].chat.picker = None;
+        screen.sessions = Some(SessionPicker::new(Vec::new()));
+        screen
+            .apply_frame(&mut terminal, Some(wheel(false)))
+            .unwrap();
+        assert_eq!(screen.tabs[0].chat.scroll_from_bottom, 3);
+    }
+
+    #[test]
+    fn slash_mouse_while_a_tab_works_flips_the_screen_and_says_so() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0].chat.main_busy = Some("run".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        assert!(screen.mouse);
+        type_mouse(&mut screen, &mut terminal);
+        assert!(!screen.mouse);
+        assert!(
+            screen.tabs[0].chat.lines.last().unwrap().contains(
+                "mouse off: the terminal selects text again; /mouse turns clicks back on"
+            )
+        );
+
+        type_mouse(&mut screen, &mut terminal);
+        assert!(screen.mouse);
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("mouse on: clicks reach onerig; hold Shift to select text")
+        );
+    }
+
+    fn type_mouse(screen: &mut Screen, terminal: &mut Terminal<TestBackend>) {
+        for ch in "/mouse".chars() {
+            screen
+                .apply_frame(terminal, Some(Event::Key(key(KeyCode::Char(ch)))))
+                .unwrap();
+        }
+        screen
+            .apply_frame(terminal, Some(Event::Key(key(KeyCode::Enter))))
+            .unwrap();
+    }
+
+    #[test]
+    fn run_loop_passes_the_current_mouse_state_to_its_source() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut events: std::collections::VecDeque<Option<Event>> = "/mouse"
+            .chars()
+            .map(|ch| Some(Event::Key(key(KeyCode::Char(ch)))))
+            .chain([
+                Some(Event::Key(key(KeyCode::Enter))),
+                Some(Event::Key(ctrl('d'))),
+            ])
+            .collect();
+        let seen = std::cell::RefCell::new(Vec::new());
+
+        screen
+            .run_loop(&mut terminal, |wanted| {
+                seen.borrow_mut().push(wanted);
+                Ok(events.pop_front().flatten())
+            })
+            .unwrap();
+
+        let seen = seen.into_inner();
+        assert_eq!(
+            seen.first(),
+            Some(&true),
+            "the first poll saw the mouse off"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&false),
+            "the flip did not reach the source: {seen:?}"
+        );
     }
 }
