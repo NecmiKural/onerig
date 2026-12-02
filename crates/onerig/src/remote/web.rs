@@ -732,6 +732,20 @@ pub(crate) fn serve(
 }
 
 /// `serve` that reports the bound address, or the bind error, before it loops.
+/// A bind failure in words; a port in use is named by its error kind, since
+/// its text differs between platforms (Windows says "Only one usage of each
+/// socket address").
+fn bind_error_text(listen: SocketAddr, error: &(dyn std::error::Error + 'static)) -> String {
+    let in_use = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+    if in_use {
+        format!("cannot serve on {listen}: the port is in use")
+    } else {
+        format!("cannot serve on {listen}: {error}")
+    }
+}
+
 /// The chat screen waits for that report, so `/remote` can name the address or
 /// say another screen has the port.
 pub(crate) fn serve_reporting(
@@ -743,7 +757,7 @@ pub(crate) fn serve_reporting(
     let server = match tiny_http::Server::http(listen) {
         Ok(server) => server,
         Err(error) => {
-            let message = format!("cannot serve on {listen}: {error}");
+            let message = bind_error_text(listen, error.as_ref());
             if let Some(started) = &started {
                 let _ = started.send(Err(message.clone()));
             }
@@ -1544,7 +1558,7 @@ mod tests {
         let addr = blocker.local_addr().unwrap();
         let (_dir, state) = state();
         let error = serve(addr, state, Arc::new(AtomicBool::new(false))).unwrap_err();
-        assert!(error.contains("in use"), "{error}");
+        assert!(error.ends_with("the port is in use"), "{error}");
     }
 
     struct TestServer {

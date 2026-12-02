@@ -260,7 +260,7 @@ impl WebControl {
 }
 
 fn friendly_bind_error(error: String, listen: &str) -> String {
-    if error.contains("in use") || error.contains("already") {
+    if error.ends_with("the port is in use") {
         format!("another onerig screen is serving {listen}")
     } else {
         error
