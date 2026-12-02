@@ -8,7 +8,8 @@ use super::{
 };
 use crate::config::{Effort, HarnessKind, Lane};
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaEvent, QuotaReport,
+    QuotaWindow, QuotaWindowReport, Role, Usage,
 };
 
 /// Variables that would make a child act as part of another Claude Code
@@ -248,6 +249,7 @@ impl Adapter for Claude {
                 events
             }
             (Some("assistant"), _) => content_events(&value["message"]["content"]),
+            (Some("rate_limit_event"), _) => quota_events(&value["rate_limit_info"]),
             (Some("result"), _) => {
                 let mut events = denial_events(&value["permission_denials"]);
                 if let Some(usage) = result_usage(&value) {
@@ -349,6 +351,51 @@ fn tool_target(input: &Value) -> String {
         .find_map(|key| input[*key].as_str())
         .unwrap_or_default()
         .to_string()
+}
+
+/// One `rate_limit_event`: every window in `unifiedWindows`, or the single
+/// `rate_limit_info` window when the event carries none. A window without a
+/// `utilization` is skipped rather than read as full; `rejected` counts as 0.
+fn quota_events(info: &Value) -> Vec<HarnessEvent> {
+    let overage = info["isUsingOverage"].as_bool() == Some(true)
+        || info["overageStatus"].as_str() != Some("rejected");
+    let windows: Vec<QuotaWindowReport> = match info["unifiedWindows"].as_object() {
+        Some(unified) => unified
+            .iter()
+            .filter_map(|(key, window)| quota_window(window_kind(key), window))
+            .collect(),
+        None => info["rateLimitType"]
+            .as_str()
+            .and_then(|kind| quota_window(window_kind(kind), info))
+            .into_iter()
+            .collect(),
+    };
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    vec![HarnessEvent::Quota(QuotaEvent { windows, overage })]
+}
+
+fn quota_window(kind: QuotaWindow, window: &Value) -> Option<QuotaWindowReport> {
+    let utilization = window["utilization"].as_f64()?;
+    let remaining = if window["status"] == "rejected" {
+        0.0
+    } else {
+        1.0 - utilization
+    };
+    Some(QuotaWindowReport {
+        window: kind,
+        remaining_fraction: remaining.clamp(0.0, 1.0),
+        reset_at: window["resetsAt"].as_u64().map(|seconds| seconds * 1000),
+    })
+}
+
+fn window_kind(name: &str) -> QuotaWindow {
+    match name {
+        "five_hour" => QuotaWindow::FiveHour,
+        "seven_day" => QuotaWindow::SevenDay,
+        _ => QuotaWindow::Other,
+    }
 }
 
 /// A rate-limit event with status `rejected` means the plan's limit is used up.
@@ -773,6 +820,21 @@ mod tests {
                     name: "Glob".into(),
                     detail: "**/*.py".into()
                 },
+                HarnessEvent::Quota(QuotaEvent {
+                    windows: vec![
+                        QuotaWindowReport {
+                            window: QuotaWindow::FiveHour,
+                            remaining_fraction: 1.0 - 0.3,
+                            reset_at: Some(1_795_473_000_000),
+                        },
+                        QuotaWindowReport {
+                            window: QuotaWindow::SevenDay,
+                            remaining_fraction: 1.0 - 0.68,
+                            reset_at: Some(1_795_899_600_000),
+                        },
+                    ],
+                    overage: false,
+                }),
                 HarnessEvent::Tool {
                     name: "Read".into(),
                     detail: "/work/toy/calc.py".into()
@@ -790,6 +852,90 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn a_rate_limit_event_without_unified_windows_uses_its_own_info() {
+        let text = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "rateLimitType": "five_hour",
+            "utilization": 0.25, "resetsAt": 1_795_473_000u64,
+            "overageStatus": "rejected", "isUsingOverage": false
+        } }));
+
+        let events = claude().parse(&text);
+
+        assert_eq!(
+            events,
+            [HarnessEvent::Quota(QuotaEvent {
+                windows: vec![QuotaWindowReport {
+                    window: QuotaWindow::FiveHour,
+                    remaining_fraction: 0.75,
+                    reset_at: Some(1_795_473_000_000),
+                }],
+                overage: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn a_rejected_window_counts_as_zero_and_a_window_without_utilization_is_skipped() {
+        let text = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "unifiedWindows": {
+                "five_hour": { "status": "rejected", "utilization": 0.4, "resetsAt": 5u64 },
+                "seven_day": { "status": "allowed" }
+            },
+            "overageStatus": "rejected"
+        } }));
+
+        let events = claude().parse(&text);
+
+        assert_eq!(
+            events,
+            [HarnessEvent::Quota(QuotaEvent {
+                windows: vec![QuotaWindowReport {
+                    window: QuotaWindow::FiveHour,
+                    remaining_fraction: 0.0,
+                    reset_at: Some(5_000),
+                }],
+                overage: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn overage_in_use_is_reported_with_the_windows() {
+        let using = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "rateLimitType": "seven_day", "utilization": 0.9,
+            "isUsingOverage": true, "overageStatus": "rejected"
+        } }));
+        let allowed = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "rateLimitType": "seven_day", "utilization": 0.9, "overageStatus": "allowed"
+        } }));
+
+        for text in [using, allowed] {
+            let events = claude().parse(&text);
+
+            assert_eq!(
+                events,
+                [HarnessEvent::Quota(QuotaEvent {
+                    windows: vec![QuotaWindowReport {
+                        window: QuotaWindow::SevenDay,
+                        remaining_fraction: 0.09999999999999998,
+                        reset_at: None,
+                    }],
+                    overage: true,
+                })]
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_event_with_no_usable_window_reports_nothing() {
+        let text = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "rateLimitType": "seven_day"
+        } }));
+
+        assert!(claude().parse(&text).is_empty());
     }
 
     #[test]

@@ -68,8 +68,33 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindow {
+    FiveHour,
+    SevenDay,
+    Other,
+}
+
+/// One usage window a harness reported while a job ran (step 14b).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowReport {
+    pub window: QuotaWindow,
+    pub remaining_fraction: f64,
+    /// Unix milliseconds.
+    pub reset_at: Option<u64>,
+}
+
+/// Every window of one `rate_limit_event`, and whether paid overage is in use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaEvent {
+    pub windows: Vec<QuotaWindowReport>,
+    #[serde(default)]
+    pub overage: bool,
+}
+
 /// What a harness reports while a job runs, reduced to what onerig shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     Started { model: Option<String> },
@@ -78,6 +103,7 @@ pub enum HarnessEvent {
     Tool { name: String, detail: String },
     Blocked { command: String },
     Usage(Usage),
+    Quota(QuotaEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +166,12 @@ pub struct QuotaReport {
     pub remaining_fraction: f64,
     /// Unix milliseconds.
     pub reset_at: Option<u64>,
+    /// The window the figure belongs to, when the harness names one.
+    #[serde(default)]
+    pub window: Option<QuotaWindow>,
+    /// Paid overage keeps the account working after the window runs out.
+    #[serde(default)]
+    pub overage: bool,
 }
 
 pub trait Runner {
@@ -249,6 +281,38 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(read, usage);
+    }
+
+    #[test]
+    fn a_quota_event_is_written_with_each_window_and_the_overage_flag() {
+        let quota = HarnessEvent::Quota(QuotaEvent {
+            windows: vec![
+                QuotaWindowReport {
+                    window: QuotaWindow::FiveHour,
+                    remaining_fraction: 0.7,
+                    reset_at: Some(1_795_473_000_000),
+                },
+                QuotaWindowReport {
+                    window: QuotaWindow::SevenDay,
+                    remaining_fraction: 0.32,
+                    reset_at: None,
+                },
+            ],
+            overage: true,
+        });
+
+        assert_eq!(
+            serde_json::to_value(&quota).unwrap(),
+            json!({
+                "type": "quota",
+                "windows": [
+                    { "window": "five_hour", "remaining_fraction": 0.7,
+                      "reset_at": 1_795_473_000_000u64 },
+                    { "window": "seven_day", "remaining_fraction": 0.32, "reset_at": null },
+                ],
+                "overage": true,
+            })
+        );
     }
 
     #[test]

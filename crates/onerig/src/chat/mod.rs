@@ -221,6 +221,8 @@ impl Tab {
             outbound: None,
         };
         tab.chat.session_usage = session_usage;
+        tab.chat
+            .refresh_quota(&tab.config, &tab.data_home, now_ms());
         if resume {
             tab.replay_session()?;
         }
@@ -343,6 +345,8 @@ impl Tab {
                 });
             }
         }
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
     }
 
     fn save_session_usage(&mut self) {
@@ -361,6 +365,8 @@ impl Tab {
                 text: format!("run error: {err}"),
             });
         }
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
     }
 
     fn on_main_panic(&mut self, err: &str) {
@@ -469,6 +475,8 @@ impl Tab {
                 self.config = new_cfg;
                 self.runner = Some(runner);
                 self.chat.refresh_config(&self.config);
+                self.chat
+                    .refresh_quota(&self.config, &self.data_home, now_ms());
                 self.append_record(TranscriptEntry::System {
                     text: format!("saved config: {summary}"),
                 });
@@ -488,6 +496,8 @@ impl Tab {
         self.config = config.clone();
         self.rebuild_runner();
         self.chat.refresh_config(&self.config);
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
     }
 
     /// The first line of the first non-btw owner message, or `new session`.
@@ -528,6 +538,7 @@ impl Tab {
                 self.chat.push_system("cannot build runner for /btw");
                 return;
             };
+            let data_home = self.data_home.clone();
             self.side_thread = Some(thread::spawn(move || {
                 let prompt = TurnPrompt {
                     messages: &msgs,
@@ -542,6 +553,7 @@ impl Tab {
                         &side_halt,
                         &runs.planner_cwd,
                         &raw_dir,
+                        &data_home,
                         &mut seq,
                         &prompt,
                         &mut |_| {},
@@ -561,6 +573,7 @@ impl Tab {
         };
         self.chat.main_busy = Some("planner".into());
         let halt = self.main_halt.clone();
+        let data_home = self.data_home.clone();
         self.main_thread = Some(thread::spawn(move || {
             let prompt = TurnPrompt {
                 messages: &msgs,
@@ -575,6 +588,7 @@ impl Tab {
                     &halt,
                     &runs.planner_cwd,
                     &raw_dir,
+                    &data_home,
                     &mut seq,
                     &prompt,
                     &mut |_| {},

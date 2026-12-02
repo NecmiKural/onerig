@@ -7,6 +7,7 @@ use std::path::Path;
 
 use onerig_core::adapter::Spawn;
 use onerig_core::config::Config;
+use onerig_core::quota::{self, QuotaStore};
 use onerig_core::runner::{ProbeError, Runner};
 
 use crate::harness_update::{self, Install, InstallMethod};
@@ -22,10 +23,12 @@ pub trait Checker: Sync {
 }
 
 /// The report lines, and whether every probed lane is ready. `checker` is
-/// `None` when the update check is turned off.
+/// `None` when the update check is turned off. Quota reports come from the
+/// runner when it has one, else from the store under `data_home`.
 pub fn report(
     config: &Config,
     runner: &mut dyn Runner,
+    data_home: &Path,
     checker: Option<&dyn Checker>,
 ) -> (Vec<String>, bool) {
     let mut ready = true;
@@ -46,7 +49,13 @@ pub fn report(
                             bin: lane.bin.clone(),
                             version: probe.version.clone(),
                         });
-                        with_quota(format!("ok {}", probe.version), runner, name)
+                        with_quota(
+                            format!("ok {}", probe.version),
+                            runner,
+                            config,
+                            data_home,
+                            name,
+                        )
                     }
                     Err(error) => {
                         ready = false;
@@ -164,14 +173,43 @@ fn line_for(group: &Group<'_>, checker: &dyn Checker, home: &Path) -> Option<Str
     ))
 }
 
-fn with_quota(status: String, runner: &mut dyn Runner, lane: &str) -> String {
-    match runner.quota(lane) {
-        Some(report) => format!(
-            "{status}, {:.0}% quota left",
-            report.remaining_fraction * 100.0
-        ),
+fn with_quota(
+    status: String,
+    runner: &mut dyn Runner,
+    config: &Config,
+    data_home: &Path,
+    lane: &str,
+) -> String {
+    if let Some(report) = runner.quota(lane) {
+        return quota_line(status, &report, None);
+    }
+    let Some(config_lane) = config.lanes.get(lane) else {
+        return status;
+    };
+    let now = quota::now_ms();
+    let store = QuotaStore::read(data_home);
+    match store.current_seen(&quota::pool_key(config_lane), now) {
+        Some((report, seen_at)) => {
+            quota_line(status, &report, Some(quota::seen_ago_text(seen_at, now)))
+        }
         None => status,
     }
+}
+
+/// `ok 2.1.330, 14% of 7-day left (seen 2 h ago), resets Tue 13:00`.
+fn quota_line(
+    status: String,
+    report: &onerig_core::runner::QuotaReport,
+    seen: Option<String>,
+) -> String {
+    let mut line = format!("{status}, {}", quota::describe(report));
+    if let Some(seen) = seen {
+        line.push_str(&format!(" (seen {seen})"));
+    }
+    if let Some(reset_at) = report.reset_at {
+        line.push_str(&format!(", {}", quota::reset_text(reset_at)));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -181,7 +219,18 @@ mod tests {
     use std::path::PathBuf;
 
     use onerig_core::config;
-    use onerig_core::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport};
+    use onerig_core::runner::{
+        HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, QuotaWindow, QuotaWindowReport,
+    };
+
+    fn report_without_store(
+        config: &Config,
+        runner: &mut dyn Runner,
+        checker: Option<&dyn Checker>,
+    ) -> (Vec<String>, bool) {
+        let data = tempfile::tempdir().unwrap();
+        report(config, runner, data.path(), checker)
+    }
 
     struct Answers;
 
@@ -201,6 +250,8 @@ mod tests {
             (lane == "plan").then_some(QuotaReport {
                 remaining_fraction: 0.42,
                 reset_at: None,
+                window: None,
+                overage: false,
             })
         }
 
@@ -217,6 +268,88 @@ mod tests {
 
     /// The real adapter under the real runner, with a stand-in `codex` that
     /// answers the two probe calls: a gateway lane must show `ok` without a key.
+    #[test]
+    fn a_stored_quota_report_appears_in_the_lane_line() {
+        let config = config::parse(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan"]
+
+[lanes.plan]
+harness = "claude"
+bin = "claude"
+model = "sonnet"
+"#,
+            false,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let now = onerig_core::quota::now_ms();
+        let reset = now + 3 * 86_400_000;
+        let mut store = QuotaStore::default();
+        store.record(
+            "claude:default",
+            &[QuotaWindowReport {
+                window: QuotaWindow::SevenDay,
+                remaining_fraction: 0.14,
+                reset_at: Some(reset),
+            }],
+            false,
+            now - 2 * 3_600_000,
+        );
+        store.save(data.path()).unwrap();
+
+        let (lines, ready) = report(&config, &mut Probes, data.path(), None);
+
+        assert!(ready);
+        assert_eq!(
+            lines,
+            [format!(
+                "plan       claude ok 2.1.330 (Claude Code), 14% of 7-day left (seen 2 h ago), {}",
+                onerig_core::quota::reset_text(reset)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_stored_window_past_its_reset_is_not_shown() {
+        let config = config::parse(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan"]
+
+[lanes.plan]
+harness = "claude"
+bin = "claude"
+model = "sonnet"
+"#,
+            false,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let now = onerig_core::quota::now_ms();
+        let mut store = QuotaStore::default();
+        store.record(
+            "claude:default",
+            &[QuotaWindowReport {
+                window: QuotaWindow::SevenDay,
+                remaining_fraction: 0.14,
+                reset_at: Some(now - 1),
+            }],
+            false,
+            now - 2 * 3_600_000,
+        );
+        store.save(data.path()).unwrap();
+
+        let (lines, _) = report(&config, &mut Probes, data.path(), None);
+
+        assert_eq!(lines, ["plan       claude ok 2.1.330 (Claude Code)"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_gateway_codex_lane_is_ok_and_asks_for_no_key() {
@@ -250,7 +383,7 @@ mod tests {
         .unwrap();
         let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
 
-        let (lines, ready) = report(&config, &mut lanes, None);
+        let (lines, ready) = report_without_store(&config, &mut lanes, None);
 
         assert_eq!(lines, ["pool       codex  ok codex-cli 0.171.0"]);
         assert!(ready);
@@ -282,7 +415,7 @@ mod tests {
         .unwrap();
         let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
 
-        let (lines, ready) = report(&config, &mut lanes, None);
+        let (lines, ready) = report_without_store(&config, &mut lanes, None);
 
         assert_eq!(lines, ["pool       opencode ok opencode 2.4.1"]);
         assert!(ready);
@@ -318,7 +451,7 @@ mode = "off"
         )
         .unwrap();
 
-        let (lines, ready) = report(&config, &mut Answers, None);
+        let (lines, ready) = report_without_store(&config, &mut Answers, None);
 
         assert_eq!(
             lines,
@@ -374,7 +507,7 @@ account = "work"
         )
         .unwrap();
 
-        let (lines, ready) = report(&config, &mut LoggedOut, None);
+        let (lines, ready) = report_without_store(&config, &mut LoggedOut, None);
 
         assert_eq!(
             lines,
@@ -580,7 +713,7 @@ model = "m"
         let config = updates_config();
         let fake = fake();
 
-        let (lines, ready) = report(&config, &mut Probes, Some(&fake));
+        let (lines, ready) = report_without_store(&config, &mut Probes, Some(&fake));
 
         let updates: Vec<&str> = lines[lines.len() - 8..]
             .iter()
@@ -620,7 +753,7 @@ model = "m"
         let config = updates_config();
         let fake = fake();
 
-        let (_, ready) = report(&config, &mut Probes, Some(&fake));
+        let (_, ready) = report_without_store(&config, &mut Probes, Some(&fake));
 
         assert!(!ready);
 
@@ -640,7 +773,7 @@ model = "sonnet"
         )
         .unwrap();
 
-        let (lines, ready) = report(&only_ok, &mut Probes, Some(&fake));
+        let (lines, ready) = report_without_store(&only_ok, &mut Probes, Some(&fake));
 
         assert!(ready);
         assert!(
@@ -655,7 +788,7 @@ model = "sonnet"
         let config = updates_config();
         let fake = fake();
 
-        let (lines, _) = report(&config, &mut Probes, None);
+        let (lines, _) = report_without_store(&config, &mut Probes, None);
 
         assert_eq!(lines.len(), 11);
         assert!(!lines.iter().any(|line| line.is_empty()));
@@ -663,7 +796,7 @@ model = "sonnet"
         assert!(!lines.iter().any(|line| line.contains("up to date")));
         assert!(!lines.iter().any(|line| line.contains("updates itself")));
 
-        let (with_fake, _) = report(&config, &mut Probes, Some(&fake));
+        let (with_fake, _) = report_without_store(&config, &mut Probes, Some(&fake));
         assert!(with_fake.len() > lines.len());
     }
 }

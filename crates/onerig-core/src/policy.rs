@@ -16,6 +16,8 @@ pub struct LaneView<'a> {
     pub mark: LaneMark,
     /// The harness's report for this selection; `None` when it gives none.
     pub quota: Option<QuotaReport>,
+    /// When a stored report was seen; `None` for a live one.
+    pub quota_seen_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,21 +117,35 @@ fn blocked_by(
     if let Some(error) = lane.probe_error {
         return (block(error, None), None);
     }
-    if is_exhausted(lane.mark, now_ms) {
-        return (block(EXHAUSTED, lane.mark.exhausted_until), None);
+    // A stored report seen after the mark, with room left, says the window
+    // has renewed: the lane may run again.
+    let mark = match (lane.mark.exhausted, lane.quota, lane.quota_seen_at) {
+        (true, Some(report), Some(seen_at))
+            if report.remaining_fraction >= min_remaining
+                && seen_at > lane.mark.marked_at.unwrap_or(0) =>
+        {
+            LaneMark::default()
+        }
+        _ => lane.mark,
+    };
+    let cleared = (mark != lane.mark).then_some(mark);
+    if is_exhausted(mark, now_ms) {
+        return (block(EXHAUSTED, mark.exhausted_until), None);
     }
     if skipped.iter().any(|name| name == lane.name) {
         return (block(SKIPPED, None), None);
     }
     match lane.quota {
+        Some(report) if report.overage => (None, cleared),
         Some(report) if report.remaining_fraction < min_remaining => {
             let mark = LaneMark {
                 exhausted: true,
                 exhausted_until: report.reset_at,
+                marked_at: Some(now_ms),
             };
             (block(EXHAUSTED, report.reset_at), Some(mark))
         }
-        _ => (None, None),
+        _ => (None, cleared),
     }
 }
 
@@ -226,6 +242,7 @@ mod tests {
             probe_error: None,
             mark: LaneMark::default(),
             quota: None,
+            quota_seen_at: None,
         }
     }
 
@@ -255,8 +272,22 @@ mod tests {
             quota: Some(QuotaReport {
                 remaining_fraction,
                 reset_at,
+                window: None,
+                overage: false,
             }),
             ..auto(name)
+        }
+    }
+
+    fn reporting_stored(
+        name: &str,
+        remaining_fraction: f64,
+        reset_at: Option<u64>,
+        seen_at: u64,
+    ) -> LaneView<'_> {
+        LaneView {
+            quota_seen_at: Some(seen_at),
+            ..reporting(name, remaining_fraction, reset_at)
         }
     }
 
@@ -264,6 +295,7 @@ mod tests {
         LaneMark {
             exhausted: true,
             exhausted_until: until,
+            marked_at: Some(NOW),
         }
     }
 
@@ -389,6 +421,71 @@ mod tests {
     }
 
     #[test]
+    fn overage_in_use_keeps_a_spent_lane_in_play() {
+        let lanes = [LaneView {
+            quota: Some(QuotaReport {
+                remaining_fraction: 0.0,
+                reset_at: Some(NOW + 5_000),
+                window: None,
+                overage: true,
+            }),
+            ..auto("gemini")
+        }];
+
+        let selected = pick(&lanes, None);
+
+        assert_eq!(selected, chosen("gemini", false));
+    }
+
+    #[test]
+    fn a_stored_report_newer_than_the_mark_clears_it() {
+        let lanes = [LaneView {
+            mark: exhausted(Some(NOW + 5_000)),
+            ..reporting_stored("gemini", 0.4, Some(NOW + 9_000), NOW + 1)
+        }];
+
+        let selected = pick(&lanes, None);
+
+        assert_eq!(
+            selected,
+            Selected {
+                new_marks: vec![("gemini".into(), LaneMark::default())],
+                ..chosen("gemini", false)
+            }
+        );
+    }
+
+    #[test]
+    fn an_older_report_does_not_clear_the_mark() {
+        let lanes = [LaneView {
+            mark: exhausted(Some(NOW + 5_000)),
+            ..reporting_stored("gemini", 0.4, Some(NOW + 9_000), NOW - 1)
+        }];
+
+        let selected = pick(&lanes, None);
+
+        assert_eq!(
+            selected,
+            no_lane("gemini: quota exhausted", Some(NOW + 5_000))
+        );
+    }
+
+    #[test]
+    fn a_stored_report_below_the_minimum_does_not_clear_the_mark() {
+        let lanes = [LaneView {
+            mark: exhausted(Some(NOW + 5_000)),
+            ..reporting_stored("gemini", 0.01, Some(NOW + 9_000), NOW + 1)
+        }];
+
+        let selected = pick(&lanes, None);
+
+        assert_eq!(
+            selected,
+            no_lane("gemini: quota exhausted", Some(NOW + 5_000))
+        );
+    }
+
+    #[test]
     fn a_low_report_marks_only_a_lane_that_was_available_without_it() {
         let lanes = [reporting("gemini", 0.0, None)];
         let skipped = ["gemini".to_string()];
@@ -407,6 +504,8 @@ mod tests {
             quota: Some(QuotaReport {
                 remaining_fraction: 0.0,
                 reset_at: None,
+                window: None,
+                overage: false,
             }),
             ..auto("gemini")
         }];

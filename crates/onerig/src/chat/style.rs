@@ -339,8 +339,13 @@ pub fn quota_cells(percent: u32) -> (String, Color) {
 }
 
 pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
+    let dot = if lane.quota.is_some() {
+        Color::Green
+    } else {
+        lane_dot_color(&lane.status)
+    };
     let mut spans = vec![
-        Span::styled("●", Style::new().fg(lane_dot_color(&lane.status))),
+        Span::styled("●", Style::new().fg(dot)),
         Span::raw(" "),
         Span::styled(
             format!("{:<10}", fit(&lane.name, 10)),
@@ -353,7 +358,13 @@ pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
         ),
         Span::raw(" "),
     ];
-    spans.extend(state_spans(&lane.status, width.saturating_sub(20)));
+    match &lane.quota {
+        Some(quota) => spans.push(Span::styled(
+            fit(quota, width.saturating_sub(20)),
+            Style::new().fg(MUTED),
+        )),
+        None => spans.extend(state_spans(&lane.status, width.saturating_sub(20))),
+    }
     Line::from(spans)
 }
 
@@ -399,11 +410,13 @@ mod tests {
                 name: "deepseek".into(),
                 harness: "codex",
                 status: "…".into(),
+                quota: None,
             },
             PanelLane {
                 name: "m365".into(),
                 harness: "pi",
                 status: "…".into(),
+                quota: None,
             },
         ]
     }
@@ -601,6 +614,7 @@ mod tests {
             name: "deepseek".into(),
             harness: "codex",
             status: "72% left".into(),
+            quota: None,
         };
 
         let row = lane_row(&lane, Color::Cyan, 33);
@@ -618,5 +632,10 @@ mod tests {
             lane_row(&lane, Color::Cyan, 33).spans[0].style.fg,
             Some(MUTED)
         );
+
+        lane.quota = Some("14% of 7-day left, resets Tue 13:00".into());
+        let row = lane_row(&lane, Color::Cyan, 60);
+        assert!(text(&row).ends_with("14% of 7-day left, resets Tue 13:00"));
+        assert_eq!(row.spans[0].style.fg, Some(Color::Green));
     }
 }

@@ -317,7 +317,9 @@ mod tests {
             lanes.quota("w"),
             Some(QuotaReport {
                 remaining_fraction: 0.5,
-                reset_at: None
+                reset_at: None,
+                window: None,
+                overage: false,
             })
         );
         assert_eq!(lanes.quota("plan"), None);

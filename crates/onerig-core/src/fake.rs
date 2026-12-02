@@ -12,7 +12,8 @@ use serde::Deserialize;
 
 use crate::halt::Halt;
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner, Usage,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaEvent, QuotaReport, Runner,
+    Usage,
 };
 
 const HANG_SLICE: Duration = Duration::from_millis(20);
@@ -56,6 +57,9 @@ struct Step {
     /// Usage the step reports, as a harness would.
     #[serde(default)]
     usage: Option<Usage>,
+    /// Quota windows the step reports, as a harness would.
+    #[serde(default)]
+    quota: Option<QuotaEvent>,
     #[serde(default)]
     hang: bool,
     outcome: Option<Outcome>,
@@ -233,11 +237,12 @@ impl Runner for FakeRunner {
                 step.lane
             ));
         }
-        let (writes, events, session, usage, hang, outcome) = (
+        let (writes, events, session, usage, quota, hang, outcome) = (
             step.writes.clone(),
             step.events.clone(),
             step.session.clone(),
             step.usage,
+            step.quota.clone(),
             step.hang,
             step.outcome.clone(),
         );
@@ -251,6 +256,9 @@ impl Runner for FakeRunner {
         }
         if let Some(usage) = usage {
             on_event(HarnessEvent::Usage(usage));
+        }
+        if let Some(quota) = quota {
+            on_event(HarnessEvent::Quota(quota));
         }
         events.into_iter().for_each(&mut *on_event);
         match outcome {
@@ -365,7 +373,9 @@ mod tests {
             runner.quota("gemini"),
             Some(QuotaReport {
                 remaining_fraction: 0.5,
-                reset_at: Some(9)
+                reset_at: Some(9),
+                window: None,
+                overage: false,
             })
         );
     }
@@ -479,6 +489,32 @@ mod tests {
                     text: "working".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_step_quota_is_reported_as_a_quota_event_before_its_events() {
+        let setup = setup(json!({ "steps": [
+            { "lane": "w",
+              "quota": { "overage": false, "windows": [
+                  { "window": "seven_day", "remaining_fraction": 0.14, "reset_at": 42 }
+              ] },
+              "outcome": done("ok") }
+        ]}));
+        let mut runner = setup.runner();
+
+        let (_, events) = run(&mut runner, "w", &setup.job());
+
+        assert_eq!(
+            events,
+            [HarnessEvent::Quota(QuotaEvent {
+                windows: vec![crate::runner::QuotaWindowReport {
+                    window: crate::runner::QuotaWindow::SevenDay,
+                    remaining_fraction: 0.14,
+                    reset_at: Some(42),
+                }],
+                overage: false,
+            })]
         );
     }
 

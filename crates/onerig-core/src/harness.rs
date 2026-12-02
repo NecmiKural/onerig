@@ -260,6 +260,8 @@ mod tests {
             Some(QuotaReport {
                 remaining_fraction: output.stdout.first()?.parse().ok()?,
                 reset_at: None,
+                window: None,
+                overage: false,
             })
         }
 
@@ -497,7 +499,9 @@ mod tests {
             runner.quota("lane"),
             Some(QuotaReport {
                 remaining_fraction: 0.25,
-                reset_at: None
+                reset_at: None,
+                window: None,
+                overage: false,
             })
         );
     }
