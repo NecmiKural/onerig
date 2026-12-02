@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::config::Roles;
 use crate::plan::{Issue, Plan, VerdictKind};
 use crate::prompt::Step;
 use crate::runner::{HarnessEvent, Outcome, Role, Usage};
@@ -72,6 +73,13 @@ pub struct State {
     /// `[run] max_cost_usd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_allowance_micros: Option<u64>,
+    /// The chains a `--profile` run uses in place of `[roles]`; state format
+    /// stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_roles: Option<Roles>,
+    /// The profile a `--profile` run started from, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_profile: Option<String>,
 }
 
 /// Tokens by kind, known cost and the number of unpriced jobs.
@@ -1021,6 +1029,8 @@ mod tests {
             lanes: BTreeMap::new(),
             usage: BTreeMap::new(),
             cost_allowance_micros: None,
+            run_roles: None,
+            run_profile: None,
         }
     }
 

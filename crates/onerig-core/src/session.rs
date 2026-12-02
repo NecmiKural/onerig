@@ -424,6 +424,8 @@ mod tests {
             lanes: BTreeMap::<String, LaneMark>::new(),
             usage: BTreeMap::new(),
             cost_allowance_micros: None,
+            run_roles: None,
+            run_profile: None,
         };
         RunDir::create(repo.path(), "r1")
             .unwrap()

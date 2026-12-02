@@ -48,6 +48,9 @@ enum Command {
     /// Plan, execute and review a goal in the current repository.
     Run {
         goal: String,
+        /// Use this profile's chains for this run only; the file is not changed.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
         #[command(flatten)]
         options: Options,
     },
@@ -143,7 +146,33 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Login { lane } = &command {
         return run_login(&config, lane, &data);
     }
+    check_run_profile(&config, &command)?;
     dispatch_command(&command, &config, &cwd, &data, &stop)
+}
+
+/// An unknown `run --profile` name is a usage error that lists the known ones.
+fn check_run_profile(config: &Config, command: &Command) -> anyhow::Result<()> {
+    let Command::Run {
+        profile: Some(name),
+        ..
+    } = command
+    else {
+        return Ok(());
+    };
+    if config.profiles.contains_key(name) {
+        return Ok(());
+    }
+    let known = if config.profiles.is_empty() {
+        "there are none".to_string()
+    } else {
+        config
+            .profiles
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    bail!("there is no profile named {name}; known profiles: {known}")
 }
 
 /// The configuration path to load, whether it is the global default, and the
@@ -447,6 +476,11 @@ fn dispatch<'a>(
 ) -> Result<Finished, run::RunError> {
     match command {
         Command::Resume { run_id, .. } => run::resume(config, cwd, run_id.as_deref(), env),
+        Command::Run {
+            goal,
+            profile: Some(name),
+            ..
+        } => run::start_profile(config, cwd, goal, name, env),
         Command::Run { goal, .. } => run::start(config, cwd, goal, env),
         Command::Doctor => unreachable!("doctor is answered before a run starts"),
         Command::Login { .. } => unreachable!("login is answered before a run starts"),
@@ -1069,6 +1103,61 @@ model = "deepseek-flash"
             error
                 .to_string()
                 .contains("not installed with cargo install")
+        );
+    }
+
+    #[test]
+    fn run_takes_a_profile_flag() {
+        let cli = Cli::try_parse_from(["onerig", "run", "--profile", "cheap", "the goal"]).unwrap();
+
+        let Some(Command::Run { goal, profile, .. }) = cli.command else {
+            panic!("expected a run command");
+        };
+        assert_eq!(goal, "the goal");
+        assert_eq!(profile.as_deref(), Some("cheap"));
+    }
+
+    fn profile_config() -> Config {
+        let text = format!(
+            "{PROJECT_CONFIG}\n[profiles.best]\nplanner = [\"plan\"]\n\
+             reviewer = [\"review\"]\nworker = [\"deepseek\"]\n\n[profiles.cheap]\n\
+             planner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"deepseek\"]\n"
+        );
+        config::parse(&text, false).unwrap()
+    }
+
+    fn run_command(profile: &str) -> Command {
+        Command::Run {
+            goal: "the goal".into(),
+            profile: Some(profile.into()),
+            options: Options { plain: false },
+        }
+    }
+
+    #[test]
+    fn an_unknown_run_profile_is_a_usage_error_naming_the_known_profiles() {
+        let error = check_run_profile(&profile_config(), &run_command("fast")).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("fast"), "{message}");
+        assert!(message.contains("best, cheap"), "{message}");
+    }
+
+    #[test]
+    fn a_known_run_profile_and_a_run_without_one_pass_the_check() {
+        let config = profile_config();
+
+        assert!(check_run_profile(&config, &run_command("cheap")).is_ok());
+        assert!(
+            check_run_profile(
+                &config,
+                &Command::Run {
+                    goal: "the goal".into(),
+                    profile: None,
+                    options: Options { plain: false },
+                }
+            )
+            .is_ok()
         );
     }
 }
