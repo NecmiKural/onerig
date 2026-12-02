@@ -119,20 +119,21 @@ impl Machine<'_> {
             exhausted_until: until,
         };
         self.mark_lane(lane, mark, until);
-        let Some(gateway) = self
-            .config
-            .lanes
-            .get(lane)
-            .and_then(|lane| lane.base_url.clone())
-        else {
+        let Some(current) = self.config.lanes.get(lane) else {
             return;
         };
+        let Some(gateway) = current.base_url.clone() else {
+            return;
+        };
+        let model = current.model.clone();
         let shared: Vec<String> = self
             .config
             .lanes
             .iter()
             .filter(|(name, other)| {
-                name.as_str() != lane && other.base_url.as_deref() == Some(gateway.as_str())
+                name.as_str() != lane
+                    && other.base_url.as_deref() == Some(gateway.as_str())
+                    && other.model == model
             })
             .map(|(name, _)| name.clone())
             .collect();

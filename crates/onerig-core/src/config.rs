@@ -88,6 +88,8 @@ pub enum Mode {
 pub enum CodexProvider {
     Deepseek,
     Openai,
+    /// A model gateway on this computer (magpie, LiteLLM, …).
+    Gateway,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -116,7 +118,8 @@ pub struct Lane {
     pub provider: Option<CodexProvider>,
     /// Required for every harness except `Fake`.
     pub model: Option<String>,
-    /// Endpoint of a `Pi` lane's OpenAI-compatible proxy.
+    /// Endpoint of a `Pi` lane's OpenAI-compatible proxy, or of a `Claude` or
+    /// gateway `Codex` lane's model gateway on this computer.
     pub base_url: Option<String>,
     pub effort: Effort,
     pub ultracode: bool,
@@ -371,7 +374,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     }
     let harness = harness_kind(name, &raw.harness, allow_fake)?;
     check_keys_apply(name, raw, harness)?;
-    check_claude_lane(name, raw, harness)?;
+    check_gateway_lane(name, raw, harness)?;
     check_pi_lane(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
@@ -384,20 +387,21 @@ fn build_lane(
     harness: HarnessKind,
     mode: Mode,
 ) -> Result<Lane, ConfigError> {
+    let provider = provider_of(name, raw, harness)?;
     Ok(Lane {
         harness,
         bin: raw
             .bin
             .clone()
             .unwrap_or_else(|| harness.name().to_string()),
-        provider: provider_of(name, raw, harness)?,
+        provider,
         model: required(
             name,
             "model",
             raw.model.clone(),
             harness != HarnessKind::Fake,
         )?,
-        base_url: base_url_of(harness, raw.base_url.as_deref()),
+        base_url: base_url_of(harness, provider, raw.base_url.as_deref()),
         effort: effort_of(name, raw)?,
         ultracode: raw.ultracode.unwrap_or(false),
         mode,
@@ -412,10 +416,15 @@ fn build_lane(
     })
 }
 
-fn base_url_of(harness: HarnessKind, raw: Option<&str>) -> Option<String> {
-    match harness {
-        HarnessKind::Claude => raw.map(normalise_gateway),
-        HarnessKind::Pi => raw.map(str::to_string),
+fn base_url_of(
+    harness: HarnessKind,
+    provider: Option<CodexProvider>,
+    raw: Option<&str>,
+) -> Option<String> {
+    match (harness, provider) {
+        (HarnessKind::Claude, _) => raw.map(normalise_gateway),
+        (HarnessKind::Codex, Some(CodexProvider::Gateway)) => raw.map(normalise_gateway_v1),
+        (HarnessKind::Pi, _) => raw.map(str::to_string),
         _ => None,
     }
 }
@@ -425,6 +434,16 @@ fn normalise_gateway(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let without_v1 = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     without_v1.trim_end_matches('/').to_string()
+}
+
+/// Codex appends `/responses`, so the URL keeps exactly one trailing `/v1`.
+fn normalise_gateway_v1(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.rsplit('/').next() == Some("v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
 }
 
 fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind, ConfigError> {
@@ -453,7 +472,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             raw.model.is_some(),
             &[Claude, Agy, Codex, OpenCode, Pi],
         ),
-        ("base_url", raw.base_url.is_some(), &[Claude, Pi]),
+        ("base_url", raw.base_url.is_some(), &[Claude, Codex, Pi]),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -488,9 +507,10 @@ fn provider_of(
     match raw.provider.as_deref().unwrap_or("deepseek") {
         "deepseek" => Ok(Some(CodexProvider::Deepseek)),
         "openai" => Ok(Some(CodexProvider::Openai)),
+        "gateway" => Ok(Some(CodexProvider::Gateway)),
         _ => Err(invalid(
             format!("lanes.{name}.provider"),
-            "use deepseek or openai",
+            "use deepseek, openai or gateway",
         )),
     }
 }
@@ -542,20 +562,38 @@ fn check_direct_agy(
     required(name, "quota_group", raw.quota_group.as_ref(), true).map(|_| ())
 }
 
-/// A `claude` lane may only sit behind a model gateway on this computer; the
-/// fixed key means a project file can never send a token elsewhere.
-fn check_claude_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    if harness != HarnessKind::Claude {
-        return Ok(());
-    }
-    match raw.base_url.as_deref() {
-        Some(url) if !local_gateway(url) => Err(invalid(
-            format!("lanes.{name}.base_url"),
-            "only a gateway on this computer is accepted (http or https on 127.0.0.1, localhost or \
-             [::1])",
-        )),
+/// A `claude` or gateway `codex` lane may only sit behind a model gateway on
+/// this computer; the fixed key means a project file can never send a token
+/// elsewhere. Other `codex` providers have no gateway.
+fn check_gateway_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    let key = || format!("lanes.{name}.base_url");
+    match harness {
+        HarnessKind::Claude => match raw.base_url.as_deref() {
+            Some(url) if !local_gateway(url) => Err(remote_gateway(key())),
+            _ => Ok(()),
+        },
+        HarnessKind::Codex => match raw.provider.as_deref().unwrap_or("deepseek") {
+            "gateway" => match raw.base_url.as_deref() {
+                None => Err(invalid(key(), "is required for a gateway lane")),
+                Some(url) if !local_gateway(url) => Err(remote_gateway(key())),
+                Some(_) => Ok(()),
+            },
+            "deepseek" | "openai" => match raw.base_url {
+                Some(_) => Err(invalid(key(), "only applies when provider = \"gateway\"")),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
+}
+
+fn remote_gateway(key: String) -> ConfigError {
+    invalid(
+        key,
+        "only a gateway on this computer is accepted (http or https on 127.0.0.1, localhost or \
+         [::1])",
+    )
 }
 
 /// `http(s)://<loopback host>[:<digits>][/<path>]`, with no user part and no
@@ -806,7 +844,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         model: (!is(HarnessKind::Fake))
             .then_some(lane.model.as_deref())
             .flatten(),
-        base_url: (is(HarnessKind::Pi) || is(HarnessKind::Claude))
+        base_url: (is(HarnessKind::Pi) || is(HarnessKind::Claude) || is(HarnessKind::Codex))
             .then_some(lane.base_url.as_deref())
             .flatten(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
@@ -1395,11 +1433,110 @@ script = "s.json"
     }
 
     #[test]
-    fn base_url_does_not_apply_to_a_lane_whose_harness_is_not_claude_or_pi() {
+    fn base_url_still_does_not_apply_to_an_agy_lane() {
         assert_eq!(
-            invalid_key(&with("base_url = \"http://127.0.0.1:4143/v1\"")),
+            invalid_key(&with_gemini("base_url = \"http://127.0.0.1:4143/v1\"")),
+            "lanes.gemini.base_url"
+        );
+    }
+
+    /// BASE with the worker's `codex` lane given `provider` and `base_url`.
+    fn codex_gateway(provider: Option<&str>, url: Option<&str>) -> String {
+        let provider = provider
+            .map(|name| format!("provider = \"{name}\"\n"))
+            .unwrap_or_default();
+        let base_url = url
+            .map(|url| format!("base_url = \"{url}\"\n"))
+            .unwrap_or_default();
+        BASE.replace(
+            "harness = \"codex\"\nmodel = \"deepseek-flash\"",
+            &format!("harness = \"codex\"\n{provider}model = \"deepseek-flash\"\n{base_url}"),
+        )
+    }
+
+    #[test]
+    fn a_gateway_codex_lane_keeps_its_url_ending_in_v1() {
+        for (url, kept) in [
+            ("http://127.0.0.1:3425", "http://127.0.0.1:3425/v1"),
+            ("http://localhost:4000/v1/", "http://localhost:4000/v1"),
+            ("https://[::1]:8443", "https://[::1]:8443/v1"),
+        ] {
+            let config = parse(&codex_gateway(Some("gateway"), Some(url)), false).unwrap();
+            let lane = &config.lanes["deepseek"];
+
+            assert_eq!(lane.provider, Some(CodexProvider::Gateway), "{url}");
+            assert_eq!(lane.base_url.as_deref(), Some(kept), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_gateway_codex_lane_needs_a_gateway_on_this_computer() {
+        assert_eq!(
+            invalid_key(&codex_gateway(Some("gateway"), None)),
             "lanes.deepseek.base_url"
         );
+        for url in [
+            "http://example.com",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "ftp://127.0.0.1",
+        ] {
+            let text = codex_gateway(Some("gateway"), Some(url));
+            assert_eq!(invalid_key(&text), "lanes.deepseek.base_url", "{url}");
+            let error = parse(&text, false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("only a gateway on this computer"),
+                "{url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_url_is_refused_on_a_codex_lane_with_another_provider() {
+        for provider in [None, Some("deepseek"), Some("openai")] {
+            let text = codex_gateway(provider, Some("http://127.0.0.1:3425"));
+
+            assert_eq!(
+                invalid_key(&text),
+                "lanes.deepseek.base_url",
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_codex_provider_names_gateway() {
+        let error = parse(&with("provider = \"anthropic\""), false).unwrap_err();
+
+        assert_eq!(
+            invalid_key(&with("provider = \"anthropic\"")),
+            "lanes.deepseek.provider"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("use deepseek, openai or gateway"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn to_toml_writes_and_parses_a_codex_lanes_gateway() {
+        let config = parse(
+            &codex_gateway(Some("gateway"), Some("http://localhost:4000/v1/")),
+            false,
+        )
+        .unwrap();
+        let written = to_toml(&config);
+
+        assert!(written.contains("provider = \"gateway\""), "{written}");
+        assert!(
+            written.contains("base_url = \"http://localhost:4000/v1\""),
+            "{written}"
+        );
+        assert_eq!(parse(&written, false).unwrap(), config);
     }
 
     /// BASE with the planner's `claude` lane pointed at `url`.

@@ -385,6 +385,29 @@ fn a_lane_on_another_gateway_picks_up_after_the_first_one_is_exhausted() {
 }
 
 #[test]
+fn lanes_on_one_gateway_with_different_models_do_not_mark_each_other() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w2", "a.txt"), approve()],
+    );
+    let gateway = Some("http://127.0.0.1:3425/v1".to_string());
+    for (lane, model) in [("w1", "group/gpt-a"), ("w2", "group/gpt-b")] {
+        let lane = f.config.lanes.get_mut(lane).unwrap();
+        lane.base_url = gateway.clone();
+        lane.model = Some(model.into());
+    }
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    assert!(records.iter().any(|record| matches!(&record.entry,
+        LogEntry::Policy(PolicyEvent::LaneExhausted { lane, .. }) if lane == "w1")));
+    assert!(!records.iter().any(|record| matches!(&record.entry,
+        LogEntry::Policy(PolicyEvent::LaneExhausted { lane, .. }) if lane == "w2")));
+}
+
+#[test]
 fn the_next_lane_sees_the_steps_of_an_attempt_cut_short_by_quota() {
     let f = fixture(
         r#"["w1", "w2"]"#,

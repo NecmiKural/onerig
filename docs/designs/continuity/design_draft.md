@@ -163,10 +163,12 @@ After today's removal of `ANTHROPIC_*` (`env_set` is applied after
   failure and the adapter classifies it as today. The owner's live run (3.5)
   captures what magpie actually returns as a fixture, and the classification
   is adjusted to it if it is not already `Quota`.
-- Lanes with the same `base_url` share one pool: when one is marked
-  exhausted (`mark_exhausted`), every lane with the same `base_url` is
-  marked with the same time, so a fall-over does not spend an attempt on a
-  pool that is already empty.
+- Lanes with the same `base_url` and the same `model` share one pool: when
+  one is marked exhausted (`mark_exhausted`), every such lane is marked with
+  the same time, so a fall-over does not spend an attempt on a pool that is
+  already empty. Two lanes on different groups of one gateway are different
+  pools (changed in step 28b after its review; step 28 keyed on `base_url`
+  alone).
 
 ### 3.4 Tests
 
@@ -190,6 +192,206 @@ After today's removal of `ANTHROPIC_*` (`env_set` is applied after
 The tests pass, and the owner runs one task through magpie on a `claude`
 gateway lane (live, with the owner's go-ahead for that run), which also
 gives the failure fixture of 3.3.
+
+## 3b. Step 28b: a `codex` lane behind a gateway
+
+Added 2026-12-02 after step 28 landed; the rules of section 3 hold unless
+said otherwise here.
+
+### 3b.1 Configuration
+
+```toml
+[lanes.pool-codex]
+harness = "codex"
+provider = "gateway"
+model = "group/gpt-anywhere"       # passed to Codex as it is
+base_url = "http://127.0.0.1:3425" # the gateway, on this computer
+```
+
+- `provider = "gateway"` is a third Codex provider beside `deepseek` and
+  `openai`. It needs `base_url`, with the same loopback rule as a `claude`
+  lane (3.1). `base_url` on a `codex` lane with another provider is refused.
+- Codex appends `/responses` to its provider's `base_url`, so the URL is kept
+  ending in `/v1`: trailing slashes are dropped and `/v1` is added when it is
+  not already the last part (`http://127.0.0.1:3425` becomes
+  `http://127.0.0.1:3425/v1`).
+- `config::save` writes `provider` and `base_url`; the project summary
+  already shows `base_url` (step 28).
+- The `/model` picker has no gateway provider to choose: `catalog::provider_of`
+  gives `None` for a gateway `codex` lane, as for `pi`, so the picker opens
+  on its first provider. Whatever `codex` provider and model the owner then
+  picks, `keep_gateway` restores `provider = "gateway"` and `base_url` when
+  the previous lane was a `codex` gateway lane, so the edit changes only the
+  model. The picker labels the lane `codex/gateway`. To make a gateway lane
+  a DeepSeek or OpenAI lane, the owner removes it and adds a new one.
+- Code to change in `config.rs`: `provider_of` (and its message, "use
+  deepseek, openai or gateway"), `check_keys_apply` (`base_url` for Codex),
+  the loopback check shared by `claude` and `codex` lanes, which also
+  refuses `base_url` on a `codex` lane whose provider is not `gateway`
+  (a missing `provider` means `deepseek`) and requires it for `gateway`,
+  `base_url_of` (it needs the provider to add `/v1`), `out_lane`, and the
+  `Lane.base_url` doc comment.
+
+### 3b.2 The job
+
+Like the DeepSeek provider: the lane gets its own `CODEX_HOME` under the
+data home, and its `config.toml` there names the gateway:
+
+```toml
+model = "<model>"
+model_provider = "gateway"
+
+[model_providers.gateway]
+name = "gateway"
+base_url = "<base_url>"
+wire_api = "responses"
+env_key = "ONERIG_GATEWAY_KEY"
+```
+
+The job sets `ONERIG_GATEWAY_KEY=onerig` (the fixed key of 3.1) next to
+`CODEX_HOME`; Codex refuses a provider whose `env_key` variable is unset. A
+structured answer is asked for in the prompt, as for DeepSeek, since the
+gateway's model may not honour `--output-schema`. In `adapter/codex.rs`,
+`command`, `spawn`, `prompt_for_job` and `probe_result` compare the provider
+with `==` or `if let` today; they become full `match`es, so that a new
+provider cannot silently miss its `CODEX_HOME`, configuration or schema.
+
+### 3b.3 Probe and quota
+
+- The probe is `codex --version` and `codex exec --help`, with the same
+  version and `--json` checks; there is no key check and no `login status`.
+- A spent gateway fails with an HTTP error that the existing Codex signs
+  (`status 429`, `rate limit`, …) classify as `Quota`; the live run checks
+  this and adds a fixture. It also checks that the gateway streams
+  `/v1/responses` as Codex expects (Codex speaks only the Responses API;
+  magpie says it does too).
+- Shared pools work as in 3.3. A `claude` lane (`…:3425`) and a `codex` lane
+  (`…:3425/v1`) on one gateway never share a pool: their URLs differ, and
+  they speak different APIs to different groups.
+- `doctor` needs no change: a gateway `codex` lane shows `ok <version>`.
+
+### 3b.4 Tests
+
+- `config`: `provider = "gateway"` with `http://127.0.0.1:3425` loads with
+  `base_url` `http://127.0.0.1:3425/v1`; `http://localhost:4000/v1/` keeps
+  one `/v1`; a gateway without `base_url`, a gateway with a remote URL and a
+  `deepseek` lane with `base_url` are refused; save and load keep it.
+- `adapter/codex`: a gateway spawn sets `CODEX_HOME` and
+  `ONERIG_GATEWAY_KEY=onerig`, writes the config above, puts the schema in
+  the prompt and passes no `--output-schema`; the probe has two spawns and
+  passes on version and help alone.
+- `catalog`: a model change on a gateway `codex` lane keeps its provider and
+  `base_url`, even when the picker passes the DeepSeek provider;
+  `provider_of` gives `None` for it.
+- `run`: two lanes on one `base_url` with different models do not mark each
+  other.
+- `doctor`: a gateway `codex` lane is reported `ok` with no key message.
+- No test reaches a network.
+
+### 3b.5 Done when
+
+The tests pass, and the owner runs one task through magpie on a `codex`
+gateway lane (live, with the owner's go-ahead for that run).
+
+## 3c. Step 28c: an `opencode` lane behind a gateway
+
+Added 2026-12-02; the rules of section 3 hold unless said otherwise here.
+
+### 3c.1 Configuration
+
+```toml
+[lanes.pool-oc]
+harness = "opencode"
+model = "group/coder-anywhere"     # the gateway's name for it
+base_url = "http://127.0.0.1:3425" # the gateway, on this computer
+```
+
+- `base_url` is now accepted for `opencode`, with the loopback rule of 3.1.
+  A lane with `base_url` is a gateway lane; one without is as today.
+- OpenCode's OpenAI-compatible provider appends `/chat/completions`, so the
+  URL is kept ending in `/v1`, as for `codex` (3b.1).
+- `config::save` writes `base_url` for `opencode` lanes; the project
+  summary already shows it.
+- The `/model` picker keeps an `opencode` lane's `base_url` when the owner
+  changes its model (`keep_gateway`, as for `claude`). OpenCode's own model
+  ids would make a broken gateway lane (`onerig-gateway/opencode-go/…`), so
+  for a gateway `opencode` lane the model step opens straight on the typed
+  name entry. The picker labels the lane `opencode/gateway`.
+- A `#` variant suffix in a gateway lane's model is refused at load.
+- Code to change in `config.rs`: `check_keys_apply` (`base_url` for
+  OpenCode), `check_gateway_lane` (an OpenCode arm with the loopback check
+  and the `#` refusal), `base_url_of` (OpenCode keeps `/v1`), `out_lane`,
+  and the doc comments of `Lane.base_url` and `check_gateway_lane`.
+  Elsewhere: `catalog::keep_gateway`, the picker's lane label and model
+  step.
+
+### 3c.2 The job
+
+The lane's model is used as the gateway knows it; onerig adds a provider of
+its own in `OPENCODE_CONFIG_CONTENT`, for every role:
+
+```json
+{"enabled_providers":["onerig-gateway"],
+ "small_model":"onerig-gateway/<model>",
+ "provider":{"onerig-gateway":{
+  "npm":"@ai-sdk/openai-compatible",
+  "name":"onerig gateway",
+  "options":{"baseURL":"<base_url>","apiKey":"onerig"},
+  "models":{"<model>":{}}}}}
+```
+
+`OPENCODE_CONFIG_CONTENT` is merged over the global and the project's own
+configuration, and a project's `opencode.json` could name a remote model
+for titles and summaries (`small_model`) or for a subagent. On a gateway
+lane `enabled_providers` turns every other provider off and `small_model`
+points at the gateway, so no part of the work leaves through another
+provider (the same reason as `ANTHROPIC_DEFAULT_HAIKU_MODEL` in 3.2).
+
+and runs `opencode run … -m onerig-gateway/<model>`. For a worker the same
+JSON also carries today's bash `permission` block (one object, both keys).
+The JSON is built with `serde_json`, not by hand, so a model name cannot
+break it. A lane without `base_url` is unchanged: planners and reviewers get
+no `OPENCODE_CONFIG_CONTENT`, workers get today's permission block. A `#`
+variant suffix is not used on gateway lanes.
+
+OpenCode loads `@ai-sdk/openai-compatible` from npm on first use if it does
+not ship it; the live run shows which, and a computer without network to
+npm would then fail the lane's first job, which moves on.
+
+### 3c.3 Probe and quota
+
+- With `base_url`, the probe is `opencode --version` only: `models` would
+  list `onerig-gateway/<model>` only because onerig configured it, so it
+  proves nothing about the gateway (as `auth status` is skipped in 3.3).
+  onerig does not call the gateway; one that does not know the model fails
+  the lane's first job, which moves on.
+- A spent gateway fails with an HTTP error that the existing OpenCode signs
+  (`429`, `rate limit`, `quota`, …) classify as `Quota`; the live run checks
+  this and adds a fixture. Shared pools work as in 3.3.
+
+### 3c.4 Tests
+
+- `config`: an `opencode` lane accepts `http://127.0.0.1:3425` (kept as
+  `http://127.0.0.1:3425/v1`) and refuses the remote URLs of 3.4; save and
+  load keep `base_url`.
+- `config`: a gateway `opencode` lane with `#` in its model is refused.
+- `adapter/opencode`: a gateway planner and a gateway worker both get the
+  provider JSON with the URL, the fixed key, the model,
+  `enabled_providers` and `small_model`, the worker also the permission
+  block (parsed back with `serde_json`, not compared as text);
+  `-m onerig-gateway/<model>`; a model with a quote in its name stays valid
+  JSON; a lane without `base_url` keeps today's spawns; the gateway probe
+  is `--version` alone and passes on it.
+- `catalog`: a model change on a gateway `opencode` lane keeps `base_url`.
+- picker: a gateway `opencode` lane is labelled `opencode/gateway` and its
+  model step opens on the typed name entry.
+- `doctor`: a gateway `opencode` lane is reported `ok`.
+- No test reaches a network.
+
+### 3c.5 Done when
+
+The tests pass, and the owner runs one task through magpie on an `opencode`
+gateway lane (live, with the owner's go-ahead for that run).
 
 ## 4. Build order
 

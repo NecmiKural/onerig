@@ -1,6 +1,6 @@
-//! OpenAI's Codex CLI (`codex exec`) pointed at DeepSeek's Responses API, as a
-//! worker (design section 9.3). The output shapes are those captured in
-//! `tests/fixtures/codex/`.
+//! OpenAI's Codex CLI (`codex exec`) pointed at DeepSeek's Responses API or a
+//! model gateway on this computer, as a worker (design section 9.3). The
+//! output shapes are those captured in `tests/fixtures/codex/`.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,9 @@ use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, 
 /// DeepSeek documents its Codex integration for this version and later.
 const MIN_VERSION: (u64, u64) = (0, 164);
 const KEY_VARIABLE: &str = "DEEPSEEK_API_KEY";
+/// The fixed key of a gateway lane; onerig reads no secret.
+const GATEWAY_KEY_VARIABLE: &str = "ONERIG_GATEWAY_KEY";
+const GATEWAY_KEY: &str = "onerig";
 
 const QUOTA_SIGNS: [&str; 7] = [
     "status 402",
@@ -41,7 +44,10 @@ pub struct Codex {
     bin: String,
     provider: CodexProvider,
     model: String,
-    /// The lane's own `CODEX_HOME` (DeepSeek only); `~/.codex` is used for OpenAI.
+    /// The lane's gateway URL, ending in `/v1`; `None` on the other providers.
+    base_url: Option<String>,
+    /// The lane's own `CODEX_HOME` (DeepSeek and gateway lanes); `~/.codex` is
+    /// used for OpenAI.
     home: PathBuf,
 }
 
@@ -52,15 +58,19 @@ impl Codex {
             bin: lane.bin.clone(),
             provider: lane.provider.unwrap_or(CodexProvider::Deepseek),
             model: lane.model.clone().unwrap_or_default(),
+            base_url: lane.base_url.clone(),
             home: data_home.join("onerig").join("codex").join(name),
         }
     }
 
     fn command(&self, args: &[&str]) -> Spawn {
+        let home = || ("CODEX_HOME".to_string(), self.home.display().to_string());
         let env_set = match self.provider {
-            CodexProvider::Deepseek => {
-                vec![("CODEX_HOME".to_string(), self.home.display().to_string())]
-            }
+            CodexProvider::Deepseek => vec![home()],
+            CodexProvider::Gateway => vec![
+                home(),
+                (GATEWAY_KEY_VARIABLE.to_string(), GATEWAY_KEY.to_string()),
+            ],
             CodexProvider::Openai => Vec::new(),
         };
         Spawn {
@@ -74,16 +84,52 @@ impl Codex {
     /// Without a model catalog Codex uses fallback metadata, which works; a
     /// catalog entry would need its own long system prompt.
     fn config_toml(&self) -> String {
-        format!(
-            "model = \"{model}\"\n\
-             model_provider = \"deepseek\"\n\n\
-             [model_providers.deepseek]\n\
-             name = \"deepseek\"\n\
-             base_url = \"https://api.deepseek.com/\"\n\
-             wire_api = \"responses\"\n\
-             env_key = \"{KEY_VARIABLE}\"\n",
-            model = self.model
-        )
+        match self.provider {
+            CodexProvider::Deepseek => format!(
+                "model = \"{model}\"\n\
+                 model_provider = \"deepseek\"\n\n\
+                 [model_providers.deepseek]\n\
+                 name = \"deepseek\"\n\
+                 base_url = \"https://api.deepseek.com/\"\n\
+                 wire_api = \"responses\"\n\
+                 env_key = \"{KEY_VARIABLE}\"\n",
+                model = self.model
+            ),
+            CodexProvider::Gateway => format!(
+                "model = \"{model}\"\n\
+                 model_provider = \"gateway\"\n\n\
+                 [model_providers.gateway]\n\
+                 name = \"gateway\"\n\
+                 base_url = \"{base_url}\"\n\
+                 wire_api = \"responses\"\n\
+                 env_key = \"{GATEWAY_KEY_VARIABLE}\"\n",
+                model = self.model,
+                base_url = self.base_url.as_deref().unwrap_or_default(),
+            ),
+            CodexProvider::Openai => String::new(),
+        }
+    }
+
+    /// The version and `exec --help` checks every provider shares.
+    fn check_version_and_help(
+        &self,
+        version: &Output,
+        help: &Output,
+    ) -> Result<String, ProbeError> {
+        let line = version.stdout.first().cloned().unwrap_or_default();
+        if parse_version(&line).is_none_or(|v| v < MIN_VERSION) {
+            return Err(ProbeError::Unsupported(format!(
+                "{} reports {line:?}; onerig needs Codex 0.164 or later",
+                self.bin
+            )));
+        }
+        if !help.stdout.iter().any(|l| l.contains("--json")) {
+            return Err(ProbeError::Unsupported(format!(
+                "`{} exec` has no --json option",
+                self.bin
+            )));
+        }
+        Ok(line)
     }
 }
 
@@ -108,48 +154,59 @@ fn key_check(variable: &str) -> Spawn {
 
 impl Adapter for Codex {
     fn probe_spawns(&self) -> Vec<Spawn> {
-        let auth = match self.provider {
-            CodexProvider::Deepseek => key_check(KEY_VARIABLE),
-            CodexProvider::Openai => self.command(&["login", "status"]),
-        };
-        vec![
-            self.command(&["--version"]),
-            self.command(&["exec", "--help"]),
-            auth,
-        ]
+        let version = self.command(&["--version"]);
+        let help = self.command(&["exec", "--help"]);
+        match self.provider {
+            CodexProvider::Deepseek => vec![version, help, key_check(KEY_VARIABLE)],
+            // A gateway lane has no sign-in or key to check: only --version and
+            // `exec --help` run, and the gateway is asked nothing.
+            CodexProvider::Gateway => vec![version, help],
+            CodexProvider::Openai => vec![version, help, self.command(&["login", "status"])],
+        }
     }
 
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
-        let [version, help, key] = outputs else {
-            return Err(ProbeError::Unsupported(
-                "unexpected probe outputs".to_string(),
-            ));
-        };
-        let line = version.stdout.first().cloned().unwrap_or_default();
-        if parse_version(&line).is_none_or(|v| v < MIN_VERSION) {
-            return Err(ProbeError::Unsupported(format!(
-                "{} reports {line:?}; onerig needs Codex 0.164 or later",
-                self.bin
-            )));
-        }
-        if !help.stdout.iter().any(|l| l.contains("--json")) {
-            return Err(ProbeError::Unsupported(format!(
-                "`{} exec` has no --json option",
-                self.bin
-            )));
-        }
-        if key.exit_code != Some(0) {
-            let msg = match self.provider {
-                CodexProvider::Deepseek => {
-                    format!("{KEY_VARIABLE} is not set; export it in the shell that runs onerig")
+        match self.provider {
+            CodexProvider::Deepseek => {
+                let [version, help, key] = outputs else {
+                    return Err(ProbeError::Unsupported(
+                        "unexpected probe outputs".to_string(),
+                    ));
+                };
+                let version = self.check_version_and_help(version, help)?;
+                if key.exit_code != Some(0) {
+                    return Err(ProbeError::NotLoggedIn(format!(
+                        "{KEY_VARIABLE} is not set; export it in the shell that runs onerig"
+                    )));
                 }
-                CodexProvider::Openai => {
-                    format!("Codex is not logged in; run `{} login`", self.bin)
+                Ok(Probe { version })
+            }
+            CodexProvider::Gateway => {
+                let [version, help] = outputs else {
+                    return Err(ProbeError::Unsupported(
+                        "unexpected probe outputs".to_string(),
+                    ));
+                };
+                Ok(Probe {
+                    version: self.check_version_and_help(version, help)?,
+                })
+            }
+            CodexProvider::Openai => {
+                let [version, help, login] = outputs else {
+                    return Err(ProbeError::Unsupported(
+                        "unexpected probe outputs".to_string(),
+                    ));
+                };
+                let version = self.check_version_and_help(version, help)?;
+                if login.exit_code != Some(0) {
+                    return Err(ProbeError::NotLoggedIn(format!(
+                        "Codex is not logged in; run `{} login`",
+                        self.bin
+                    )));
                 }
-            };
-            return Err(ProbeError::NotLoggedIn(msg));
+                Ok(Probe { version })
+            }
         }
-        Ok(Probe { version: line })
     }
 
     fn quota_spawn(&self) -> Option<Spawn> {
@@ -170,11 +227,15 @@ impl Adapter for Codex {
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
         ];
-        if self.provider == CodexProvider::Openai {
-            args.extend([
-                "--ignore-user-config".to_string(),
-                "--ephemeral".to_string(),
-            ]);
+        match self.provider {
+            CodexProvider::Openai => {
+                args.extend([
+                    "--ignore-user-config".to_string(),
+                    "--ephemeral".to_string(),
+                ]);
+            }
+            // These lanes bring their own `CODEX_HOME` config and must read it.
+            CodexProvider::Deepseek | CodexProvider::Gateway => {}
         }
         args.extend([
             "--sandbox".to_string(),
@@ -183,13 +244,23 @@ impl Adapter for Codex {
             self.model.clone(),
         ]);
         let mut files = Vec::new();
-        if self.provider == CodexProvider::Deepseek {
-            files.push((self.home.join("config.toml"), self.config_toml()));
+        match self.provider {
+            CodexProvider::Deepseek | CodexProvider::Gateway => {
+                files.push((self.home.join("config.toml"), self.config_toml()));
+            }
+            CodexProvider::Openai => {}
         }
-        if let (CodexProvider::Openai, Some(schema)) = (self.provider, job.schema) {
-            let path = schema_file_path(job);
-            args.extend(["--output-schema".to_string(), path.display().to_string()]);
-            files.push((path, schema.to_string()));
+        if let Some(schema) = job.schema {
+            match self.provider {
+                // A gateway's model may not honour `--output-schema`, so the
+                // schema goes in the prompt, as for DeepSeek.
+                CodexProvider::Deepseek | CodexProvider::Gateway => {}
+                CodexProvider::Openai => {
+                    let path = schema_file_path(job);
+                    args.extend(["--output-schema".to_string(), path.display().to_string()]);
+                    files.push((path, schema.to_string()));
+                }
+            }
         }
         args.push("-".to_string());
         let mut spawn = self.command(&[]);
@@ -226,8 +297,14 @@ fn schema_file_path(job: &Job) -> PathBuf {
 
 fn prompt_for_job(provider: CodexProvider, job: &Job) -> String {
     let mut prompt = prepend_role(job.role, &job.prompt);
-    if let (CodexProvider::Deepseek, Some(schema)) = (provider, job.schema) {
-        append_schema_instruction(&mut prompt, schema);
+    if let Some(schema) = job.schema {
+        match provider {
+            // The gateway's model may not honour `--output-schema`.
+            CodexProvider::Deepseek | CodexProvider::Gateway => {
+                append_schema_instruction(&mut prompt, schema);
+            }
+            CodexProvider::Openai => {}
+        }
     }
     prompt
 }
@@ -323,12 +400,30 @@ mod tests {
         codex_with(CodexProvider::Deepseek, "deepseek-flash")
     }
 
+    fn codex_gateway() -> Codex {
+        let lane = Lane {
+            harness: HarnessKind::Codex,
+            bin: "codex".into(),
+            provider: Some(CodexProvider::Gateway),
+            model: Some("group/gpt-anywhere".into()),
+            base_url: Some("http://127.0.0.1:3425/v1".into()),
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        };
+        Codex::new("gateway", &lane, Path::new("/data"))
+    }
+
     /// The lane's codex home, built the same way `Codex::new` builds it.
+    fn home_of(name: &str) -> PathBuf {
+        Path::new("/data").join("onerig").join("codex").join(name)
+    }
+
     fn home() -> PathBuf {
-        Path::new("/data")
-            .join("onerig")
-            .join("codex")
-            .join("deepseek")
+        home_of("deepseek")
     }
 
     fn job() -> Job {
@@ -346,6 +441,14 @@ mod tests {
         Output {
             exit_code,
             stdout: text.lines().map(str::to_string).collect(),
+            stderr_tail: String::new(),
+        }
+    }
+
+    fn answer(line: &str) -> Output {
+        Output {
+            exit_code: Some(0),
+            stdout: vec![line.into()],
             stderr_tail: String::new(),
         }
     }
@@ -369,6 +472,84 @@ mod tests {
         assert!(config.starts_with("model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n"));
         assert!(config.contains("base_url = \"https://api.deepseek.com/\"\nwire_api = \"responses\"\nenv_key = \"DEEPSEEK_API_KEY\"\n"));
         assert!(!config.contains("sk-"));
+    }
+
+    #[test]
+    fn a_gateway_lane_gets_its_own_home_key_and_responses_provider() {
+        let schema = r#"{"type":"object"}"#;
+        let planner_job = Job {
+            role: Role::Planner,
+            schema: Some(schema),
+            ..job()
+        };
+        let gateway_home = home_of("gateway");
+
+        let spawn = codex_gateway().spawn(&planner_job);
+
+        assert_eq!(
+            spawn.env_set,
+            [
+                ("CODEX_HOME".to_string(), gateway_home.display().to_string()),
+                ("ONERIG_GATEWAY_KEY".to_string(), "onerig".to_string()),
+            ]
+        );
+        assert!(!spawn.args.contains(&"--ignore-user-config".to_string()));
+        assert!(!spawn.args.contains(&"--ephemeral".to_string()));
+        assert!(!spawn.args.contains(&"--output-schema".to_string()));
+        assert!(
+            spawn.stdin.as_deref().unwrap().contains("JSON Schema"),
+            "{:?}",
+            spawn.stdin
+        );
+        let (path, config) = &spawn.files[0];
+        assert_eq!(spawn.files.len(), 1);
+        assert_eq!(path, &gateway_home.join("config.toml"));
+        assert_eq!(
+            config,
+            "model = \"group/gpt-anywhere\"\n\
+             model_provider = \"gateway\"\n\n\
+             [model_providers.gateway]\n\
+             name = \"gateway\"\n\
+             base_url = \"http://127.0.0.1:3425/v1\"\n\
+             wire_api = \"responses\"\n\
+             env_key = \"ONERIG_GATEWAY_KEY\"\n"
+        );
+    }
+
+    #[test]
+    fn a_gateway_probe_runs_version_and_help_only_and_passes_without_a_key() {
+        let adapter = codex_gateway();
+        let spawns = adapter.probe_spawns();
+        let gateway_home = home_of("gateway");
+
+        assert_eq!(spawns.len(), 2, "{spawns:?}");
+        assert_eq!(spawns[0].args, ["--version"]);
+        assert_eq!(spawns[1].args, ["exec", "--help"]);
+        assert_eq!(
+            spawns[0].env_set,
+            [
+                ("CODEX_HOME".to_string(), gateway_home.display().to_string()),
+                ("ONERIG_GATEWAY_KEY".to_string(), "onerig".to_string()),
+            ]
+        );
+        assert_eq!(
+            adapter.probe_result(&[answer("codex-cli 0.171.0"), answer("      --json")]),
+            Ok(Probe {
+                version: "codex-cli 0.171.0".into()
+            })
+        );
+        assert!(matches!(
+            adapter.probe_result(&[answer("codex-cli 0.163.9"), answer("--json")]),
+            Err(ProbeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[answer("codex-cli 0.171.0"), answer("no flags")]),
+            Err(ProbeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            adapter.probe_result(&[answer("codex-cli 0.171.0")]),
+            Err(ProbeError::Unsupported(_))
+        ));
     }
 
     #[test]

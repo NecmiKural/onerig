@@ -875,6 +875,7 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
 fn codex_provider(lane: &onerig_core::config::Lane) -> &'static str {
     match lane.provider {
         Some(onerig_core::config::CodexProvider::Openai) => "openai",
+        Some(onerig_core::config::CodexProvider::Gateway) => "gateway",
         Some(onerig_core::config::CodexProvider::Deepseek) | None => "deepseek",
     }
 }
@@ -941,6 +942,23 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_gateway_codex_lane_is_labelled_gateway() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"pool\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+             [lanes.pool]\nharness = \"codex\"\nprovider = \"gateway\"\n\
+             model = \"group/gpt-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lane_summary(&cfg, "pool"),
+            "pool [codex/gateway · group/gpt-anywhere]"
+        );
     }
 
     #[test]
