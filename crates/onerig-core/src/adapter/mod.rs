@@ -2,10 +2,11 @@
 //! format. Every method is pure: it starts nothing and reads nothing, so an
 //! adapter is tested with captured output alone.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::config::HarnessKind;
 use crate::prompt::{PLANNER_ROLE, REVIEWER_ROLE};
 use crate::runner::{
     FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
@@ -120,6 +121,8 @@ pub struct Spawn {
     pub stdin: Option<String>,
     /// Files the driver writes before it starts the process.
     pub files: Vec<(PathBuf, String)>,
+    /// Folders the driver creates (mode 0700 on Unix) before it starts.
+    pub dirs: Vec<PathBuf>,
 }
 
 /// Everything a finished process produced.
@@ -149,6 +152,47 @@ pub mod claude;
 pub mod codex;
 pub mod opencode;
 pub mod pi;
+
+/// The variable that points `harness` at an account folder (step 13).
+pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
+    match harness {
+        HarnessKind::Claude => Some("CLAUDE_CONFIG_DIR"),
+        HarnessKind::Codex => Some("CODEX_HOME"),
+        HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => None,
+    }
+}
+
+/// The credentials in onerig's environment that would override an account's
+/// own login.
+pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
+    const CLAUDE: [&str; 1] = ["CLAUDE_CODE_OAUTH_TOKEN"];
+    const CODEX: [&str; 2] = ["CODEX_API_KEY", "OPENAI_API_KEY"];
+    const OPENCODE: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+    match harness {
+        HarnessKind::Claude => &CLAUDE,
+        HarnessKind::Codex => &CODEX,
+        HarnessKind::OpenCode => &OPENCODE,
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => &[],
+    }
+}
+
+/// Adds an account lane's folder to a spawn: the harness variable, the
+/// credentials it must not inherit, and the folder created before it starts.
+pub fn add_account_env(spawn: &mut Spawn, harness: HarnessKind, home: Option<&Path>) {
+    let (Some(home), Some(variable)) = (home, account_variable(harness)) else {
+        return;
+    };
+    spawn
+        .env_set
+        .push((variable.to_string(), home.display().to_string()));
+    spawn.env_remove.extend(
+        account_removals(harness)
+            .iter()
+            .map(|name| (*name).to_string()),
+    );
+    spawn.dirs.push(home.to_path_buf());
+}
 
 /// Extracts a JSON object from raw or fenced/prose-wrapped model output.
 pub fn extract_json_object(text: &str) -> Option<serde_json::Value> {

@@ -282,6 +282,7 @@ mod tests {
             bin: "pi".into(),
             provider: None,
             model: Some("gpt-5.5-think-deeper".into()),
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,

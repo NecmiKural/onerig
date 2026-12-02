@@ -653,19 +653,23 @@ mod tests {
     fn turn_schema_is_valid_json_object_and_claude_parses_captured_turn_fixtures() {
         let value: serde_json::Value = serde_json::from_str(TURN_SCHEMA).unwrap();
         assert_eq!(value["type"], "object");
-        let adapter = Claude::new(&Lane {
-            harness: HarnessKind::Claude,
-            bin: "claude".into(),
-            provider: None,
-            model: Some("sonnet".into()),
-            base_url: None,
-            effort: Effort::Low,
-            ultracode: false,
-            mode: Mode::Direct,
-            quota_group: None,
-            accept_vendor_terms_risk: false,
-            script: None,
-        });
+        let adapter = Claude::new(
+            &Lane {
+                harness: HarnessKind::Claude,
+                bin: "claude".into(),
+                provider: None,
+                model: Some("sonnet".into()),
+                base_url: None,
+                account: None,
+                effort: Effort::Low,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            std::path::Path::new("/data"),
+        );
         let job = Job {
             role: Role::Planner,
             prompt: String::new(),

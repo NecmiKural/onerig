@@ -59,6 +59,9 @@ enum Command {
     },
     /// Check that every lane can run. Makes no model call.
     Doctor,
+    /// Sign in one lane's own account by running the harness's login. Needs a
+    /// terminal.
+    Login { lane: String },
     /// Put a folder that is not a git repository back as it was before its
     /// latest onerig run.
     Undo,
@@ -137,6 +140,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     let Some(command) = cli.command else {
         return run_chat(config, cfg_path, &cwd, data, stop, launch);
     };
+    if let Command::Login { lane } = &command {
+        return run_login(&config, lane, &data);
+    }
     dispatch_command(&command, &config, &cwd, &data, &stop)
 }
 
@@ -215,7 +221,9 @@ fn dispatch_command(
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
         Command::Doctor => true,
-        Command::Undo => unreachable!("undo is answered before a run starts"),
+        Command::Login { .. } | Command::Undo => {
+            unreachable!("login and undo are answered before a run starts")
+        }
     };
     let session = Session {
         command,
@@ -331,6 +339,39 @@ fn run_doctor(config: &Config, runner: &mut lanes::Lanes, stop: &Halt) -> ExitCo
     }
 }
 
+/// `onerig login <lane>`: the harness's own login in the lane's account folder,
+/// attached to this terminal, and its exit code. It starts nothing here on a
+/// lane that cannot sign in this way.
+fn run_login(config: &Config, lane: &str, data: &Path) -> anyhow::Result<ExitCode> {
+    require_terminal(at_terminal())?;
+    let config_lane = config
+        .lanes
+        .get(lane)
+        .with_context(|| format!("there is no lane named {lane}"))?;
+    let command = lanes::login_command(lane, config_lane, data).map_err(anyhow::Error::msg)?;
+    onerig_core::config::create_private_dir(&command.home)
+        .with_context(|| format!("cannot create {}", command.home.display()))?;
+    let mut child = std::process::Command::new(&command.program);
+    child.args(&command.args);
+    child.envs(command.env_set.iter().map(|(key, value)| (key, value)));
+    for name in &command.env_remove {
+        child.env_remove(name);
+    }
+    let status = child
+        .status()
+        .with_context(|| format!("cannot run {}", command.program.display()))?;
+    Ok(ExitCode::from(
+        status.code().unwrap_or(1).clamp(0, 255) as u8
+    ))
+}
+
+fn require_terminal(is_terminal: bool) -> anyhow::Result<()> {
+    if !is_terminal {
+        bail!("onerig login runs the harness's own login and needs a terminal");
+    }
+    Ok(())
+}
+
 fn run_session(
     session: &Session<'_>,
     runner: &mut lanes::Lanes,
@@ -404,6 +445,7 @@ fn dispatch<'a>(
         Command::Resume { run_id, .. } => run::resume(config, cwd, run_id.as_deref(), env),
         Command::Run { goal, .. } => run::start(config, cwd, goal, env),
         Command::Doctor => unreachable!("doctor is answered before a run starts"),
+        Command::Login { .. } => unreachable!("login is answered before a run starts"),
         Command::Undo => unreachable!("undo is answered before a run starts"),
     }
 }
@@ -671,6 +713,13 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use std::io::Cursor;
+
+    #[test]
+    fn login_needs_a_terminal_and_shows_in_the_help() {
+        assert!(require_terminal(true).is_ok());
+        assert!(require_terminal(false).is_err());
+        assert!(Cli::command().render_help().to_string().contains("login"));
+    }
 
     #[test]
     fn undo_lines_report_what_changed() {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{self, Config};
+use crate::config::{self, Config, HarnessKind};
 use crate::fake::FakeRunner;
 use crate::halt::Halt;
 
@@ -23,6 +23,17 @@ struct Fixture {
     config: Config,
     git: Git,
     stop: Halt,
+}
+
+fn quota_until(lane: &str, until: u64) -> Value {
+    json!({ "lane": lane, "outcome": { "type": "failed", "kind": "quota",
+            "message": "quota happened", "reset_at": until } })
+}
+
+fn make_claude_account(lane: &mut crate::config::Lane, account: &str) {
+    lane.harness = HarnessKind::Claude;
+    lane.model = Some("opus".into());
+    lane.account = Some(account.into());
 }
 
 /// A repository with one commit, fake lanes plan, review, w1 and w2, a manual
@@ -697,6 +708,115 @@ fn exhausting_a_gateway_lane_marks_every_lane_on_the_same_gateway() {
             "{lane} was not marked exhausted"
         );
     }
+}
+
+#[test]
+fn lanes_on_one_account_share_an_exhausted_mark() {
+    let reset = NOW + 3_600_000;
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), quota_until("w1", reset)],
+    );
+    make_claude_account(f.config.lanes.get_mut("w1").unwrap(), "work");
+    make_claude_account(f.config.lanes.get_mut("w2").unwrap(), "work");
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    for lane in ["w1", "w2"] {
+        assert_eq!(
+            finished.state.lanes[lane],
+            LaneMark {
+                exhausted: true,
+                exhausted_until: Some(reset)
+            },
+            "{lane}"
+        );
+    }
+    for lane in ["w1", "w2"] {
+        assert!(
+            records.iter().any(|record| matches!(&record.entry,
+                LogEntry::Policy(PolicyEvent::LaneExhausted { lane: marked, until })
+                    if marked == lane && *until == Some(reset))),
+            "{lane} was not marked exhausted"
+        );
+    }
+}
+
+#[test]
+fn two_claude_accounts_move_the_task_on_quota() {
+    let reset = NOW + 3_600_000;
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            quota_until("w1", reset),
+            work("w2", "a.txt"),
+            approve(),
+        ],
+    );
+    make_claude_account(f.config.lanes.get_mut("w1").unwrap(), "work");
+    make_claude_account(f.config.lanes.get_mut("w2").unwrap(), "home");
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        finished.state.lanes["w1"],
+        LaneMark {
+            exhausted: true,
+            exhausted_until: Some(reset)
+        }
+    );
+    assert!(!finished.state.lanes.contains_key("w2"));
+    assert!(!records.iter().any(|record| matches!(&record.entry,
+        LogEntry::Policy(PolicyEvent::LaneExhausted { lane, .. }) if lane == "w2")));
+}
+
+#[test]
+fn a_session_on_another_account_starts_cold_after_a_resume() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            json!({ "lane": "review", "hang": true,
+                    "writes": [["review-hang.txt", "x\n"]] }),
+            revise("Use b."),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+    f.config.lanes.get_mut("w1").unwrap().account = Some("work".into());
+    let stopper = f.stop_once_written("review-hang.txt");
+
+    let first = f.start();
+    stopper.join().unwrap();
+    assert_eq!(paused(&first).reason, PauseReason::Interrupted);
+    assert_eq!(
+        first.state.session.as_ref().unwrap().account.as_deref(),
+        Some("work")
+    );
+    f.stop.clear_stop();
+    f.config.lanes.get_mut("w1").unwrap().account = Some("home".into());
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+    assert!(
+        jobs[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("# onerig task\n")
+    );
 }
 
 #[test]

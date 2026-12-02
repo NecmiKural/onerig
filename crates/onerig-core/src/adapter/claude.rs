@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 
-use super::{Adapter, Output, Spawn, exit_message, json_lines, role_prompt};
-use crate::config::{Effort, Lane};
+use super::{Adapter, Output, Spawn, add_account_env, exit_message, json_lines, role_prompt};
+use crate::config::{Effort, HarnessKind, Lane};
 use crate::runner::{
     FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
 };
@@ -95,6 +95,8 @@ fn disallowed_args(role: Role) -> Vec<&'static str> {
     values
 }
 
+use std::path::{Path, PathBuf};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claude {
     bin: String,
@@ -102,26 +104,38 @@ pub struct Claude {
     effort: Effort,
     ultracode: bool,
     base_url: Option<String>,
+    /// The lane's own `CLAUDE_CONFIG_DIR` on an account lane.
+    account_home: Option<PathBuf>,
 }
 
 impl Claude {
-    pub fn new(lane: &Lane) -> Claude {
+    /// `data_home` is onerig's data directory; an account's login goes below it.
+    pub fn new(lane: &Lane, data_home: &Path) -> Claude {
         Claude {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             effort: lane.effort,
             ultracode: lane.ultracode,
             base_url: lane.base_url.clone(),
+            account_home: lane.account.as_deref().map(|account| {
+                crate::config::account_home(data_home, HarnessKind::Claude, account)
+            }),
         }
     }
 
     fn command(&self, args: &[&str]) -> Spawn {
-        Spawn {
+        let mut spawn = Spawn {
             program: self.bin.clone().into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             env_remove: REMOVED_ENV.iter().map(|v| v.to_string()).collect(),
             ..Spawn::default()
-        }
+        };
+        add_account_env(
+            &mut spawn,
+            HarnessKind::Claude,
+            self.account_home.as_deref(),
+        );
+        spawn
     }
 }
 
@@ -205,14 +219,14 @@ impl Adapter for Claude {
         };
         if let Some(url) = &self.base_url {
             // The gateway takes any key; onerig reads no secret.
-            spawn.env_set = vec![
+            spawn.env_set.extend([
                 ("ANTHROPIC_BASE_URL".to_string(), url.clone()),
                 ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
                 (
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
                     self.model.clone(),
                 ),
-            ];
+            ]);
         }
         spawn
     }
@@ -390,35 +404,63 @@ mod tests {
     const REVIEW: &str = include_str!("../../tests/fixtures/claude/review.jsonl");
 
     fn claude() -> Claude {
-        Claude::new(&Lane {
-            harness: HarnessKind::Claude,
-            bin: "claude".into(),
-            provider: None,
-            model: Some("sonnet".into()),
-            base_url: None,
-            effort: Effort::Low,
-            ultracode: false,
-            mode: Mode::Direct,
-            quota_group: None,
-            accept_vendor_terms_risk: false,
-            script: None,
-        })
+        Claude::new(
+            &Lane {
+                harness: HarnessKind::Claude,
+                bin: "claude".into(),
+                provider: None,
+                model: Some("sonnet".into()),
+                base_url: None,
+                account: None,
+                effort: Effort::Low,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
     }
 
     fn gateway() -> Claude {
-        Claude::new(&Lane {
-            harness: HarnessKind::Claude,
-            bin: "claude".into(),
-            provider: None,
-            model: Some("group/opus-anywhere".into()),
-            base_url: Some("http://127.0.0.1:3425".into()),
-            effort: Effort::Low,
-            ultracode: false,
-            mode: Mode::Direct,
-            quota_group: None,
-            accept_vendor_terms_risk: false,
-            script: None,
-        })
+        Claude::new(
+            &Lane {
+                harness: HarnessKind::Claude,
+                bin: "claude".into(),
+                provider: None,
+                model: Some("group/opus-anywhere".into()),
+                base_url: Some("http://127.0.0.1:3425".into()),
+                account: None,
+                effort: Effort::Low,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
+    }
+
+    fn account(account: &str) -> Claude {
+        Claude::new(
+            &Lane {
+                harness: HarnessKind::Claude,
+                bin: "claude".into(),
+                provider: None,
+                model: Some("opus".into()),
+                base_url: None,
+                account: Some(account.into()),
+                effort: Effort::Low,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+            },
+            Path::new("/data"),
+        )
     }
 
     #[test]
@@ -458,7 +500,41 @@ mod tests {
 
     #[test]
     fn a_lane_without_a_gateway_sets_no_variables() {
-        assert!(claude().spawn(&job(Role::Worker, None)).env_set.is_empty());
+        let spawn = claude().spawn(&job(Role::Worker, None));
+
+        assert!(spawn.env_set.is_empty());
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|v| v == "CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        assert!(spawn.dirs.is_empty());
+    }
+
+    #[test]
+    fn an_account_lane_points_jobs_and_probes_at_its_own_config_dir() {
+        let adapter = account("work");
+        let home = crate::config::account_home(Path::new("/data"), HarnessKind::Claude, "work");
+        let value = home.display().to_string();
+
+        let job_spawn = adapter.spawn(&job(Role::Worker, None));
+        assert_eq!(
+            job_spawn.env_set,
+            [("CLAUDE_CONFIG_DIR".to_string(), value.clone())]
+        );
+        assert!(
+            job_spawn
+                .env_remove
+                .contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string())
+        );
+        assert_eq!(job_spawn.dirs, std::slice::from_ref(&home));
+        for spawn in adapter.probe_spawns() {
+            assert_eq!(
+                spawn.env_set,
+                [("CLAUDE_CONFIG_DIR".to_string(), value.clone())]
+            );
+        }
     }
 
     #[test]
@@ -490,6 +566,7 @@ mod tests {
             provider: None,
             model: Some("opus".into()),
             base_url: None,
+            account: None,
             effort,
             ultracode,
             mode: Mode::Direct,
@@ -497,9 +574,12 @@ mod tests {
             accept_vendor_terms_risk: false,
             script: None,
         };
-        let xhigh = Claude::new(&lane(Effort::Xhigh, false)).spawn(&job(Role::Planner, None));
-        let max = Claude::new(&lane(Effort::Max, false)).spawn(&job(Role::Planner, None));
-        let ultra = Claude::new(&lane(Effort::Medium, true)).spawn(&job(Role::Planner, None));
+        let xhigh = Claude::new(&lane(Effort::Xhigh, false), Path::new("/data"))
+            .spawn(&job(Role::Planner, None));
+        let max = Claude::new(&lane(Effort::Max, false), Path::new("/data"))
+            .spawn(&job(Role::Planner, None));
+        let ultra = Claude::new(&lane(Effort::Medium, true), Path::new("/data"))
+            .spawn(&job(Role::Planner, None));
         assert!(xhigh.args.windows(2).any(|w| w == ["--effort", "xhigh"]));
         assert!(max.args.windows(2).any(|w| w == ["--effort", "max"]));
         assert!(

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, TagParser, append_schema_instruction, classify_error_text,
-    exit_message, json_lines, prepend_role, structured_or_done,
+    Adapter, Output, Spawn, TagParser, add_account_env, append_schema_instruction,
+    classify_error_text, exit_message, json_lines, prepend_role, structured_or_done,
 };
 
 const PARSER: TagParser = TagParser {
@@ -18,7 +18,7 @@ const PARSER: TagParser = TagParser {
     step_payload_key: "item",
     parse_step: item_event,
 };
-use crate::config::{CodexProvider, Lane};
+use crate::config::{CodexProvider, HarnessKind, Lane};
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
 
 /// DeepSeek documents its Codex integration for this version and later.
@@ -57,6 +57,8 @@ pub struct Codex {
     /// The lane's own `CODEX_HOME` (DeepSeek and gateway lanes); `~/.codex` is
     /// used for OpenAI.
     home: PathBuf,
+    /// An OpenAI lane's account folder, kept apart from `home` (step 13).
+    account_home: Option<PathBuf>,
 }
 
 impl Codex {
@@ -68,6 +70,10 @@ impl Codex {
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
             home: data_home.join("onerig").join("codex").join(name),
+            account_home: lane
+                .account
+                .as_deref()
+                .map(|account| crate::config::account_home(data_home, HarnessKind::Codex, account)),
         }
     }
 
@@ -81,12 +87,14 @@ impl Codex {
             ],
             CodexProvider::Openai => Vec::new(),
         };
-        Spawn {
+        let mut spawn = Spawn {
             program: self.bin.clone().into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             env_set,
             ..Spawn::default()
-        }
+        };
+        add_account_env(&mut spawn, HarnessKind::Codex, self.account_home.as_deref());
+        spawn
     }
 
     /// Without a model catalog Codex uses fallback metadata, which works; a
@@ -407,6 +415,7 @@ mod tests {
             provider: Some(provider),
             model: Some(model.into()),
             base_url: None,
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
@@ -428,6 +437,7 @@ mod tests {
             provider: Some(CodexProvider::Gateway),
             model: Some("group/gpt-anywhere".into()),
             base_url: Some("http://127.0.0.1:3425/v1".into()),
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
@@ -436,6 +446,24 @@ mod tests {
             script: None,
         };
         Codex::new("gateway", &lane, Path::new("/data"))
+    }
+
+    fn codex_account(account: &str) -> Codex {
+        let lane = Lane {
+            harness: HarnessKind::Codex,
+            bin: "codex".into(),
+            provider: Some(CodexProvider::Openai),
+            model: Some("gpt-5.4".into()),
+            base_url: None,
+            account: Some(account.into()),
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        };
+        Codex::new("gpt", &lane, Path::new("/data"))
     }
 
     /// The lane's codex home, built the same way `Codex::new` builds it.
@@ -502,9 +530,27 @@ mod tests {
     }
 
     #[test]
+    fn an_openai_account_lane_uses_its_own_codex_home_and_drops_api_keys() {
+        let adapter = codex_account("work");
+        let home = crate::config::account_home(Path::new("/data"), HarnessKind::Codex, "work");
+        let value = home.display().to_string();
+
+        let spawn = adapter.spawn(&job());
+        assert_eq!(spawn.env_set, [("CODEX_HOME".to_string(), value.clone())]);
+        assert_eq!(
+            spawn.env_remove,
+            ["CODEX_API_KEY".to_string(), "OPENAI_API_KEY".to_string()]
+        );
+        assert_eq!(spawn.dirs, std::slice::from_ref(&home));
+        for probe in adapter.probe_spawns() {
+            assert_eq!(probe.env_set, [("CODEX_HOME".to_string(), value.clone())]);
+        }
+        assert_eq!(spawn.files.len(), 0);
+    }
+
+    #[test]
     fn a_resumed_worker_moves_to_exec_resume_and_replaces_the_sandbox_flag() {
         let resumed = codex().spawn(&job_with(Some("th_123"), true));
-
         assert_eq!(
             resumed.args,
             [

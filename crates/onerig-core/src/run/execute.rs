@@ -11,6 +11,20 @@ struct AttemptRun {
     had_output: bool,
 }
 
+/// Lanes that share one quota pool: the same gateway URL and model, or the
+/// same harness and account. Different accounts are different pools.
+fn shares_pool(current: &Lane, other: &Lane) -> bool {
+    match (&current.base_url, &current.account) {
+        (Some(gateway), _) => {
+            other.base_url.as_deref() == Some(gateway.as_str()) && other.model == current.model
+        }
+        (None, Some(account)) => {
+            other.harness == current.harness && other.account.as_deref() == Some(account.as_str())
+        }
+        (None, None) => false,
+    }
+}
+
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
         if self.state.task_base.is_none() {
@@ -130,19 +144,11 @@ impl Machine<'_> {
         let Some(current) = self.config.lanes.get(lane) else {
             return;
         };
-        let Some(gateway) = current.base_url.clone() else {
-            return;
-        };
-        let model = current.model.clone();
         let shared: Vec<String> = self
             .config
             .lanes
             .iter()
-            .filter(|(name, other)| {
-                name.as_str() != lane
-                    && other.base_url.as_deref() == Some(gateway.as_str())
-                    && other.model == model
-            })
+            .filter(|(name, other)| name.as_str() != lane && shares_pool(current, other))
             .map(|(name, _)| name.clone())
             .collect();
         for name in shared {
@@ -231,7 +237,12 @@ impl Machine<'_> {
             return None;
         }
         let session = self.state.session.as_ref()?;
-        (session.lane == lane).then(|| session.id.clone())
+        let account = self
+            .config
+            .lanes
+            .get(lane)
+            .and_then(|lane| lane.account.clone());
+        (session.lane == lane && session.account == account).then(|| session.id.clone())
     }
 
     /// A failed resumed job with no text or tool event, other than quota or

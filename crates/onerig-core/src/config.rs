@@ -123,6 +123,9 @@ pub struct Lane {
     /// Endpoint of a `Pi` lane's OpenAI-compatible proxy, or of a `Claude`,
     /// `OpenCode` or gateway `Codex` lane's model gateway on this computer.
     pub base_url: Option<String>,
+    /// A login of the harness's own under the data home (step 13); `None` uses
+    /// the harness's usual login.
+    pub account: Option<String>,
     pub effort: Effort,
     pub ultracode: bool,
     pub mode: Mode,
@@ -311,6 +314,7 @@ struct RawLane {
     provider: Option<String>,
     model: Option<String>,
     base_url: Option<String>,
+    account: Option<String>,
     effort: Option<String>,
     ultracode: Option<bool>,
     mode: Option<String>,
@@ -380,6 +384,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     check_keys_apply(name, raw, harness)?;
     check_gateway_lane(name, raw, harness)?;
     check_pi_lane(name, raw, harness)?;
+    check_account(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
     build_lane(name, raw, harness, mode)
@@ -406,6 +411,7 @@ fn build_lane(
             harness != HarnessKind::Fake,
         )?,
         base_url: base_url_of(harness, provider, raw.base_url.as_deref()),
+        account: raw.account.clone(),
         effort: effort_of(name, raw)?,
         ultracode: raw.ultracode.unwrap_or(false),
         mode,
@@ -470,7 +476,7 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
     use HarnessKind::{Agy, Claude, Codex, Fake, OpenCode, Pi};
-    let rules: [(&str, bool, &[HarnessKind]); 9] = [
+    let rules: [(&str, bool, &[HarnessKind]); 10] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "model",
@@ -482,6 +488,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             raw.base_url.is_some(),
             &[Claude, Codex, OpenCode, Pi],
         ),
+        ("account", raw.account.is_some(), &[Claude, Codex, OpenCode]),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -666,6 +673,45 @@ fn check_pi_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), 
     Ok(())
 }
 
+/// `account` names a login folder of its own. It applies to `claude`,
+/// `opencode` and an OpenAI `codex` lane: a DeepSeek `codex` lane uses a key
+/// from the environment, a gateway lane the gateway's accounts, `agy` keeps
+/// its own Google sign-in and `pi` already has a home per lane. It cannot go
+/// with `base_url`.
+fn check_account(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    let Some(account) = raw.account.as_deref() else {
+        return Ok(());
+    };
+    let key = format!("lanes.{name}.account");
+    if !valid_account_name(account) {
+        return Err(invalid(
+            key,
+            "use lowercase letters, digits and '-', 1 to 32 characters",
+        ));
+    }
+    let provider = raw.provider.as_deref().unwrap_or("deepseek");
+    if harness == HarnessKind::Codex && provider != "openai" {
+        return Err(invalid(
+            key,
+            "only a codex lane with provider = \"openai\" can sign in to an account",
+        ));
+    }
+    if raw.base_url.is_some() {
+        return Err(invalid(
+            key,
+            "cannot go with base_url; a gateway lane uses the gateway's accounts",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_account_name(account: &str) -> bool {
+    (1..=32).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
     match raw.effort.as_deref().unwrap_or("medium") {
         "low" => Ok(Effort::Low),
@@ -843,6 +889,8 @@ struct OutLane<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ultracode: Option<bool>,
@@ -872,6 +920,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             || is(HarnessKind::OpenCode))
         .then_some(lane.base_url.as_deref())
         .flatten(),
+        account: lane.account.as_deref(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
         ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
         mode: is(HarnessKind::Agy).then_some(lane.mode),
@@ -883,6 +932,34 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         script: is(HarnessKind::Fake)
             .then(|| lane.script.as_ref().map(|p| p.display().to_string()))
             .flatten(),
+    }
+}
+
+/// `<data home>/onerig/accounts/<harness>/<account>`: the folder that holds
+/// one account's login (step 13).
+pub fn account_home(data_home: &Path, harness: HarnessKind, account: &str) -> PathBuf {
+    data_home
+        .join("onerig")
+        .join("accounts")
+        .join(harness.name())
+        .join(account)
+}
+
+/// Creates `path` and its parents as the owner's private folder, mode 0700 on
+/// Unix. An existing folder has its mode tightened too.
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
     }
 }
 
@@ -1338,6 +1415,146 @@ script = "s.json"
         }
     }
 
+    fn claude_account(account: &str) -> String {
+        BASE.replacen(
+            "model = \"sonnet\"",
+            &format!("model = \"sonnet\"\naccount = \"{account}\""),
+            1,
+        )
+    }
+
+    fn codex_openai_account(account: &str) -> String {
+        BASE.replace(
+            "harness = \"codex\"\nmodel = \"deepseek-flash\"",
+            &format!(
+                "harness = \"codex\"\nprovider = \"openai\"\nmodel = \"gpt-5.4\"\naccount = \"{account}\""
+            ),
+        )
+    }
+
+    #[test]
+    fn an_account_parses_on_claude_opencode_and_openai_codex() {
+        let claude = parse(&claude_account("work"), false).unwrap();
+        let opencode = parse(
+            &with("\n[lanes.flash]\nharness = \"opencode\"\nmodel = \"m\"\naccount = \"home\""),
+            false,
+        )
+        .unwrap();
+        let codex = parse(&codex_openai_account("team-2"), false).unwrap();
+
+        assert_eq!(claude.lanes["plan"].account.as_deref(), Some("work"));
+        assert_eq!(opencode.lanes["flash"].account.as_deref(), Some("home"));
+        assert_eq!(codex.lanes["deepseek"].account.as_deref(), Some("team-2"));
+        assert_eq!(parse(BASE, false).unwrap().lanes["plan"].account, None);
+    }
+
+    #[test]
+    fn an_account_name_is_lowercase_letters_digits_and_dash() {
+        for bad in ["Work", "a_b", "", "with space", &"a".repeat(33)] {
+            assert_eq!(
+                invalid_key(&claude_account(bad)),
+                "lanes.plan.account",
+                "{bad:?}"
+            );
+        }
+        assert!(parse(&claude_account(&"a".repeat(32)), false).is_ok());
+        assert!(parse(&claude_account("home-2"), false).is_ok());
+    }
+
+    #[test]
+    fn an_account_is_refused_on_other_harnesses_and_codex_providers() {
+        assert_eq!(
+            invalid_key(&with("account = \"work\"")),
+            "lanes.deepseek.account"
+        );
+        let gateway = codex_gateway(Some("gateway"), Some("http://127.0.0.1:3425")).replace(
+            "model = \"deepseek-flash\"",
+            "model = \"deepseek-flash\"\naccount = \"work\"",
+        );
+        assert_eq!(invalid_key(&gateway), "lanes.deepseek.account");
+        assert_eq!(
+            invalid_key(&with_gemini("account = \"work\"")),
+            "lanes.gemini.account"
+        );
+        assert_eq!(
+            invalid_key(&with_pi("account = \"work\"")),
+            "lanes.m365.account"
+        );
+        let fake = BASE.replace(
+            "harness = \"codex\"\nmodel = \"deepseek-flash\"",
+            "harness = \"fake\"\nscript = \"s.json\"\naccount = \"work\"",
+        );
+        let error = parse(&fake, true).unwrap_err();
+        assert_eq!(
+            match error {
+                ConfigError::Invalid { key, .. } => key,
+                other => panic!("expected an invalid key, got {other:?}"),
+            },
+            "lanes.deepseek.account"
+        );
+    }
+
+    #[test]
+    fn an_account_cannot_go_with_base_url() {
+        let claude = BASE.replacen(
+            "model = \"sonnet\"",
+            "model = \"sonnet\"\naccount = \"work\"\nbase_url = \"http://127.0.0.1:3425\"",
+            1,
+        );
+        let opencode = with(
+            "\n[lanes.flash]\nharness = \"opencode\"\nmodel = \"m\"\naccount = \"work\"\n\
+             base_url = \"http://127.0.0.1:3425/v1\"",
+        );
+
+        assert_eq!(invalid_key(&claude), "lanes.plan.account");
+        assert!(
+            parse(&claude, false)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot go with base_url")
+        );
+        assert_eq!(invalid_key(&opencode), "lanes.flash.account");
+    }
+
+    #[test]
+    fn to_toml_writes_an_account_and_load_keeps_it() {
+        let config = parse(&claude_account("work"), false).unwrap();
+
+        let text = to_toml(&config);
+
+        assert!(text.contains("account = \"work\""), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), config);
+    }
+
+    #[test]
+    fn the_account_folder_lives_under_the_data_home() {
+        assert_eq!(
+            account_home(Path::new("/data"), HarnessKind::Claude, "work"),
+            PathBuf::from("/data/onerig/accounts/claude/work")
+        );
+        assert_eq!(
+            account_home(Path::new("/data"), HarnessKind::Codex, "home-2"),
+            PathBuf::from("/data/onerig/accounts/codex/home-2")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_created_account_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = account_home(dir.path(), HarnessKind::OpenCode, "work");
+
+        create_private_dir(&home).unwrap();
+
+        assert!(home.is_dir());
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[test]
     fn to_toml_and_save_round_trip_every_harness_cleanly() {
         let mut config = parse(EXAMPLE, false).unwrap();
@@ -1350,6 +1567,7 @@ script = "s.json"
             provider: Some(CodexProvider::Openai),
             model: Some("gpt-5.4".into()),
             base_url: None,
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
@@ -1365,6 +1583,7 @@ script = "s.json"
             provider: None,
             model: Some("opencode-go/deepseek-v4.1-flash".into()),
             base_url: None,
+            account: None,
             effort: Effort::Medium,
             ultracode: false,
             mode: Mode::Direct,
