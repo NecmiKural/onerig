@@ -34,6 +34,13 @@ pub struct TabLabel {
     pub working: bool,
 }
 
+/// The remote state the status bar shows, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteBadge {
+    Telegram,
+    Retrying,
+}
+
 /// What a click on the tab bar hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabTarget {
@@ -78,6 +85,7 @@ pub struct View<'a> {
     pub chat: &'a Chat,
     pub bar: Line<'static>,
     pub modal: Option<PickerView>,
+    pub remote: Option<RemoteBadge>,
 }
 
 /// The tab bar of design section 6.10: one space, the labels, then the always
@@ -281,13 +289,14 @@ fn render_title(view: &View, frame: &mut Frame, area: Rect) {
     ];
     frame.render_widget(Paragraph::new(Line::from(left)), area);
 
-    let mut right = status_spans(view.chat);
+    let mut right = status_spans(view);
     right.push(Span::raw(" "));
     let right = Paragraph::new(Line::from(right)).alignment(Alignment::Right);
     frame.render_widget(right, area);
 }
 
-fn status_spans(chat: &Chat) -> Vec<Span<'static>> {
+fn status_spans(view: &View) -> Vec<Span<'static>> {
+    let chat = view.chat;
     let (text, color) = match (&chat.main_busy, chat.side_busy) {
         (Some(main), true) => (format!("● {main} + btw"), Color::Yellow),
         (Some(main), false) => (format!("● {main}"), Color::Yellow),
@@ -311,6 +320,13 @@ fn status_spans(chat: &Chat) -> Vec<Span<'static>> {
             format!("  t{current}/{total}"),
             Style::new().fg(MUTED),
         ));
+    }
+    if let Some(remote) = view.remote {
+        let (text, color) = match remote {
+            RemoteBadge::Telegram => ("remote: telegram", ACCENT),
+            RemoteBadge::Retrying => ("remote: retrying", Color::Yellow),
+        };
+        spans.push(Span::styled(format!("  {text}"), Style::new().fg(color)));
     }
     spans
 }
@@ -702,6 +718,7 @@ mod tests {
             chat,
             bar: tab_bar(&[label("s1", false)], 0, 80).line,
             modal: None,
+            remote: None,
         }
     }
 
@@ -785,6 +802,7 @@ mod tests {
         chat.apply_transcript(&TranscriptEntry::Owner {
             text: "add sub".into(),
             btw: false,
+            remote: false,
         });
         chat.apply_transcript(&TranscriptEntry::Planner {
             text: "Proposed.".into(),
@@ -822,6 +840,7 @@ mod tests {
             chat.apply_transcript(&TranscriptEntry::Owner {
                 text: "add sub".into(),
                 btw: false,
+                remote: false,
             });
             chat.main_busy = Some("run".into());
 
@@ -997,12 +1016,35 @@ mod tests {
     }
 
     #[test]
+    fn the_status_bar_shows_the_remote_state_while_it_is_live() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let view = |remote| View {
+            chat: &chat,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
+            modal: None,
+            remote,
+        };
+
+        assert!(
+            screen_text_of(&view(Some(RemoteBadge::Telegram)), 100, 20)
+                .contains("remote: telegram")
+        );
+        assert!(
+            screen_text_of(&view(Some(RemoteBadge::Retrying)), 100, 20)
+                .contains("remote: retrying")
+        );
+        assert!(!screen_text_of(&view(None), 100, 20).contains("remote:"));
+    }
+
+    #[test]
     fn a_waiting_plan_shows_in_the_status_bar() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut chat = Chat::new(&cfg);
         chat.apply_transcript(&TranscriptEntry::Owner {
             text: "add sub".into(),
             btw: false,
+            remote: false,
         });
         chat.apply_transcript(&TranscriptEntry::Planner {
             text: "Proposed.".into(),
@@ -1041,6 +1083,7 @@ mod tests {
             ],
             lane: None,
             attempt: None,
+            phase: None,
         });
 
         let screen = screen_text(&chat, 100, 30);
@@ -1202,6 +1245,7 @@ mod tests {
             chat: &chat,
             bar: tab_bar(&[label("s1", false)], 0, 90).line,
             modal: Some(picker.view()),
+            remote: None,
         };
 
         let screen = screen_text_of(&view, 90, 22);
@@ -1498,6 +1542,7 @@ mod tests {
             ],
             lane: None,
             attempt: None,
+            phase: None,
         });
 
         let row = row_text(&screen_buffer(&chat, 100, 30), 1);
@@ -1515,6 +1560,7 @@ mod tests {
         chat.apply_transcript(&TranscriptEntry::Owner {
             text: "add sub".into(),
             btw: false,
+            remote: false,
         });
 
         let buffer = screen_buffer(&chat, 100, 30);
@@ -1574,6 +1620,7 @@ mod tests {
             ],
             lane: None,
             attempt: None,
+            phase: None,
         });
 
         let screen = screen_text(&chat, 100, 30);
@@ -1591,6 +1638,7 @@ mod tests {
             tasks: vec![("x".repeat(60), TaskMark::Current)],
             lane: None,
             attempt: None,
+            phase: None,
         });
 
         let buffer = screen_buffer(&chat, 100, 30);
@@ -1631,6 +1679,7 @@ mod tests {
             chat: &chat,
             bar: tab_bar(&[label("s1", false)], 0, 100).line,
             modal: Some(modal),
+            remote: None,
         };
         terminal.draw(|frame| render(&with_modal, frame)).unwrap();
         assert!(!terminal.backend().cursor_visible());
@@ -1674,6 +1723,7 @@ mod tests {
             chat: &chat,
             bar: tab_bar(&[label("s1", false)], 0, 90).line,
             modal: Some(modal),
+            remote: None,
         };
 
         let buffer = screen_buffer_of(&view, 90, 30);
@@ -1722,9 +1772,9 @@ mod tests {
             .expect("the popup title is on screen");
         assert_eq!(column_of(&wide[y], "╭"), 1, "row: {}", wide[y]);
 
-        // Eleven commands plus the two borders: thirteen rows, the last one at
-        // `y + 12`.
-        let bottom_row = &wide[y + 12];
+        // Twelve commands plus the two borders: fourteen rows, the last one at
+        // `y + 13`.
+        let bottom_row = &wide[y + 13];
         assert_eq!(column_of(bottom_row, "╰"), 1, "row: {bottom_row}");
         assert_eq!(column_of(bottom_row, "╯"), 19, "row: {bottom_row}");
     }

@@ -61,7 +61,13 @@ pub(crate) fn session_title(records: &[TranscriptRecord]) -> String {
     records
         .iter()
         .find_map(|record| match &record.entry {
-            TranscriptEntry::Owner { text, btw: false } => Some(first_line(text)),
+            TranscriptEntry::Owner {
+                text,
+                btw: false,
+                remote,
+            } if !(*remote && (text.starts_with('/') || text.starts_with('@'))) => {
+                Some(first_line(text))
+            }
             _ => None,
         })
         .unwrap_or_else(|| "new session".to_string())
@@ -175,6 +181,7 @@ mod tests {
             entry: TranscriptEntry::Owner {
                 text: text.to_string(),
                 btw,
+                remote: false,
             },
         }
     }
@@ -332,5 +339,22 @@ mod tests {
         assert_eq!(view.lines.len(), 1);
         assert_eq!(view.lines[0].text, "no earlier sessions");
         assert!(!view.lines[0].selected);
+    }
+    #[test]
+    fn a_remote_command_does_not_become_the_session_title() {
+        let remote = |text: &str| TranscriptRecord {
+            ts: 1,
+            entry: TranscriptEntry::Owner {
+                text: text.to_string(),
+                btw: false,
+                remote: true,
+            },
+        };
+
+        assert_eq!(
+            session_title(&[remote("/status"), remote("fix login")]),
+            "fix login"
+        );
+        assert_eq!(session_title(&[remote("@w1 run it")]), "new session");
     }
 }

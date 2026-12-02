@@ -183,6 +183,29 @@ and the activity; `q` stops the run so that `resume` can continue it later.
 `--plain` prints one line per event instead. Exit codes: 0 done, 1 failed,
 2 usage or configuration error, 3 paused.
 
+## Remote control from your phone (Telegram)
+
+While the chat screen runs, you can follow and steer it from Telegram:
+
+1. Create a bot with BotFather (`/newbot`) and start onerig with its token in
+   `ONERIG_TELEGRAM_TOKEN`. onerig reads the token once, removes it from its
+   own environment so no harness or check can see it, and never writes it
+   anywhere.
+2. Type `/remote pair` in a tab, then send `/pair <code>` to your bot from a
+   private chat within five minutes. Your chat is saved in `remote.toml`
+   beside the global configuration; a project's own configuration cannot set
+   it.
+3. From the phone: plain text goes to the planner; `/go <id>` approves the
+   plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
+   and `/tab <n>` work as on the screen. `@<lane> <task>` works only for lanes
+   you list in `remote.toml` under `[telegram] lanes`.
+
+Only your private chat is answered; everything else is ignored and counted
+(`/remote` shows it). The phone gets the planner's answers, whole proposals
+and a run's milestones, never diffs, tool steps or logs. onerig opens no
+port: it polls Telegram outward. `/remote off` stops it until onerig
+restarts; `/remote unpair` forgets the phone.
+
 ## Working with copass
 
 [copass](https://github.com/NecmiKural/copass) hands a coding session from one

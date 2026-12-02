@@ -10,6 +10,7 @@ use crate::chat::format::{LogFormatter, format_transcript_entry};
 use crate::chat::picker::{ModelPicker, PickerAction, role_chain_summary};
 use crate::lanes::lanes_in_roles;
 use crate::plain;
+use crate::remote::proposal_id;
 
 const MAX_CHAT_LINES: usize = 2_000;
 
@@ -21,7 +22,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 11] = [
+const SLASH_COMMANDS: [SlashCommand; 12] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -77,6 +78,12 @@ const SLASH_COMMANDS: [SlashCommand; 11] = [
         takes_arg: false,
     },
     SlashCommand {
+        name: "/remote",
+        usage: "/remote [off|pair|unpair]",
+        description: "remote control: status, off, pair or unpair",
+        takes_arg: false,
+    },
+    SlashCommand {
         name: "/update",
         usage: "/update",
         description: "install the newest onerig and reopen this session",
@@ -104,6 +111,16 @@ pub struct RunPanel {
     pub tasks: Vec<(String, TaskMark)>,
     pub lane: Option<String>,
     pub attempt: Option<u32>,
+    pub phase: Option<String>,
+}
+
+/// The `/remote` subcommands the screen answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAction {
+    Status,
+    Off,
+    Pair,
+    Unpair,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +142,7 @@ pub enum CommandAction {
     CloseTab,
     OpenSessions,
     ToggleMouse,
+    Remote(RemoteAction),
 }
 
 #[derive(Debug)]
@@ -136,6 +154,7 @@ pub struct Chat {
     pub history: Vec<String>,
     pub history_pos: Option<usize>,
     pub waiting_plan: Option<Proposal>,
+    pub waiting_plan_id: Option<String>,
     pub main_busy: Option<String>,
     pub side_busy: bool,
     pub active_run: Option<RunPanel>,
@@ -146,6 +165,9 @@ pub struct Chat {
     pub opencode_models: Vec<(String, String)>,
     pub slash_selected: usize,
     pub update_note: Option<String>,
+    /// Counts lines pushed since the screen started, so a remote command can
+    /// collect only the lines its own handling pushed.
+    pub push_count: u64,
 }
 
 impl Chat {
@@ -158,6 +180,7 @@ impl Chat {
             history: Vec::new(),
             history_pos: None,
             waiting_plan: None,
+            waiting_plan_id: None,
             main_busy: None,
             side_busy: false,
             active_run: None,
@@ -168,6 +191,7 @@ impl Chat {
             opencode_models: Vec::new(),
             slash_selected: 0,
             update_note: None,
+            push_count: 0,
         };
         chat.refresh_config(config);
         chat
@@ -224,7 +248,10 @@ impl Chat {
     }
 
     pub fn push_lines(&mut self, new_lines: impl IntoIterator<Item = String>) {
+        let before = self.lines.len();
         self.lines.extend(new_lines);
+        let added = self.lines.len().saturating_sub(before);
+        self.push_count = self.push_count.saturating_add(added as u64);
         let excess = self.lines.len().saturating_sub(MAX_CHAT_LINES);
         if excess > 0 {
             self.lines.drain(..excess);
@@ -250,7 +277,12 @@ impl Chat {
     }
 
     pub fn apply_transcript(&mut self, entry: &TranscriptEntry) {
-        if let TranscriptEntry::Owner { text, btw: false } = entry {
+        if let TranscriptEntry::Owner {
+            text,
+            btw: false,
+            remote: false,
+        } = entry
+        {
             self.record_history(text);
         }
         if let TranscriptEntry::Planner {
@@ -260,12 +292,14 @@ impl Chat {
         } = entry
         {
             self.waiting_plan = Some(proposal.clone());
+            self.waiting_plan_id = Some(proposal_id());
         }
         if let TranscriptEntry::Run {
             from_owner: false, ..
         } = entry
         {
             self.waiting_plan = None;
+            self.waiting_plan_id = None;
         }
         self.push_lines(format_transcript_entry(entry));
     }
@@ -292,6 +326,7 @@ impl Chat {
                     tasks: Vec::new(),
                     lane: None,
                     attempt: None,
+                    phase: None,
                 });
             }
             StateEvent::Plan { titles, .. } => {
@@ -302,20 +337,31 @@ impl Chat {
                         .collect();
                 }
             }
+            StateEvent::Phase { phase } => {
+                if let Some(panel) = &mut self.active_run {
+                    panel.phase = Some(format!("{phase:?}").to_lowercase());
+                }
+            }
             StateEvent::Done { .. } => {
                 if let Some(panel) = &mut self.active_run {
                     panel
                         .tasks
                         .iter_mut()
                         .for_each(|(_, mark)| *mark = TaskMark::Done);
+                    panel.phase = Some("done".to_string());
                 }
             }
-            StateEvent::Phase { .. }
-            | StateEvent::Verdict { .. }
-            | StateEvent::Commit { .. }
-            | StateEvent::Check { .. }
-            | StateEvent::Paused { .. }
-            | StateEvent::Failed { .. } => {}
+            StateEvent::Paused { .. } => {
+                if let Some(panel) = &mut self.active_run {
+                    panel.phase = Some("paused".to_string());
+                }
+            }
+            StateEvent::Failed { .. } => {
+                if let Some(panel) = &mut self.active_run {
+                    panel.phase = Some("failed".to_string());
+                }
+            }
+            StateEvent::Verdict { .. } | StateEvent::Commit { .. } | StateEvent::Check { .. } => {}
         }
         if let Some(task) = record.task {
             self.mark_active_task(task);
@@ -534,66 +580,86 @@ impl Chat {
         if raw.is_empty() {
             return CommandAction::None;
         }
-        if raw == "/stop" {
+        let (action, consumed) = self.submit_line(&raw, config, true);
+        if consumed {
             self.clear_input();
-            return CommandAction::StopMain;
+        }
+        action
+    }
+
+    /// Handles one line without touching the owner's input, so the phone can
+    /// submit commands while the keyboard keeps a half-typed message.
+    pub(crate) fn submit_text(&mut self, raw: &str, config: &Config) -> CommandAction {
+        self.submit_line(raw.trim(), config, false).0
+    }
+
+    /// The action and whether the line was consumed (so `submit` may clear the
+    /// input; a busy refusal keeps it for the owner to retry).
+    fn submit_line(
+        &mut self,
+        raw: &str,
+        config: &Config,
+        record_history: bool,
+    ) -> (CommandAction, bool) {
+        if raw.is_empty() {
+            return (CommandAction::None, false);
+        }
+        if raw == "/stop" {
+            return (CommandAction::StopMain, true);
         }
         if raw == "/quit" {
-            self.clear_input();
-            return CommandAction::Quit;
+            return (CommandAction::Quit, true);
         }
-        if let Some(action) = self.try_tab_command(&raw) {
-            return action;
+        if let Some(parsed) = tab_command(raw) {
+            return match parsed {
+                Ok(action) => (action, true),
+                Err(usage) => {
+                    self.push_system(usage);
+                    (CommandAction::None, true)
+                }
+            };
         }
-        if let Some(action) = self.try_btw(&raw) {
-            return action;
+        if let Some(result) = self.btw_line(raw, record_history) {
+            return result;
         }
         if let Some(busy) = self.main_busy.clone() {
             self.push_system(&format!("busy: {busy} — use /btw to ask meanwhile"));
-            return CommandAction::None;
+            return (CommandAction::None, false);
         }
-        self.dispatch_idle(&raw, config)
+        (self.dispatch_idle(raw, config, record_history), true)
     }
 
-    fn try_tab_command(&mut self, raw: &str) -> Option<CommandAction> {
-        let parsed = tab_command(raw)?;
-        self.clear_input();
-        match parsed {
-            Ok(action) => Some(action),
-            Err(usage) => {
-                self.push_system(usage);
-                Some(CommandAction::None)
-            }
-        }
-    }
-
-    fn try_btw(&mut self, raw: &str) -> Option<CommandAction> {
+    fn btw_line(&mut self, raw: &str, record_history: bool) -> Option<(CommandAction, bool)> {
         let rest = raw.strip_prefix("/btw")?;
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
         let text = rest.trim().to_string();
         if text.is_empty() {
-            self.clear_input();
             self.push_system("usage: /btw <question>");
-            return Some(CommandAction::None);
+            return Some((CommandAction::None, true));
         }
         if self.side_busy {
             self.push_system("busy: side turn already answering");
-            return Some(CommandAction::None);
+            return Some((CommandAction::None, false));
         }
-        self.clear_input();
-        self.record_history(raw);
-        Some(if self.main_busy.is_some() {
-            CommandAction::Btw(text)
-        } else {
-            CommandAction::SendPlanner(text)
-        })
+        if record_history {
+            self.record_history(raw);
+        }
+        Some((
+            if self.main_busy.is_some() {
+                CommandAction::Btw(text)
+            } else {
+                CommandAction::SendPlanner(text)
+            },
+            true,
+        ))
     }
 
-    fn dispatch_idle(&mut self, raw: &str, config: &Config) -> CommandAction {
-        self.clear_input();
-        self.record_history(raw);
+    fn dispatch_idle(&mut self, raw: &str, config: &Config, record_history: bool) -> CommandAction {
+        if record_history {
+            self.record_history(raw);
+        }
         match raw {
             "/go" => CommandAction::Go,
             "/model" => CommandAction::OpenModelPicker,
@@ -710,6 +776,7 @@ fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
         "/sessions" => Some(Ok(CommandAction::OpenSessions)),
         "/tab" => Some(switch_command(rest)),
         "/mouse" => Some(mouse_command(rest)),
+        "/remote" => Some(remote_command(rest)),
         _ => None,
     }
 }
@@ -732,6 +799,17 @@ fn mouse_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     match rest {
         None => Ok(CommandAction::ToggleMouse),
         Some(_) => Err("usage: /mouse"),
+    }
+}
+
+/// `/remote` and its four forms; it works while a tab is busy, like `/new`.
+fn remote_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
+    match rest {
+        None => Ok(CommandAction::Remote(RemoteAction::Status)),
+        Some("off") => Ok(CommandAction::Remote(RemoteAction::Off)),
+        Some("pair") => Ok(CommandAction::Remote(RemoteAction::Pair)),
+        Some("unpair") => Ok(CommandAction::Remote(RemoteAction::Unpair)),
+        Some(_) => Err("usage: /remote [off|pair|unpair]"),
     }
 }
 
@@ -1083,6 +1161,56 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_line_leaves_the_owner_input_untouched() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "half typed".into();
+        chat.cursor = 4;
+        chat.history_pos = Some(0);
+
+        assert_eq!(
+            chat.submit_text("hello there", &cfg),
+            CommandAction::SendPlanner("hello there".into())
+        );
+
+        assert_eq!(chat.input, "half typed");
+        assert_eq!(chat.cursor, 4);
+        assert_eq!(chat.history_pos, Some(0));
+        assert!(
+            chat.history.is_empty(),
+            "remote lines are not input history"
+        );
+    }
+
+    #[test]
+    fn remote_subcommands_are_parsed_without_touching_the_input() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "/draft".into();
+
+        for (line, action) in [
+            ("/remote", RemoteAction::Status),
+            ("/remote off", RemoteAction::Off),
+            ("/remote pair", RemoteAction::Pair),
+            ("/remote unpair", RemoteAction::Unpair),
+        ] {
+            assert_eq!(chat.submit_text(line, &cfg), CommandAction::Remote(action));
+            assert_eq!(chat.input, "/draft");
+        }
+
+        assert_eq!(chat.submit_text("/remote nope", &cfg), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /remote"));
+        assert_eq!(chat.input, "/draft");
+
+        chat.main_busy = Some("run".into());
+        assert_eq!(
+            chat.submit_text("/remote off", &cfg),
+            CommandAction::Remote(RemoteAction::Off)
+        );
+        assert_eq!(chat.input, "/draft");
+    }
+
+    #[test]
     fn the_slash_popup_lists_the_new_tab_commands() {
         let cfg = cfg();
         let mut chat = Chat::new(&cfg);
@@ -1094,5 +1222,6 @@ mod tests {
         assert!(names.contains(&"/close"));
         assert!(names.contains(&"/sessions"));
         assert!(names.contains(&"/mouse"));
+        assert!(names.contains(&"/remote"));
     }
 }

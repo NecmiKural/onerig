@@ -1,172 +1,230 @@
 # Remote control from a phone (build steps 26 and 26b)
 
-Draft 1, 2026-12-02. The owner's decisions: `concepts_brief.md` beside this
-file.
+Draft 2, 2026-12-02, after a security review and an implementation-readiness
+review of draft 1 (section 5 lists what changed). The owner's decisions:
+`concepts_brief.md` beside this file.
 
 ## 1. Goal and limits
 
 While `onerig` (the chat screen) runs on the owner's computer, the owner can
 follow it and steer it from a phone: read the planner's answers and a run's
-progress, send a message to the planner, approve a plan with `/go`, stop
-with `/stop`, ask with `/btw`, and send a task to a lane with `@<lane>`.
+progress, send a message to the planner, approve a plan, stop, ask with
+`/btw`, and, for lanes the owner opened to the phone, send a task with
+`@<lane>`.
 
 - **The chat screen must be running.** Remote control is a window into it,
   not a second way to run onerig. Closing the screen ends it; `onerig run`
   and `doctor` have none.
-- **Not from a phone:** `/update`, `/quit`, `/close`, `/model`, `/mouse`,
-  `/sessions` and anything that changes the configuration. They answer
-  "not from remote control". A phone can only do what the owner could type
-  into a tab's input, minus these.
+- **An allowlist of commands** (2.4). Everything else answers "not from
+  remote control".
 - **No cloud of our own, no open port in step 26.** Step 26b opens one port,
-  on an address the owner names.
+  on an address the owner names, under the rules of section 3.
 - **The M365 proxy is never touched**: remote control talks to the chat
-  screen, never to a lane's `base_url`, and never forwards a port.
+  screen, never to a lane's `base_url`, and never forwards a port. `pi`
+  lanes are closed to the phone unless the owner lists them (2.4).
 
 ## 2. Step 26: Telegram
 
-### 2.1 Configuration
+### 2.1 Configuration: its own file
 
-Only in the global configuration; a project's `.onerig/config.toml` with a
-`[remote]` table is refused at load ("remote control is set in the global
-configuration only"), so a repository cannot send its owner's work to its
-own bot.
+Remote control has its own file, `remote.toml`, beside the global
+`config.toml` (the same directory `select_config` uses for the global file).
+It is read on its own every time the chat screen starts, whichever
+configuration the screen uses (global, `--config`, or an approved project
+file), and nothing else writes it except pairing (2.2). So:
+
+- a repository cannot set it: `.onerig/config.toml` has no `[remote]` table
+  (`deny_unknown_fields` already refuses one), and `remote.toml` is never
+  read from a project;
+- `/model` and `config::save` never touch it.
 
 ```toml
-[remote.telegram]
-chat_id = 123456789   # the owner's own chat with the bot
+[telegram]
+chat_id = 123456789      # written by pairing
+user_id = 123456789      # written by pairing
+lanes = []               # worker lanes the phone may send @lane tasks to
 ```
 
-- The bot token is a secret: it is read from the environment variable
-  `ONERIG_TELEGRAM_TOKEN` in the shell that starts onerig, never from a file
-  onerig writes, and never printed, logged or saved (as `DEEPSEEK_API_KEY`).
-- With `[remote.telegram]` set and no token, the chat screen starts without
-  remote control and says why on its first line.
-- `chat_id` is the owner's private chat id. Only updates from that chat, and
-  only from a private chat (`chat.type == "private"`), are read; every other
-  update is dropped without an answer, and the screen counts them in one
-  quiet line ("remote: 3 messages from others ignored").
-- The README says how to get both: BotFather's `/newbot` for the token; the
-  chat id from the bot's first `getUpdates` after the owner says hello, which
-  `onerig remote telegram-id` prints (it polls once and prints only chat ids
-  and first names, never the token).
+The bot token is a secret and is never in a file onerig writes. It is read
+once from `ONERIG_TELEGRAM_TOKEN` at the very start of `main`, before any
+thread or child process starts, and then removed from onerig's own
+environment, so no harness, worker, check command or hook inherits it (a
+test spawns a child and shows it does not see the variable). It is never
+printed, logged or saved.
 
-### 2.2 How it talks
+With `[telegram]` set and no token, the chat screen starts without remote
+control and its first line says why. Without `remote.toml`, nothing about
+remote control appears.
 
-- One background thread per chat screen, started after the tabs open,
-  stopped with the screen (the shared quit `Halt`).
-- It calls `getUpdates` with long polling (`timeout=25`, `offset` = last
-  update id + 1, `allowed_updates=["message"]`), and `sendMessage` for
-  answers, over HTTPS to `api.telegram.org` with `ureq` (blocking, rustls; one
-  new dependency, no async runtime). This is not a model API; the rule that
-  onerig never calls one stands.
+### 2.2 Pairing
+
+Draft 1's "first `getUpdates`" let whoever wrote to the bot first become
+the owner. Instead:
+
+1. The owner creates a bot with BotFather and starts onerig with
+   `ONERIG_TELEGRAM_TOKEN` set.
+2. `/remote pair` in a tab shows a six-digit code, valid for five minutes.
+3. The owner sends `/pair <code>` to the bot from the phone, in a private
+   chat. The first private message with the right code, sent after the
+   code was shown, pairs: its `chat.id` and `from.id` are written to
+   `remote.toml` (mode 0600 on Unix), and the screen shows the account's
+   first name for the owner to confirm. Three wrong codes end the pairing
+   attempt.
+4. `/remote unpair` removes `[telegram]` from `remote.toml`.
+
+### 2.3 How it talks
+
+- Two background threads per chat screen, started after the tabs open:
+  - **the poller** calls `getUpdates` with long polling (`timeout=10`,
+    `offset` = last update id + 1, `allowed_updates=["message"]`) and sends
+    each accepted message to the screen. It holds no lock, and the screen
+    does not join it at shutdown; it checks the shared quit flag between
+    polls and exits by itself.
+  - **the sender** takes outbound messages from a channel and calls
+    `sendMessage`, at most one per second, joining messages that wait.
+- HTTPS to `api.telegram.org` with `ureq` 3 (`default-features = false`,
+  features `rustls` and `platform-verifier`, so a TLS-inspecting company
+  proxy trusted by the system works). It is the workspace's first HTTP
+  client; this is not a model API, and the rule that onerig never calls one
+  stands.
 - The token is part of every URL, so no URL and no `ureq` error text is ever
   shown or logged: errors are reduced to their kind ("network", "HTTP 401",
   "HTTP 409", "timeout"). A 401 stops remote control with "the Telegram
-  token was refused"; a 409 (another program polling the same bot) stops it
-  with "another program is reading this bot". Other errors retry with a
-  backoff from 2 s to 60 s, shown once in the status line.
-- On start it skips old updates (one `getUpdates` with `offset=-1`, then
-  continues after it), so messages sent while onerig was closed are not
-  replayed.
+  token was refused". A 409 (another program polling the same bot) is
+  retried for 30 s after start, since the screen that `/update` replaced may
+  still be polling, then stops with "another program is reading this bot".
+  Other errors retry with a backoff from 2 s to 60 s.
+- At start the poller skips old updates (one `getUpdates` with `offset=-1`,
+  then continues after it), so messages sent while onerig was closed are
+  not replayed.
 
-### 2.3 Inbound: phone to screen
+### 2.4 Inbound: phone to screen
 
-A message from the owner becomes a `RemoteCommand` on a channel the screen
-drains with its other background events:
+A message is accepted only if all hold: `chat.type == "private"`,
+`chat.id == chat_id`, `from.id == user_id`, `from.is_bot == false`, no
+`forward_origin`, no `via_bot`, and `date` within the last 60 seconds (so a
+`/go` held up by a network backoff does not run late). Every other message
+is dropped without an answer and counted on the screen ("remote: 3
+messages ignored").
+
+Commands, an allowlist:
 
 | Message | Becomes |
 |---|---|
-| `/status` | an answer listing each tab: its number, session, busy state, a waiting plan, the run's phase |
-| `/tab <n>` | the target tab for the next messages from the phone (the remote's own choice; it does not switch the screen's active tab) |
-| `/go`, `/stop`, `/btw <q>`, `@<lane> <task>`, plain text | given to the target tab exactly as if typed there, through `Chat::submit`'s path, so busy rules, pinning and every check stay the same |
-| a refused command (2.1) | "not from remote control" |
-| anything else starting with `/` | the tab's own "unknown command" answer |
+| `/status` | an answer listing each tab: its number, session, busy state, a waiting plan with its id, the run's phase |
+| `/tab <n>` | the target tab for the next messages (the remote's own choice; the screen's active tab does not change) |
+| `/go <id>` | the target tab's `/go`, only if `<id>` is the id of the plan waiting there (2.5); otherwise "that plan is no longer the one waiting" |
+| `/stop` | the target tab's `/stop` |
+| `/btw <question>` | the target tab's `/btw` |
+| `@<lane> <task>` | the target tab's `@<lane>`, only for a lane listed in `remote.toml` `lanes`; otherwise "@<lane> is not open to remote control" |
+| plain text (not starting with `/` or `@`) | a message to the planner in the target tab |
+| anything else | "not from remote control" |
 
-The target tab starts as the active tab when remote control starts. If it
-closes, the target falls back to the active tab and the phone is told.
+Accepted lines go to the target tab through
+`Chat::submit_text(&mut self, raw, config)`, split out of today's `submit`
+(which becomes "take the input, call `submit_text`"), so the owner's
+half-typed input is never touched, and the busy rules and every check stay
+the same. The screen handles the resulting action with
+`handle_action_on(index, action)`, which takes the tab index that
+`handle_action`, `refused`, `folder_in_use`, `other_working_tab`,
+`other_run_tab` and `say` take from `self.active` today.
 
-Each accepted message is shown in the tab's conversation as
-`you (remote): <text>`, so the screen shows what came from the phone.
+The target tab starts as the active tab. If it closes, the target falls
+back to the active tab and the phone is told. Each accepted message is
+shown in that tab's conversation and saved in its transcript as
+`you (remote): <text>`.
 
-### 2.4 Outbound: screen to phone
+### 2.5 Outbound: screen to phone
 
 The phone receives, for the target tab only:
 
-- the planner's answers and proposals (a proposal ends with "reply /go to
-  approve");
+- the planner's answers, and each proposal **in full**, split into as many
+  messages as it needs, ending with "reply /go <id> to approve", where
+  `<id>` is a four-letter id given to that proposal when it was made; a
+  revised proposal gets a new id;
 - a run's start, each task's verdict, a pause with its reason, and its end;
-- the answers to `/status`, `/btw` and refusals;
-- system lines that come from a remote command (for example "busy: …").
+- answers to `/status`, `/btw` and refusals, and the system lines pushed
+  while a remote command was being handled (counted with a push counter on
+  `Chat`, since `push_lines` drops old lines).
 
 Not sent: tool steps, worker text, raw logs and diffs. Text is plain (no
-Markdown parsing, so nothing is mangled), cut at 3,500 characters with
-"… (more on the screen)", and messages are sent at most one per second,
-joining lines that arrive together.
+Markdown parsing). The planner answers and proposals are taken from
+`Tab::append_record` (`TranscriptEntry`) and the run's milestones from
+`on_main_record` (`LogRecord`), not from rendered lines.
 
-The screen pushes these through a `Sender<Outbound>` the remote thread
-owns; the chat state gains one hook, called where it already pushes those
-lines, that copies a line to the remote when the line belongs to the target
-tab and is one of the kinds above.
+### 2.6 Status on the screen
 
-### 2.5 Status on the screen
+`View` gets the remote state, and the status bar shows `remote: telegram`
+while it polls, `remote: retrying` during a backoff, and nothing when it is
+off. `/remote` in a tab prints the state, the paired first name, the target
+tab and the ignored-message count; `/remote off` stops it until the screen
+restarts; `/remote pair` and `/remote unpair` as in 2.2.
 
-The status bar shows `remote: telegram` while it polls, `remote: retrying`
-during a backoff, and nothing when it is off. `/remote` in a tab prints the
-state, the target tab and the ignored-message count; `/remote off` stops it
-until the screen restarts.
+### 2.7 Code
 
-### 2.6 Code
-
-- `crates/onerig-core/src/config.rs`: `RemoteConfig { telegram: Option<TelegramConfig { chat_id: i64 }> }`, parsed from
-  `[remote.telegram]`; `project_config` refuses `[remote]`.
-- `crates/onerig/src/remote/mod.rs`: `RemoteCommand`, `Outbound`, the
-  message parsing (2.3) and the outbound filter, cut and joining (2.4); all
-  pure.
-- `crates/onerig/src/remote/telegram.rs`: the polling thread behind a small
+- `crates/onerig/src/main.rs`: read and remove `ONERIG_TELEGRAM_TOKEN` first.
+- `crates/onerig/src/remote/mod.rs`: `RemoteConfig` (read and written as
+  `remote.toml`), `RemoteCommand`, `Outbound`, the acceptance checks, the
+  command parsing and the outbound splitting and joining; all pure.
+- `crates/onerig/src/remote/telegram.rs`: the poller and sender behind a
   `BotApi` trait (`get_updates`, `send_message`) so tests use a fake; the
   `ureq` implementation is the only code that sees the token.
-- `crates/onerig/src/chat/tabs.rs`: start and stop the thread, drain
-  `RemoteCommand`s, keep the target tab, the status bar segment, `/remote`.
+- `crates/onerig/src/remote/pairing.rs`: the code, its expiry and tries.
+- `crates/onerig/src/chat/state.rs`: `submit_text`, the push counter.
+- `crates/onerig/src/chat/tabs.rs`: start the threads, drain
+  `RemoteCommand`s with the other background events, the target tab,
+  `handle_action_on`, `/remote`, the `View` field.
+- `crates/onerig/src/chat/mod.rs`: the outbound taps in `append_record` and
+  `on_main_record`; proposal ids.
 
-### 2.7 Tests
+### 2.8 Tests
 
-- Config: `[remote.telegram]` parses; a project config with `[remote]` is
-  refused; no token means no thread and a line saying why.
-- Inbound: updates from another chat id or a group are dropped and counted;
-  `/status`, `/tab`, `/go`, `/stop`, `/btw`, `@lane` and plain text map as in
-  2.3; refused commands answer "not from remote control"; a message reaches
-  the target tab's `submit` path (a fake tab sees the same action as a typed
-  line); a closed target falls back.
-- Outbound: only the listed kinds pass; the cut at 3,500; joining within a
-  second; nothing for a tab that is not the target.
-- Polling with a fake `BotApi`: offsets advance; old updates are skipped at
-  start; 401 and 409 stop with their messages; other errors back off; no
-  error text contains the token (a test token is checked against every
-  message the thread produced).
+- Config: `remote.toml` is read whichever configuration the screen uses
+  (global, `--config`, an approved project file); a `/model` save leaves it
+  as it was; a project file with `[remote]` is refused; no token means no
+  threads and a line saying why.
+- Token: after start-up, a spawned child does not see
+  `ONERIG_TELEGRAM_TOKEN`; no message the threads produce contains a test
+  token.
+- Pairing: the right code within five minutes pairs and writes both ids;
+  an expired code, a code from a group chat and a fourth try do not; unpair
+  removes them.
+- Inbound: each acceptance rule drops its message and counts it; the
+  allowlist maps as in 2.4; `/go` with a stale id is refused; `@lane` for a
+  lane not listed is refused; a remote line leaves the owner's input as it
+  was; a refusal for the target tab appears on that tab, not the active
+  one; a closed target falls back.
+- Outbound: only the listed kinds pass; a long proposal arrives whole in
+  several messages ending with its id; joining within a second; nothing for
+  a tab that is not the target.
+- Polling with a fake `BotApi`: offsets advance; old updates are skipped;
+  401 stops; 409 is retried for 30 s and then stops; other errors back off;
+  quitting the screen does not wait for a poll.
 - No test reaches a network.
 
-### 2.8 Done when
+### 2.9 Done when
 
 The tests pass, and the owner, with the go-ahead for that live test, creates
-a bot, sets the token and chat id, and from the phone: reads a planner
-answer, approves a plan with `/go`, sees the run end, and sees a message
-from another account ignored.
+a bot, pairs the phone, and from it: reads a planner answer, approves a plan
+with `/go <id>`, sees the run end, and sees a message from another account
+ignored.
 
 ## 3. Step 26b: a local web page (outline)
 
-To be designed in full after step 26 is in use; the outline, so step 26
-leaves room for it:
+To be designed in full after step 26 is in use. The rules it must keep:
 
-- `[remote.web] listen = "100.x.y.z:8765"`: an address the owner names, such
-  as the computer's Tailscale address. No default: without `listen` there is
-  no server. `0.0.0.0` and `::` are refused.
-- A small page (no build step, served from the binary) with the target
-  tab's conversation, an input and the same commands as 2.3, fed by the same
-  `RemoteCommand` and `Outbound` channels.
-- Pairing: the screen shows a one-time code; the phone enters it once and
-  gets a random session cookie kept in onerig's data home. Every request
-  without that cookie gets 401.
-- Same refusals and the same rule on the M365 proxy.
+- `listen` in `remote.toml` `[web]`, with no default. Only a loopback
+  address or one in Tailscale's range (100.64.0.0/10, fd7a:115c:a1e0::/48)
+  is accepted unless the owner also sets `allow_any_address = true`.
+- Every request checks `Host` against the listen address and, for requests
+  that change something, `Origin`, against DNS rebinding and cross-site
+  requests.
+- Pairing: a one-time code shown on the screen, valid five minutes, three
+  tries; the phone gets a random session cookie (`HttpOnly`, `Secure` when
+  served over HTTPS, `SameSite=Strict`); only its hash is kept, in a file of
+  mode 0600 under the data home; `/remote unpair` revokes every cookie.
+- The same allowlist, `/go <id>`, lane list and outbound filter as step 26,
+  through the same channels.
 
 ## 4. Build order
 
@@ -174,3 +232,25 @@ leaves room for it:
 |---|---|
 | 26 | Section 2 |
 | 26b | Section 3, after its own full design and review |
+
+## 5. Changes from draft 1
+
+- The token is removed from onerig's environment at start, so workers and
+  checks cannot read it (security review).
+- `/go <id>` approves only the proposal that was sent, in full (security).
+- An allowlist of commands; `@lane` only for lanes the owner lists, so
+  `pi` and risky `agy` lanes stay closed by default (security, readiness).
+- Stricter message checks: sender id, no bots, no forwards, no `via_bot`,
+  60-second age (security).
+- Pairing with a code replaces "first message wins" (security).
+- `remote.toml` is its own file, read whichever configuration is used and
+  never written by a save (readiness and security).
+- `submit_text` keeps the owner's input; `handle_action_on` takes the
+  target tab (readiness).
+- A poller that is not joined and a separate sender; 409 retried at start
+  (readiness).
+- Outbound taps structured records; a push counter for command answers
+  (readiness).
+- `ureq` 3 with `rustls` and `platform-verifier` (readiness).
+- 26b outline: address range, Host and Origin checks, cookie rules
+  (security).

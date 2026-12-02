@@ -6,6 +6,7 @@ mod doctor;
 mod harness_update;
 mod lanes;
 mod plain;
+mod remote;
 mod tui;
 mod update;
 
@@ -71,6 +72,9 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    // Read and remove the Telegram bot token before any thread or child
+    // process starts, so no harness or check can inherit it.
+    let _ = remote::capture_token();
     if let Some(code) = guard_shim() {
         std::process::exit(code);
     }
@@ -248,9 +252,11 @@ fn run_chat(
     let sessions = open_chat_session(&main_repo, &reopen)?;
     ensure_interactive_terminal()?;
     let resume = reopen.is_resume();
+    let remote_path = remote::remote_path(&default_config_path()?);
     let exit = chat::run(chat::ChatContext {
         config,
         config_path,
+        remote_path,
         main_repo,
         data_home: data_home.clone(),
         stop,
