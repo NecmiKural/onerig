@@ -86,6 +86,9 @@ pub enum HarnessKind {
     OpenCode,
     /// `pi` against an OpenAI-compatible proxy; workers only.
     Pi,
+    /// Any program that reads a prompt on stdin and writes its answer to
+    /// stdout, run directly without a shell.
+    Command,
     /// Scripted lane for tests; accepted only when `ONERIG_TEST` is set.
     Fake,
 }
@@ -99,8 +102,21 @@ impl HarnessKind {
             HarnessKind::Codex => "codex",
             HarnessKind::OpenCode => "opencode",
             HarnessKind::Pi => "pi",
+            HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
+    }
+
+    /// Whether a lane of this harness must name a model.
+    fn needs_model(self) -> bool {
+        matches!(
+            self,
+            HarnessKind::Claude
+                | HarnessKind::Agy
+                | HarnessKind::Codex
+                | HarnessKind::OpenCode
+                | HarnessKind::Pi
+        )
     }
 }
 
@@ -162,6 +178,17 @@ pub struct Lane {
     pub accept_vendor_terms_risk: bool,
     /// Script file of a `Fake` lane.
     pub script: Option<PathBuf>,
+    /// Program and arguments of a `Command` lane, run directly without a
+    /// shell; the prompt only ever goes to stdin.
+    pub command: Vec<String>,
+    /// Program and arguments that ask a `Command` lane for its version.
+    pub probe: Option<Vec<String>>,
+    /// Lowercased text that marks a failed `Command` job as out of quota.
+    pub quota_signs: Vec<String>,
+    /// Lowercased text that marks a failed `Command` job as not signed in.
+    pub auth_signs: Vec<String>,
+    /// A `Command` lane's own idle limit, which wins over `[run] idle_timeout`.
+    pub idle_timeout: Option<Duration>,
     /// The lane's own rates for its model, in USD per million tokens; it
     /// wins over a harness's reported cost when both are known.
     pub price: Option<Price>,
@@ -370,6 +397,11 @@ struct RawLane {
     quota_group: Option<String>,
     accept_vendor_terms_risk: Option<bool>,
     script: Option<PathBuf>,
+    command: Option<Vec<String>>,
+    probe: Option<Vec<String>>,
+    quota_signs: Option<Vec<String>>,
+    auth_signs: Option<Vec<String>>,
+    idle_timeout: Option<String>,
     price: Option<Price>,
 }
 
@@ -471,19 +503,19 @@ fn build_lane(
     mode: Mode,
 ) -> Result<Lane, ConfigError> {
     let provider = provider_of(name, raw, harness)?;
-    Ok(Lane {
-        harness,
-        bin: raw
+    let command = command_of(name, raw, harness)?;
+    let bin = match command.first() {
+        Some(program) if harness == HarnessKind::Command => program.clone(),
+        _ => raw
             .bin
             .clone()
             .unwrap_or_else(|| harness.name().to_string()),
+    };
+    Ok(Lane {
+        harness,
+        bin,
         provider,
-        model: required(
-            name,
-            "model",
-            raw.model.clone(),
-            harness != HarnessKind::Fake,
-        )?,
+        model: required(name, "model", raw.model.clone(), harness.needs_model())?,
         base_url: base_url_of(harness, provider, raw.base_url.as_deref()),
         account: raw.account.clone(),
         effort: effort_of(name, raw)?,
@@ -497,8 +529,104 @@ fn build_lane(
             raw.script.clone(),
             harness == HarnessKind::Fake,
         )?,
+        command,
+        probe: probe_of(name, raw, harness)?,
+        quota_signs: signs_of(name, "quota_signs", raw.quota_signs.as_deref(), harness)?,
+        auth_signs: signs_of(name, "auth_signs", raw.auth_signs.as_deref(), harness)?,
+        idle_timeout: lane_idle_timeout(name, raw, harness)?,
         price: price_of(name, raw)?,
     })
+}
+
+/// A `command` lane names a non-empty program and argument list; no other
+/// harness takes one.
+fn command_of(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<Vec<String>, ConfigError> {
+    if harness != HarnessKind::Command {
+        return Ok(Vec::new());
+    }
+    let key = || format!("lanes.{name}.command");
+    let Some(command) = raw.command.clone() else {
+        return Err(invalid(key(), "is required for a command lane"));
+    };
+    if command.is_empty() {
+        return Err(invalid(
+            key(),
+            "name the program and its arguments, for example [\"llm\", \"-m\", \"qwen-coder\"]",
+        ));
+    }
+    if command[0].trim().is_empty() {
+        return Err(invalid(key(), "the first item must name the program"));
+    }
+    Ok(command)
+}
+
+/// An optional probe, non-empty when given.
+fn probe_of(
+    name: &str,
+    raw: &RawLane,
+    harness: HarnessKind,
+) -> Result<Option<Vec<String>>, ConfigError> {
+    if harness != HarnessKind::Command {
+        return Ok(None);
+    }
+    let Some(probe) = raw.probe.clone() else {
+        return Ok(None);
+    };
+    if probe.is_empty() || probe[0].trim().is_empty() {
+        return Err(invalid(
+            format!("lanes.{name}.probe"),
+            "name the program and its arguments, or leave probe out",
+        ));
+    }
+    Ok(Some(probe))
+}
+
+/// Lowercased failure signs for a `command` lane; an empty sign would match
+/// every failure.
+fn signs_of(
+    name: &str,
+    key: &str,
+    signs: Option<&[String]>,
+    harness: HarnessKind,
+) -> Result<Vec<String>, ConfigError> {
+    if harness != HarnessKind::Command {
+        return Ok(Vec::new());
+    }
+    let signs: Vec<String> = signs
+        .unwrap_or_default()
+        .iter()
+        .map(|sign| sign.to_lowercase())
+        .collect();
+    if signs.iter().any(|sign| sign.trim().is_empty()) {
+        return Err(invalid(
+            format!("lanes.{name}.{key}"),
+            "use text that is not empty; an empty sign matches every failure",
+        ));
+    }
+    Ok(signs)
+}
+
+/// A `command` lane's own idle limit; other harnesses use `[run]`.
+fn lane_idle_timeout(
+    name: &str,
+    raw: &RawLane,
+    harness: HarnessKind,
+) -> Result<Option<Duration>, ConfigError> {
+    if harness != HarnessKind::Command {
+        return Ok(None);
+    }
+    let Some(text) = raw.idle_timeout.as_deref() else {
+        return Ok(None);
+    };
+    let key = format!("lanes.{name}.idle_timeout");
+    match parse_duration(text) {
+        Some(duration) if duration >= Duration::from_secs(1) => Ok(Some(duration)),
+        Some(_) => Err(invalid(key, "use at least 1s")),
+        None => Err(invalid(
+            key,
+            "use a whole number followed by s, m or h, for example \"10m\"",
+        )),
+    }
 }
 
 fn price_of(name: &str, raw: &RawLane) -> Result<Option<Price>, ConfigError> {
@@ -570,19 +698,28 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         "codex" => Ok(HarnessKind::Codex),
         "opencode" => Ok(HarnessKind::OpenCode),
         "pi" => Ok(HarnessKind::Pi),
+        "command" => Ok(HarnessKind::Command),
         "fake" if allow_fake => Ok(HarnessKind::Fake),
         "fake" => Err(invalid(
             key,
             "fake lanes are for tests and need ONERIG_TEST to be set",
         )),
-        _ => Err(invalid(key, "use claude, agy, codex, opencode or pi")),
+        _ => Err(invalid(
+            key,
+            "use claude, agy, codex, opencode, pi or command",
+        )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Fake, OpenCode, Pi};
-    let rules: [(&str, bool, &[HarnessKind]); 10] = [
+    use HarnessKind::{Agy, Claude, Codex, Command, Fake, OpenCode, Pi};
+    let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
+        (
+            "bin",
+            raw.bin.is_some(),
+            &[Claude, Agy, Codex, OpenCode, Pi, Fake],
+        ),
         (
             "model",
             raw.model.is_some(),
@@ -604,6 +741,11 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             &[Agy, Pi],
         ),
         ("script", raw.script.is_some(), &[Fake]),
+        ("command", raw.command.is_some(), &[Command]),
+        ("probe", raw.probe.is_some(), &[Command]),
+        ("quota_signs", raw.quota_signs.is_some(), &[Command]),
+        ("auth_signs", raw.auth_signs.is_some(), &[Command]),
+        ("idle_timeout", raw.idle_timeout.is_some(), &[Command]),
     ];
     match rules
         .iter()
@@ -1052,17 +1194,28 @@ struct OutLane<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     script: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_signs: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_signs: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<&'a Price>,
 }
 
 fn out_lane(lane: &Lane) -> OutLane<'_> {
-    let custom_bin = (lane.bin != lane.harness.name()).then_some(lane.bin.as_str());
     let is = |kind| lane.harness == kind;
+    let custom_bin =
+        (lane.bin != lane.harness.name() && !is(HarnessKind::Command)).then_some(lane.bin.as_str());
     OutLane {
         harness: lane.harness.name(),
         bin: custom_bin,
         provider: lane.provider.filter(|_| is(HarnessKind::Codex)),
-        model: (!is(HarnessKind::Fake))
+        model: (!is(HarnessKind::Fake) && !is(HarnessKind::Command))
             .then_some(lane.model.as_deref())
             .flatten(),
         base_url: (is(HarnessKind::Pi)
@@ -1082,6 +1235,17 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             .then_some(true),
         script: is(HarnessKind::Fake)
             .then(|| lane.script.as_ref().map(|p| p.display().to_string()))
+            .flatten(),
+        command: is(HarnessKind::Command).then_some(lane.command.as_slice()),
+        probe: is(HarnessKind::Command)
+            .then_some(lane.probe.as_deref())
+            .flatten(),
+        quota_signs: (is(HarnessKind::Command) && !lane.quota_signs.is_empty())
+            .then_some(lane.quota_signs.as_slice()),
+        auth_signs: (is(HarnessKind::Command) && !lane.auth_signs.is_empty())
+            .then_some(lane.auth_signs.as_slice()),
+        idle_timeout: is(HarnessKind::Command)
+            .then(|| lane.idle_timeout.map(format_duration))
             .flatten(),
         price: lane.price.as_ref(),
     }
@@ -1529,6 +1693,150 @@ script = "s.json"
         assert!(parse(text, true).is_ok());
     }
 
+    const COMMAND: &str = "\n[lanes.local]\nharness = \"command\"\n\
+                           command = [\"llm\", \"-m\", \"qwen-coder\"]\n\
+                           probe = [\"llm\", \"--version\"]\n\
+                           quota_signs = [\"Rate Limit\", \"429\"]\n\
+                           auth_signs = [\"Unauthorized\"]\n\
+                           idle_timeout = \"10m\"\n\
+                           price = { input = 0.1 }\n";
+
+    /// BASE with the `command` lane `local` in every role chain.
+    fn with_command_lane() -> String {
+        with(COMMAND).replace(
+            "planner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"deepseek\"]",
+            "planner = [\"local\"]\nreviewer = [\"local\"]\nworker = [\"local\"]",
+        )
+    }
+
+    #[test]
+    fn a_command_lane_loads_in_every_role_chain() {
+        let config = parse(&with_command_lane(), false).unwrap();
+        let lane = &config.lanes["local"];
+
+        assert_eq!(lane.harness, HarnessKind::Command);
+        assert_eq!(lane.bin, "llm");
+        assert_eq!(lane.command, ["llm", "-m", "qwen-coder"]);
+        assert_eq!(
+            lane.probe,
+            Some(vec!["llm".to_string(), "--version".to_string()])
+        );
+        assert_eq!(lane.quota_signs, ["rate limit", "429"]);
+        assert_eq!(lane.auth_signs, ["unauthorized"]);
+        assert_eq!(lane.idle_timeout, Some(Duration::from_secs(600)));
+        assert_eq!(lane.model, None);
+        assert_eq!(lane.price.unwrap().input, Some(0.1));
+        assert_eq!(config.roles.planner, ["local"]);
+        assert_eq!(config.roles.reviewer, ["local"]);
+        assert_eq!(config.roles.worker, ["local"]);
+    }
+
+    #[test]
+    fn a_command_lane_needs_a_non_empty_command_and_probe() {
+        let no_command = with("\n[lanes.local]\nharness = \"command\"");
+        let empty = with("\n[lanes.local]\nharness = \"command\"\ncommand = []");
+        let blank = with("\n[lanes.local]\nharness = \"command\"\ncommand = [\"  \"]");
+        let empty_probe =
+            with("\n[lanes.local]\nharness = \"command\"\ncommand = [\"llm\"]\nprobe = []");
+
+        assert_eq!(invalid_key(&no_command), "lanes.local.command");
+        assert_eq!(invalid_key(&empty), "lanes.local.command");
+        assert_eq!(invalid_key(&blank), "lanes.local.command");
+        assert_eq!(invalid_key(&empty_probe), "lanes.local.probe");
+    }
+
+    #[test]
+    fn a_command_lane_refuses_the_keys_of_the_known_harnesses() {
+        for key in [
+            "bin = \"llm\"",
+            "model = \"m\"",
+            "base_url = \"http://127.0.0.1:3425\"",
+            "account = \"work\"",
+            "provider = \"openai\"",
+            "effort = \"low\"",
+            "mode = \"off\"",
+            "accept_vendor_terms_risk = true",
+        ] {
+            let text = with(&format!(
+                "\n[lanes.local]\nharness = \"command\"\ncommand = [\"llm\"]\n{key}"
+            ));
+
+            assert!(
+                invalid_key(&text).starts_with("lanes.local."),
+                "{key}: {}",
+                invalid_key(&text)
+            );
+        }
+    }
+
+    #[test]
+    fn command_only_settings_are_refused_on_other_harnesses() {
+        for (key, invalid) in [
+            ("command = [\"llm\"]", "lanes.deepseek.command"),
+            ("probe = [\"llm\", \"--version\"]", "lanes.deepseek.probe"),
+            ("quota_signs = [\"quota\"]", "lanes.deepseek.quota_signs"),
+            ("auth_signs = [\"auth\"]", "lanes.deepseek.auth_signs"),
+            ("idle_timeout = \"10m\"", "lanes.deepseek.idle_timeout"),
+        ] {
+            assert_eq!(invalid_key(&with(key)), invalid, "{key}");
+        }
+    }
+
+    #[test]
+    fn command_signs_are_lowercased_and_an_empty_one_is_refused() {
+        let config = parse(&with_command_lane(), false).unwrap();
+        assert_eq!(config.lanes["local"].quota_signs, ["rate limit", "429"]);
+
+        for key in ["quota_signs", "auth_signs"] {
+            for sign in ["\"\"", "\"   \""] {
+                let text = with(&format!(
+                    "\n[lanes.local]\nharness = \"command\"\ncommand = [\"llm\"]\n{key} = [{sign}]"
+                ));
+
+                assert_eq!(invalid_key(&text), format!("lanes.local.{key}"), "{sign}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_lanes_idle_timeout_needs_a_duration_of_at_least_one_second() {
+        for bad in ["\"0s\"", "\"10\""] {
+            let text = with(&format!(
+                "\n[lanes.local]\nharness = \"command\"\ncommand = [\"llm\"]\nidle_timeout = {bad}"
+            ));
+
+            assert_eq!(invalid_key(&text), "lanes.local.idle_timeout", "{bad}");
+        }
+    }
+
+    #[test]
+    fn to_toml_keeps_a_command_lane_without_a_bin() {
+        let config = parse(&with_command_lane(), false).unwrap();
+
+        let text = to_toml(&config);
+
+        assert!(text.contains("command = ["), "{text}");
+        for word in ["\"llm\"", "\"-m\"", "\"qwen-coder\""] {
+            assert!(text.contains(word), "{text}");
+        }
+        assert!(text.contains("probe = ["), "{text}");
+        assert!(text.contains("\"--version\""), "{text}");
+        assert!(text.contains("quota_signs = ["), "{text}");
+        for sign in ["\"rate limit\"", "\"429\""] {
+            assert!(text.contains(sign), "{text}");
+        }
+        assert!(text.contains("auth_signs = ["), "{text}");
+        assert!(text.contains("\"unauthorized\""), "{text}");
+        assert!(text.contains("idle_timeout = \"10m\""), "{text}");
+        assert!(!text.contains("bin ="), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), config);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        save(&path, &config).unwrap();
+        assert_eq!(load(&path, false).unwrap(), config);
+    }
+
     #[test]
     fn planner_and_reviewer_accept_automatic_chains_and_reject_manual_or_off() {
         let empty = BASE.replace(r#"planner = ["plan"]"#, "planner = []");
@@ -1771,6 +2079,11 @@ script = "s.json"
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         };
         config.lanes.insert("openai".into(), openai_lane);
@@ -1788,10 +2101,42 @@ script = "s.json"
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         };
         config.lanes.insert("opencode".into(), opencode_lane);
         config.roles.worker.push("opencode".into());
+        let command_lane = Lane {
+            harness: HarnessKind::Command,
+            bin: "/opt/llm".into(),
+            provider: None,
+            model: None,
+            base_url: None,
+            account: None,
+            effort: Effort::Medium,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+            command: vec!["/opt/llm".into(), "--fast".into()],
+            probe: Some(vec!["/opt/llm".into(), "--version".into()]),
+            quota_signs: vec!["rate limit".into()],
+            auth_signs: vec!["unauthorized".into()],
+            idle_timeout: Some(Duration::from_secs(600)),
+            price: Some(Price {
+                input: Some(0.1),
+                output: Some(0.2),
+                cache_read: None,
+                cache_write: None,
+            }),
+        };
+        config.lanes.insert("local".into(), command_lane);
+        config.roles.worker.push("local".into());
 
         config.lanes.get_mut("plan").unwrap().effort = Effort::Xhigh;
         config.lanes.get_mut("plan").unwrap().ultracode = true;

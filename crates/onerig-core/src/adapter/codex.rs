@@ -440,6 +440,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         };
         Codex::new("deepseek", &lane, Path::new("/data"))
@@ -463,6 +468,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         };
         Codex::new("gateway", &lane, Path::new("/data"))
@@ -482,6 +492,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
             price: None,
         };
         Codex::new("gpt", &lane, Path::new("/data"))

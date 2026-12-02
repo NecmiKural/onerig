@@ -160,7 +160,21 @@ impl ModelPicker {
                 PickerAction::None
             }
             KeyCode::Enter if len > 0 => {
-                self.open_provider(EditTarget::Edit(slot, selected));
+                let target = EditTarget::Edit(slot, selected);
+                if self
+                    .current_lane(target)
+                    .is_some_and(|lane| lane.harness == HarnessKind::Command)
+                {
+                    // A command lane is set in the file; the picker has no
+                    // provider that could describe it, so it stays as it is.
+                    self.step = Step::RoleChain {
+                        slot,
+                        selected,
+                        notice: Some("command lane: edit it in the configuration file".into()),
+                    };
+                } else {
+                    self.open_provider(target);
+                }
                 PickerAction::None
             }
             KeyCode::Char('a') => {
@@ -876,6 +890,7 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         }
         HarnessKind::OpenCode => format!("opencode · {model}"),
         HarnessKind::Pi => format!("pi · {model}"),
+        HarnessKind::Command => format!("command · {}", lane.bin),
         HarnessKind::Fake => "fake".to_string(),
     };
     format!("{name} [{detail}]")
@@ -951,6 +966,53 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_command_lane_is_labelled_command_and_the_picker_leaves_it_alone() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"local\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+             [lanes.local]\nharness = \"command\"\ncommand = [\"/opt/llm\", \"--fast\"]\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(lane_summary(&cfg, "local"), "local [command · /opt/llm]");
+        for provider in providers_for_single_role()
+            .iter()
+            .chain(providers_for_worker())
+        {
+            assert!(
+                !provider.label().to_lowercase().contains("command"),
+                "{}",
+                provider.label()
+            );
+        }
+
+        let mut picker = ModelPicker::new(cfg.clone(), Vec::new());
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // worker chain
+
+        let action = picker.handle_key(key(KeyCode::Enter)); // edit the command lane
+
+        assert_eq!(action, PickerAction::None);
+        assert!(picker.view().title.contains("Worker Fail-Over"));
+        assert!(
+            picker
+                .view()
+                .lines
+                .iter()
+                .any(|line| line.text.contains("configuration file")),
+            "{:?}",
+            picker.view().lines
+        );
+        assert!(matches!(
+            picker.handle_key(key(KeyCode::Esc)),
+            PickerAction::None
+        ));
+        assert_eq!(picker.view().title, " Models & Providers ");
     }
 
     #[test]
@@ -1135,6 +1197,11 @@ mod tests {
                 accept_vendor_terms_risk: false,
                 bin: "agy".into(),
                 script: None,
+                command: Vec::new(),
+                probe: None,
+                quota_signs: Vec::new(),
+                auth_signs: Vec::new(),
+                idle_timeout: None,
                 price: None,
             },
         );

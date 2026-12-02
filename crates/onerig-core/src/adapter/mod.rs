@@ -153,11 +153,16 @@ pub trait Adapter: Send {
     fn reports_cost(&self) -> bool {
         false
     }
+    /// A lane's own idle limit for its jobs, when it sets one.
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod command;
 pub mod opencode;
 pub mod pi;
 
@@ -167,7 +172,7 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Claude => Some("CLAUDE_CONFIG_DIR"),
         HarnessKind::Codex => Some("CODEX_HOME"),
         HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => None,
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
 
@@ -181,7 +186,7 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
         HarnessKind::Claude => &CLAUDE,
         HarnessKind::Codex => &CODEX,
         HarnessKind::OpenCode => &OPENCODE,
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Fake => &[],
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => &[],
     }
 }
 

@@ -108,6 +108,22 @@ impl World {
         log.lines().rev().map(str::to_string).collect()
     }
 
+    /// Replaces the fake worker lane with a real `command` lane; the planner
+    /// and reviewer keep the scripted runner.
+    fn use_command_worker(&self, program: &Path) {
+        let script = self.root.join("script.json");
+        let config = format!(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\"]\n\n\
+             [lanes.plan]\nharness = \"fake\"\nscript = '{}'\n\
+             [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\
+             [lanes.w1]\nharness = \"command\"\ncommand = ['{}']\n",
+            script.display(),
+            script.display(),
+            program.display()
+        );
+        std::fs::write(self.root.join("config.toml"), config).unwrap();
+    }
+
     /// Waits until a file appears in the run's worktree.
     #[cfg(unix)]
     fn wait_for_worktree_file(&self, name: &str) {
@@ -209,6 +225,61 @@ fn a_run_commits_one_task_after_another_and_leaves_the_checkout_alone() {
         "main"
     );
     assert!(is_clean(&world, &world.repo));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_lane_works_a_task_and_the_run_ends_done() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = world(vec![plan(1), approve()]);
+    let script = world.root.join("worker.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'x\\n' > command.txt\nprintf 'done\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    world.use_command_worker(&script);
+
+    let output = world.run(&["run", "write it with a command lane"]);
+
+    let text = stdout(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        last_line(&text).contains(" done      branch onerig/"),
+        "{text}"
+    );
+    assert_eq!(world.run_commits(), ["Task 1"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_command_lane_works_a_task_and_the_run_ends_done() {
+    let world = world(vec![plan(1), approve()]);
+    let script = world.root.join("worker.cmd");
+    std::fs::write(&script, "@echo off\r\necho x> command.txt\r\necho done\r\n").unwrap();
+    world.use_command_worker(&script);
+
+    let output = world.run(&["run", "write it with a command lane"]);
+
+    let text = stdout(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        last_line(&text).contains(" done      branch onerig/"),
+        "{text}"
+    );
+    assert_eq!(world.run_commits(), ["Task 1"]);
 }
 
 #[cfg(unix)]

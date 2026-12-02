@@ -44,11 +44,14 @@ pub fn report(
             } else {
                 match runner.preflight(name) {
                     Ok(probe) => {
-                        probed.push(Probed {
-                            harness: lane.harness.name(),
-                            bin: lane.bin.clone(),
-                            version: probe.version.clone(),
-                        });
+                        // The out-of-date check knows the known harnesses only.
+                        if lane.harness != onerig_core::config::HarnessKind::Command {
+                            probed.push(Probed {
+                                harness: lane.harness.name(),
+                                bin: lane.bin.clone(),
+                                version: probe.version.clone(),
+                            });
+                        }
                         with_quota(
                             format!("ok {}", probe.version),
                             runner,
@@ -465,6 +468,41 @@ mode = "off"
         assert!(!ready);
     }
 
+    struct NoUpdates;
+
+    impl Checker for NoUpdates {
+        fn inspect(&self, _: &str) -> Option<Install> {
+            panic!("a command lane must not be checked for updates")
+        }
+
+        fn latest(&self, _: &Spawn, _: &Path) -> Result<Vec<String>, String> {
+            panic!("a command lane must not be checked for updates")
+        }
+    }
+
+    #[test]
+    fn a_command_lane_is_probed_but_skips_the_out_of_date_check() {
+        let config = config::parse(
+            r#"
+[roles]
+planner = ["local"]
+reviewer = ["local"]
+worker = ["local"]
+
+[lanes.local]
+harness = "command"
+command = ["llm", "-m", "qwen-coder"]
+"#,
+            false,
+        )
+        .unwrap();
+
+        let (lines, ready) = report_without_store(&config, &mut Probes, Some(&NoUpdates));
+
+        assert_eq!(lines, ["local      command ok unknown"]);
+        assert!(ready);
+    }
+
     struct LoggedOut;
 
     impl Runner for LoggedOut {
@@ -527,6 +565,7 @@ account = "work"
                 "old" => "0.9.1",
                 "fail" => "codex-cli 0.5.0",
                 "gemini" => "agy 1.5.14",
+                "local" => "unknown",
                 "dup-a" | "dup-b" => "opencode 2.5.0",
                 "broken" => return Err(ProbeError::NotLoggedIn("no key".into())),
                 other => panic!("unexpected lane {other}"),

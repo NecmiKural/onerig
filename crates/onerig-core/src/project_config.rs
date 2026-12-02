@@ -59,6 +59,9 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         if let Some(account) = &lane.account {
             line.push_str(&format!(" - account {account}"));
         }
+        if !lane.command.is_empty() {
+            line.push_str(&format!(" - command {}", lane.command.join(" ")));
+        }
         if let Some(price) = &lane.price {
             line.push_str(&format!(
                 " - price {}/{} per Mtok",
@@ -224,6 +227,25 @@ accept_vendor_terms_risk = true
         assert!(
             lines.contains(
                 &"  lane priced: codex (bin codex) - price 0.27/1.1 per Mtok".to_string()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_summary_shows_a_command_lanes_command_line() {
+        let text = format!(
+            "{BASE}\n[lanes.local]\nharness = \"command\"\n\
+             command = [\"llm\", \"-m\", \"qwen-coder\"]\n"
+        );
+        let config = crate::config::parse(&text, true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert!(
+            lines.contains(
+                &"  lane local: command (bin llm) - command llm -m qwen-coder".to_string()
             ),
             "{lines:?}"
         );
