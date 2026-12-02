@@ -10,8 +10,23 @@ use super::{Adapter, Output, Spawn, classify_error_text, json_lines};
 use crate::config::Lane;
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport};
 
-const QUOTA_SIGNS: [&str; 5] = ["peruserthrottled", "throttl", "quota", "rate limit", "429"];
-const AUTH_SIGNS: [&str; 5] = ["401", "403", "unauthorized", "sign in", "login"];
+const QUOTA_SIGNS: [&str; 7] = [
+    "peruserthrottled",
+    "throttl",
+    "quota",
+    "rate limit",
+    "429",
+    "budget has been exceeded",
+    "budget_exceeded",
+];
+const AUTH_SIGNS: [&str; 6] = [
+    "401",
+    "403",
+    "unauthorized",
+    "sign in",
+    "login",
+    "invalid proxy server token",
+];
 const PROVIDER: &str = "onerig";
 const TOOLS: &str = "read,grep,find,ls,edit,write";
 const FINAL_MESSAGE: &str = "Follow the onerig task above.";
@@ -529,6 +544,60 @@ mod tests {
         assert!(matches!(pi().outcome(&job(), &out(&length, Some(1))),
             Outcome::Failed { kind: FailureKind::Unknown, message, .. }
             if message == "pi ended with stopReason length"));
+    }
+
+    #[test]
+    fn litellm_budget_rate_limit_and_auth_errors_are_classified() {
+        let budget = [assistant_end(
+            "error",
+            Some("Budget has been exceeded! Current cost: 0.2, Max budget: 0.1"),
+        )];
+        let rate_limit = [assistant_end(
+            "error",
+            Some("litellm.RateLimitError: AnthropicException - Rate limit reached"),
+        )];
+        let auth = [assistant_end(
+            "error",
+            Some("Authentication Error, Invalid proxy server token passed"),
+        )];
+        let unprocessable = [assistant_end(
+            "error",
+            Some("422 Unprocessable Entity: model does not support tools"),
+        )];
+
+        let budget = pi().outcome(&job(), &out(&budget, Some(1)));
+        let rate_limit = pi().outcome(&job(), &out(&rate_limit, Some(1)));
+        let auth = pi().outcome(&job(), &out(&auth, Some(1)));
+        let unprocessable = pi().outcome(&job(), &out(&unprocessable, Some(1)));
+
+        assert!(matches!(
+            budget,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rate_limit,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            auth,
+            Outcome::Failed {
+                kind: FailureKind::Auth,
+                ..
+            }
+        ));
+        assert!(matches!(
+            unprocessable,
+            Outcome::Failed {
+                kind: FailureKind::Unknown,
+                ..
+            }
+        ));
     }
 
     const LIVE: &str = include_str!("../../tests/fixtures/pi/task.jsonl");
