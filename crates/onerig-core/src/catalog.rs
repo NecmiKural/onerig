@@ -133,17 +133,18 @@ pub fn agy_quota_group(model: &str) -> &'static str {
     }
 }
 
-fn codex_provider_id(provider: Option<CodexProvider>) -> ProviderId {
+fn codex_provider_id(provider: Option<CodexProvider>) -> Option<ProviderId> {
     match provider.unwrap_or(CodexProvider::Deepseek) {
-        CodexProvider::Deepseek => ProviderId::CodexDeepseek,
-        CodexProvider::Openai => ProviderId::CodexOpenai,
+        CodexProvider::Deepseek => Some(ProviderId::CodexDeepseek),
+        CodexProvider::Openai => Some(ProviderId::CodexOpenai),
+        CodexProvider::Gateway => None,
     }
 }
 
 pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
     match lane.harness {
         HarnessKind::Claude => Some(ProviderId::Claude),
-        HarnessKind::Codex => Some(codex_provider_id(lane.provider)),
+        HarnessKind::Codex => codex_provider_id(lane.provider),
         HarnessKind::Agy if lane.mode == Mode::Direct => Some(ProviderId::AgyDirect),
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
@@ -230,14 +231,24 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
     role_lanes_mut(config, slot)[index] = target;
 }
 
-/// A picker edit keeps a Claude lane's gateway; without it a save would send
-/// the lane back to the subscription.
+/// A picker edit keeps a Claude lane's gateway, and a codex lane's gateway
+/// provider and URL; without this a save would send the lane back to a
+/// subscription, or a gateway lane to DeepSeek or OpenAI.
 fn keep_gateway(previous: Option<&Lane>, lane: &mut Lane) {
-    if lane.harness != HarnessKind::Claude {
+    let Some(previous) = previous else {
         return;
-    }
-    if let Some(previous) = previous.filter(|p| p.harness == HarnessKind::Claude) {
-        lane.base_url = previous.base_url.clone();
+    };
+    match (previous.harness, lane.harness) {
+        (HarnessKind::Claude, HarnessKind::Claude) => {
+            lane.base_url = previous.base_url.clone();
+        }
+        (HarnessKind::Codex, HarnessKind::Codex)
+            if previous.provider == Some(CodexProvider::Gateway) =>
+        {
+            lane.provider = Some(CodexProvider::Gateway);
+            lane.base_url = previous.base_url.clone();
+        }
+        _ => {}
     }
 }
 
@@ -354,6 +365,34 @@ mod tests {
         let lane = &config.lanes["plan"];
         assert_eq!(lane.model.as_deref(), Some("haiku"));
         assert_eq!(lane.base_url.as_deref(), Some("http://127.0.0.1:3425"));
+    }
+
+    #[test]
+    fn changing_a_gateway_codex_lanes_model_keeps_its_provider_and_base_url() {
+        let mut config = base_config();
+        let gateway = "http://127.0.0.1:3425/v1";
+        let lane = config.lanes.get_mut("deepseek").unwrap();
+        lane.provider = Some(CodexProvider::Gateway);
+        lane.base_url = Some(gateway.into());
+        assert_eq!(provider_of(&config.lanes["deepseek"]), None);
+
+        set_chain_lane(
+            &mut config,
+            RoleSlot::Worker,
+            1,
+            LaneSpec {
+                provider: ProviderId::CodexDeepseek,
+                model: "deepseek-chat".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+
+        let lane = &config.lanes["deepseek"];
+        assert_eq!(lane.provider, Some(CodexProvider::Gateway));
+        assert_eq!(lane.base_url.as_deref(), Some(gateway));
+        assert_eq!(lane.model.as_deref(), Some("deepseek-chat"));
     }
 
     #[test]

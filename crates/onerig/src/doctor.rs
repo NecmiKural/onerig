@@ -80,6 +80,48 @@ mod tests {
         }
     }
 
+    /// The real adapter under the real runner, with a stand-in `codex` that
+    /// answers the two probe calls: a gateway lane must show `ok` without a key.
+    #[cfg(unix)]
+    #[test]
+    fn a_gateway_codex_lane_is_ok_and_asks_for_no_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::lanes::Lanes;
+        use onerig_core::halt::Halt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("codex");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'codex-cli 0.171.0' ;;\n\
+             exec) printf '      --json\\n' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = config::parse(
+            &format!(
+                "[roles]\nplanner = [\"pool\"]\nreviewer = [\"pool\"]\nworker = [\"pool\"]\n\n\
+                 [lanes.pool]\nharness = \"codex\"\nprovider = \"gateway\"\n\
+                 model = \"group/gpt-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n\
+                 bin = '{}'\n",
+                bin.display()
+            ),
+            false,
+        )
+        .unwrap();
+        let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
+
+        let (lines, ready) = report(&config, &mut lanes);
+
+        assert_eq!(lines, ["pool       codex  ok codex-cli 0.171.0"]);
+        assert!(ready);
+        assert!(!lines[0].to_lowercase().contains("key"), "{:?}", lines);
+    }
+
     #[test]
     fn every_lane_gets_one_line_and_a_failed_probe_makes_the_report_unready() {
         let config = config::parse(
