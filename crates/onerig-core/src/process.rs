@@ -181,37 +181,67 @@ fn signal_group(pgid: i32, signal: i32) {
 /// does not find by name; Unix resolves them through the shell itself.
 #[cfg(windows)]
 fn resolve_program(program: &Path) -> PathBuf {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    let path = std::env::var_os("PATH");
-    find_with_pathext(program, path.as_deref(), &pathext)
+    which(program).unwrap_or_else(|| program.to_path_buf())
 }
 
-/// The search behind `resolve_program`, free of the environment so it can be
-/// tested on every platform.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn find_with_pathext(program: &Path, path: Option<&OsStr>, pathext: &str) -> PathBuf {
-    if program.extension().is_some() || program.components().count() > 1 {
-        return program.to_path_buf();
+#[cfg(not(windows))]
+fn resolve_program(program: &Path) -> PathBuf {
+    program.to_path_buf()
+}
+
+/// The first file named `program` on `PATH`: a bare name is searched with
+/// `PATHEXT` extensions on Windows and as it is elsewhere. An absolute or
+/// multi-component path is taken as it is, and `None` means no file was found.
+pub fn which(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return program.is_file().then(|| program.to_path_buf());
     }
-    let Some(path) = path else {
-        return program.to_path_buf();
-    };
+    let path = std::env::var_os("PATH")?;
+    which_on(program, &path)
+}
+
+#[cfg(windows)]
+fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
+    if program.extension().is_some() {
+        return std::env::split_paths(path)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file());
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    find_with_pathext_opt(program, Some(path), &pathext)
+}
+
+#[cfg(not(windows))]
+fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The search behind `which` on Windows, free of the environment, with the
+/// bare program as the fallback, so it can be tested on every platform.
+#[cfg(test)]
+fn find_with_pathext(program: &Path, path: Option<&OsStr>, pathext: &str) -> PathBuf {
+    find_with_pathext_opt(program, path, pathext).unwrap_or_else(|| program.to_path_buf())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_with_pathext_opt(program: &Path, path: Option<&OsStr>, pathext: &str) -> Option<PathBuf> {
+    if program.extension().is_some() || program.components().count() > 1 {
+        return program.is_file().then(|| program.to_path_buf());
+    }
+    let path = path?;
     for dir in std::env::split_paths(path) {
         for extension in pathext.split(';').filter(|ext| !ext.is_empty()) {
             let mut name = program.as_os_str().to_os_string();
             name.push(extension);
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
-    program.to_path_buf()
-}
-
-#[cfg(not(windows))]
-fn resolve_program(program: &Path) -> PathBuf {
-    program.to_path_buf()
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -923,5 +953,15 @@ mod pathext_tests {
         let found = find_with_pathext(Path::new("tool"), None, ".EXE;.CMD");
 
         assert_eq!(found, PathBuf::from("tool"));
+    }
+
+    #[test]
+    fn which_takes_an_existing_multi_component_path_as_it_is_and_missing_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool");
+        std::fs::write(&file, "").unwrap();
+
+        assert_eq!(which(&file), Some(file.clone()));
+        assert_eq!(which(&dir.path().join("missing")), None);
     }
 }

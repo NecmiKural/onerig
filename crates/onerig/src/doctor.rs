@@ -1,15 +1,36 @@
 //! `onerig doctor`: one line per lane on whether it can run. It makes no
-//! model call; manual and off lanes are not probed.
+//! model call; manual and off lanes are not probed. After the lane lines it
+//! says when a harness program is out of date and how to update it the way it
+//! was installed; that never changes whether the report is ready.
 
+use std::path::Path;
+
+use onerig_core::adapter::Spawn;
 use onerig_core::config::Config;
 use onerig_core::runner::Runner;
 
+use crate::harness_update::{self, Install, InstallMethod};
 use crate::lanes::lanes_in_roles;
 
-/// The report lines, and whether every probed lane is ready.
-pub fn report(config: &Config, runner: &mut dyn Runner) -> (Vec<String>, bool) {
+/// What `report` needs from the machine to say whether a program is current.
+pub trait Checker: Sync {
+    /// Resolves a lane's `bin`, canonicalising it and reading a shim or a
+    /// Homebrew install receipt when there is one.
+    fn inspect(&self, bin: &str) -> Option<Install>;
+    /// Runs the package manager's question and returns its stdout lines.
+    fn latest(&self, spawn: &Spawn, cwd: &Path) -> Result<Vec<String>, String>;
+}
+
+/// The report lines, and whether every probed lane is ready. `checker` is
+/// `None` when the update check is turned off.
+pub fn report(
+    config: &Config,
+    runner: &mut dyn Runner,
+    checker: Option<&dyn Checker>,
+) -> (Vec<String>, bool) {
     let mut ready = true;
-    let lines = lanes_in_roles(config)
+    let mut probed = Vec::new();
+    let mut lines: Vec<String> = lanes_in_roles(config)
         .into_iter()
         .map(|name| {
             let lane = &config.lanes[name];
@@ -19,7 +40,14 @@ pub fn report(config: &Config, runner: &mut dyn Runner) -> (Vec<String>, bool) {
                 "manual, not probed".to_string()
             } else {
                 match runner.preflight(name) {
-                    Ok(probe) => with_quota(format!("ok {}", probe.version), runner, name),
+                    Ok(probe) => {
+                        probed.push(Probed {
+                            harness: lane.harness.name(),
+                            bin: lane.bin.clone(),
+                            version: probe.version.clone(),
+                        });
+                        with_quota(format!("ok {}", probe.version), runner, name)
+                    }
                     Err(error) => {
                         ready = false;
                         format!("failed: {error}")
@@ -29,7 +57,102 @@ pub fn report(config: &Config, runner: &mut dyn Runner) -> (Vec<String>, bool) {
             format!("{name:<10} {:<6} {status}", lane.harness.name())
         })
         .collect();
+    if let Some(checker) = checker {
+        let updates = update_lines(&probed, checker);
+        if !updates.is_empty() {
+            lines.push(String::new());
+            lines.extend(updates);
+        }
+    }
     (lines, ready)
+}
+
+/// A lane whose probe succeeded, kept for the update lines.
+struct Probed {
+    harness: &'static str,
+    bin: String,
+    version: String,
+}
+
+impl Checker for harness_update::Checks {
+    fn inspect(&self, bin: &str) -> Option<Install> {
+        harness_update::Checks::inspect(self, bin)
+    }
+
+    fn latest(&self, spawn: &Spawn, cwd: &Path) -> Result<Vec<String>, String> {
+        harness_update::Checks::latest(self, spawn, cwd)
+    }
+}
+
+/// One line per distinct resolved program, checked on its own thread so the
+/// whole report waits about one check.
+fn update_lines(probed: &[Probed], checker: &dyn Checker) -> Vec<String> {
+    let groups = group_by_program(probed, checker);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let home = std::env::home_dir().unwrap_or_default();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .iter()
+            .map(|group| scope.spawn(|| line_for(group, checker, &home)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
+}
+
+struct Group<'a> {
+    probed: &'a Probed,
+    install: Install,
+}
+
+fn group_by_program<'a>(probed: &'a [Probed], checker: &dyn Checker) -> Vec<Group<'a>> {
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    for probed in probed {
+        let Some(install) = checker.inspect(&probed.bin) else {
+            continue;
+        };
+        if groups
+            .iter()
+            .any(|group| group.install.path == install.path)
+        {
+            continue;
+        }
+        groups.push(Group { probed, install });
+    }
+    groups
+}
+
+fn line_for(group: &Group<'_>, checker: &dyn Checker, home: &Path) -> Option<String> {
+    let install = &group.install;
+    let method = harness_update::apply_tap(
+        harness_update::install_method(
+            group.probed.harness,
+            &install.path,
+            install.shim_text.as_deref(),
+        ),
+        install.receipt.as_deref(),
+    );
+    let installed = harness_update::installed_version(&group.probed.version);
+    let latest = if matches!(method, InstallMethod::Agy) || installed.is_none() {
+        Ok(String::new())
+    } else {
+        let (spawn, cwd) = harness_update::latest_spawn(&method)?;
+        checker
+            .latest(&spawn, &cwd)
+            .and_then(|output| harness_update::latest_from(&method, &output))
+    };
+    Some(harness_update::update_line(
+        group.probed.harness,
+        &install.path,
+        home,
+        &group.probed.version,
+        latest,
+        &method,
+    ))
 }
 
 fn with_quota(status: String, runner: &mut dyn Runner, lane: &str) -> String {
@@ -45,6 +168,9 @@ fn with_quota(status: String, runner: &mut dyn Runner, lane: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
     use onerig_core::config;
     use onerig_core::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport};
 
@@ -115,7 +241,7 @@ mod tests {
         .unwrap();
         let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
 
-        let (lines, ready) = report(&config, &mut lanes);
+        let (lines, ready) = report(&config, &mut lanes, None);
 
         assert_eq!(lines, ["pool       codex  ok codex-cli 0.171.0"]);
         assert!(ready);
@@ -147,7 +273,7 @@ mod tests {
         .unwrap();
         let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), dir.path()).unwrap();
 
-        let (lines, ready) = report(&config, &mut lanes);
+        let (lines, ready) = report(&config, &mut lanes, None);
 
         assert_eq!(lines, ["pool       opencode ok opencode 2.4.1"]);
         assert!(ready);
@@ -183,7 +309,7 @@ mode = "off"
         )
         .unwrap();
 
-        let (lines, ready) = report(&config, &mut Answers);
+        let (lines, ready) = report(&config, &mut Answers, None);
 
         assert_eq!(
             lines,
@@ -195,5 +321,290 @@ mode = "off"
             ]
         );
         assert!(!ready);
+    }
+
+    /// Probes answer by lane name; `broken` fails.
+    struct Probes;
+
+    impl Runner for Probes {
+        fn preflight(&mut self, lane: &str) -> Result<Probe, ProbeError> {
+            let version = match lane {
+                "plan" => "2.1.330 (Claude Code)",
+                "work" => "opencode 2.4.1",
+                "up" => "codex-cli 0.171.0",
+                "old" => "0.9.1",
+                "fail" => "codex-cli 0.5.0",
+                "gemini" => "agy 1.5.14",
+                "dup-a" | "dup-b" => "opencode 2.5.0",
+                "broken" => return Err(ProbeError::NotLoggedIn("no key".into())),
+                other => panic!("unexpected lane {other}"),
+            };
+            Ok(Probe {
+                version: version.into(),
+            })
+        }
+
+        fn quota(&mut self, _: &str) -> Option<QuotaReport> {
+            None
+        }
+
+        fn run(
+            &mut self,
+            _: &str,
+            _: &Job,
+            _: &mut dyn FnMut(i32),
+            _: &mut dyn FnMut(HarnessEvent),
+        ) -> Outcome {
+            unreachable!("doctor never runs a job")
+        }
+    }
+
+    struct Fake {
+        installs: BTreeMap<&'static str, Install>,
+        answers: BTreeMap<String, Result<Vec<String>, String>>,
+    }
+
+    impl Checker for Fake {
+        fn inspect(&self, bin: &str) -> Option<Install> {
+            self.installs.get(bin).cloned()
+        }
+
+        fn latest(&self, spawn: &Spawn, _: &Path) -> Result<Vec<String>, String> {
+            self.answers
+                .get(&spawn.args.join(" "))
+                .cloned()
+                .unwrap_or_else(|| Err("no fake answer".into()))
+        }
+    }
+
+    fn install(path: PathBuf) -> Install {
+        Install {
+            path,
+            shim_text: None,
+            receipt: None,
+        }
+    }
+
+    fn updates_config() -> Config {
+        config::parse(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["work"]
+worker = ["up", "old", "fail", "gemini", "spare", "manual", "broken", "dup-a", "dup-b"]
+
+[lanes.plan]
+harness = "claude"
+bin = "claude"
+model = "sonnet"
+
+[lanes.work]
+harness = "opencode"
+bin = "opencode"
+model = "m"
+
+[lanes.up]
+harness = "codex"
+bin = "codex"
+model = "m"
+
+[lanes.old]
+harness = "pi"
+bin = "pi"
+model = "m"
+base_url = "http://127.0.0.1:4141/v1"
+accept_vendor_terms_risk = true
+
+[lanes.fail]
+harness = "codex"
+bin = "fail-codex"
+model = "m"
+
+[lanes.gemini]
+harness = "agy"
+bin = "agy"
+model = "m"
+mode = "direct"
+quota_group = "G"
+accept_vendor_terms_risk = true
+
+[lanes.spare]
+harness = "agy"
+bin = "spare"
+model = "m"
+mode = "off"
+
+[lanes.manual]
+harness = "agy"
+bin = "manual"
+model = "m"
+
+[lanes.broken]
+harness = "claude"
+bin = "broken"
+model = "sonnet"
+
+[lanes.dup-a]
+harness = "opencode"
+bin = "dup-a"
+model = "m"
+
+[lanes.dup-b]
+harness = "opencode"
+bin = "dup-b"
+model = "m"
+"#,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn fake() -> Fake {
+        let home = std::env::home_dir().unwrap();
+        let mut installs = BTreeMap::new();
+        installs.insert(
+            "claude",
+            install(home.join(".local/share/claude/versions/2.1.330")),
+        );
+        installs.insert(
+            "opencode",
+            install(home.join(".npm-global/lib/node_modules/opencode-ai/bin/opencode")),
+        );
+        installs.insert(
+            "codex",
+            install(PathBuf::from(
+                "/opt/homebrew/Cellar/codex/0.171.0/bin/codex",
+            )),
+        );
+        installs.insert("pi", install(PathBuf::from("/usr/bin/pi")));
+        installs.insert("fail-codex", install(PathBuf::from("/opt/fail/bin/codex")));
+        installs.insert("agy", install(PathBuf::from("/usr/bin/agy")));
+        installs.insert("dup-a", install(PathBuf::from("/opt/dup/opencode")));
+        installs.insert("dup-b", install(PathBuf::from("/opt/dup/opencode")));
+        installs.insert(
+            "broken",
+            install(home.join(".local/share/claude/versions/9.9.9")),
+        );
+        installs.insert("spare", install(PathBuf::from("/usr/bin/spare")));
+        installs.insert("manual", install(PathBuf::from("/usr/bin/manual")));
+
+        let answers = BTreeMap::from([
+            (
+                "view @anthropic-ai/claude-code version".to_string(),
+                Ok(vec!["2.1.342".to_string()]),
+            ),
+            (
+                "view @openai/codex version".to_string(),
+                Err("npm not found".to_string()),
+            ),
+            (
+                "view @mariozechner/pi-coding-agent version".to_string(),
+                Ok(vec!["1.0.0".to_string()]),
+            ),
+            (
+                "view opencode-ai version".to_string(),
+                Ok(vec!["2.5.0".to_string()]),
+            ),
+            (
+                "info --json=v2 homebrew/core/codex".to_string(),
+                Ok(vec![
+                    r#"{"formulae":[{"versions":{"stable":"0.171.0"}}]}"#.to_string(),
+                ]),
+            ),
+        ]);
+        Fake { installs, answers }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_lines_follow_the_lane_lines_once_per_program_and_never_change_ready() {
+        let config = updates_config();
+        let fake = fake();
+
+        let (lines, ready) = report(&config, &mut Probes, Some(&fake));
+
+        let updates: Vec<&str> = lines[lines.len() - 8..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                "",
+                "claude 2.1.330 (~/.local/share/claude/versions/2.1.330): 2.1.342 is out; \
+                 it updates itself, or run `claude update`",
+                "opencode 2.4.1 (~/.npm-global/lib/node_modules/opencode-ai/bin/opencode): \
+                 2.5.0 is out; it updates itself, or run `npm install -g opencode-ai@latest`",
+                "codex 0.171.0 (/opt/homebrew/Cellar/codex/0.171.0/bin/codex): up to date",
+                "pi 0.9.1 (/usr/bin/pi): 1.0.0 is out; update it the way you installed it",
+                "codex 0.5.0 (/opt/fail/bin/codex): could not check (npm not found)",
+                "agy 1.5.14: updates itself",
+                "opencode 2.5.0 (/opt/dup/opencode): up to date",
+            ]
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("agy ")).count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("claude "))
+                .count(),
+            1
+        );
+        assert!(!ready, "the broken probe still makes doctor unready");
+    }
+
+    #[test]
+    fn an_outdated_program_leaves_a_ready_report_ready() {
+        let config = updates_config();
+        let fake = fake();
+
+        let (_, ready) = report(&config, &mut Probes, Some(&fake));
+
+        assert!(!ready);
+
+        let only_ok = config::parse(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan"]
+
+[lanes.plan]
+harness = "claude"
+bin = "claude"
+model = "sonnet"
+"#,
+            false,
+        )
+        .unwrap();
+
+        let (lines, ready) = report(&only_ok, &mut Probes, Some(&fake));
+
+        assert!(ready);
+        assert!(
+            lines.last().unwrap().contains("2.1.342 is out"),
+            "{lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_check_off_no_update_line_or_blank_line_is_printed() {
+        let config = updates_config();
+        let fake = fake();
+
+        let (lines, _) = report(&config, &mut Probes, None);
+
+        assert_eq!(lines.len(), 11);
+        assert!(!lines.iter().any(|line| line.is_empty()));
+        assert!(!lines.iter().any(|line| line.contains(" is out")));
+        assert!(!lines.iter().any(|line| line.contains("up to date")));
+        assert!(!lines.iter().any(|line| line.contains("updates itself")));
+
+        let (with_fake, _) = report(&config, &mut Probes, Some(&fake));
+        assert!(with_fake.len() > lines.len());
     }
 }
