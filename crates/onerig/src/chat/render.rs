@@ -48,11 +48,11 @@ pub struct TabBar {
     pub targets: Vec<(Range<u16>, TabTarget)>,
 }
 
-/// One piece of the bar: its spans and at most one target, whose range is
-/// counted from the piece's first column.
+/// One piece of the bar: its spans and at most one target, which covers the
+/// whole piece.
 struct BarPart {
     spans: Vec<Span<'static>>,
-    target: Option<(u16, u16, TabTarget)>,
+    target: Option<TabTarget>,
 }
 
 impl BarPart {
@@ -70,10 +70,6 @@ impl BarPart {
 
 fn to_u16(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
-}
-
-fn spans_width(spans: &[Span<'static>]) -> u16 {
-    to_u16(spans.iter().map(|span| span.width()).sum())
 }
 
 /// What a frame draws: the active tab's conversation, the tab bar above it,
@@ -121,7 +117,7 @@ fn label_parts(labels: &[TabLabel], active: usize, title_width: usize) -> Vec<Ba
         parts.push(switch_part(index, label, title_width, index == active));
         parts.push(BarPart {
             spans: vec![Span::styled(" ×", Style::new().fg(MUTED))],
-            target: Some((0, 2, TabTarget::Close(index))),
+            target: Some(TabTarget::Close(index)),
         });
     }
     parts
@@ -146,10 +142,9 @@ fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool)
     if label.working {
         spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
     }
-    let width = spans_width(&spans);
     BarPart {
         spans,
-        target: Some((0, width, TabTarget::Switch(index))),
+        target: Some(TabTarget::Switch(index)),
     }
 }
 
@@ -176,7 +171,7 @@ fn active_parts(labels: &[TabLabel], active: usize, room: usize) -> Vec<BarPart>
     parts.push(switch_part(active, label, title_width, true));
     parts.push(BarPart {
         spans: vec![Span::styled(" ×", Style::new().fg(MUTED))],
-        target: Some((0, 2, TabTarget::Close(active))),
+        target: Some(TabTarget::Close(active)),
     });
     if after > 0 {
         parts.push(arrow_part(
@@ -189,10 +184,9 @@ fn active_parts(labels: &[TabLabel], active: usize, room: usize) -> Vec<BarPart>
 
 fn arrow_part(text: &str, target: TabTarget) -> BarPart {
     let spans = vec![Span::styled(text.to_string(), Style::new().fg(MUTED))];
-    let width = spans_width(&spans);
     BarPart {
         spans,
-        target: Some((0, width, target)),
+        target: Some(target),
     }
 }
 
@@ -206,11 +200,8 @@ fn assemble(mut parts: Vec<BarPart>, room: usize) -> TabBar {
     let mut targets = Vec::new();
     let mut column = 1usize;
     for part in parts {
-        if let Some((start, end, target)) = part.target {
-            targets.push((
-                to_u16(column + usize::from(start))..to_u16(column + usize::from(end)),
-                target,
-            ));
+        if let Some(target) = part.target {
+            targets.push((to_u16(column)..to_u16(column + part.width()), target));
         }
         column += part.width();
         spans.extend(part.spans);
@@ -1329,6 +1320,129 @@ mod tests {
         assert!(bar.line.width() <= 30, "row width: {}", bar.line.width());
         assert!(bar_text(&bar).ends_with("+ New"), "row: {}", bar_text(&bar));
         assert!(bar.targets.iter().all(|(range, _)| range.end <= 30));
+    }
+
+    #[test]
+    fn the_fallback_fills_the_bar_exactly_whichever_tabs_it_hides() {
+        let title = "a title much longer than any room";
+
+        for (tabs, active, working) in [
+            (2usize, 0usize, false),
+            (2, 1, false),
+            (3, 1, false),
+            (3, 1, true),
+        ] {
+            let labels: Vec<TabLabel> = (0..tabs)
+                .map(|index| label(title, index == active && working))
+                .collect();
+
+            let bar = tab_bar(&labels, active, 30);
+            let width: usize = bar.line.spans.iter().map(|span| span.width()).sum();
+
+            assert_eq!(width, 30, "{tabs} tabs, active {active}, working {working}");
+            assert_eq!(
+                bar_text(&bar).matches('×').count(),
+                1,
+                "{tabs} tabs, active {active}, working {working}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bar_at_nine_columns_still_lays_out_and_below_that_only_new_fits() {
+        let bar = tab_bar(&[label("s1", false)], 0, 9);
+        assert_eq!(bar_text(&bar), "    + New");
+        assert_eq!(bar.targets, vec![(4..9, TabTarget::New)]);
+
+        let bar = tab_bar(&[label("s1", false)], 0, 6);
+        assert_eq!(bar_text(&bar), " + New");
+        assert_eq!(bar.targets, vec![(1..6, TabTarget::New)]);
+
+        let bar = tab_bar(&[label("s1", false)], 0, 5);
+        assert_eq!(bar_text(&bar), " + Ne");
+        assert!(bar.targets.is_empty());
+    }
+
+    #[test]
+    fn labels_that_fill_the_room_exactly_are_all_shown() {
+        let bar = tab_bar(&[label("a", false), label("b", false)], 0, 22);
+
+        assert_eq!(bar_text(&bar), " 1 a × │ 2 b ×   + New");
+    }
+
+    #[test]
+    fn the_fallback_draws_no_arrow_for_tabs_that_do_not_exist() {
+        let bar = tab_bar(&[label("a long title", false), label("b", false)], 1, 20);
+
+        assert_eq!(bar_text(&bar), " ‹1 2 b ×   + New");
+    }
+
+    #[test]
+    fn the_fallback_points_its_arrows_at_the_neighbouring_tabs() {
+        let title = "a title much longer than any room";
+        let labels: Vec<TabLabel> = (0..3).map(|_| label(title, false)).collect();
+
+        let bar = tab_bar(&labels, 1, 30);
+        let text = bar_text(&bar);
+
+        assert!(text.starts_with(" ‹1 "), "row: {text}");
+        let before_new = text.find(" 1›").expect("the › count is drawn");
+        assert!(
+            before_new < text.find("   + New").expect("the New gap is drawn"),
+            "row: {text}"
+        );
+        assert_eq!(
+            bar.targets[0],
+            (cols(" ")..cols(" ") + cols("‹1 "), TabTarget::Switch(0))
+        );
+        let new_start = bar
+            .targets
+            .iter()
+            .find(|(_, target)| *target == TabTarget::New)
+            .expect("the New target is drawn")
+            .0
+            .start;
+        let switch_two = bar
+            .targets
+            .iter()
+            .find(|(_, target)| *target == TabTarget::Switch(2))
+            .expect("the › target is drawn");
+        assert_eq!(switch_two.0.end, new_start - 3);
+        assert_eq!(switch_two.0.end - switch_two.0.start, cols(" 1›"));
+
+        let hidden: Vec<TabLabel> = (0..2).map(|_| label(title, false)).collect();
+
+        let bar = tab_bar(&hidden, 0, 30);
+        let text = bar_text(&bar);
+
+        assert!(text.contains(" 1›"), "row: {text}");
+        assert!(!text.contains('‹'), "row: {text}");
+        let arrow = cols(&text[..text.find(" 1›").expect("the › count is drawn")]);
+        assert!(
+            bar.targets
+                .contains(&(arrow..arrow + cols(" 1›"), TabTarget::Switch(1))),
+            "targets: {:?}",
+            bar.targets
+        );
+
+        let bar = tab_bar(&hidden, 1, 30);
+        let text = bar_text(&bar);
+
+        assert!(text.starts_with(" ‹1 "), "row: {text}");
+        assert!(!text.contains('›'), "row: {text}");
+    }
+
+    #[test]
+    fn the_fallback_draws_its_label_as_the_active_one() {
+        let labels: Vec<TabLabel> = (0..3)
+            .map(|_| label("a title much longer than any room", false))
+            .collect();
+
+        let buffer = bar_buffer(&labels, 1, 30);
+        let cell = &buffer[(4, 0)];
+
+        assert_eq!(cell.fg, ACCENT);
+        assert!(cell.modifier.contains(Modifier::BOLD));
     }
 
     #[test]

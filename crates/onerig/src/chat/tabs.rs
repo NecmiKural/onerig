@@ -224,7 +224,8 @@ impl Screen {
             return (false, false);
         }
         match self.close_tab(index) {
-            CloseOutcome::Refused => (false, false),
+            // The refusal line must show now.
+            CloseOutcome::Refused => (true, false),
             CloseOutcome::Closed => {
                 self.last_mouse_close = Some(Instant::now());
                 (true, false)
@@ -1519,6 +1520,42 @@ mod tests {
             last.contains("busy: tab 1 works — switch to it and /stop it"),
             "line: {last}"
         );
+        let screen_text = screen_rows(terminal.backend().buffer()).join("\n");
+        assert!(
+            screen_text.contains("busy: tab 1 works"),
+            "screen: {screen_text}"
+        );
+    }
+
+    #[test]
+    fn a_click_says_whether_to_redraw_and_whether_to_quit() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        screen.draw(&mut terminal);
+        assert_eq!(screen.on_click(0, 0), (false, false), "the leading gap");
+        let column = target_column(&screen, TabTarget::Switch(0));
+        assert_eq!(screen.on_click(column, 0), (true, false));
+
+        screen.draw(&mut terminal);
+        let column = target_column(&screen, TabTarget::New);
+        assert_eq!(screen.on_click(column, 0), (true, false));
+
+        screen.tabs[0].chat.main_busy = Some("run".into());
+        screen.draw(&mut terminal);
+        let tabs = screen.tabs.len();
+        let column = target_column(&screen, TabTarget::Close(0));
+        assert_eq!(screen.on_click(column, 0), (true, false));
+        assert_eq!(screen.tabs.len(), tabs);
+
+        screen.tabs[0].chat.main_busy = None;
+        screen.last_mouse_close = None;
+        screen.draw(&mut terminal);
+        let last = screen.tabs.len() - 1;
+        let column = target_column(&screen, TabTarget::Close(last));
+        assert_eq!(screen.on_click(column, 0), (true, false));
+        assert_eq!(screen.tabs.len(), tabs - 1);
     }
 
     #[test]
