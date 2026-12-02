@@ -2714,3 +2714,235 @@ fn a_missing_profile_is_refused_before_the_run_starts() {
         "{error}"
     );
 }
+
+// ---- build step 16: the project memory
+
+fn write_memory(main: &Path, text: &str) -> PathBuf {
+    let path = memory::path(main);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn prompts_of(f: &Fixture, role: &str) -> Vec<String> {
+    f.jobs()
+        .iter()
+        .filter(|job| job["role"] == role)
+        .map(|job| job["prompt"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn the_planner_reads_the_memory_from_the_main_folder_and_workers_do_not() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    write_memory(&f.main, "# Project memory\n\nMARKER-PREAMBLE\n");
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let planners = prompts_of(&f, "planner");
+    assert_eq!(planners.len(), 1);
+    assert!(planners[0].contains("MARKER-PREAMBLE"), "{}", planners[0]);
+    assert!(planners[0].contains("<<<onerig-memory"));
+    assert!(
+        !finished.state.worktree.join(".onerig/memory.md").exists(),
+        "the worktree should not carry the main folder's memory"
+    );
+    for role in ["worker", "reviewer"] {
+        for prompt in prompts_of(&f, role) {
+            assert!(!prompt.contains("MARKER-PREAMBLE"), "{role}: {prompt}");
+        }
+    }
+}
+
+#[test]
+fn memory_read_false_gives_the_planner_no_memory() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    f.config.memory.read = false;
+    write_memory(&f.main, "# Project memory\n\nMARKER-PREAMBLE\n");
+
+    assert_eq!(f.start().exit, Exit::Done);
+
+    let planners = prompts_of(&f, "planner");
+    assert!(!planners[0].contains("MARKER-PREAMBLE"), "{}", planners[0]);
+}
+
+#[test]
+fn a_done_run_appends_one_entry_with_files_attempts_revises_and_checks() {
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        5,
+        Some("exit 0"),
+        vec![
+            plan(1),
+            work("w1", "a.txt"),
+            revise("Use b."),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let text = std::fs::read_to_string(memory::path(&f.main)).unwrap();
+    assert!(
+        text.contains("## ") && text.contains(&format!("· run {}", finished.run_id)),
+        "{text}"
+    );
+    assert!(text.contains("\nGoal: the goal\n"), "{text}");
+    assert!(
+        text.contains("- Task 1: a.txt, b.txt; 2 attempts, 1 revise"),
+        "{text}"
+    );
+    assert!(text.contains("- check: exit 0 passed"), "{text}");
+    assert_eq!(
+        text.matches(&format!("· run {}", finished.run_id)).count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_task_line_lists_five_files_then_the_count_left() {
+    let writes: Vec<(String, String)> = (1..=7)
+        .map(|index| (format!("f{index}.txt"), "x\n".to_string()))
+        .collect();
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "writes": writes,
+                    "outcome": { "type": "done", "text": "ok", "structured": null } }),
+            approve(),
+        ],
+    );
+
+    assert_eq!(f.start().exit, Exit::Done);
+
+    let text = std::fs::read_to_string(memory::path(&f.main)).unwrap();
+    assert!(
+        text.contains("- Task 1: f1.txt, f2.txt, f3.txt, f4.txt, f5.txt +2; 1 attempt"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_failed_memory_append_does_not_fail_the_run() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    std::fs::create_dir_all(memory::path(&f.main)).unwrap();
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.entry,
+            LogEntry::Policy(PolicyEvent::Memory { message })
+                if message.contains("cannot append")
+        )),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn a_done_run_reached_after_a_resume_appends_one_entry() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w1", "a.txt"), approve()],
+    );
+    let first = f.start();
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    let text = std::fs::read_to_string(memory::path(&f.main)).unwrap();
+    assert_eq!(
+        text.matches(&format!("· run {}", second.run_id)).count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_plain_folder_run_appends_an_entry_from_its_shadow_commits() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "doc.md"), approve()],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, _records) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let text = std::fs::read_to_string(memory::path(&finished.state.repo)).unwrap();
+    assert!(text.contains("Goal: the goal"), "{text}");
+    assert!(text.contains("- Task 1: doc.md; 1 attempt"), "{text}");
+}
+
+#[test]
+fn record_runs_false_writes_no_entry() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    f.config.memory.record_runs = false;
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!memory::path(&finished.state.repo).exists());
+}
+
+#[test]
+fn a_plain_folder_worker_that_edits_the_memory_is_reported() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [[".onerig/memory.md",
+                                "# Project memory\n\nworker wrote this\n"]],
+                    "outcome": { "type": "done", "text": "ok", "structured": null } }),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, records) = f.go_plain(Call::Start, &plain_dir);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.entry,
+            LogEntry::Policy(PolicyEvent::Memory { message })
+                if message == "the worker changed .onerig/memory.md"
+        )),
+        "{records:?}"
+    );
+    let text = std::fs::read_to_string(memory::path(&finished.state.repo)).unwrap();
+    assert!(text.contains("worker wrote this"), "{text}");
+}

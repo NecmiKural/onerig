@@ -23,7 +23,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 15] = [
+const SLASH_COMMANDS: [SlashCommand; 16] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -88,6 +88,12 @@ const SLASH_COMMANDS: [SlashCommand; 15] = [
         name: "/raw",
         usage: "/raw [<lane>]",
         description: "open the lane's own screen in the run's folder and come back",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/memory",
+        usage: "/memory [add <text>|edit]",
+        description: "show, add to or edit the project memory",
         takes_arg: false,
     },
     SlashCommand {
@@ -175,6 +181,9 @@ pub enum CommandAction {
     ToggleMouse,
     Remote(RemoteAction),
     Raw(Option<String>),
+    Memory,
+    MemoryAdd(String),
+    MemoryEdit,
 }
 
 #[derive(Debug)]
@@ -752,6 +761,7 @@ impl Chat {
             "/model" => CommandAction::OpenModelPicker,
             "/update" => CommandAction::Update,
             _ if raw == "/raw" || raw.starts_with("/raw ") => self.raw_line(raw),
+            _ if raw == "/memory" || raw.starts_with("/memory ") => self.memory_line(raw),
             _ if raw == "/config" || raw.starts_with("/config ") => self.config_line(raw),
             _ if raw == "/profile" || raw.starts_with("/profile ") => self.profile_line(raw),
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
@@ -774,6 +784,25 @@ impl Chat {
             return CommandAction::None;
         }
         CommandAction::Raw(Some(rest.to_string()))
+    }
+
+    /// `/memory`, `/memory add <text>` and `/memory edit`.
+    fn memory_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/memory").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Memory;
+        }
+        if rest == "edit" {
+            return CommandAction::MemoryEdit;
+        }
+        if let Some(text) = rest.strip_prefix("add ") {
+            let text = text.trim();
+            if !text.is_empty() {
+                return CommandAction::MemoryAdd(text.to_string());
+            }
+        }
+        self.push_system("usage: /memory [add <text>|edit]");
+        CommandAction::None
     }
 
     fn config_line(&mut self, raw: &str) -> CommandAction {
@@ -896,7 +925,8 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
         } => Some((lane, plain::percent_left(*remaining_fraction))),
         PolicyEvent::LaneSelected { .. }
         | PolicyEvent::Handover { .. }
-        | PolicyEvent::Resumed { .. } => None,
+        | PolicyEvent::Resumed { .. }
+        | PolicyEvent::Memory { .. } => None,
     }
 }
 
@@ -1545,6 +1575,34 @@ mod tests {
         assert!(names.contains(&"/mouse"));
         assert!(names.contains(&"/remote"));
         assert!(names.contains(&"/raw"));
+        assert!(names.contains(&"/memory"));
+    }
+
+    #[test]
+    fn memory_shows_adds_and_edits_with_a_usage_line() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(type_line(&mut chat, &cfg, "/memory"), CommandAction::Memory);
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/memory add a note here"),
+            CommandAction::MemoryAdd("a note here".into())
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/memory edit"),
+            CommandAction::MemoryEdit
+        );
+        for bad in ["/memory add", "/memory add   ", "/memory nope"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("usage: /memory"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

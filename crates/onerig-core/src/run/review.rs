@@ -176,6 +176,8 @@ impl Machine<'_> {
         self.set_phase(Phase::Done);
         let branch = self.state.branch.clone();
         self.note(LogEntry::State(StateEvent::Done { branch }));
-        self.save()
+        self.save()?;
+        self.append_memory();
+        Ok(())
     }
 }

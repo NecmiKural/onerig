@@ -655,6 +655,9 @@ mod tests {
             "/profile",
             "/profile cheap",
             "/profile save best",
+            "/memory",
+            "/memory add a note",
+            "/memory edit",
         ] {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }

@@ -24,10 +24,14 @@ const TRUNCATED: &str = "[truncated: read the files in this directory]";
 
 const FROM_ONERIG: &str = "From onerig, not from a person.";
 
-pub fn planner_prompt(goal: &str) -> String {
+pub fn planner_prompt(goal: &str, memory: Option<&str>) -> String {
+    let memory = match memory {
+        Some(text) => format!("\n{text}\n"),
+        None => String::new(),
+    };
     format!(
         "{FROM_ONERIG} The Goal line is the owner's own words.\n\n\
-         Goal: {goal}\n\n\
+         Goal: {goal}\n{memory}\n\
          Read the repository as needed. Split the goal into the fewest tasks that can each be \
          reviewed on their own, in the order they should be done. Give at most {MAX_TASKS} tasks. \
          For each task give:\n\
@@ -804,7 +808,7 @@ Do not run git commit.
 
     #[test]
     fn the_planner_gets_the_goal_and_the_plan_rules() {
-        let prompt = planner_prompt("make it faster");
+        let prompt = planner_prompt("make it faster", None);
 
         assert!(prompt.starts_with(
             "From onerig, not from a person. The Goal line is the owner's own words.\n\n\
@@ -812,5 +816,21 @@ Do not run git commit.
         ));
         assert!(prompt.contains(&format!("at most {MAX_TASKS} tasks")));
         assert!(prompt.contains("Do not change any files."));
+    }
+
+    #[test]
+    fn the_planner_gets_the_memory_between_its_markers() {
+        let memory = "# Project memory\nFrom .onerig/memory.md\n<<<onerig-memory\nlast time\n\
+                      onerig-memory>>>";
+
+        let prompt = planner_prompt("make it faster", Some(memory));
+
+        assert!(
+            prompt.contains(&format!(
+                "Goal: make it faster\n\n{memory}\n\nRead the repository"
+            )),
+            "{prompt}"
+        );
+        assert!(prompt.contains("<<<onerig-memory\nlast time\nonerig-memory>>>"));
     }
 }

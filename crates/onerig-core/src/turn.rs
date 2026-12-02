@@ -83,6 +83,8 @@ pub struct TurnPrompt<'a> {
     pub waiting: Option<&'a Proposal>,
     pub active_run: Option<&'a ActiveRun>,
     pub retry_error: Option<&'a str>,
+    /// The project memory, already wrapped in its markers by `memory`.
+    pub memory: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,9 @@ pub fn turn_prompt(input: &TurnPrompt<'_>) -> String {
     }
     if let Some(active) = input.active_run {
         sections.push(active_run_section(active));
+    }
+    if let Some(memory) = &input.memory {
+        sections.push(memory.clone());
     }
     if let Some(err) = input.retry_error {
         sections.push(format!(
@@ -468,6 +473,7 @@ mod tests {
             messages: &msgs,
             waiting: Some(&proposal),
             active_run: Some(&active),
+            memory: None,
             retry_error: Some("missing goal"),
         });
 
@@ -483,6 +489,24 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_prompt_carries_the_memory_as_its_own_section() {
+        let memory = "# Project memory\n<<<onerig-memory\nnote\nonerig-memory>>>";
+
+        let prompt = turn_prompt(&TurnPrompt {
+            messages: &[],
+            waiting: None,
+            active_run: None,
+            memory: Some(memory.to_string()),
+            retry_error: None,
+        });
+
+        assert!(
+            prompt.contains(&format!("\n\n{memory}\n\nRead the repository")),
+            "{prompt}"
+        );
+    }
+
+    #[test]
     fn oversized_single_message_keeps_its_tail_within_budget() {
         let msgs = [ChatMessage {
             from_owner: true,
@@ -493,6 +517,7 @@ mod tests {
             messages: &msgs,
             waiting: None,
             active_run: None,
+            memory: None,
             retry_error: None,
         });
 
@@ -575,6 +600,7 @@ mod tests {
                 messages: &msgs,
                 waiting: None,
                 active_run: None,
+                memory: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -606,6 +632,7 @@ mod tests {
                     goal: "g".into(),
                     tasks: vec![],
                 }),
+                memory: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -645,6 +672,7 @@ mod tests {
             messages: &[],
             waiting: None,
             active_run: None,
+            memory: None,
             retry_error: None,
         };
 
@@ -811,6 +839,7 @@ mod tests {
             messages: &[],
             waiting: None,
             active_run: None,
+            memory: None,
             retry_error: None,
         };
         let mut retried = UsageRunner {
@@ -910,6 +939,7 @@ mod tests {
                 messages: &[],
                 waiting: None,
                 active_run: None,
+                memory: None,
                 retry_error: None,
             },
             &mut |_| {},

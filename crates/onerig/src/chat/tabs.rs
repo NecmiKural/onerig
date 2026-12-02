@@ -82,6 +82,12 @@ pub(super) struct PendingRaw {
     run: raw::RawRun,
 }
 
+/// A planned `/memory edit` waiting for the loop to leave the screen.
+pub(super) struct PendingMemoryEdit {
+    pub(super) index: usize,
+    pub(super) parts: Vec<String>,
+}
+
 pub(super) struct Screen {
     pub(super) base: TabBase,
     pub(super) tabs: Vec<Tab>,
@@ -98,6 +104,7 @@ pub(super) struct Screen {
     pub(super) remote: Option<RemoteControl>,
     pub(super) remote_target: usize,
     pub(super) raw_pending: Option<PendingRaw>,
+    pub(super) memory_edit_pending: Option<PendingMemoryEdit>,
     pub(super) declining_remote: bool,
 }
 
@@ -123,6 +130,7 @@ impl Screen {
             remote: None,
             remote_target: active,
             raw_pending: None,
+            memory_edit_pending: None,
             declining_remote: false,
         }
     }
@@ -203,6 +211,9 @@ impl Screen {
             }
             if let Some(pending) = self.raw_pending.take() {
                 self.execute_raw(terminal, control, pending);
+            }
+            if let Some(pending) = self.memory_edit_pending.take() {
+                self.execute_memory_edit(terminal, control, pending);
             }
         }
         Ok(())
@@ -401,6 +412,18 @@ impl Screen {
                 self.request_raw(index, lane);
                 Ok(false)
             }
+            CommandAction::Memory => {
+                super::memory_cmd::show(&mut self.tabs[index]);
+                Ok(false)
+            }
+            CommandAction::MemoryAdd(text) => {
+                super::memory_cmd::add(&mut self.tabs[index], &text);
+                Ok(false)
+            }
+            CommandAction::MemoryEdit => {
+                self.request_memory_edit(index);
+                Ok(false)
+            }
             other => self.tabs[index].handle_action(other),
         }
     }
@@ -470,6 +493,9 @@ impl Screen {
             | CommandAction::Profiles
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_) => self.refuse_other_tab_work(index),
+            CommandAction::Memory | CommandAction::MemoryAdd(_) | CommandAction::MemoryEdit => {
+                self.refuse_memory_work(index)
+            }
             CommandAction::Go | CommandAction::DirectLane { .. } => self.folder_in_use(index),
             _ => false,
         }
@@ -686,6 +712,18 @@ impl Screen {
             .map(|number| format!("busy: tab {number} works — wait or /stop it"))
     }
 
+    /// A memory command changes or shows project content, so any tab's work
+    /// refuses it, the tab's own `/btw` included.
+    fn refuse_memory_work(&mut self, index: usize) -> bool {
+        match self.busy_line(index) {
+            Some(line) => {
+                self.say_to(index, &line);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Leaves the screen, runs the harness attached to the terminal, then
     /// redraws and reports what happened; the run itself is not continued.
     pub(super) fn execute_raw<B: Backend>(
@@ -733,6 +771,77 @@ impl Screen {
             );
             tab.chat
                 .refresh_quota(&tab.config, &tab.data_home, super::now_ms());
+        }
+        self.sync_web_status();
+        self.draw(terminal);
+    }
+
+    /// `/memory edit`: opens the file in `$VISUAL`, else `$EDITOR`, and leaves
+    /// the run to the event loop so the screen can suspend.
+    fn request_memory_edit(&mut self, index: usize) {
+        let parts = super::memory_cmd::editor_parts(
+            std::env::var("VISUAL").ok().as_deref(),
+            std::env::var("EDITOR").ok().as_deref(),
+        );
+        self.request_memory_edit_with(index, parts);
+    }
+
+    pub(super) fn request_memory_edit_with(&mut self, index: usize, parts: Option<Vec<String>>) {
+        if let Some(line) = self.busy_line(index) {
+            self.say_to(index, &line);
+            return;
+        }
+        let path = onerig_core::memory::path(&self.base.main_repo);
+        if let Err(error) = onerig_core::memory::ensure(&self.base.main_repo) {
+            self.say_to(index, &format!("cannot create {}: {error}", path.display()));
+            return;
+        }
+        let Some(parts) = parts else {
+            self.say_to(
+                index,
+                &format!("set $VISUAL or $EDITOR to edit {}", path.display()),
+            );
+            return;
+        };
+        self.tabs[index].chat.main_busy = Some("memory edit".into());
+        self.sync_web_status();
+        self.memory_edit_pending = Some(PendingMemoryEdit { index, parts });
+    }
+
+    /// Leaves the screen while the editor runs, then redraws and says that the
+    /// saved text applies from the next planner turn.
+    pub(super) fn execute_memory_edit<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        control: &mut dyn ScreenControl,
+        pending: PendingMemoryEdit,
+    ) {
+        let PendingMemoryEdit { index, parts } = pending;
+        let path = onerig_core::memory::path(&self.base.main_repo);
+        control.suspend();
+        let outcome = super::memory_cmd::run_editor(&parts, &path);
+        control.resume();
+        let _ = terminal.clear();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.chat.main_busy = None;
+        }
+        self.decline_queued_remote();
+        match outcome {
+            Ok(0) => self.say_to(
+                index,
+                &format!(
+                    "saved {}; the text applies from the next planner turn",
+                    path.display()
+                ),
+            ),
+            Ok(code) => self.say_to(
+                index,
+                &format!(
+                    "saved {} (editor exit {code}); the text applies from the next planner turn",
+                    path.display()
+                ),
+            ),
+            Err(error) => self.say_to(index, &format!("cannot run the editor: {error}")),
         }
         self.sync_web_status();
         self.draw(terminal);
@@ -2093,6 +2202,115 @@ mod tests {
         lane.command = vec!["/bin/true".into()];
         screen.handle_action(CommandAction::Raw(None)).unwrap();
         assert!(screen.raw_pending.is_none());
+    }
+
+    #[test]
+    fn memory_shows_the_file_and_add_appends_a_note() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen.handle_action(CommandAction::Memory).unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("not created yet"), "{lines}");
+
+        screen
+            .handle_action(CommandAction::MemoryAdd("remember this".into()))
+            .unwrap();
+        let path = onerig_core::memory::path(&case.base.main_repo);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("remember this"), "{text}");
+
+        screen.handle_action(CommandAction::Memory).unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains(&format!(
+            "memory: {} ({} bytes)",
+            path.display(),
+            text.len()
+        )));
+        assert!(lines.contains("last entry:"));
+        assert!(lines.contains("remember this"));
+    }
+
+    #[test]
+    fn memory_commands_are_refused_while_another_tab_works() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        screen.tabs[1].chat.main_busy = Some("run".into());
+        let path = onerig_core::memory::path(&case.base.main_repo);
+
+        screen.handle_action(CommandAction::Memory).unwrap();
+        screen
+            .handle_action(CommandAction::MemoryAdd("not now".into()))
+            .unwrap();
+        screen.handle_action(CommandAction::MemoryEdit).unwrap();
+
+        assert!(screen.memory_edit_pending.is_none());
+        assert!(!path.exists());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("busy: tab 2 works")
+        );
+    }
+
+    #[test]
+    fn memory_edit_without_an_editor_says_which_variables_to_set() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen.request_memory_edit_with(0, None);
+
+        assert!(screen.memory_edit_pending.is_none());
+        let line = screen.tabs[0].chat.lines.last().unwrap();
+        assert!(line.contains("VISUAL"), "{line}");
+        assert!(line.contains("EDITOR"), "{line}");
+    }
+
+    #[cfg(unix)]
+    fn memory_editor_script(dir: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("memory-editor.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf '## 2026-01-01 10:00 · note\\nedited by the script\\n' >> \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_edit_suspends_runs_the_editor_and_says_the_text_applies_next() {
+        let case = fixture(vec![]);
+        let script = memory_editor_script(case._tmp.path());
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut control = TestControl::new();
+
+        screen.request_memory_edit_with(0, Some(vec![script.display().to_string()]));
+        let pending = screen.memory_edit_pending.take().expect("a pending edit");
+        assert_eq!(
+            screen.tabs[0].chat.main_busy.as_deref(),
+            Some("memory edit")
+        );
+
+        screen.execute_memory_edit(&mut terminal, &mut control, pending);
+
+        assert_eq!(control.events, ["suspend", "resume"]);
+        let text =
+            std::fs::read_to_string(onerig_core::memory::path(&case.base.main_repo)).unwrap();
+        assert!(text.contains("edited by the script"), "{text}");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("the text applies from the next planner turn"),
+            "{lines}"
+        );
+        assert!(screen.tabs[0].chat.main_busy.is_none());
     }
 
     #[cfg(unix)]
