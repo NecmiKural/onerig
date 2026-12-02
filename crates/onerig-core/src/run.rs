@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config, Roles};
 use crate::halt::Halt;
+use crate::memory;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
     parse_verdict,
@@ -658,6 +659,15 @@ impl<'a> Machine<'a> {
         (self.clock)()
     }
 
+    /// The memory part of the planner's prompt, read from the main folder.
+    fn memory_text(&self) -> Option<String> {
+        self.config
+            .memory
+            .read
+            .then(|| memory::for_prompt(&self.state.repo))
+            .flatten()
+    }
+
     /// The chains this run uses: its own from `--profile`, else `[roles]`.
     fn roles(&self) -> &Roles {
         chains(self.config, self.state.run_roles.as_ref())
@@ -775,7 +785,8 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         let lanes = self.roles().planner.clone();
-        let prompt = prompt::planner_prompt(&self.state.goal);
+        let memory = self.memory_text();
+        let prompt = prompt::planner_prompt(&self.state.goal, memory.as_deref());
         match self.ask(&lanes, Role::Planner, &prompt, PLAN_SCHEMA, parse_plan)? {
             Asked::Answer(plan) => self.accept_plan(plan),
             Asked::Pause(reason, message, until) => {
@@ -1116,6 +1127,22 @@ impl<'a> Machine<'a> {
         match self.worker_prompt(next, true) {
             Ok(prompt) => self.write_handover(next, &prompt).map(|()| true),
             Err(_) => Ok(false),
+        }
+    }
+
+    /// Appends the run's entry when it ends `done`; a failure is only reported.
+    fn append_memory(&mut self) {
+        if !self.config.memory.record_runs {
+            return;
+        }
+        let Some(plan) = self.plan.as_ref() else {
+            return;
+        };
+        let records = self.log.dir.read_log().unwrap_or_default();
+        let entry = memory::run_entry(&self.git, &self.state, plan, &records, self.now());
+        if let Err(error) = memory::append(&self.state.repo, &entry) {
+            let message = format!("cannot append to the project memory: {error}");
+            self.note(LogEntry::Policy(PolicyEvent::Memory { message }));
         }
     }
 }

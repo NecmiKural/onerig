@@ -16,10 +16,20 @@ pub struct Config {
     pub run: RunSettings,
     pub policy: PolicySettings,
     pub ui: UiSettings,
+    pub memory: MemorySettings,
     pub roles: Roles,
     /// Named sets of the three chains, switched in one move (step 22).
     pub profiles: BTreeMap<String, Roles>,
     pub lanes: BTreeMap<String, Lane>,
+}
+
+/// What the project memory does (build step 16); both default on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySettings {
+    /// Give the planner the memory's preamble and newest entries.
+    pub read: bool,
+    /// Append one entry when a run ends `done`.
+    pub record_runs: bool,
 }
 
 /// How the interactive screen behaves (design section 6.10).
@@ -344,6 +354,10 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
         ui: UiSettings {
             mouse: raw.ui.mouse.unwrap_or(true),
         },
+        memory: MemorySettings {
+            read: raw.memory.read.unwrap_or(true),
+            record_runs: raw.memory.record_runs.unwrap_or(true),
+        },
         roles,
         profiles,
         lanes,
@@ -361,6 +375,8 @@ struct RawConfig {
     policy: RawPolicy,
     #[serde(default)]
     ui: RawUi,
+    #[serde(default)]
+    memory: RawMemory,
     roles: RawRoles,
     #[serde(default)]
     profiles: BTreeMap<String, RawRoles>,
@@ -389,6 +405,13 @@ struct RawPolicy {
 #[serde(deny_unknown_fields)]
 struct RawUi {
     mouse: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawMemory {
+    read: Option<bool>,
+    record_runs: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1121,6 +1144,10 @@ pub fn to_toml(config: &Config) -> String {
             routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
         },
         ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
+        memory: (!config.memory.read || !config.memory.record_runs).then_some(OutMemory {
+            read: (!config.memory.read).then_some(false),
+            record_runs: (!config.memory.record_runs).then_some(false),
+        }),
         roles: OutRoles {
             planner: &config.roles.planner,
             reviewer: &config.roles.reviewer,
@@ -1205,6 +1232,8 @@ struct OutConfig<'a> {
     policy: OutPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     ui: Option<OutUi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<OutMemory>,
     roles: OutRoles<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, OutRoles<'a>>,
@@ -1234,6 +1263,14 @@ struct OutPolicy {
 #[derive(Serialize)]
 struct OutUi {
     mouse: bool,
+}
+
+#[derive(Serialize)]
+struct OutMemory {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_runs: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1495,6 +1532,45 @@ model = "deepseek-flash"
         assert!(text.contains("[ui]"), "{text}");
         assert!(text.contains("mouse = false"), "{text}");
         assert_eq!(parse(&text, false).unwrap(), off);
+    }
+
+    #[test]
+    fn the_memory_is_read_and_recorded_by_default() {
+        let config = parse(BASE, false).unwrap();
+
+        assert!(config.memory.read);
+        assert!(config.memory.record_runs);
+        assert!(!to_toml(&config).contains("[memory]"));
+    }
+
+    #[test]
+    fn memory_settings_can_be_turned_off_and_are_written_only_when_off() {
+        let off = parse(
+            &with("\n[memory]\nread = false\nrecord_runs = false"),
+            false,
+        )
+        .unwrap();
+        assert!(!off.memory.read);
+        assert!(!off.memory.record_runs);
+
+        let text = to_toml(&off);
+        assert!(text.contains("[memory]"), "{text}");
+        assert!(text.contains("read = false"), "{text}");
+        assert!(text.contains("record_runs = false"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), off);
+
+        let only_runs = parse(&with("\n[memory]\nrecord_runs = false"), false).unwrap();
+        let text = to_toml(&only_runs);
+        assert!(text.contains("record_runs = false"), "{text}");
+        assert!(!text.contains("read = false"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), only_runs);
+    }
+
+    #[test]
+    fn an_unknown_memory_key_is_rejected() {
+        let error = parse(&with("\n[memory]\nremember = true"), false).unwrap_err();
+
+        assert!(matches!(error, ConfigError::Syntax(_)), "{error}");
     }
 
     #[test]

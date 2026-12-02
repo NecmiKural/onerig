@@ -179,6 +179,7 @@ fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
         PolicyEvent::Resumed { lane, session } => {
             format!("{lane}  resumed session {session}")
         }
+        PolicyEvent::Memory { message } => format!("memory    {message}"),
     }
 }
 

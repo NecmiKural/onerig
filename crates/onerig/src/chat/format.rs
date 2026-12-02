@@ -132,6 +132,7 @@ impl LogFormatter {
                 let lane = record.lane.as_deref().unwrap_or("?");
                 vec![format!("onerig  {lane} hand-over → {}", path.display())]
             }
+            PolicyEvent::Memory { message } => vec![format!("onerig  {message}")],
             PolicyEvent::Quota { .. }
             | PolicyEvent::Probe { .. }
             | PolicyEvent::LaneSkipped { .. }

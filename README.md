@@ -247,6 +247,9 @@ Inside interactive chat:
   the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
   daily check off).
 - Typing `/` opens an interactive command menu (`Tab` fills, `Enter` runs).
+- `/memory` shows the project memory (`.onerig/memory.md`): onerig adds a
+  short entry after each finished run, `/memory add <text>` adds a note,
+  `/memory edit` opens it in your editor, and the planner reads it.
 - `/raw [<lane>]` opens that lane's own harness screen (Claude Code, Codex,
   OpenCode, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the

@@ -3,6 +3,7 @@
 
 mod config_cmd;
 pub mod format;
+mod memory_cmd;
 pub mod picker;
 mod remote;
 mod remote_web;
@@ -445,6 +446,9 @@ impl Tab {
             | CommandAction::OpenSessions
             | CommandAction::ToggleMouse
             | CommandAction::Raw(_)
+            | CommandAction::Memory
+            | CommandAction::MemoryAdd(_)
+            | CommandAction::MemoryEdit
             | CommandAction::Remote(_) => {}
         }
     }
@@ -569,6 +573,11 @@ impl Tab {
             self.chat.waiting_plan.clone()
         };
         let config = self.config.clone();
+        let memory = config
+            .memory
+            .read
+            .then(|| onerig_core::memory::for_prompt(&self.main_repo))
+            .flatten();
         let raw_dir = self.session.path().to_path_buf();
         let mut seq = self.raw_seq;
         self.raw_seq += 2;
@@ -590,6 +599,7 @@ impl Tab {
                     waiting: None,
                     active_run: active.as_ref(),
                     retry_error: None,
+                    memory,
                 };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_turn(
@@ -625,6 +635,7 @@ impl Tab {
                 waiting: waiting.as_ref(),
                 active_run: None,
                 retry_error: None,
+                memory,
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_turn(
@@ -1529,5 +1540,76 @@ mod tests {
                 sessions: vec!["u1".into()]
             }
         );
+    }
+    #[test]
+    fn planner_and_btw_read_memory_from_the_main_folder_and_workers_do_not() {
+        let work = json!({
+            "lane": "w1",
+            "writes": [["note.txt", "work\n"]],
+            "outcome": { "type": "done", "text": "ok", "structured": null }
+        });
+        let approve = json!({
+            "lane": "review",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "verdict": "approve", "summary": "Good."
+            } }
+        });
+        let answer = |reply: &str| {
+            json!({
+                "lane": "plan",
+                "outcome": { "type": "done", "text": "", "structured": {
+                    "reply": reply, "goal": "", "tasks": []
+                } }
+            })
+        };
+        let mut h = make_harness(
+            vec![work, approve, answer("btw reply"), answer("planner reply")],
+            false,
+            "mem1",
+        );
+        let memory_path = onerig_core::memory::path(&h.base.main_repo);
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        std::fs::write(&memory_path, "# Project memory\n\nMARKER-PREAMBLE\n").unwrap();
+
+        h.tab
+            .handle_action(CommandAction::DirectLane {
+                lane: "w1".into(),
+                text: "write note.txt".into(),
+            })
+            .unwrap();
+        wait_idle(&mut h.tab);
+        h.tab
+            .handle_action(CommandAction::Btw("progress?".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+        h.tab
+            .handle_action(CommandAction::SendPlanner("what next?".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+
+        let script = h.tab.config.lanes["plan"].script.clone().unwrap();
+        let jobs: Vec<serde_json::Value> =
+            std::fs::read_to_string(onerig_core::fake::jobs_file(&script))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let prompts = |role: &str| -> Vec<String> {
+            jobs.iter()
+                .filter(|job| job["role"] == role)
+                .map(|job| job["prompt"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let planners = prompts("planner");
+        assert!(planners.len() >= 2, "{planners:?}");
+        for prompt in &planners {
+            assert!(prompt.contains("MARKER-PREAMBLE"), "{prompt}");
+        }
+        assert!(planners.iter().any(|prompt| prompt.contains("progress?")));
+        for role in ["worker", "reviewer"] {
+            for prompt in prompts(role) {
+                assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
+            }
+        }
     }
 }

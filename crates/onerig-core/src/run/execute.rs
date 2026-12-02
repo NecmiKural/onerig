@@ -284,9 +284,12 @@ impl Machine<'_> {
         prompt: String,
         resume: Option<String>,
     ) -> Result<Option<AttemptRun>, RunError> {
+        let before = self.memory_hash();
         let result = self.job(lane, Role::Worker, prompt, None, resume);
+        let after = self.memory_hash();
         let blocked = self.note_guard_blocks();
         self.note_left_folder();
+        self.note_memory_change(before, after);
         let stopped = result.as_ref().is_ok_and(|outcome| outcome.is_none());
         let result = result?;
         let had_output = self.job_had_output;
@@ -296,6 +299,25 @@ impl Machine<'_> {
             text,
             had_output,
         }))
+    }
+
+    /// The memory's content hash in a plain folder; the shadow history leaves
+    /// `.onerig/` out, so only this check can see the worker change it.
+    fn memory_hash(&self) -> Option<u64> {
+        if self.state.shadow_branch.is_empty() {
+            return None;
+        }
+        std::fs::read(crate::memory::path(&self.state.worktree))
+            .ok()
+            .map(|bytes| crate::shadow::stable_hash(&bytes))
+    }
+
+    fn note_memory_change(&mut self, before: Option<u64>, after: Option<u64>) {
+        if before == after {
+            return;
+        }
+        let message = "the worker changed .onerig/memory.md".to_string();
+        self.note(LogEntry::Policy(PolicyEvent::Memory { message }));
     }
 
     /// The short prompt of section 3e.3; the full hand-over is in the file it names.

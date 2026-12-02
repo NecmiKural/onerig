@@ -327,6 +327,10 @@ pub enum PolicyEvent {
         lane: String,
         session: String,
     },
+    /// The project memory was appended to or changed under a run.
+    Memory {
+        message: String,
+    },
 }
 
 const MS_PER_DAY: u64 = 86_400_000;
