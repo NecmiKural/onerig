@@ -2,6 +2,7 @@
 //! hand-over and handling a failed worker job.
 
 use super::*;
+use crate::config::Routing;
 
 /// What one worker job call left behind.
 struct AttemptRun {
@@ -133,6 +134,7 @@ impl Machine<'_> {
             &self.state.skipped,
             self.config.policy.min_remaining,
             now,
+            self.config.policy.routing,
         )
     }
 
@@ -190,9 +192,12 @@ impl Machine<'_> {
         let attempt = self.state.attempt.unwrap_or(0) + 1;
         self.state.attempt = Some(attempt);
         self.state.attempts_used += 1;
+        let routing =
+            (self.config.policy.routing != Routing::Order).then_some(self.config.policy.routing);
         self.note(LogEntry::Policy(PolicyEvent::LaneSelected {
             lane: name.clone(),
             manual,
+            routing,
         }));
         let full_prompt = match self.worker_prompt(attempt, manual) {
             Ok(prompt) => prompt,

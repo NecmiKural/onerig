@@ -266,7 +266,8 @@ mod tests {
                 Some("w1"),
                 LogEntry::Policy(PolicyEvent::LaneSelected {
                     lane: "w1".into(),
-                    manual: false
+                    manual: false,
+                    routing: None
                 })
             )),
             ["owner → w1 [owner] t1 Fix README"]

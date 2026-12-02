@@ -389,6 +389,7 @@ model = "m"
                 LogEntry::Policy(PolicyEvent::LaneSelected {
                     lane: "deepseek".into(),
                     manual: false,
+                    routing: None,
                 }),
             ),
             record(

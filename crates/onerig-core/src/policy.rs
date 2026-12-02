@@ -2,6 +2,7 @@
 //! attempt, and what a failed worker job leads to. Every function is a pure
 //! decision: the caller reads the clock and the quota, and stores the result.
 
+use crate::config::Routing;
 use crate::runner::{FailureKind, QuotaReport};
 use crate::store::{LaneMark, LastEnd};
 
@@ -54,6 +55,7 @@ pub fn select(
     skipped: &[String],
     min_remaining: f64,
     now_ms: u64,
+    routing: Routing,
 ) -> Selected {
     let judged: Vec<Judged<'_>> = lanes
         .iter()
@@ -63,7 +65,7 @@ pub fn select(
         .iter()
         .filter_map(|j| j.new_mark.map(|mark| (j.lane.name.to_string(), mark)))
         .collect();
-    let selection = pick(&judged, current).unwrap_or_else(|| no_lane(&judged));
+    let selection = pick(&judged, current, routing, now_ms).unwrap_or_else(|| no_lane(&judged));
     Selected {
         selection,
         new_marks,
@@ -153,20 +155,98 @@ pub(crate) fn is_exhausted(mark: LaneMark, now_ms: u64) -> bool {
     mark.exhausted && mark.exhausted_until.is_none_or(|until| until > now_ms)
 }
 
-/// The current lane if it is usable, else the first usable automatic lane,
-/// else the first manual lane.
-fn pick(judged: &[Judged<'_>], current: Option<&str>) -> Option<Selection> {
+/// The three groups of section 1: a usable report ranks by the mode, lanes
+/// without one keep chain order, and lanes on paid overage come last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Reported,
+    Unreported,
+    Overage,
+}
+
+fn group(lane: &LaneView<'_>) -> Group {
+    match lane.quota {
+        Some(report) if report.overage => Group::Overage,
+        Some(report) if report.reset_at.is_some() => Group::Reported,
+        _ => Group::Unreported,
+    }
+}
+
+/// Orders `candidates`, all usable and in chain order, and returns indices
+/// into it. Ties keep chain order, so lanes on one pool do not oscillate.
+pub fn route(mode: Routing, candidates: &[&LaneView<'_>], now_ms: u64) -> Vec<usize> {
+    let in_group = |wanted: Group| {
+        (0..candidates.len()).filter(move |&index| group(candidates[index]) == wanted)
+    };
+    let mut reported: Vec<usize> = in_group(Group::Reported).collect();
+    match mode {
+        Routing::Order => {}
+        Routing::Smart => reported.sort_by_key(|&index| reset_of(candidates[index])),
+        Routing::Pace => reported.sort_by(|&a, &b| {
+            pace_of(candidates[b], now_ms).total_cmp(&pace_of(candidates[a], now_ms))
+        }),
+    }
+    reported
+        .into_iter()
+        .chain(in_group(Group::Unreported))
+        .chain(in_group(Group::Overage))
+        .collect()
+}
+
+/// The reset of a report the `Reported` group guarantees; `u64::MAX` if not.
+fn reset_of(lane: &LaneView<'_>) -> u64 {
+    lane.quota
+        .and_then(|report| report.reset_at)
+        .unwrap_or(u64::MAX)
+}
+
+/// Quota left per hour until the reset, with a one-minute floor for a reset
+/// that is already past. Remaining is clamped to what can actually be spent.
+fn pace_of(lane: &LaneView<'_>, now_ms: u64) -> f64 {
+    let Some(report) = lane.quota else {
+        return 0.0;
+    };
+    let ms_to_reset = report
+        .reset_at
+        .unwrap_or(now_ms)
+        .saturating_sub(now_ms)
+        .max(60_000);
+    report.remaining_fraction.clamp(0.0, 1.0) / (ms_to_reset as f64 / 3_600_000.0)
+}
+
+/// The current lane if it is usable, else the first usable automatic lane in
+/// route order, else the first manual lane.
+fn pick(
+    judged: &[Judged<'_>],
+    current: Option<&str>,
+    routing: Routing,
+    now_ms: u64,
+) -> Option<Selection> {
     let usable = |j: &&Judged<'_>| j.blocked.is_none();
-    judged
+    if let Some(kept) = judged
         .iter()
         .filter(usable)
         .find(|j| Some(j.lane.name) == current)
-        .or_else(|| judged.iter().filter(usable).find(|j| !j.lane.manual))
-        .or_else(|| judged.iter().find(|j| j.lane.manual))
-        .map(|j| Selection::Lane {
-            name: j.lane.name.to_string(),
-            manual: j.lane.manual,
-        })
+    {
+        return Some(lane_of(kept));
+    }
+    let automatic: Vec<&Judged<'_>> = judged
+        .iter()
+        .filter(usable)
+        .filter(|j| !j.lane.manual)
+        .collect();
+    let views: Vec<&LaneView<'_>> = automatic.iter().map(|j| j.lane).collect();
+    route(routing, &views, now_ms)
+        .first()
+        .map(|&index| lane_of(automatic[index]))
+        .or_else(|| judged.iter().find(|j| j.lane.manual).map(lane_of))
+}
+
+fn lane_of(judged: &Judged<'_>) -> Selection {
+    Selection::Lane {
+        name: judged.lane.name.to_string(),
+        manual: judged.lane.manual,
+    }
 }
 
 fn no_lane(judged: &[Judged<'_>]) -> Selection {
@@ -232,6 +312,7 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
     const MIN: f64 = 0.05;
+    const HOUR: u64 = 3_600_000;
     const EXHAUSTED: &str = "quota exhausted";
 
     fn auto(name: &str) -> LaneView<'_> {
@@ -291,6 +372,27 @@ mod tests {
         }
     }
 
+    fn overage(name: &str, remaining_fraction: f64, reset_at: Option<u64>) -> LaneView<'_> {
+        LaneView {
+            quota: Some(QuotaReport {
+                remaining_fraction,
+                reset_at,
+                window: None,
+                overage: true,
+            }),
+            ..auto(name)
+        }
+    }
+
+    /// The names route orders the lanes into, in the order they would be tried.
+    fn routed<'a>(mode: Routing, lanes: &'a [LaneView<'a>]) -> Vec<&'a str> {
+        let candidates: Vec<&LaneView<'_>> = lanes.iter().collect();
+        route(mode, &candidates, NOW)
+            .into_iter()
+            .map(|index| lanes[index].name)
+            .collect()
+    }
+
     fn exhausted(until: Option<u64>) -> LaneMark {
         LaneMark {
             exhausted: true,
@@ -300,7 +402,11 @@ mod tests {
     }
 
     fn pick(lanes: &[LaneView<'_>], current: Option<&str>) -> Selected {
-        select(lanes, current, &[], MIN, NOW)
+        select(lanes, current, &[], MIN, NOW, Routing::Order)
+    }
+
+    fn pick_with(lanes: &[LaneView<'_>], current: Option<&str>, routing: Routing) -> Selected {
+        select(lanes, current, &[], MIN, NOW, routing)
     }
 
     fn chosen(name: &str, manual: bool) -> Selected {
@@ -382,7 +488,7 @@ mod tests {
         let lanes = [auto("deepseek")];
         let skipped = ["deepseek".to_string()];
 
-        let selected = select(&lanes, None, &skipped, MIN, NOW);
+        let selected = select(&lanes, None, &skipped, MIN, NOW, Routing::Order);
 
         assert_eq!(selected, no_lane("deepseek: skipped for this task", None));
     }
@@ -490,7 +596,7 @@ mod tests {
         let lanes = [reporting("gemini", 0.0, None)];
         let skipped = ["gemini".to_string()];
 
-        let selected = select(&lanes, None, &skipped, MIN, NOW);
+        let selected = select(&lanes, None, &skipped, MIN, NOW, Routing::Order);
 
         assert_eq!(selected, no_lane("gemini: skipped for this task", None));
     }
@@ -511,7 +617,7 @@ mod tests {
         }];
         let skipped = ["gemini".to_string()];
 
-        let selected = select(&lanes, None, &skipped, MIN, NOW);
+        let selected = select(&lanes, None, &skipped, MIN, NOW, Routing::Order);
 
         assert_eq!(selected, chosen("gemini", true));
     }
@@ -569,6 +675,206 @@ mod tests {
         let selected = pick(&lanes, Some("deepseek"));
 
         assert_eq!(selected, chosen("gemini", true));
+    }
+
+    #[test]
+    fn order_routing_keeps_the_chain_order_of_lanes_with_reports() {
+        let lanes = [
+            reporting("later", 0.1, Some(NOW + 9 * HOUR)),
+            reporting("sooner", 0.9, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Order, &lanes), ["later", "sooner"]);
+    }
+
+    #[test]
+    fn smart_routing_takes_the_soonest_reset_first() {
+        let lanes = [
+            reporting("later", 0.9, Some(NOW + 9 * HOUR)),
+            reporting("sooner", 0.1, Some(NOW + HOUR)),
+            reporting("middle", 0.5, Some(NOW + 3 * HOUR)),
+        ];
+
+        assert_eq!(
+            routed(Routing::Smart, &lanes),
+            ["sooner", "middle", "later"]
+        );
+    }
+
+    #[test]
+    fn pace_routing_takes_the_most_quota_left_per_hour() {
+        let lanes = [
+            reporting("slow", 0.9, Some(NOW + 9 * HOUR)),
+            reporting("fast", 0.5, Some(NOW + 2 * HOUR)),
+            reporting("middling", 0.2, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Pace, &lanes), ["fast", "middling", "slow"]);
+    }
+
+    #[test]
+    fn pace_routing_counts_a_reset_already_passed_as_one_minute_away() {
+        let lanes = [
+            reporting("gone", 0.5, Some(NOW - 5_000)),
+            reporting("soon", 0.5, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Pace, &lanes), ["gone", "soon"]);
+        assert_eq!(routed(Routing::Smart, &lanes), ["gone", "soon"]);
+    }
+
+    #[test]
+    fn unreported_lanes_come_after_reported_ones_and_overage_lanes_last() {
+        let lanes = [
+            auto("unreported_one"),
+            overage("over_one", 0.5, Some(NOW + 2 * HOUR)),
+            reporting("reported_later", 0.5, Some(NOW + 5 * HOUR)),
+            auto("unreported_two"),
+            overage("over_two", 0.9, Some(NOW + HOUR)),
+            reporting("reported_sooner", 0.5, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(
+            routed(Routing::Smart, &lanes),
+            [
+                "reported_sooner",
+                "reported_later",
+                "unreported_one",
+                "unreported_two",
+                "over_one",
+                "over_two",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_without_a_reset_time_counts_as_no_report() {
+        let lanes = [
+            reporting("no_reset", 0.99, None),
+            reporting("with_reset", 0.1, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Smart, &lanes), ["with_reset", "no_reset"]);
+        assert_eq!(routed(Routing::Pace, &lanes), ["with_reset", "no_reset"]);
+    }
+
+    #[test]
+    fn pace_routing_clamps_remaining_to_one() {
+        let lanes = [
+            reporting("over_full", 2.0, Some(NOW + HOUR)),
+            reporting("full", 1.0, Some(NOW + HOUR)),
+            reporting("negative", -1.0, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(
+            routed(Routing::Pace, &lanes),
+            ["over_full", "full", "negative"]
+        );
+    }
+
+    #[test]
+    fn ties_and_lanes_on_one_pool_keep_chain_order() {
+        let lanes = [
+            reporting("first", 0.4, Some(NOW + 2 * HOUR)),
+            reporting("second", 0.4, Some(NOW + 2 * HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Smart, &lanes), ["first", "second"]);
+        assert_eq!(routed(Routing::Pace, &lanes), ["first", "second"]);
+    }
+
+    #[test]
+    fn route_reads_a_live_report_and_a_stored_one_alike() {
+        let lanes = [
+            reporting_stored("stored", 0.5, Some(NOW + 5 * HOUR), NOW - 10),
+            reporting("live", 0.5, Some(NOW + HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Smart, &lanes), ["live", "stored"]);
+        assert_eq!(routed(Routing::Pace, &lanes), ["live", "stored"]);
+    }
+
+    #[test]
+    fn the_current_lane_is_kept_in_every_mode_even_when_another_ranks_higher() {
+        let lanes = [
+            reporting("current", 0.5, Some(NOW + 10 * HOUR)),
+            reporting("better", 0.5, Some(NOW + HOUR)),
+        ];
+
+        for routing in [Routing::Order, Routing::Smart, Routing::Pace] {
+            assert_eq!(
+                pick_with(&lanes, Some("current"), routing),
+                chosen("current", false),
+                "{routing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_routing_never_chooses_a_blocked_lane() {
+        let lanes = [
+            off("off"),
+            marked("marked", Some(NOW + HOUR)),
+            reporting("reported", 0.5, Some(NOW + 9 * HOUR)),
+            reporting("low", 0.01, Some(NOW + HOUR)),
+        ];
+
+        let selected = pick_with(&lanes, None, Routing::Smart);
+
+        assert_eq!(
+            selected,
+            Selected {
+                new_marks: vec![("low".into(), exhausted(Some(NOW + HOUR)))],
+                ..chosen("reported", false)
+            }
+        );
+    }
+
+    #[test]
+    fn a_stored_report_that_cleared_a_mark_takes_part_under_smart() {
+        let lanes = [
+            LaneView {
+                mark: exhausted(Some(NOW + HOUR)),
+                ..reporting_stored("cleared", 0.4, Some(NOW + HOUR), NOW + 1)
+            },
+            reporting("other", 0.4, Some(NOW + 5 * HOUR)),
+        ];
+
+        let selected = pick_with(&lanes, None, Routing::Smart);
+
+        assert_eq!(
+            selected,
+            Selected {
+                new_marks: vec![("cleared".into(), LaneMark::default())],
+                ..chosen("cleared", false)
+            }
+        );
+    }
+
+    #[test]
+    fn manual_lanes_come_last_under_every_routing_mode() {
+        let lanes = [marked("deepseek", None), manual("gemini")];
+
+        for routing in [Routing::Order, Routing::Smart, Routing::Pace] {
+            assert_eq!(
+                pick_with(&lanes, None, routing),
+                chosen("gemini", true),
+                "{routing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_only_lane_is_taken_whatever_the_routing_mode() {
+        let lanes = [reporting("only", 0.4, Some(NOW + HOUR))];
+
+        for routing in [Routing::Order, Routing::Smart, Routing::Pace] {
+            assert_eq!(
+                pick_with(&lanes, None, routing),
+                chosen("only", false),
+                "{routing:?}"
+            );
+        }
     }
 
     #[test]

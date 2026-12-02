@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, Routing};
 use crate::shadow::stable_hash;
 
 /// `<project>/.onerig/config.toml`.
@@ -45,6 +45,9 @@ pub fn approve(data_home: &Path, project: &Path, content: &[u8]) -> std::io::Res
 /// The lines shown before asking the owner whether to trust the file.
 pub fn summary(config: &Config, path: &Path) -> Vec<String> {
     let mut lines = vec![format!("project configuration: {}", path.display())];
+    if config.policy.routing != Routing::Order {
+        lines.push(format!("  routing {}", config.policy.routing.name()));
+    }
     for (name, lane) in &config.lanes {
         let mut line = format!("  lane {name}: {} (bin {})", lane.harness.name(), lane.bin);
         if lane.accept_vendor_terms_risk {
@@ -172,6 +175,23 @@ accept_vendor_terms_risk = true
                 "  check: cargo test",
             ]
         );
+    }
+
+    #[test]
+    fn the_summary_shows_a_routing_mode_only_when_it_is_not_order() {
+        let path = Path::new("/work/shop/.onerig/config.toml");
+        let default = crate::config::parse(BASE, true).unwrap();
+        assert!(
+            !summary(&default, path)
+                .iter()
+                .any(|line| line.contains("routing"))
+        );
+
+        let text = format!("[policy]\nrouting = \"smart\"\n{BASE}");
+        let smart = crate::config::parse(&text, true).unwrap();
+        let lines = summary(&smart, path);
+
+        assert_eq!(lines[1], "  routing smart");
     }
 
     #[test]

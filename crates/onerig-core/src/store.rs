@@ -300,6 +300,9 @@ pub enum PolicyEvent {
     LaneSelected {
         lane: String,
         manual: bool,
+        /// The routing mode in force, when it is not `order` (step 14c).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing: Option<crate::config::Routing>,
     },
     LaneExhausted {
         lane: String,
@@ -825,6 +828,30 @@ mod tests {
             serde_json::to_value(&policy).unwrap(),
             json!({ "ts": 1_763_929_090_001u64, "task": 1,
                     "kind": "policy", "data": { "type": "lane_exhausted", "lane": "deepseek", "until": null } })
+        );
+    }
+
+    #[test]
+    fn a_lane_selected_entry_names_the_routing_mode_only_when_it_is_not_order() {
+        let plain = PolicyEvent::LaneSelected {
+            lane: "w1".into(),
+            manual: false,
+            routing: None,
+        };
+        let smart = PolicyEvent::LaneSelected {
+            lane: "w1".into(),
+            manual: false,
+            routing: Some(crate::config::Routing::Smart),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "type": "lane_selected", "lane": "w1", "manual": false })
+        );
+        assert_eq!(
+            serde_json::to_value(&smart).unwrap(),
+            json!({ "type": "lane_selected", "lane": "w1", "manual": false,
+                    "routing": "smart" })
         );
     }
 

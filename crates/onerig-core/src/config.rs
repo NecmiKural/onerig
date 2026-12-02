@@ -42,6 +42,32 @@ pub struct RunSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolicySettings {
     pub min_remaining: f64,
+    /// How the worker chain is ordered among the usable lanes (step 14c).
+    pub routing: Routing,
+}
+
+/// How the next worker attempt is chosen among the usable automatic lanes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Routing {
+    /// The first usable lane in chain order.
+    #[default]
+    Order,
+    /// The lane whose quota report resets soonest.
+    Smart,
+    /// The lane with the most quota left per hour until its reset.
+    Pace,
+}
+
+impl Routing {
+    /// The name used in the configuration file and the log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Routing::Order => "order",
+            Routing::Smart => "smart",
+            Routing::Pace => "pace",
+        }
+    }
 }
 
 /// Ordered lane names per role (fail-over order).
@@ -312,6 +338,7 @@ struct RawRun {
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
     min_remaining: Option<f64>,
+    routing: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -405,7 +432,19 @@ fn policy_settings(raw: &RawPolicy) -> Result<PolicySettings, ConfigError> {
     if !(0.0..=1.0).contains(&min_remaining) {
         return Err(invalid("policy.min_remaining", "use a number from 0 to 1"));
     }
-    Ok(PolicySettings { min_remaining })
+    Ok(PolicySettings {
+        min_remaining,
+        routing: routing_of(raw.routing.as_deref())?,
+    })
+}
+
+fn routing_of(text: Option<&str>) -> Result<Routing, ConfigError> {
+    match text.unwrap_or("order") {
+        "order" => Ok(Routing::Order),
+        "smart" => Ok(Routing::Smart),
+        "pace" => Ok(Routing::Pace),
+        _ => Err(invalid("policy.routing", "use order, smart or pace")),
+    }
 }
 
 fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, ConfigError> {
@@ -878,6 +917,7 @@ pub fn to_toml(config: &Config) -> String {
         },
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
+            routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
         },
         ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
         roles: OutRoles {
@@ -970,6 +1010,8 @@ struct OutRun {
 #[derive(Serialize)]
 struct OutPolicy {
     min_remaining: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<Routing>,
 }
 
 #[derive(Serialize)]
@@ -1165,6 +1207,7 @@ model = "deepseek-flash"
         assert_eq!(config.run.check, None);
         assert!(config.run.resume_sessions);
         assert_eq!(config.policy.min_remaining, 0.05);
+        assert_eq!(config.policy.routing, Routing::Order);
         assert_eq!(config.lanes["deepseek"].bin, "codex");
         assert_eq!(config.lanes["plan"].effort, Effort::Medium);
         assert_eq!(config.roles.planner, ["plan"]);
@@ -1288,6 +1331,50 @@ model = "deepseek-flash"
                 .min_remaining,
             1.0
         );
+    }
+
+    #[test]
+    fn routing_defaults_to_order_and_reads_the_other_modes() {
+        for (text, expected) in [
+            (with(""), Routing::Order),
+            (with("\n[policy]\nrouting = \"order\""), Routing::Order),
+            (with("\n[policy]\nrouting = \"smart\""), Routing::Smart),
+            (with("\n[policy]\nrouting = \"pace\""), Routing::Pace),
+        ] {
+            assert_eq!(
+                parse(&text, false).unwrap().policy.routing,
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_routing_mode_is_refused_with_a_clear_message() {
+        let error = parse(&with("\n[policy]\nrouting = \"fastest\""), false).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "policy.routing: use order, smart or pace"
+        );
+    }
+
+    #[test]
+    fn to_toml_writes_routing_only_when_it_is_not_order() {
+        let config = parse(EXAMPLE, false).unwrap();
+        assert!(!to_toml(&config).contains("routing"));
+
+        for mode in [Routing::Smart, Routing::Pace] {
+            let mut changed = config.clone();
+            changed.policy.routing = mode;
+            let text = to_toml(&changed);
+
+            assert!(
+                text.contains(&format!("routing = \"{}\"", mode.name())),
+                "{text}"
+            );
+            assert_eq!(parse(&text, false).unwrap(), changed);
+        }
     }
 
     #[test]
