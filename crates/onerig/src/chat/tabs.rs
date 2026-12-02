@@ -408,8 +408,8 @@ impl Screen {
                 Ok(false)
             }
             CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
-            CommandAction::Raw(lane) => {
-                self.request_raw(index, lane);
+            CommandAction::Raw { lane, copass } => {
+                self.request_raw(index, lane, copass);
                 Ok(false)
             }
             CommandAction::Memory => {
@@ -680,12 +680,12 @@ impl Screen {
 
     /// `/raw`: plans the session and leaves it for the event loop to run, or
     /// says why it cannot.
-    fn request_raw(&mut self, index: usize, lane: Option<String>) {
+    fn request_raw(&mut self, index: usize, lane: Option<String>, copass: bool) {
         if let Some(line) = self.busy_line(index) {
             self.say_to(index, &line);
             return;
         }
-        match self.tabs[index].prepare_raw(lane.as_deref()) {
+        match self.tabs[index].prepare_raw(lane.as_deref(), copass) {
             Ok(run) => {
                 let label = format!("raw {} in progress", run.plan.lane);
                 self.tabs[index].chat.main_busy = Some(label);
@@ -757,12 +757,19 @@ impl Screen {
             tab.chat.main_busy = None;
         }
         self.decline_queued_remote();
+        let (back, record) = match run.plan.handover {
+            raw::Handover::Onerig => (
+                format!("back from {lane} ({harness}), exit {code}"),
+                format!("raw {lane} ({harness}), exit {code}"),
+            ),
+            raw::Handover::Copass => (
+                format!("back from {lane} via copass, exit {code}"),
+                format!("raw {lane} via copass, exit {code}"),
+            ),
+        };
         if let Some(tab) = self.tabs.get_mut(index) {
-            tab.append_record(TranscriptEntry::System {
-                text: format!("raw {lane} ({harness}), exit {code}"),
-            });
-            tab.chat
-                .push_system(&format!("back from {lane} ({harness}), exit {code}"));
+            tab.append_record(TranscriptEntry::System { text: record });
+            tab.chat.push_system(&back);
             tab.chat.push_lines(
                 changed
                     .into_iter()
@@ -2172,7 +2179,12 @@ mod tests {
         screen.active = 0;
         screen.tabs[1].chat.main_busy = Some("run".into());
 
-        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: false,
+            })
+            .unwrap();
 
         assert!(screen.raw_pending.is_none());
         assert!(
@@ -2185,7 +2197,12 @@ mod tests {
         );
 
         screen.tabs[1].chat.main_busy = None;
-        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: false,
+            })
+            .unwrap();
 
         assert!(screen.raw_pending.is_none());
         assert!(
@@ -2200,7 +2217,12 @@ mod tests {
         let lane = screen.tabs[0].config.lanes.get_mut("w1").unwrap();
         lane.harness = onerig_core::config::HarnessKind::Command;
         lane.command = vec!["/bin/true".into()];
-        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: false,
+            })
+            .unwrap();
         assert!(screen.raw_pending.is_none());
     }
 
@@ -2377,7 +2399,12 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let mut control = TestControl::new();
 
-        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: false,
+            })
+            .unwrap();
         let pending = screen.raw_pending.take().expect("a raw plan");
         screen.execute_raw(&mut terminal, &mut control, pending);
 
@@ -2448,7 +2475,12 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let mut control = TestControl::new();
 
-        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: false,
+            })
+            .unwrap();
         assert_eq!(
             screen.tabs[0].chat.main_busy.as_deref(),
             Some("raw w1 in progress")
@@ -2463,5 +2495,122 @@ mod tests {
         assert!(passed.contains("sess-1"), "{passed}");
         let after = dir.read_state().unwrap();
         assert!(after.session.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_copass_runs_with_the_worker_session_and_leaves_the_kept_one_alone() {
+        use crate::raw::{PATH_LOCK, PathGuard};
+        use onerig_core::plan::{Plan, Task};
+        use onerig_core::store::{Phase, RunDir, TaskSession, WorkerSession};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = PATH_LOCK.lock().unwrap();
+        let case = fixture(vec![]);
+        let bin = tempfile::tempdir().unwrap();
+        let args = bin.path().join("copass-args.txt");
+        let copass = bin.path().join("copass");
+        std::fs::write(
+            &copass,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&copass, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = PathGuard::prepend(&[bin.path()]);
+        let marker = case.base.data_home.join("lane-ran.txt");
+        std::fs::create_dir_all(&case.base.data_home).unwrap();
+        let script = harness_script(case._tmp.path(), &marker, 0);
+        let mut base = case.base.clone();
+        claude_lane(&mut base, &script);
+        onerig_core::worktree::Git::new()
+            .ensure_excluded(&base.main_repo)
+            .unwrap();
+        let run_id = "20261202-101010-abcd";
+        let dir = RunDir::create(&base.main_repo, run_id).unwrap();
+        let mut state = raw::state_for_tests(&base.main_repo);
+        state.run_id = run_id.into();
+        state.phase = Phase::Paused;
+        state.lane = Some("w1".into());
+        state.task_index = Some(1);
+        state.attempt = Some(1);
+        state.session = Some(TaskSession {
+            lane: "w1".into(),
+            id: "kept-1".into(),
+            account: None,
+            usage: Default::default(),
+        });
+        state.last_worker_session = Some(WorkerSession {
+            lane: "w1".into(),
+            account: None,
+            id: "ses-1".into(),
+        });
+        dir.write_state(&state).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![Task {
+                id: "t1".into(),
+                title: "Do it".into(),
+                instructions: "Do it.".into(),
+                acceptance: vec!["Done".into()],
+                lane: None,
+                from_owner: false,
+            }],
+        })
+        .unwrap();
+        let session = SessionDir::create(&base.main_repo, "raw-copass").unwrap();
+        let mut tab = Tab::new(&base, session, false).unwrap();
+        tab.append_record(TranscriptEntry::Run {
+            run: run_id.into(),
+            from_owner: false,
+        });
+        let mut screen = Screen::new(base.clone(), vec![tab]);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut control = TestControl::new();
+
+        screen
+            .handle_action(CommandAction::Raw {
+                lane: None,
+                copass: true,
+            })
+            .unwrap();
+        let pending = screen.raw_pending.take().unwrap_or_else(|| {
+            panic!("no raw plan: {:?}", screen.tabs[0].chat.lines);
+        });
+        assert!(
+            pending
+                .run
+                .plan
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("model m")
+        );
+        screen.execute_raw(&mut terminal, &mut control, pending);
+
+        let passed = std::fs::read_to_string(&args).unwrap();
+        if !passed.contains("--session") {
+            panic!("the recorded copass arguments were: {passed}");
+        }
+        assert!(passed.contains("ses-1"), "{passed}");
+        assert!(passed.contains("--to\nclaude-code"), "{passed}");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("back from w1 via copass, exit 1"), "{lines}");
+        assert!(
+            screen.tabs[0].transcript.iter().any(
+                |record| matches!(&record.entry, TranscriptEntry::System { text }
+                    if text == "raw w1 via copass, exit 1")
+            ),
+            "{:?}",
+            screen.tabs[0].transcript
+        );
+        // copass revives the worker's own session, so the kept one stays.
+        let after = dir.read_state().unwrap();
+        assert_eq!(
+            after.session.as_ref().map(|session| session.id.as_str()),
+            Some("kept-1")
+        );
+        assert!(!marker.exists(), "the lane's own program did not run");
     }
 }

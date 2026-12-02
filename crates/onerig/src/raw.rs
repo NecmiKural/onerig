@@ -12,7 +12,7 @@ use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
-use onerig_core::config::{Config, HarnessKind, Lane};
+use onerig_core::config::{Config, HarnessKind, Lane, RawHandover};
 use onerig_core::plan::Plan;
 use onerig_core::prompt::{self, Previous, WorkerPrompt};
 use onerig_core::shadow::{Shadow, ShadowError};
@@ -24,6 +24,10 @@ const CMD_PROMPT_LIMIT: usize = 6_000;
 /// Linux takes at most 128 KiB per argument; leave room for the rest.
 const PROMPT_LIMIT: usize = 100 * 1024;
 const READ_FIRST: &str = "Read {} first; it holds this task and what was done.";
+/// copass's program name, found on `PATH`.
+const COPASS: &str = "copass";
+/// The goal copass shows when there is no run to point at.
+const CLEAN_GOAL: &str = "Continue the work in this repository.";
 
 /// What a raw session is planned from.
 pub struct RawContext<'a> {
@@ -36,6 +40,9 @@ pub struct RawContext<'a> {
     pub plain_folder: bool,
     /// The tab's session id, for the note when no run is in progress.
     pub session: Option<&'a str>,
+    /// `Some` when this one `/raw` asked for a hand-over; `None` follows
+    /// `[raw] handover`.
+    pub handover: Option<Handover>,
     pub run: Option<RunContext>,
 }
 
@@ -47,6 +54,27 @@ pub struct RunContext {
     pub prompt: Option<String>,
     /// Where that hand-over was written.
     pub handover: Option<PathBuf>,
+    /// The plan's task count; 0 when there is no plan to read.
+    pub tasks: usize,
+}
+
+/// How `/raw` hands the work over to an agent (build step 15b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Handover {
+    /// The hand-over onerig's planner wrote (step 15).
+    #[default]
+    Onerig,
+    /// copass builds it from the worker's own session (step 15b).
+    Copass,
+}
+
+impl From<RawHandover> for Handover {
+    fn from(value: RawHandover) -> Handover {
+        match value {
+            RawHandover::Onerig => Handover::Onerig,
+            RawHandover::Copass => Handover::Copass,
+        }
+    }
 }
 
 /// What `/raw` will start.
@@ -67,6 +95,7 @@ pub struct RawPlan {
     pub note: Option<String>,
     pub kept_session: Option<String>,
     pub run_id: Option<String>,
+    pub handover: Handover,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +108,13 @@ pub enum RawError {
     NoInteractive { lane: String, harness: &'static str },
     #[error("there is no worker lane to open raw")]
     NoWorker,
+    #[error("copass is not installed; npm install -g @necmikural/copass (Node 22.5 or later)")]
+    NoCopass,
+    #[error(
+        "copass is not installed; npm install -g @necmikural/copass (Node 22.5 or later); \
+         /raw without copass is [raw] handover = \"onerig\""
+    )]
+    NoCopassDefault,
     #[error(transparent)]
     Lock(#[from] LockError),
     #[error(transparent)]
@@ -94,15 +130,34 @@ pub fn plan(lane: Option<&str>, ctx: &RawContext<'_>) -> Result<RawPlan, RawErro
     if lane.is_off() {
         return Err(RawError::LaneOff(name));
     }
-    if !has_interactive(lane.harness) {
+    let Some(agent) = copass_agent(lane.harness) else {
         return Err(RawError::NoInteractive {
             lane: name,
             harness: lane.harness.name(),
         });
-    }
+    };
     let (prompt, handover) = prompt_for(ctx);
+    let choice = ctx
+        .handover
+        .unwrap_or_else(|| Handover::from(ctx.config.raw.handover));
+    let folder = folder_for(ctx);
+    match choice {
+        Handover::Onerig => onerig_plan(name, lane, ctx, &prompt, handover, folder),
+        Handover::Copass => copass_plan(name, lane, agent, ctx, folder),
+    }
+}
+
+/// The lane's own screen, with onerig's hand-over as the first message.
+fn onerig_plan(
+    name: String,
+    lane: &Lane,
+    ctx: &RawContext<'_>,
+    prompt: &str,
+    handover: Option<PathBuf>,
+    folder: PathBuf,
+) -> Result<RawPlan, RawError> {
     let program = PathBuf::from(&lane.bin);
-    let first = first_message(&prompt, handover.as_deref(), &program, cfg!(windows));
+    let first = first_message(prompt, handover.as_deref(), &program, cfg!(windows));
     let kept = kept_session(ctx, &name, lane);
     let agy = lane.harness == HarnessKind::Agy;
     let message = if agy { "" } else { first.as_str() };
@@ -131,10 +186,55 @@ pub fn plan(lane: Option<&str>, ctx: &RawContext<'_>) -> Result<RawPlan, RawErro
         env_remove: spawn.env_remove,
         files: spawn.files,
         dirs: spawn.dirs,
-        folder: folder_for(ctx),
+        folder,
         note,
         kept_session: kept,
         run_id: ctx.run.as_ref().map(|run| run.state.run_id.clone()),
+        handover: Handover::Onerig,
+    })
+}
+
+/// copass starts the lane's agent with its own hand-over; onerig only passes
+/// the folder, the agent, the session to read back and the goal.
+fn copass_plan(
+    name: String,
+    lane: &Lane,
+    agent: &'static str,
+    ctx: &RawContext<'_>,
+    folder: PathBuf,
+) -> Result<RawPlan, RawError> {
+    if onerig_core::process::which(Path::new(COPASS)).is_none() {
+        return Err(match ctx.handover {
+            Some(Handover::Copass) => RawError::NoCopass,
+            _ => RawError::NoCopassDefault,
+        });
+    }
+    // The lane's environment still applies: copass starts the agent as its
+    // child, so an account folder or gateway must reach it.
+    let spawn = interactive_spawn(&name, lane, ctx.data_home, None, None, "").ok_or_else(|| {
+        RawError::NoInteractive {
+            lane: name.clone(),
+            harness: lane.harness.name(),
+        }
+    })?;
+    let source = copass_source(ctx, lane);
+    let goal = safe_goal(&copass_goal(ctx));
+    let args = copass_args(&folder, agent, source.as_ref(), &goal);
+    Ok(RawPlan {
+        lane: name.clone(),
+        harness: lane.harness.name(),
+        program: PathBuf::from(COPASS),
+        args,
+        env: spawn.env_set,
+        env_remove: spawn.env_remove,
+        files: spawn.files,
+        dirs: spawn.dirs,
+        folder,
+        note: copass_note(&name, lane, agent),
+        // copass revives the worker's own session; the kept one is left as is.
+        kept_session: None,
+        run_id: ctx.run.as_ref().map(|run| run.state.run_id.clone()),
+        handover: Handover::Copass,
     })
 }
 
@@ -224,6 +324,7 @@ pub fn prepare_run(repo: &Path, run_id: &str) -> Option<RunContext> {
         state,
         prompt,
         handover,
+        tasks: plan.as_ref().map_or(0, |plan| plan.tasks.len()),
     })
 }
 
@@ -332,15 +433,123 @@ fn choose_lane(given: Option<&str>, ctx: &RawContext<'_>) -> Result<String, RawE
         .ok_or(RawError::NoWorker)
 }
 
-fn has_interactive(harness: HarnessKind) -> bool {
-    matches!(
-        harness,
-        HarnessKind::Claude
-            | HarnessKind::Codex
-            | HarnessKind::OpenCode
-            | HarnessKind::Pi
-            | HarnessKind::Agy
+/// copass's name for a harness; `None` for the lanes step 15 refuses.
+fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
+    match harness {
+        HarnessKind::Claude => Some("claude-code"),
+        HarnessKind::Codex => Some("codex"),
+        HarnessKind::OpenCode => Some("opencode"),
+        HarnessKind::Pi => Some("pi"),
+        HarnessKind::Agy => Some("antigravity"),
+        HarnessKind::Command | HarnessKind::Fake => None,
+    }
+}
+
+/// copass starts the agent from `PATH`, so a lane's model and own program are
+/// not used; the tab says so before its screen is left.
+fn copass_note(name: &str, lane: &Lane, agent: &str) -> Option<String> {
+    let mut ignored = Vec::new();
+    if let Some(model) = &lane.model {
+        ignored.push(format!("model {model}"));
+    }
+    if lane.bin != lane.harness.name() {
+        ignored.push(format!("program {}", lane.bin));
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "copass starts {agent} from PATH; it does not use lane {name}'s {}",
+        ignored.join(" and ")
+    ))
+}
+
+/// What onerig tells copass about the session to read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopassSource {
+    /// The last worker's own session, when it ran on this lane's account.
+    Session(String),
+    /// Otherwise the agent it ran as, so copass reads that agent's newest
+    /// session in the folder rather than an unfinished onerig run.
+    Agent(&'static str),
+}
+
+/// copass ranks print-mode sessions last and matches every worktree, so
+/// onerig names the session or its agent instead of letting copass choose.
+fn copass_source(ctx: &RawContext<'_>, lane: &Lane) -> Option<CopassSource> {
+    let run = ctx.run.as_ref()?;
+    let worker = run.state.last_worker_session.as_ref();
+    if let Some(worker) = worker
+        && worker.account == lane.account
+    {
+        return Some(CopassSource::Session(worker.id.clone()));
+    }
+    let worker_lane = worker
+        .map(|worker| worker.lane.as_str())
+        .or(run.state.lane.as_deref())?;
+    let harness = ctx
+        .config
+        .lanes
+        .get(worker_lane)
+        .or_else(|| {
+            run.state
+                .lane
+                .as_ref()
+                .and_then(|name| ctx.config.lanes.get(name))
+        })?
+        .harness;
+    Some(CopassSource::Agent(copass_agent(harness)?))
+}
+
+/// The copass command line; every part is one argument, never a shell.
+fn copass_args(
+    folder: &Path,
+    agent: &str,
+    source: Option<&CopassSource>,
+    goal: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "--dir".to_string(),
+        folder.display().to_string(),
+        "--to".to_string(),
+        agent.to_string(),
+        "--no-copy".to_string(),
+        "--exclude".to_string(),
+        "onerig".to_string(),
+    ];
+    match source {
+        Some(CopassSource::Session(id)) => args.extend(["--session".into(), id.clone()]),
+        Some(CopassSource::Agent(agent)) => args.extend(["--from".into(), agent.to_string()]),
+        None => {}
+    }
+    args.extend(["--goal".into(), goal.to_string()]);
+    args
+}
+
+/// The goal copass shows as the owner's own words: no planner text, only the
+/// task, the run and the hand-over's path.
+fn copass_goal(ctx: &RawContext<'_>) -> String {
+    let Some(run) = &ctx.run else {
+        return CLEAN_GOAL.to_string();
+    };
+    let (Some(index), Some(handover)) = (run.state.task_index, run.handover.as_ref()) else {
+        return CLEAN_GOAL.to_string();
+    };
+    format!(
+        "Continue task {index} of {} of onerig run {}; onerig's hand-over, written by its \
+         planner, is in {}.",
+        run.tasks,
+        run.state.run_id,
+        handover.display()
     )
+}
+
+/// copass prints the goal as the owner typed it, and it must survive cmd.exe:
+/// no quote, `%` or line break.
+fn safe_goal(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '%' | '\r' | '\n'))
+        .collect()
 }
 
 fn interactive_spawn(
@@ -560,6 +769,56 @@ impl Drop for SignalHold {
     fn drop(&mut self) {}
 }
 
+/// Tests that put a stand-in `copass` on `PATH` hold this, so one temporary
+/// `PATH` cannot race another.
+#[cfg(all(test, unix))]
+pub(crate) static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Replaces `PATH` for as long as it lives; the holder must keep `PATH_LOCK`.
+#[cfg(all(test, unix))]
+pub(crate) struct PathGuard {
+    old: Option<std::ffi::OsString>,
+}
+
+#[cfg(all(test, unix))]
+impl PathGuard {
+    /// Puts `dirs` before the current `PATH`.
+    pub(crate) fn prepend(dirs: &[&Path]) -> PathGuard {
+        let old = std::env::var_os("PATH");
+        let mut paths: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+        paths.extend(std::env::split_paths(&old.clone().unwrap_or_default()));
+        PathGuard::set(&paths, old)
+    }
+
+    /// Uses only `dirs`.
+    pub(crate) fn replace(dirs: &[&Path]) -> PathGuard {
+        let old = std::env::var_os("PATH");
+        let paths: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+        PathGuard::set(&paths, old)
+    }
+
+    fn set(paths: &[PathBuf], old: Option<std::ffi::OsString>) -> PathGuard {
+        let path = std::env::join_paths(paths).unwrap();
+        // SAFETY: the holder of PATH_LOCK keeps every other test out while
+        // the process-wide environment is changed.
+        unsafe { std::env::set_var("PATH", path) };
+        PathGuard { old }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard is dropped before PATH_LOCK is released.
+        unsafe {
+            match &self.old {
+                Some(old) => std::env::set_var("PATH", old),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn state_for_tests(worktree: &Path) -> State {
     use std::collections::BTreeMap;
@@ -588,6 +847,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         last_output_tail: String::new(),
         last_steps: Vec::new(),
         session: None,
+        last_worker_session: None,
         job_seq: 0,
         lanes: BTreeMap::new(),
         usage: BTreeMap::new(),
@@ -643,6 +903,7 @@ model = "deepseek-flash"
             repo,
             plain_folder: false,
             session: Some("s1"),
+            handover: None,
             run: None,
         }
     }
@@ -667,6 +928,7 @@ model = "deepseek-flash"
             state: state(Path::new("/w")),
             prompt: Some(prompt.to_string()),
             handover: Some(Path::new("/w/.onerig/handover.md").to_path_buf()),
+            tasks: 1,
         }
     }
 
@@ -883,11 +1145,370 @@ command = ["/bin/true"]
                 error.to_string().contains("no interactive screen"),
                 "{error}"
             );
+            let mut copass = ctx(&cfg, Path::new("/repo"), data.path());
+            copass.handover = Some(Handover::Copass);
+            let error = plan(Some(lane), &copass).unwrap_err();
+            assert!(
+                error.to_string().contains("no interactive screen"),
+                "{error}"
+            );
         }
         assert!(matches!(
             plan(Some("missing"), &base).unwrap_err(),
             RawError::UnknownLane(_)
         ));
+    }
+
+    #[test]
+    fn copass_names_every_harness_the_way_it_knows_it() {
+        assert_eq!(copass_agent(HarnessKind::Claude), Some("claude-code"));
+        assert_eq!(copass_agent(HarnessKind::Codex), Some("codex"));
+        assert_eq!(copass_agent(HarnessKind::OpenCode), Some("opencode"));
+        assert_eq!(copass_agent(HarnessKind::Pi), Some("pi"));
+        assert_eq!(copass_agent(HarnessKind::Agy), Some("antigravity"));
+        assert_eq!(copass_agent(HarnessKind::Command), None);
+        assert_eq!(copass_agent(HarnessKind::Fake), None);
+    }
+
+    #[test]
+    fn the_copass_command_line_always_excludes_onerig_and_ends_with_the_goal() {
+        let session = copass_args(
+            Path::new("/w"),
+            "claude-code",
+            Some(&CopassSource::Session("ses-1".into())),
+            "Continue task 1 of 2.",
+        );
+        assert_eq!(
+            session,
+            [
+                "--dir",
+                "/w",
+                "--to",
+                "claude-code",
+                "--no-copy",
+                "--exclude",
+                "onerig",
+                "--session",
+                "ses-1",
+                "--goal",
+                "Continue task 1 of 2."
+            ]
+        );
+
+        let from = copass_args(
+            Path::new("/w"),
+            "codex",
+            Some(&CopassSource::Agent("codex")),
+            "Continue the work in this repository.",
+        );
+        assert_eq!(&from[7..9], ["--from", "codex"]);
+
+        let none = copass_args(Path::new("/w"), "pi", None, "goal");
+        assert_eq!(
+            none,
+            [
+                "--dir",
+                "/w",
+                "--to",
+                "pi",
+                "--no-copy",
+                "--exclude",
+                "onerig",
+                "--goal",
+                "goal"
+            ]
+        );
+    }
+
+    #[test]
+    fn copass_gets_the_last_worker_session_only_on_the_lanes_own_account() {
+        use onerig_core::store::WorkerSession;
+
+        let text = format!(
+            "{LANES}\n[lanes.acct]\nharness = \"claude\"\nmodel = \"sonnet\"\naccount = \"work\"\n"
+        );
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("hello");
+        run.state.last_worker_session = Some(WorkerSession {
+            lane: "deepseek".into(),
+            account: Some("work".into()),
+            id: "ses-1".into(),
+        });
+        base.run = Some(run);
+
+        // Same account: copass is given the session to read.
+        assert_eq!(
+            copass_source(&base, &cfg.lanes["acct"]),
+            Some(CopassSource::Session("ses-1".into()))
+        );
+        // Another account: only the last worker's harness, so copass finds
+        // that agent's log.
+        assert_eq!(
+            copass_source(&base, &cfg.lanes["work"]),
+            Some(CopassSource::Agent("codex"))
+        );
+
+        // No worker session, but the run's lane names the last worker.
+        let run = base.run.as_mut().unwrap();
+        run.state.last_worker_session = None;
+        run.state.lane = Some("deepseek".into());
+        assert_eq!(
+            copass_source(&base, &cfg.lanes["work"]),
+            Some(CopassSource::Agent("codex"))
+        );
+
+        // No run at all: nothing more than the exclude.
+        let empty = ctx(&cfg, Path::new("/repo"), data.path());
+        assert_eq!(copass_source(&empty, &cfg.lanes["work"]), None);
+    }
+
+    #[test]
+    fn the_copass_goal_names_the_task_the_run_and_the_hand_over() {
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("planner text that copass must not show");
+        run.state.run_id = "r1".into();
+        run.state.task_index = Some(2);
+        run.tasks = 3;
+        base.run = Some(run);
+
+        let goal = copass_goal(&base);
+
+        assert_eq!(
+            goal,
+            "Continue task 2 of 3 of onerig run r1; onerig's hand-over, written by its planner, \
+             is in /w/.onerig/handover.md."
+        );
+        assert!(!goal.contains("planner text"), "{goal}");
+    }
+
+    #[test]
+    fn without_a_run_or_a_hand_over_the_copass_goal_is_the_plain_one() {
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        assert_eq!(copass_goal(&base), "Continue the work in this repository.");
+
+        let mut waiting = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("hello");
+        run.handover = None;
+        run.prompt = None;
+        waiting.run = Some(run);
+        assert_eq!(
+            copass_goal(&waiting),
+            "Continue the work in this repository."
+        );
+    }
+
+    #[test]
+    fn the_copass_goal_has_no_quote_percent_or_line_break() {
+        assert_eq!(safe_goal("a \"b\" 'c' 50% x\ny\r\nz"), "a b c 50 xyz");
+        assert_eq!(safe_goal(CLEAN_GOAL), CLEAN_GOAL);
+    }
+
+    #[test]
+    fn a_copass_note_names_the_model_and_the_program_copass_ignores() {
+        let cfg = config(LANES);
+        let lane = &cfg.lanes["work"];
+
+        let note = copass_note("work", lane, "claude-code").unwrap();
+        assert!(note.contains("model sonnet"), "{note}");
+        assert!(note.contains("claude-code"), "{note}");
+        assert!(!note.contains("program"), "{note}");
+
+        let mut custom = lane.clone();
+        custom.model = None;
+        custom.bin = "/opt/agents/claude".into();
+        let note = copass_note("work", &custom, "claude-code").unwrap();
+        assert!(note.contains("program /opt/agents/claude"), "{note}");
+        assert!(!note.contains("model"), "{note}");
+
+        let mut plain = lane.clone();
+        plain.model = None;
+        assert_eq!(copass_note("work", &plain, "claude-code"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_copass_names_the_install_and_the_option_that_asked() {
+        let _lock = PATH_LOCK.lock().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let _path = PathGuard::replace(&[empty.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        base.handover = Some(Handover::Copass);
+
+        let error = plan(None, &base).unwrap_err();
+
+        assert!(matches!(error, RawError::NoCopass), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("npm install -g @necmikural/copass"),
+            "{message}"
+        );
+        assert!(!message.contains("handover ="), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_copass_that_was_the_default_also_names_the_way_back() {
+        let _lock = PATH_LOCK.lock().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let _path = PathGuard::replace(&[empty.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let cfg = config(&format!("{LANES}\n[raw]\nhandover = \"copass\"\n"));
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        let error = plan(None, &base).unwrap_err();
+
+        assert!(matches!(error, RawError::NoCopassDefault), "{error}");
+        assert!(
+            error.to_string().contains("[raw] handover = \"onerig\""),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copass_runs_attached_with_the_lanes_environment_and_reports_its_exit() {
+        use onerig_core::store::WorkerSession;
+
+        let _lock = PATH_LOCK.lock().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let args_file = bin.path().join("args.txt");
+        let env_file = bin.path().join("env.txt");
+        script(
+            bin.path(),
+            "copass",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > '{}'\nexit 1",
+                args_file.display(),
+                env_file.display()
+            ),
+        );
+        let _path = PathGuard::prepend(&[bin.path()]);
+        let text = format!(
+            "{LANES}\n[lanes.acct]\nharness = \"claude\"\nmodel = \"sonnet\"\naccount = \"work\"\n"
+        );
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("planner text");
+        run.state.run_id = "r1".into();
+        run.state.worktree = folder.path().to_path_buf();
+        run.state.task_index = Some(1);
+        run.state.last_worker_session = Some(WorkerSession {
+            lane: "acct".into(),
+            account: Some("work".into()),
+            id: "ses-1".into(),
+        });
+        run.handover = Some(folder.path().join(".onerig/handover.md"));
+        base.run = Some(run);
+        base.handover = Some(Handover::Copass);
+
+        let plan = plan(Some("acct"), &base).unwrap();
+
+        assert_eq!(plan.program, Path::new("copass"));
+        assert_eq!(plan.handover, Handover::Copass);
+        assert_eq!(plan.folder, folder.path());
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| pair[0] == "--dir" && pair[1] == folder.path().display().to_string())
+        );
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| pair == ["--to", "claude-code"])
+        );
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| pair == ["--exclude", "onerig"])
+        );
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| pair == ["--session", "ses-1"])
+        );
+        assert!(
+            plan.args.windows(2).any(|pair| pair[0] == "--goal"
+                && pair[1].contains("Continue task 1 of 1 of onerig run r1"))
+        );
+        assert!(plan.kept_session.is_none());
+        assert!(plan.note.as_deref().unwrap().contains("model sonnet"));
+
+        // The environment is the lane's, as for step 15's raw session.
+        let job = onerig_core::runner::Job {
+            role: onerig_core::runner::Role::Worker,
+            prompt: "hi".into(),
+            cwd: folder.path().to_path_buf(),
+            run_dir: folder.path().to_path_buf(),
+            raw_log: folder.path().join("raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+        };
+        let lane = onerig_core::adapter::claude::Claude::new(&cfg.lanes["acct"], data.path());
+        let lane_spawn = lane.spawn(&job);
+        assert_eq!(plan.env, lane_spawn.env_set);
+        assert_eq!(plan.env_remove, lane_spawn.env_remove);
+
+        let code = run_attached(&plan).unwrap();
+
+        assert_eq!(code, 1);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let expected: String = plan.args.iter().map(|arg| format!("{arg}\n")).collect();
+        assert_eq!(recorded, expected);
+        let expected_dir =
+            onerig_core::config::account_home(data.path(), HarnessKind::Claude, "work");
+        assert_eq!(
+            std::fs::read_to_string(&env_file).unwrap(),
+            expected_dir.display().to_string()
+        );
+        assert!(expected_dir.is_dir(), "the account folder is created first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copass_is_the_default_when_the_configuration_says_so() {
+        let _lock = PATH_LOCK.lock().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "copass", "exit 0");
+        let _path = PathGuard::prepend(&[bin.path()]);
+        let cfg = config(&format!("{LANES}\n[raw]\nhandover = \"copass\"\n"));
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        let plan = plan(Some("work"), &base).unwrap();
+
+        assert_eq!(plan.handover, Handover::Copass);
+        assert_eq!(
+            plan.args,
+            [
+                "--dir",
+                "/repo",
+                "--to",
+                "claude-code",
+                "--no-copy",
+                "--exclude",
+                "onerig",
+                "--goal",
+                "Continue the work in this repository."
+            ]
+        );
+        assert!(
+            !plan
+                .args
+                .iter()
+                .any(|arg| arg == "--session" || arg == "--from")
+        );
     }
 
     #[test]
@@ -984,6 +1605,7 @@ command = ["/bin/true"]
             repo,
             plain_folder: false,
             session: None,
+            handover: None,
             run: prepare_run(repo, "r1"),
         };
 
@@ -1016,6 +1638,7 @@ command = ["/bin/true"]
             repo,
             plain_folder: false,
             session: None,
+            handover: None,
             run: prepare_run(repo, "r1"),
         };
         let plan = plan(Some("work"), &context).unwrap();
@@ -1119,6 +1742,7 @@ command = ["/bin/true"]
             note: None,
             kept_session: None,
             run_id: None,
+            handover: Handover::Onerig,
         };
         let pid = std::process::id() as libc::c_int;
         // The signal goes only once the script runs, so the handler is in
@@ -1160,6 +1784,7 @@ command = ["/bin/true"]
             repo: &folder,
             plain_folder: true,
             session: None,
+            handover: None,
             run: None,
         };
         let plan = plan(Some("work"), &ctx).unwrap();

@@ -20,7 +20,8 @@ use crate::runner::{
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
     LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
-    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession, money,
+    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession, WorkerSession,
+    money,
 };
 use crate::worktree::{Committed, Git, GitError, worktree_path};
 
@@ -334,6 +335,7 @@ fn new_state(
         last_output_tail: String::new(),
         last_steps: Vec::new(),
         session: None,
+        last_worker_session: None,
         job_seq: 0,
         lanes: BTreeMap::new(),
         usage: BTreeMap::new(),
@@ -828,6 +830,7 @@ impl<'a> Machine<'a> {
         state.last_output_tail.clear();
         state.last_steps.clear();
         state.session = None;
+        state.last_worker_session = None;
         state.last_end = None;
         state.approved = false;
         self.set_phase(Phase::Executing);
@@ -1041,14 +1044,22 @@ impl<'a> Machine<'a> {
         self.job_steps = steps;
         self.job_had_output = had_output;
         if let Some(id) = session {
+            let account = self
+                .config
+                .lanes
+                .get(lane)
+                .and_then(|lane| lane.account.clone());
+            // copass reads this one back by its id, so a pause must not lose
+            // it even though the resumable session is cleared there.
+            self.state.last_worker_session = Some(WorkerSession {
+                lane: lane.to_string(),
+                account: account.clone(),
+                id: id.clone(),
+            });
             self.state.session = Some(TaskSession {
                 lane: lane.to_string(),
                 id,
-                account: self
-                    .config
-                    .lanes
-                    .get(lane)
-                    .and_then(|lane| lane.account.clone()),
+                account,
                 usage,
             });
             self.save()?;

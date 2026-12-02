@@ -219,6 +219,7 @@ mod tests {
             last_output_tail: String::new(),
             last_steps: Vec::new(),
             session: None,
+            last_worker_session: None,
             job_seq: 0,
             lanes: BTreeMap::<String, LaneMark>::new(),
             usage: BTreeMap::new(),

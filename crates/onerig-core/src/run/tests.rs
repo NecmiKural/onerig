@@ -521,6 +521,36 @@ fn an_approved_task_clears_the_session_for_the_next_task() {
     assert_eq!(jobs[0]["resume"], Value::Null);
     assert_eq!(jobs[1]["resume"], Value::Null);
     assert_eq!(finished.state.session, None);
+    // The last worker's own session is the pointer copass gets, so the next
+    // task's worker replaces the one before.
+    assert_eq!(
+        finished
+            .state
+            .last_worker_session
+            .as_ref()
+            .map(|session| session.id.as_str()),
+        Some("ses_two")
+    );
+}
+
+#[test]
+fn an_approved_task_forgets_the_previous_tasks_last_worker_session() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            work_session("w1", "a.txt", "ses_one"),
+            approve(),
+            fail("w1", "quota"),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    assert_eq!(finished.state.session, None);
+    assert!(finished.state.last_worker_session.is_none());
 }
 
 #[test]
@@ -594,6 +624,16 @@ fn a_pause_while_executing_clears_the_session_and_resume_starts_cold() {
     stopper.join().unwrap();
     assert_eq!(paused(&first).reason, PauseReason::Interrupted);
     assert_eq!(first.state.session, None);
+    // The pointer copass uses outlives the pause the resumable session does
+    // not survive.
+    assert_eq!(
+        first
+            .state
+            .last_worker_session
+            .as_ref()
+            .map(|session| (session.lane.as_str(), session.id.as_str())),
+        Some(("w1", "ses_one"))
+    );
     f.stop.clear_stop();
 
     let second = f.resume();
