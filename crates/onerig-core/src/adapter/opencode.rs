@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use super::{
     Adapter, Output, Spawn, add_account_env, append_schema_instruction, classify_error_text,
-    exit_message, json_lines, prepend_role, structured_or_done,
+    exit_message, json_lines, prepend_role, structured_or_done, usd_micros,
 };
 use crate::config::{HarnessKind, Lane};
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
 
 /// The provider name onerig adds to OpenCode's configuration for a gateway.
 const GATEWAY_PROVIDER: &str = "onerig-gateway";
@@ -251,6 +251,7 @@ impl Adapter for OpenCode {
                 events
             }
             Some("tool_use") => tool_event(&value["part"]).into_iter().collect(),
+            Some("step_finish") => step_usage(&value["part"]).into_iter().collect(),
             Some("text") => value["part"]["text"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
@@ -279,6 +280,10 @@ impl Adapter for OpenCode {
             &AUTH_SIGNS,
             exit_message("opencode ended without finishing its turn", output),
         )
+    }
+
+    fn reports_cost(&self) -> bool {
+        true
     }
 }
 
@@ -327,6 +332,21 @@ fn is_opencode_model(line: &str) -> bool {
     !provider.is_empty()
         && !model.is_empty()
         && line.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// A `step_finish` part reports that step's usage. No captured fixture has a
+/// usage yet, so the field names (`tokens.input`, `output`, `cache.read`,
+/// `cache.write` and `cost`) are unchecked until the live run shows them.
+fn step_usage(part: &Value) -> Option<HarnessEvent> {
+    let tokens = &part["tokens"];
+    tokens.as_object()?;
+    Some(HarnessEvent::Usage(Usage {
+        input: tokens["input"].as_u64().unwrap_or(0),
+        output: tokens["output"].as_u64().unwrap_or(0),
+        cache_read: tokens["cache"]["read"].as_u64().unwrap_or(0),
+        cache_write: tokens["cache"]["write"].as_u64().unwrap_or(0),
+        cost_micros: part["cost"].as_f64().and_then(usd_micros),
+    }))
 }
 
 fn tool_event(part: &Value) -> Option<HarnessEvent> {
@@ -391,6 +411,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -411,6 +432,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -431,6 +453,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -762,6 +785,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_step_finish_reports_the_steps_tokens_and_cost_from_its_part() {
+        let adapter = opencode();
+        let step = json!({
+            "type": "step_finish",
+            "part": {
+                "type": "step-finish",
+                "tokens": {
+                    "input": 120,
+                    "output": 30,
+                    "cache": { "read": 50, "write": 10 },
+                },
+                "cost": 0.001234,
+            },
+        })
+        .to_string();
+        let fixture = TASK
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "step_finish")
+            .unwrap();
+
+        assert_eq!(
+            adapter.parse(&step),
+            [HarnessEvent::Usage(Usage {
+                input: 120,
+                output: 30,
+                cache_read: 50,
+                cache_write: 10,
+                cost_micros: Some(1_234),
+            })]
+        );
+        assert!(!adapter.parse(fixture).iter().any(usage_event));
+        assert!(adapter.reports_cost());
+    }
+
+    fn usage_event(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::Usage(_))
     }
 
     #[test]

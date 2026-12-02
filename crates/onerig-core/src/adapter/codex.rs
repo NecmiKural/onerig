@@ -19,7 +19,7 @@ const PARSER: TagParser = TagParser {
     parse_step: item_event,
 };
 use crate::config::{CodexProvider, HarnessKind, Lane};
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
 
 /// DeepSeek documents its Codex integration for this version and later.
 const MIN_VERSION: (u64, u64) = (0, 164);
@@ -300,6 +300,9 @@ impl Adapter for Codex {
             }
             return events;
         }
+        if value["type"] == "turn.completed" {
+            return turn_usage(&value["usage"]).into_iter().collect();
+        }
         PARSER.parse(&self.model, line)
     }
 
@@ -313,6 +316,21 @@ impl Adapter for Codex {
             .unwrap_or_else(|| exit_message("codex ended without finishing its turn", output));
         classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message)
     }
+}
+
+/// Codex's `input_tokens` includes the cached part, so the cached tokens are
+/// moved to `cache_read` and only the rest counts as plain input.
+fn turn_usage(usage: &Value) -> Option<HarnessEvent> {
+    usage.as_object()?;
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
+    Some(HarnessEvent::Usage(Usage {
+        input: input.saturating_sub(cached),
+        output: usage["output_tokens"].as_u64().unwrap_or(0),
+        cache_read: cached,
+        cache_write: 0,
+        cost_micros: None,
+    }))
 }
 
 fn schema_file_path(job: &Job) -> PathBuf {
@@ -422,6 +440,7 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         Codex::new("deepseek", &lane, Path::new("/data"))
     }
@@ -444,6 +463,7 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         Codex::new("gateway", &lane, Path::new("/data"))
     }
@@ -462,6 +482,7 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         Codex::new("gpt", &lane, Path::new("/data"))
     }
@@ -715,6 +736,36 @@ mod tests {
         assert!(
             matches!(outcome, Outcome::Done { text, structured: None } if text.starts_with("Implemented `subtract(a, b)`"))
         );
+    }
+
+    #[test]
+    fn the_captured_turn_reports_its_usage_with_cached_tokens_apart() {
+        let adapter = codex();
+        let turn = TASK
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "turn.completed")
+            .unwrap();
+        let item = TASK
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "item.completed")
+            .unwrap();
+
+        assert_eq!(
+            adapter.parse(turn),
+            [HarnessEvent::Usage(Usage {
+                input: 15_476,
+                output: 1_859,
+                cache_read: 62_848,
+                cache_write: 0,
+                cost_micros: None,
+            })]
+        );
+        assert!(!adapter.parse(item).iter().any(usage_event));
+        assert!(!adapter.reports_cost());
+    }
+
+    fn usage_event(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::Usage(_))
     }
 
     #[test]

@@ -1134,6 +1134,7 @@ mod tests {
                 accept_vendor_terms_risk: false,
                 bin: "agy".into(),
                 script: None,
+                price: None,
             },
         );
         assert!(lane_summary(&cfg, "off").contains("agy/off"));

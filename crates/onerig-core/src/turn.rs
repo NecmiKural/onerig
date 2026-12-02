@@ -667,6 +667,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             std::path::Path::new("/data"),
         );

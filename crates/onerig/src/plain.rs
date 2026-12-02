@@ -17,6 +17,8 @@ pub fn line(record: &LogRecord) -> Option<String> {
         ),
         // A session id is state, not something a person reads in the stream.
         LogEntry::Harness(HarnessEvent::Session { .. }) => return None,
+        // Usage is counted in totals (step 14a, part 2), not printed line by line.
+        LogEntry::Harness(HarnessEvent::Usage(_)) => return None,
         LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
         LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
     };
@@ -135,8 +137,8 @@ fn harness_text(event: &HarnessEvent) -> String {
             .collect(),
         HarnessEvent::Tool { name, detail } => format!("tool {name} {detail}"),
         HarnessEvent::Blocked { command } => format!("blocked   {command}"),
-        // Printed by no caller: `line` stops at a session event above.
-        HarnessEvent::Session { .. } => String::new(),
+        // Printed by no caller: `line` stops at a session or usage event above.
+        HarnessEvent::Session { .. } | HarnessEvent::Usage(_) => String::new(),
     }
 }
 

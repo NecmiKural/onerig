@@ -33,6 +33,41 @@ pub struct Job {
     pub persist: bool,
 }
 
+/// The tokens a job reported and, when the harness says, what it cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Millionths of a dollar; `None` when the harness reports no cost.
+    pub cost_micros: Option<u64>,
+}
+
+impl Usage {
+    /// Adds another usage of the same job; a cost stays known while either side knows one.
+    pub fn add(&mut self, other: Usage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cost_micros = match (self.cost_micros, other.cost_micros) {
+            (Some(mine), Some(theirs)) => Some(mine.saturating_add(theirs)),
+            (known, None) | (None, known) => known,
+        };
+    }
+
+    /// No tokens and no cost: the harness told onerig nothing it can count.
+    pub fn is_all_zero(&self) -> bool {
+        self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.cost_micros.unwrap_or(0) == 0
+    }
+}
+
 /// What a harness reports while a job runs, reduced to what onerig shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -42,6 +77,7 @@ pub enum HarnessEvent {
     Text { text: String },
     Tool { name: String, detail: String },
     Blocked { command: String },
+    Usage(Usage),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,5 +216,97 @@ mod tests {
             json!({ "type": "tool", "name": "edit", "detail": "src/http.rs" })
         );
         assert_eq!(text, HarnessEvent::Text { text: "hi".into() });
+    }
+
+    #[test]
+    fn a_usage_event_is_written_with_its_fields() {
+        let usage = HarnessEvent::Usage(Usage {
+            input: 6,
+            output: 514,
+            cache_read: 15_414,
+            cache_write: 1_291,
+            cost_micros: Some(11_857),
+        });
+
+        assert_eq!(
+            serde_json::to_value(&usage).unwrap(),
+            json!({
+                "type": "usage",
+                "input": 6,
+                "output": 514,
+                "cache_read": 15_414,
+                "cache_write": 1_291,
+                "cost_micros": 11_857,
+            })
+        );
+        let read: HarnessEvent = serde_json::from_value(json!({
+            "type": "usage",
+            "input": 6,
+            "output": 514,
+            "cache_read": 15_414,
+            "cache_write": 1_291,
+            "cost_micros": 11_857,
+        }))
+        .unwrap();
+        assert_eq!(read, usage);
+    }
+
+    #[test]
+    fn usage_adds_tokens_and_keeps_a_cost_known_on_either_side() {
+        let mut total = Usage {
+            input: 2,
+            output: 3,
+            cache_read: 5,
+            cache_write: 7,
+            cost_micros: Some(11),
+        };
+        total.add(Usage {
+            input: 13,
+            output: 17,
+            cache_read: 19,
+            cache_write: 23,
+            cost_micros: None,
+        });
+        total.add(Usage {
+            cost_micros: Some(29),
+            ..Usage::default()
+        });
+
+        assert_eq!(
+            total,
+            Usage {
+                input: 15,
+                output: 20,
+                cache_read: 24,
+                cache_write: 30,
+                cost_micros: Some(40),
+            }
+        );
+    }
+
+    #[test]
+    fn a_usage_with_no_tokens_and_no_cost_is_all_zero() {
+        assert!(Usage::default().is_all_zero());
+        assert!(
+            Usage {
+                cost_micros: Some(0),
+                ..Usage::default()
+            }
+            .is_all_zero()
+        );
+        assert!(
+            !Usage {
+                input: 1,
+                ..Usage::default()
+            }
+            .is_all_zero()
+        );
+        assert!(
+            !Usage {
+                cost_micros: Some(1),
+                ..Usage::default()
+            }
+            .is_all_zero()
+        );
     }
 }

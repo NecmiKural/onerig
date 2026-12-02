@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Adapter, Output, Spawn, classify_error_text, json_lines};
+use super::{Adapter, Output, Spawn, classify_error_text, json_lines, usd_micros};
 use crate::config::Lane;
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
 
 const QUOTA_SIGNS: [&str; 7] = [
     "peruserthrottled",
@@ -188,6 +188,11 @@ impl Adapter for Pi {
             Some("agent_start") => Some(HarnessEvent::Started {
                 model: Some(self.model.clone()),
             }),
+            // The same usage repeats on message_update, turn_end and agent_end;
+            // only the assistant's own message_end counts, once per turn.
+            Some("message_end") if value["message"]["role"] == "assistant" => {
+                message_usage(&value["message"]["usage"])
+            }
             _ => None,
         };
         event.into_iter().collect()
@@ -215,6 +220,22 @@ impl Adapter for Pi {
             });
         classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message)
     }
+
+    fn reports_cost(&self) -> bool {
+        true
+    }
+}
+
+/// `message_end` carries the turn's usage; pi's proxy may report it all zero.
+fn message_usage(usage: &Value) -> Option<HarnessEvent> {
+    usage.as_object()?;
+    Some(HarnessEvent::Usage(Usage {
+        input: usage["input"].as_u64().unwrap_or(0),
+        output: usage["output"].as_u64().unwrap_or(0),
+        cache_read: usage["cacheRead"].as_u64().unwrap_or(0),
+        cache_write: usage["cacheWrite"].as_u64().unwrap_or(0),
+        cost_micros: usage["cost"]["total"].as_f64().and_then(usd_micros),
+    }))
 }
 
 fn first_line(stdout: &[String]) -> String {
@@ -289,6 +310,7 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: true,
             script: None,
+            price: None,
             base_url: Some("http://127.0.0.1:4143/v1".into()),
         }
     }
@@ -696,7 +718,11 @@ mod tests {
     fn the_captured_stream_starts_once_names_every_tool_and_ends_with_the_assistants_text() {
         let pi = pi();
 
-        let events: Vec<HarnessEvent> = LIVE.lines().flat_map(|line| pi.parse(line)).collect();
+        let events: Vec<HarnessEvent> = LIVE
+            .lines()
+            .flat_map(|line| pi.parse(line))
+            .filter(|event| !matches!(event, HarnessEvent::Usage(_)))
+            .collect();
         let outcome = pi.outcome(&job(), &text_out(LIVE, Some(0)));
 
         // A six-tool task: pi opens each turn with a message_start, but onerig
@@ -728,6 +754,89 @@ mod tests {
             matches!(&outcome, Outcome::Done { text, .. }
                 if text.starts_with("Implemented the requested changes")),
             "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn only_an_assistant_message_end_reports_usage() {
+        let pi = pi();
+        let message = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "usage": {
+                    "input": 11,
+                    "output": 22,
+                    "cacheRead": 33,
+                    "cacheWrite": 44,
+                    "cost": { "total": 0.001234 },
+                },
+            },
+        })
+        .to_string();
+        let repeated = |kind: &str| {
+            json!({
+                "type": kind,
+                "message": {
+                    "role": "assistant",
+                    "usage": { "input": 11, "output": 22, "cacheRead": 33, "cacheWrite": 44 },
+                },
+                "usage": { "input": 11, "output": 22, "cacheRead": 33, "cacheWrite": 44 },
+            })
+            .to_string()
+        };
+        let user = json!({
+            "type": "message_end",
+            "message": { "role": "user", "usage": { "input": 11, "output": 22 } },
+        })
+        .to_string();
+
+        assert_eq!(
+            pi.parse(&message),
+            [HarnessEvent::Usage(Usage {
+                input: 11,
+                output: 22,
+                cache_read: 33,
+                cache_write: 44,
+                cost_micros: Some(1_234),
+            })]
+        );
+        assert!(pi.parse(&user).is_empty());
+        assert!(pi.parse(&repeated("message_update")).is_empty());
+        assert!(pi.parse(&repeated("turn_end")).is_empty());
+        assert!(pi.parse(&repeated("agent_end")).is_empty());
+        assert!(pi.reports_cost());
+    }
+
+    #[test]
+    fn the_captured_streams_assistant_usage_adds_up_to_nothing() {
+        let pi = pi();
+        let mut total = Usage::default();
+        let mut counted = 0;
+        for line in LIVE.lines() {
+            for event in pi.parse(line) {
+                if let HarnessEvent::Usage(usage) = event {
+                    total.add(usage);
+                    counted += 1;
+                }
+            }
+        }
+
+        let assistant_ends = LIVE
+            .lines()
+            .filter(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["type"] == "message_end" && value["message"]["role"] == "assistant"
+            })
+            .count();
+        assert_eq!(counted, assistant_ends);
+        assert_eq!(
+            total,
+            Usage {
+                cost_micros: Some(0),
+                ..Usage::default()
+            }
         );
     }
 

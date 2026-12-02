@@ -3,10 +3,12 @@
 
 use serde_json::Value;
 
-use super::{Adapter, Output, Spawn, add_account_env, exit_message, json_lines, role_prompt};
+use super::{
+    Adapter, Output, Spawn, add_account_env, exit_message, json_lines, role_prompt, usd_micros,
+};
 use crate::config::{Effort, HarnessKind, Lane};
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
 };
 
 /// Variables that would make a child act as part of another Claude Code
@@ -246,7 +248,13 @@ impl Adapter for Claude {
                 events
             }
             (Some("assistant"), _) => content_events(&value["message"]["content"]),
-            (Some("result"), _) => denial_events(&value["permission_denials"]),
+            (Some("result"), _) => {
+                let mut events = denial_events(&value["permission_denials"]);
+                if let Some(usage) = result_usage(&value) {
+                    events.push(usage);
+                }
+                events
+            }
             _ => Vec::new(),
         }
     }
@@ -260,6 +268,10 @@ impl Adapter for Claude {
             Some(result) => from_result(job, result),
             None => classify_message(exit_message("claude ended without a result", output)),
         }
+    }
+
+    fn reports_cost(&self) -> bool {
+        true
     }
 }
 
@@ -297,6 +309,20 @@ fn denial_events(denials: &Value) -> Vec<HarnessEvent> {
                 .to_string(),
         })
         .collect()
+}
+
+/// The result line carries the job's tokens and the list price of the work.
+/// The per-message usage on assistant lines is not added: the result sums it.
+fn result_usage(result: &Value) -> Option<HarnessEvent> {
+    result["usage"].as_object()?;
+    let usage = &result["usage"];
+    Some(HarnessEvent::Usage(Usage {
+        input: usage["input_tokens"].as_u64().unwrap_or(0),
+        output: usage["output_tokens"].as_u64().unwrap_or(0),
+        cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+        cost_micros: result["total_cost_usd"].as_f64().and_then(usd_micros),
+    }))
 }
 
 fn content_events(content: &Value) -> Vec<HarnessEvent> {
@@ -418,6 +444,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -438,6 +465,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -458,6 +486,7 @@ mod tests {
                 quota_group: None,
                 accept_vendor_terms_risk: false,
                 script: None,
+                price: None,
             },
             Path::new("/data"),
         )
@@ -573,6 +602,7 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
+            price: None,
         };
         let xhigh = Claude::new(&lane(Effort::Xhigh, false), Path::new("/data"))
             .spawn(&job(Role::Planner, None));
@@ -622,6 +652,10 @@ mod tests {
 
     fn line(value: Value) -> String {
         value.to_string()
+    }
+
+    fn usage_event(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::Usage(_))
     }
 
     #[test]
@@ -747,8 +781,41 @@ mod tests {
                     name: "Read".into(),
                     detail: "/work/toy/test_calc.py".into()
                 },
+                HarnessEvent::Usage(Usage {
+                    input: 6,
+                    output: 514,
+                    cache_read: 15_414,
+                    cache_write: 1_291,
+                    cost_micros: Some(11_857),
+                }),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_result_line_reports_usage() {
+        let adapter = claude();
+        let result = PLAN
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "result")
+            .unwrap();
+        let assistant = PLAN
+            .lines()
+            .find(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "assistant")
+            .unwrap();
+
+        assert_eq!(
+            adapter.parse(result),
+            [HarnessEvent::Usage(Usage {
+                input: 6,
+                output: 514,
+                cache_read: 15_414,
+                cache_write: 1_291,
+                cost_micros: Some(11_857),
+            })]
+        );
+        assert!(!adapter.parse(assistant).iter().any(usage_event));
+        assert!(adapter.reports_cost());
     }
 
     #[test]
