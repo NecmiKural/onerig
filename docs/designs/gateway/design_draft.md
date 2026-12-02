@@ -343,7 +343,8 @@ would turn a group-out 429 into an onerig idle `Timeout` instead of
   `onerig`. For any other gateway they send `onerig` as today (magpie,
   LiteLLM). When the token cannot be read they send `onerig`, and the
   gateway's 401 shows the problem.
-- The key is found once, when `lanes::adapter_for` builds the adapter
+- The key is found once, when the binary's `adapter_for`
+  (`crates/onerig/src/lanes.rs`) builds the adapter
   (`gateway::key_for(base_url, data_home)`), and given to the adapter as a
   value, so `spawn()` stays pure and its tests keep comparing `env_set`
   exactly. The token lasts across restarts, so a key found at build time
@@ -442,10 +443,12 @@ At 10 MiB it is renamed to `log.1.jsonl`, replacing the older one.
   binary's `data_dir` (`main.rs`), moves into `onerig-core` beside
   `worktree::data_home`, so onerig and the companion always pick the same
   folder.
-- `lanes::adapter_for` finds the key for gateway lanes and gives it to the
-  `claude`, `codex` and `opencode` adapters (`adapter/claude.rs`,
-  `adapter/codex.rs`, `adapter/opencode.rs`), which put it where they put
-  `onerig` today.
+- The `claude`, `codex` and `opencode` adapters (`adapter/claude.rs`,
+  `adapter/codex.rs`, `adapter/opencode.rs`) take the gateway key as a
+  value and put it where they put `onerig` today.
+
+31a, in the `onerig` binary: `adapter_for` (`crates/onerig/src/lanes.rs`)
+finds the key with `gateway::key_for` and gives it to those adapters.
 
 31b:
 
