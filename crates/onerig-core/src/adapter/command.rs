@@ -194,6 +194,7 @@ mod tests {
     use super::*;
     use crate::config::{Effort, HarnessKind, Mode};
     use crate::runner::{FailureKind, Role};
+    #[cfg(unix)]
     use std::sync::Mutex;
 
     fn lane_with(command: &[&str], probe: Option<&[&str]>) -> Lane {
