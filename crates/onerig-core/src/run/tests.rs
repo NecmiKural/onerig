@@ -388,11 +388,17 @@ fn a_revise_resumes_the_same_lane_with_the_short_prompt() {
     assert!(short.contains("- a.txt: Use b."));
     assert!(short.ends_with("Make these changes in the same directory, then stop.\n"));
 
+    // The path's spelling differs by platform (Windows mixes separators), so
+    // the run and the file name are what is checked.
     let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
-    assert!(
-        short.contains(&dir.handover_path(1, 2).display().to_string()),
-        "{short}"
-    );
+    let handover = dir.handover_path(1, 2);
+    let file_name = handover.file_name().unwrap().to_string_lossy();
+    let context = short
+        .lines()
+        .find(|line| line.starts_with("Full context"))
+        .unwrap();
+    assert!(context.contains(&finished.run_id), "{short}");
+    assert!(context.ends_with(file_name.as_ref()), "{short}");
     assert_eq!(
         std::fs::read_to_string(dir.resumed_path(1, 2)).unwrap(),
         short
