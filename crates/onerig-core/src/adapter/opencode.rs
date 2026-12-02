@@ -204,6 +204,9 @@ impl Adapter for OpenCode {
         if job.role == Role::Worker {
             args.push("--auto");
         }
+        if let Some(id) = job.resume.as_deref() {
+            args.extend(["--session", id]);
+        }
         let mut prompt = prepend_role(job.role, &job.prompt);
         if let Some(schema) = job.schema {
             append_schema_instruction(&mut prompt, schema);
@@ -224,20 +227,27 @@ impl Adapter for OpenCode {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
-        let event = match value["type"].as_str() {
-            Some("step_start") => Some(HarnessEvent::Started {
-                model: Some(self.model.clone()),
-            }),
-            Some("tool_use") => tool_event(&value["part"]),
+        match value["type"].as_str() {
+            Some("step_start") => {
+                let mut events = vec![HarnessEvent::Started {
+                    model: Some(self.model.clone()),
+                }];
+                if let Some(id) = value["sessionID"].as_str() {
+                    events.push(HarnessEvent::Session { id: id.to_string() });
+                }
+                events
+            }
+            Some("tool_use") => tool_event(&value["part"]).into_iter().collect(),
             Some("text") => value["part"]["text"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| HarnessEvent::Text {
                     text: t.to_string(),
-                }),
-            _ => None,
-        };
-        event.into_iter().collect()
+                })
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn outcome(&self, job: &Job, output: &Output) -> Outcome {
@@ -403,6 +413,10 @@ mod tests {
     }
 
     fn job(role: Role, schema: Option<&'static str>) -> Job {
+        job_with(role, schema, None)
+    }
+
+    fn job_with(role: Role, schema: Option<&'static str>, resume: Option<&str>) -> Job {
         Job {
             role,
             prompt: "the task".into(),
@@ -410,6 +424,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema,
+            resume: resume.map(str::to_string),
+            persist: false,
         }
     }
 
@@ -514,6 +530,18 @@ mod tests {
         let stdin = planner.stdin.unwrap();
         assert!(stdin.starts_with("You are the planner"));
         assert!(stdin.contains("JSON Schema"));
+    }
+
+    #[test]
+    fn a_resumed_worker_adds_the_session_flag_to_the_full_command() {
+        let cold = opencode().spawn(&job(Role::Worker, None));
+        let resumed = opencode().spawn(&job_with(Role::Worker, None, Some("ses_123")));
+
+        let split = resumed.args.len() - 2;
+        assert_eq!(&resumed.args[..split], cold.args.as_slice());
+        assert_eq!(&resumed.args[split..], ["--session", "ses_123"]);
+        assert_eq!(resumed.env_set, cold.env_set);
+        assert_eq!(resumed.stdin, cold.stdin);
     }
 
     #[test]
@@ -671,12 +699,18 @@ mod tests {
                 HarnessEvent::Started {
                     model: Some("opencode-go/deepseek-v4.1-flash".into()),
                 },
+                HarnessEvent::Session {
+                    id: "ses_dd5ef5d5affeOtx6MlDV0QzbII".into(),
+                },
                 HarnessEvent::Tool {
                     name: "read".into(),
                     detail: "/work/Cargo.toml".into(),
                 },
                 HarnessEvent::Started {
                     model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                },
+                HarnessEvent::Session {
+                    id: "ses_dd5ef5d5affeOtx6MlDV0QzbII".into(),
                 },
                 HarnessEvent::Text {
                     text: "0.2.3".into(),

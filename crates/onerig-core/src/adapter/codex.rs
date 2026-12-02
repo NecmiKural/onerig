@@ -230,27 +230,28 @@ impl Adapter for Codex {
             Role::Worker => "workspace-write",
             Role::Planner | Role::Reviewer => "read-only",
         };
-        let mut args = vec![
-            "exec".to_string(),
-            "--json".to_string(),
-            "--skip-git-repo-check".to_string(),
-        ];
+        let mut args = match job.resume.as_deref() {
+            Some(id) => vec!["exec".to_string(), "resume".to_string(), id.to_string()],
+            None => vec!["exec".to_string()],
+        };
+        args.extend(["--json".to_string(), "--skip-git-repo-check".to_string()]);
         match self.provider {
             CodexProvider::Openai => {
-                args.extend([
-                    "--ignore-user-config".to_string(),
-                    "--ephemeral".to_string(),
-                ]);
+                args.push("--ignore-user-config".to_string());
+                if !(job.role == Role::Worker && job.persist) {
+                    args.push("--ephemeral".to_string());
+                }
             }
             // These lanes bring their own `CODEX_HOME` config and must read it.
             CodexProvider::Deepseek | CodexProvider::Gateway => {}
         }
-        args.extend([
-            "--sandbox".to_string(),
-            sandbox.to_string(),
-            "--model".to_string(),
-            self.model.clone(),
-        ]);
+        // `exec resume` has no `--sandbox`; its config override works there.
+        if job.resume.is_some() {
+            args.extend(["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]);
+        } else {
+            args.extend(["--sandbox".to_string(), sandbox.to_string()]);
+        }
+        args.extend(["--model".to_string(), self.model.clone()]);
         let mut files = Vec::new();
         match self.provider {
             CodexProvider::Deepseek | CodexProvider::Gateway => {
@@ -279,6 +280,18 @@ impl Adapter for Codex {
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if value["type"] == "thread.started" {
+            let mut events = vec![HarnessEvent::Started {
+                model: Some(self.model.clone()),
+            }];
+            if let Some(id) = value["thread_id"].as_str() {
+                events.push(HarnessEvent::Session { id: id.to_string() });
+            }
+            return events;
+        }
         PARSER.parse(&self.model, line)
     }
 
@@ -435,6 +448,10 @@ mod tests {
     }
 
     fn job() -> Job {
+        job_with(None, false)
+    }
+
+    fn job_with(resume: Option<&str>, persist: bool) -> Job {
         Job {
             role: Role::Worker,
             prompt: "the task".into(),
@@ -442,6 +459,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema: None,
+            resume: resume.map(str::to_string),
+            persist,
         }
     }
 
@@ -480,6 +499,61 @@ mod tests {
         assert!(config.starts_with("model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n"));
         assert!(config.contains("base_url = \"https://api.deepseek.com/\"\nwire_api = \"responses\"\nenv_key = \"DEEPSEEK_API_KEY\"\n"));
         assert!(!config.contains("sk-"));
+    }
+
+    #[test]
+    fn a_resumed_worker_moves_to_exec_resume_and_replaces_the_sandbox_flag() {
+        let resumed = codex().spawn(&job_with(Some("th_123"), true));
+
+        assert_eq!(
+            resumed.args,
+            [
+                "exec",
+                "resume",
+                "th_123",
+                "--json",
+                "--skip-git-repo-check",
+                "-c",
+                "sandbox_mode=\"workspace-write\"",
+                "--model",
+                "deepseek-flash",
+                "-",
+            ]
+        );
+        assert_eq!(resumed.stdin.as_deref(), Some("the task"));
+        assert_eq!(
+            resumed.env_set,
+            [("CODEX_HOME".to_string(), home().display().to_string())]
+        );
+    }
+
+    #[test]
+    fn a_persisted_openai_worker_drops_ephemeral_and_a_resumed_one_keeps_the_rest() {
+        let adapter = codex_with(CodexProvider::Openai, "gpt-5.4");
+        let cold = adapter.spawn(&job());
+        let persisted = adapter.spawn(&job_with(None, true));
+        let resumed = adapter.spawn(&job_with(Some("th_123"), true));
+
+        assert!(cold.args.contains(&"--ephemeral".to_string()));
+        assert!(!persisted.args.contains(&"--ephemeral".to_string()));
+        assert!(persisted.args.contains(&"--ignore-user-config".to_string()));
+        assert!(!resumed.args.contains(&"--ephemeral".to_string()));
+        assert!(resumed.args.contains(&"--ignore-user-config".to_string()));
+        assert_eq!(&resumed.args[..3], ["exec", "resume", "th_123"]);
+        assert_eq!(resumed.args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn planner_and_reviewer_sessions_are_never_persisted() {
+        for role in [Role::Planner, Role::Reviewer] {
+            let spawn = codex_with(CodexProvider::Openai, "gpt-5.4").spawn(&Job {
+                role,
+                persist: true,
+                ..job()
+            });
+
+            assert!(spawn.args.contains(&"--ephemeral".to_string()), "{role:?}");
+        }
     }
 
     #[test]
@@ -571,6 +645,12 @@ mod tests {
             events[0],
             HarnessEvent::Started {
                 model: Some("deepseek-flash".into())
+            }
+        );
+        assert_eq!(
+            events[1],
+            HarnessEvent::Session {
+                id: "01a209c1-0785-7a00-8701-3ef42f1c5e75".into()
             }
         );
         assert!(events.contains(&HarnessEvent::Tool {

@@ -15,6 +15,8 @@ pub fn line(record: &LogRecord) -> Option<String> {
             "blocked   {}: {command}",
             record.lane.as_deref().unwrap_or("?")
         ),
+        // A session id is state, not something a person reads in the stream.
+        LogEntry::Harness(HarnessEvent::Session { .. }) => return None,
         LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
         LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
     };
@@ -130,6 +132,8 @@ fn harness_text(event: &HarnessEvent) -> String {
             .collect(),
         HarnessEvent::Tool { name, detail } => format!("tool {name} {detail}"),
         HarnessEvent::Blocked { command } => format!("blocked   {command}"),
+        // Printed by no caller: `line` stops at a session event above.
+        HarnessEvent::Session { .. } => String::new(),
     }
 }
 
@@ -184,6 +188,20 @@ mod tests {
             lane: lane.map(str::to_string),
             entry,
         }
+    }
+
+    #[test]
+    fn a_session_event_prints_nothing() {
+        let session = record(
+            Some(1),
+            Some(2),
+            Some("claude"),
+            LogEntry::Harness(HarnessEvent::Session {
+                id: "ses_123".into(),
+            }),
+        );
+
+        assert_eq!(line(&session), None);
     }
 
     #[test]

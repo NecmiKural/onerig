@@ -751,6 +751,8 @@ impl<'a> Machine<'a> {
             run_dir: self.log.dir.path().to_path_buf(),
             raw_log: self.log.dir.raw_log_path(self.state.job_seq),
             schema,
+            resume: None,
+            persist: false,
         };
         let (task, attempt) = (self.state.task_index, self.state.attempt);
         let mut texts: Vec<String> = Vec::new();

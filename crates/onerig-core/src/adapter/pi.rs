@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{Adapter, Output, Spawn, classify_error_text, json_lines};
 use crate::config::Lane;
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport};
+use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role};
 
 const QUOTA_SIGNS: [&str; 7] = [
     "peruserthrottled",
@@ -134,27 +134,35 @@ impl Adapter for Pi {
         // A worker sees only onerig's prompt: none of the owner's skills,
         // extensions, MCP servers, templates or AGENTS.md files, and no
         // trust-gated files of a cloned project.
-        let args = [
-            "--mode",
-            "json",
-            "--no-session",
-            "--no-skills",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-prompt-templates",
-            "--no-context-files",
-            "--no-approve",
-            "--provider",
-            PROVIDER,
-            "--model",
-            &self.model,
-            "--tools",
-            TOOLS,
-            FINAL_MESSAGE,
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
+        let persist = job.role == Role::Worker && job.persist;
+        let mut args: Vec<String> = ["--mode", "json"].iter().map(|a| a.to_string()).collect();
+        if persist {
+            args.extend(["--session-dir".to_string(), self.home.display().to_string()]);
+        } else {
+            args.push("--no-session".to_string());
+        }
+        if let Some(id) = job.resume.as_deref() {
+            args.extend(["--session".to_string(), id.to_string()]);
+        }
+        args.extend(
+            [
+                "--no-skills",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--no-approve",
+                "--provider",
+                PROVIDER,
+                "--model",
+                &self.model,
+                "--tools",
+                TOOLS,
+            ]
+            .iter()
+            .map(|arg| arg.to_string()),
+        );
+        args.push(FINAL_MESSAGE.to_string());
         Spawn {
             stdin: Some(job.prompt.clone()),
             ..self.command(args)
@@ -166,6 +174,9 @@ impl Adapter for Pi {
             return Vec::new();
         };
         let event = match value["type"].as_str() {
+            Some("session") => value["id"]
+                .as_str()
+                .map(|id| HarnessEvent::Session { id: id.to_string() }),
             // pi 1.5.0 puts a tool's arguments in `tool_execution_start`; its
             // `tool_execution_end` carries only the result. Counting both would
             // print every tool twice, so the line comes from the start.
@@ -286,6 +297,10 @@ mod tests {
     }
 
     fn job() -> Job {
+        job_with(None, false)
+    }
+
+    fn job_with(resume: Option<&str>, persist: bool) -> Job {
         Job {
             role: Role::Worker,
             prompt: "the task".into(),
@@ -293,6 +308,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema: None,
+            resume: resume.map(str::to_string),
+            persist,
         }
     }
 
@@ -377,6 +394,65 @@ mod tests {
     }
 
     #[test]
+    fn a_persisted_worker_keeps_its_session_in_the_lane_directory() {
+        let spawn = pi().spawn(&job_with(None, true));
+
+        assert!(!spawn.args.iter().any(|a| a == "--no-session"));
+        assert!(
+            spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["--session-dir", home().to_str().unwrap()])
+        );
+        assert_eq!(
+            spawn.env_set,
+            [(
+                "PI_CODING_AGENT_DIR".to_string(),
+                home().display().to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_resumed_worker_adds_only_the_session_flags_to_a_persisted_spawn() {
+        let cold = pi().spawn(&job_with(None, true));
+        let resumed = pi().spawn(&job_with(Some("01a22f44"), true));
+
+        let at = resumed
+            .args
+            .windows(2)
+            .position(|pair| pair == ["--session", "01a22f44"])
+            .unwrap();
+        let mut without = resumed.args.clone();
+        without.drain(at..at + 2);
+        assert_eq!(without, cold.args);
+        assert_eq!(resumed.stdin, cold.stdin);
+        assert_eq!(resumed.files, cold.files);
+    }
+
+    #[test]
+    fn planner_and_reviewer_sessions_are_never_persisted() {
+        for role in [Role::Planner, Role::Reviewer] {
+            let spawn = pi().spawn(&Job {
+                role,
+                persist: true,
+                ..job()
+            });
+
+            assert!(spawn.args.iter().any(|a| a == "--no-session"), "{role:?}");
+            assert!(!spawn.args.iter().any(|a| a == "--session-dir"));
+        }
+    }
+
+    #[test]
+    fn an_unpersisted_worker_keeps_no_session() {
+        let spawn = pi().spawn(&job_with(None, false));
+
+        assert!(spawn.args.iter().any(|a| a == "--no-session"));
+        assert!(!spawn.args.iter().any(|a| a == "--session-dir"));
+    }
+
+    #[test]
     fn probe_runs_version_then_list_models_with_the_lane_directory() {
         let spawns = pi().probe_spawns();
 
@@ -434,6 +510,19 @@ mod tests {
             .to_string()
         };
 
+        assert_eq!(
+            adapter.parse(
+                &json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "01a22f44-9aa8-77c8-8851-a30c8d453803",
+                })
+                .to_string()
+            ),
+            [HarnessEvent::Session {
+                id: "01a22f44-9aa8-77c8-8851-a30c8d453803".into()
+            }]
+        );
         assert_eq!(
             adapter.parse(&tool("read", json!({"path": "/w/a.rs"}))),
             [HarnessEvent::Tool {
@@ -622,6 +711,9 @@ mod tests {
         assert_eq!(
             events,
             [
+                HarnessEvent::Session {
+                    id: "01a22f44-9aa8-77c8-8851-a30c8d453803".into(),
+                },
                 started,
                 tool("ls", "."),
                 tool("read", "calc.py"),
