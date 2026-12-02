@@ -610,6 +610,7 @@ mod tests {
     }
 
     /// The signal tests change a process-wide disposition.
+    #[cfg(unix)]
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const LANES: &str = r#"

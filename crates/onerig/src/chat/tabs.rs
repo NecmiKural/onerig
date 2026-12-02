@@ -2095,16 +2095,19 @@ mod tests {
         assert!(screen.raw_pending.is_none());
     }
 
+    #[cfg(unix)]
     struct TestControl {
         events: Vec<&'static str>,
     }
 
+    #[cfg(unix)]
     impl TestControl {
         fn new() -> TestControl {
             TestControl { events: Vec::new() }
         }
     }
 
+    #[cfg(unix)]
     impl ScreenControl for TestControl {
         fn set_mouse(&mut self, _on: bool) {}
 
