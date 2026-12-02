@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn an_openai_account_lane_uses_its_own_codex_home_and_drops_api_keys() {
         let adapter = codex_account("work");
-        let home = Path::new("/data").join("onerig/accounts/codex/work");
+        let home = crate::config::account_home(Path::new("/data"), HarnessKind::Codex, "work");
         let value = home.display().to_string();
 
         let spawn = adapter.spawn(&job());

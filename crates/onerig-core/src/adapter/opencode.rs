@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn an_account_lane_points_jobs_and_probes_at_its_own_data_home() {
         let adapter = opencode_account("work");
-        let home = Path::new("/data").join("onerig/accounts/opencode/work");
+        let home = crate::config::account_home(Path::new("/data"), HarnessKind::OpenCode, "work");
         let value = home.display().to_string();
 
         let job_spawn = adapter.spawn(&job(Role::Worker, None));
