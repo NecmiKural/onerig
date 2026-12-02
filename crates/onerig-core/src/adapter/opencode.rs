@@ -18,7 +18,7 @@ const GATEWAY_PROVIDER: &str = "onerig-gateway";
 /// The fixed key of a gateway lane; onerig reads no secret.
 const GATEWAY_KEY: &str = "onerig";
 
-const QUOTA_SIGNS: [&str; 9] = [
+const QUOTA_SIGNS: [&str; 11] = [
     "429",
     "rate limit",
     "rate_limit",
@@ -28,9 +28,11 @@ const QUOTA_SIGNS: [&str; 9] = [
     "insufficient balance",
     "too many requests",
     "credit",
+    "budget has been exceeded",
+    "budget_exceeded",
 ];
 
-const AUTH_SIGNS: [&str; 8] = [
+const AUTH_SIGNS: [&str; 9] = [
     "401",
     "403",
     "unauthorized",
@@ -39,6 +41,7 @@ const AUTH_SIGNS: [&str; 8] = [
     "api key",
     "auth login",
     "authentication",
+    "invalid proxy server token",
 ];
 
 /// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
@@ -603,6 +606,58 @@ mod tests {
         assert!(matches!(
             adapter.probe_result(&[out("v1", Some(0)), out("opencode-go/m", Some(0))]),
             Err(ProbeError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn litellm_budget_rate_limit_and_auth_errors_are_classified() {
+        let adapter = opencode();
+        let budget = json!({ "type": "error", "error": { "message":
+            "Budget has been exceeded! Current cost: 0.2, Max budget: 0.1" } })
+        .to_string();
+        let rate_limit = json!({ "type": "error", "error": { "message":
+            "litellm.RateLimitError: Rate limit reached" } })
+        .to_string();
+        let auth = json!({ "type": "error", "error": { "message":
+            "Authentication Error, Invalid proxy server token passed" } })
+        .to_string();
+        let unprocessable = json!({ "type": "error", "error": { "message":
+            "422 Unprocessable Entity: model does not support tools" } })
+        .to_string();
+
+        let budget = adapter.outcome(&job(Role::Worker, None), &out(&budget, Some(1)));
+        let rate_limit = adapter.outcome(&job(Role::Worker, None), &out(&rate_limit, Some(1)));
+        let auth = adapter.outcome(&job(Role::Worker, None), &out(&auth, Some(1)));
+        let unprocessable =
+            adapter.outcome(&job(Role::Worker, None), &out(&unprocessable, Some(1)));
+
+        assert!(matches!(
+            budget,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rate_limit,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            auth,
+            Outcome::Failed {
+                kind: FailureKind::Auth,
+                ..
+            }
+        ));
+        assert!(matches!(
+            unprocessable,
+            Outcome::Failed {
+                kind: FailureKind::Unknown,
+                ..
+            }
         ));
     }
 

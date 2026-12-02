@@ -28,7 +28,7 @@ const KEY_VARIABLE: &str = "DEEPSEEK_API_KEY";
 const GATEWAY_KEY_VARIABLE: &str = "ONERIG_GATEWAY_KEY";
 const GATEWAY_KEY: &str = "onerig";
 
-const QUOTA_SIGNS: [&str; 7] = [
+const QUOTA_SIGNS: [&str; 9] = [
     "status 402",
     "status 429",
     "insufficient balance",
@@ -36,8 +36,16 @@ const QUOTA_SIGNS: [&str; 7] = [
     "usage limit",
     "rate_limit_exceeded",
     "rate limit",
+    "budget has been exceeded",
+    "budget_exceeded",
 ];
-const AUTH_SIGNS: [&str; 4] = ["status 401", "status 403", "unauthorized", "api key"];
+const AUTH_SIGNS: [&str; 5] = [
+    "status 401",
+    "status 403",
+    "unauthorized",
+    "api key",
+    "invalid proxy server token",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Codex {
@@ -628,6 +636,57 @@ mod tests {
             matches!(unknown, Outcome::Failed { kind: FailureKind::Unknown, message, .. }
             if message.contains("503"))
         );
+    }
+
+    #[test]
+    fn litellm_budget_rate_limit_and_auth_errors_are_classified() {
+        let budget = json!({ "type": "turn.failed", "error": { "message":
+            "unexpected status 422 Unprocessable Entity: Budget has been exceeded! \
+             Current cost: 0.2, Max budget: 0.1" } })
+        .to_string();
+        let rate_limit = json!({ "type": "turn.failed", "error": { "message":
+            "litellm.RateLimitError: AnthropicException - Rate limit reached" } })
+        .to_string();
+        let auth = json!({ "type": "turn.failed", "error": { "message":
+            "Authentication Error, Invalid proxy server token passed" } })
+        .to_string();
+        let unprocessable = json!({ "type": "turn.failed", "error": { "message":
+            "unexpected status 422 Unprocessable Entity: model does not support tools" } })
+        .to_string();
+
+        let budget = codex().outcome(&job(), &output(&budget, Some(1)));
+        let rate_limit = codex().outcome(&job(), &output(&rate_limit, Some(1)));
+        let auth = codex().outcome(&job(), &output(&auth, Some(1)));
+        let unprocessable = codex().outcome(&job(), &output(&unprocessable, Some(1)));
+
+        assert!(matches!(
+            budget,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rate_limit,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            auth,
+            Outcome::Failed {
+                kind: FailureKind::Auth,
+                ..
+            }
+        ));
+        assert!(matches!(
+            unprocessable,
+            Outcome::Failed {
+                kind: FailureKind::Unknown,
+                ..
+            }
+        ));
     }
 
     #[test]

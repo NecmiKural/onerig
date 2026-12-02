@@ -24,11 +24,22 @@ const TOOL_TARGETS: [&str; 4] = ["file_path", "pattern", "command", "path"];
 /// The tool through which Claude delivers a `--json-schema` answer.
 const ANSWER_TOOL: &str = "StructuredOutput";
 
-const AUTH_SIGNS: [&str; 4] = [
+const AUTH_SIGNS: [&str; 6] = [
     "not logged in",
     "/login",
     "invalid api key",
     "oauth token has expired",
+    "invalid proxy server token",
+    "authentication_error",
+];
+
+/// A LiteLLM gateway reports a spent budget as HTTP 422 with type
+/// `budget_exceeded`, and a spent rate limit as HTTP 429.
+const QUOTA_SIGNS: [&str; 4] = [
+    "budget has been exceeded",
+    "budget_exceeded",
+    "ratelimiterror",
+    "rate_limit_error",
 ];
 
 /// Stops Claude from picking up a caller's global `CLAUDE.md` subagent delegation rules.
@@ -331,11 +342,24 @@ fn from_result(job: &Job, result: &Value) -> Outcome {
     if result["api_error_status"] == 429 {
         return Outcome::failed(FailureKind::Quota, message);
     }
+    // LiteLLM reports a spent budget as 422 (older versions used 429); a 422
+    // for any other reason stays unknown.
+    if result["api_error_status"] == 422 && quota_sign(&message) {
+        return Outcome::failed(FailureKind::Quota, message);
+    }
     classify_message(message)
+}
+
+fn quota_sign(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    QUOTA_SIGNS.iter().any(|sign| lower.contains(sign))
 }
 
 fn classify_message(message: String) -> Outcome {
     let lower = message.to_lowercase();
+    if QUOTA_SIGNS.iter().any(|sign| lower.contains(sign)) {
+        return Outcome::failed(FailureKind::Quota, message);
+    }
     if AUTH_SIGNS.iter().any(|sign| lower.contains(sign)) {
         return Outcome::failed(
             FailureKind::Auth,
@@ -688,6 +712,63 @@ mod tests {
         assert!(
             matches!(&logged_out, Outcome::Failed { kind: FailureKind::Auth, message, .. }
             if message.starts_with("Not logged in") && message.contains("print mode"))
+        );
+    }
+
+    #[test]
+    fn a_litellm_budget_overrun_is_quota_and_an_unrelated_422_is_unknown() {
+        let budget = line(
+            json!({ "type": "result", "subtype": "success", "is_error": true,
+                    "api_error_status": 422,
+                    "result": "Budget has been exceeded! Current cost: 0.42, Max budget: 0.40" }),
+        );
+        let other = line(
+            json!({ "type": "result", "subtype": "success", "is_error": true,
+                    "api_error_status": 422,
+                    "result": "API Error: 422 Unprocessable Entity" }),
+        );
+
+        let budget = claude().outcome(&job(Role::Planner, None), &output(&budget));
+        let other = claude().outcome(&job(Role::Planner, None), &output(&other));
+
+        assert!(matches!(
+            budget,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(
+            matches!(other, Outcome::Failed { kind: FailureKind::Unknown, message, .. }
+            if message.contains("422"))
+        );
+    }
+
+    #[test]
+    fn litellm_rate_limit_and_auth_errors_classify_by_their_type() {
+        let limited = line(
+            json!({ "type": "result", "subtype": "success", "is_error": true,
+                    "result": "litellm.RateLimitError: AnthropicException - Rate limit reached" }),
+        );
+        let auth = line(
+            json!({ "type": "result", "subtype": "success", "is_error": true,
+                    "result": "Authentication Error, Invalid proxy server token passed. \
+                               Double check your proxy admin key" }),
+        );
+
+        let limited = claude().outcome(&job(Role::Planner, None), &output(&limited));
+        let auth = claude().outcome(&job(Role::Planner, None), &output(&auth));
+
+        assert!(matches!(
+            limited,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&auth, Outcome::Failed { kind: FailureKind::Auth, message, .. }
+            if message.starts_with("Authentication Error"))
         );
     }
 
