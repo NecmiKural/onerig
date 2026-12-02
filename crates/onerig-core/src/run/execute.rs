@@ -118,6 +118,30 @@ impl Machine<'_> {
             exhausted: true,
             exhausted_until: until,
         };
+        self.mark_lane(lane, mark, until);
+        let Some(gateway) = self
+            .config
+            .lanes
+            .get(lane)
+            .and_then(|lane| lane.base_url.clone())
+        else {
+            return;
+        };
+        let shared: Vec<String> = self
+            .config
+            .lanes
+            .iter()
+            .filter(|(name, other)| {
+                name.as_str() != lane && other.base_url.as_deref() == Some(gateway.as_str())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in shared {
+            self.mark_lane(&name, mark, until);
+        }
+    }
+
+    fn mark_lane(&mut self, lane: &str, mark: LaneMark, until: Option<u64>) {
         self.state.lanes.insert(lane.to_string(), mark);
         self.note(LogEntry::Policy(PolicyEvent::LaneExhausted {
             lane: lane.to_string(),

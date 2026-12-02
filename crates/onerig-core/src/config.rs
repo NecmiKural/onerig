@@ -371,6 +371,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     }
     let harness = harness_kind(name, &raw.harness, allow_fake)?;
     check_keys_apply(name, raw, harness)?;
+    check_claude_lane(name, raw, harness)?;
     check_pi_lane(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
@@ -396,7 +397,7 @@ fn build_lane(
             raw.model.clone(),
             harness != HarnessKind::Fake,
         )?,
-        base_url: raw.base_url.clone().filter(|_| harness == HarnessKind::Pi),
+        base_url: base_url_of(harness, raw.base_url.as_deref()),
         effort: effort_of(name, raw)?,
         ultracode: raw.ultracode.unwrap_or(false),
         mode,
@@ -409,6 +410,21 @@ fn build_lane(
             harness == HarnessKind::Fake,
         )?,
     })
+}
+
+fn base_url_of(harness: HarnessKind, raw: Option<&str>) -> Option<String> {
+    match harness {
+        HarnessKind::Claude => raw.map(normalise_gateway),
+        HarnessKind::Pi => raw.map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Claude Code adds `/v1/messages` itself, so the prefix and trailing slashes go.
+fn normalise_gateway(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let without_v1 = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    without_v1.trim_end_matches('/').to_string()
 }
 
 fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind, ConfigError> {
@@ -437,7 +453,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             raw.model.is_some(),
             &[Claude, Agy, Codex, OpenCode, Pi],
         ),
-        ("base_url", raw.base_url.is_some(), &[Pi]),
+        ("base_url", raw.base_url.is_some(), &[Claude, Pi]),
         ("effort", raw.effort.is_some(), &[Claude]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -524,6 +540,50 @@ fn check_direct_agy(
         ));
     }
     required(name, "quota_group", raw.quota_group.as_ref(), true).map(|_| ())
+}
+
+/// A `claude` lane may only sit behind a model gateway on this computer; the
+/// fixed key means a project file can never send a token elsewhere.
+fn check_claude_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    if harness != HarnessKind::Claude {
+        return Ok(());
+    }
+    match raw.base_url.as_deref() {
+        Some(url) if !local_gateway(url) => Err(invalid(
+            format!("lanes.{name}.base_url"),
+            "only a gateway on this computer is accepted (http or https on 127.0.0.1, localhost or \
+             [::1])",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `http(s)://<loopback host>[:<digits>][/<path>]`, with no user part and no
+/// other host. Anything else is a remote endpoint.
+fn local_gateway(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let Some(rest) = ["[::1]", "127.0.0.1", "localhost"]
+        .iter()
+        .find_map(|host| rest.strip_prefix(host))
+    else {
+        return false;
+    };
+    let rest = match rest.strip_prefix(':') {
+        Some(after_colon) => {
+            let digits = after_colon.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return false;
+            }
+            &after_colon[digits..]
+        }
+        None => rest,
+    };
+    rest.is_empty() || rest.starts_with('/')
 }
 
 /// A `pi` lane points at an OpenAI-compatible proxy; the work leaves the
@@ -746,7 +806,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         model: (!is(HarnessKind::Fake))
             .then_some(lane.model.as_deref())
             .flatten(),
-        base_url: is(HarnessKind::Pi)
+        base_url: (is(HarnessKind::Pi) || is(HarnessKind::Claude))
             .then_some(lane.base_url.as_deref())
             .flatten(),
         effort: is(HarnessKind::Claude).then_some(lane.effort),
@@ -1335,11 +1395,79 @@ script = "s.json"
     }
 
     #[test]
-    fn base_url_does_not_apply_to_a_lane_whose_harness_is_not_pi() {
+    fn base_url_does_not_apply_to_a_lane_whose_harness_is_not_claude_or_pi() {
         assert_eq!(
             invalid_key(&with("base_url = \"http://127.0.0.1:4143/v1\"")),
             "lanes.deepseek.base_url"
         );
+    }
+
+    /// BASE with the planner's `claude` lane pointed at `url`.
+    fn claude_gateway(url: &str) -> String {
+        BASE.replacen(
+            "harness = \"claude\"\nmodel = \"sonnet\"",
+            &format!("harness = \"claude\"\nmodel = \"sonnet\"\nbase_url = \"{url}\""),
+            1,
+        )
+    }
+
+    #[test]
+    fn a_claude_lane_takes_a_gateway_on_this_computer() {
+        for (url, kept) in [
+            ("http://127.0.0.1:3425", "http://127.0.0.1:3425"),
+            ("http://localhost:3425/v1", "http://localhost:3425"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+        ] {
+            let config = parse(&claude_gateway(url), false).unwrap();
+            let lane = &config.lanes["plan"];
+
+            assert_eq!(lane.harness, HarnessKind::Claude, "{url}");
+            assert_eq!(lane.base_url.as_deref(), Some(kept), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_claude_lane_refuses_a_gateway_elsewhere() {
+        for url in [
+            "http://example.com",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "ftp://127.0.0.1",
+        ] {
+            let text = claude_gateway(url);
+            assert_eq!(invalid_key(&text), "lanes.plan.base_url", "{url}");
+            let error = parse(&text, false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("only a gateway on this computer"),
+                "{url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pi_lane_may_still_point_at_a_remote_proxy() {
+        let remote = with_pi("").replace("http://127.0.0.1:4143/v1", "https://m365.example/v1");
+
+        let config = parse(&remote, false).unwrap();
+
+        assert_eq!(
+            config.lanes["m365"].base_url.as_deref(),
+            Some("https://m365.example/v1")
+        );
+    }
+
+    #[test]
+    fn to_toml_writes_and_parses_a_claude_lanes_gateway() {
+        let config = parse(&claude_gateway("http://localhost:3425/v1"), false).unwrap();
+        let written = to_toml(&config);
+
+        assert!(
+            written.contains("base_url = \"http://localhost:3425\""),
+            "{written}"
+        );
+        assert_eq!(parse(&written, false).unwrap(), config);
     }
 
     #[test]

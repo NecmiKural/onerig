@@ -224,10 +224,21 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
         current
     };
     let bin = preserved_bin(config.lanes.get(&target), spec.provider);
-    config
-        .lanes
-        .insert(target.clone(), lane_from_spec(&spec, bin));
+    let mut lane = lane_from_spec(&spec, bin);
+    keep_gateway(config.lanes.get(&target), &mut lane);
+    config.lanes.insert(target.clone(), lane);
     role_lanes_mut(config, slot)[index] = target;
+}
+
+/// A picker edit keeps a Claude lane's gateway; without it a save would send
+/// the lane back to the subscription.
+fn keep_gateway(previous: Option<&Lane>, lane: &mut Lane) {
+    if lane.harness != HarnessKind::Claude {
+        return;
+    }
+    if let Some(previous) = previous.filter(|p| p.harness == HarnessKind::Claude) {
+        lane.base_url = previous.base_url.clone();
+    }
 }
 
 /// Appends a new lane built from `spec` to `slot` and returns its name.
@@ -320,6 +331,29 @@ mod tests {
 
     fn base_config() -> Config {
         parse(EXAMPLE, false).unwrap()
+    }
+
+    #[test]
+    fn changing_a_gateway_lanes_model_keeps_its_base_url() {
+        let mut config = base_config();
+        config.lanes.get_mut("plan").unwrap().base_url = Some("http://127.0.0.1:3425".into());
+
+        set_chain_lane(
+            &mut config,
+            RoleSlot::Planner,
+            0,
+            LaneSpec {
+                provider: ProviderId::Claude,
+                model: "haiku".into(),
+                effort: Effort::Medium,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+
+        let lane = &config.lanes["plan"];
+        assert_eq!(lane.model.as_deref(), Some("haiku"));
+        assert_eq!(lane.base_url.as_deref(), Some("http://127.0.0.1:3425"));
     }
 
     #[test]

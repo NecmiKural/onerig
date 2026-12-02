@@ -349,6 +349,42 @@ fn quota_on_the_first_worker_moves_the_task_to_the_next_lane() {
 }
 
 #[test]
+fn exhausting_a_gateway_lane_marks_every_lane_on_the_same_gateway() {
+    let mut f = fixture(r#"["w1", "w2"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+    let gateway = Some("http://127.0.0.1:3425".to_string());
+    f.config.lanes.get_mut("w1").unwrap().base_url = gateway.clone();
+    f.config.lanes.get_mut("w2").unwrap().base_url = gateway;
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(paused(&result.unwrap()).reason, PauseReason::NoLane);
+    for lane in ["w1", "w2"] {
+        assert!(
+            records.iter().any(|record| matches!(&record.entry,
+                LogEntry::Policy(PolicyEvent::LaneExhausted { lane: marked, .. }) if marked == lane)),
+            "{lane} was not marked exhausted"
+        );
+    }
+}
+
+#[test]
+fn a_lane_on_another_gateway_picks_up_after_the_first_one_is_exhausted() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w2", "a.txt"), approve()],
+    );
+    f.config.lanes.get_mut("w1").unwrap().base_url = Some("http://127.0.0.1:3425".into());
+    f.config.lanes.get_mut("w2").unwrap().base_url = Some("http://127.0.0.1:4000".into());
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    assert!(!records.iter().any(|record| matches!(&record.entry,
+        LogEntry::Policy(PolicyEvent::LaneExhausted { lane, .. }) if lane == "w2")));
+}
+
+#[test]
 fn the_next_lane_sees_the_steps_of_an_attempt_cut_short_by_quota() {
     let f = fixture(
         r#"["w1", "w2"]"#,

@@ -90,6 +90,7 @@ pub struct Claude {
     model: String,
     effort: Effort,
     ultracode: bool,
+    base_url: Option<String>,
 }
 
 impl Claude {
@@ -99,6 +100,7 @@ impl Claude {
             model: lane.model.clone().unwrap_or_default(),
             effort: lane.effort,
             ultracode: lane.ultracode,
+            base_url: lane.base_url.clone(),
         }
     }
 
@@ -114,24 +116,23 @@ impl Claude {
 
 impl Adapter for Claude {
     fn probe_spawns(&self) -> Vec<Spawn> {
-        vec![
-            self.command(&["--version"]),
-            self.command(&["auth", "status", "--json"]),
-        ]
+        let version = self.command(&["--version"]);
+        if self.base_url.is_some() {
+            return vec![version];
+        }
+        vec![version, self.command(&["auth", "status", "--json"])]
     }
 
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
+        if self.base_url.is_some() {
+            return version_probe(&self.bin, outputs);
+        }
         let [version, auth] = outputs else {
             return Err(ProbeError::Unsupported(
                 "unexpected probe outputs".to_string(),
             ));
         };
-        if version.exit_code != Some(0) {
-            return Err(ProbeError::Unsupported(format!(
-                "`{} --version` failed",
-                self.bin
-            )));
-        }
+        let probe = checked_version(&self.bin, version)?;
         // The status also holds the account's email and organisation; only
         // the login flag is read, and nothing of it is kept.
         let logged_in = serde_json::from_str::<Value>(&auth.stdout.join("\n"))
@@ -142,9 +143,7 @@ impl Adapter for Claude {
                 self.bin
             )));
         }
-        Ok(Probe {
-            version: version.stdout.first().cloned().unwrap_or_default(),
-        })
+        Ok(probe)
     }
 
     fn quota_spawn(&self) -> Option<Spawn> {
@@ -188,10 +187,22 @@ impl Adapter for Claude {
         ]);
         args.extend(tool_args(job.role));
         args.extend(disallowed_args(job.role));
-        Spawn {
+        let mut spawn = Spawn {
             stdin: Some(job.prompt.clone()),
             ..self.command(&args)
+        };
+        if let Some(url) = &self.base_url {
+            // The gateway takes any key; onerig reads no secret.
+            spawn.env_set = vec![
+                ("ANTHROPIC_BASE_URL".to_string(), url.clone()),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
+                (
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
+                    self.model.clone(),
+                ),
+            ];
         }
+        spawn
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
@@ -218,6 +229,25 @@ impl Adapter for Claude {
             None => classify_message(exit_message("claude ended without a result", output)),
         }
     }
+}
+
+/// A gateway lane has no sign-in to check: only `--version` runs.
+fn version_probe(bin: &str, outputs: &[Output]) -> Result<Probe, ProbeError> {
+    let [version] = outputs else {
+        return Err(ProbeError::Unsupported(
+            "unexpected probe outputs".to_string(),
+        ));
+    };
+    checked_version(bin, version)
+}
+
+fn checked_version(bin: &str, version: &Output) -> Result<Probe, ProbeError> {
+    if version.exit_code != Some(0) {
+        return Err(ProbeError::Unsupported(format!("`{bin} --version` failed")));
+    }
+    Ok(Probe {
+        version: version.stdout.first().cloned().unwrap_or_default(),
+    })
 }
 
 /// Claude lists the tool calls its rules refused on the result line; each
@@ -342,6 +372,83 @@ mod tests {
             accept_vendor_terms_risk: false,
             script: None,
         })
+    }
+
+    fn gateway() -> Claude {
+        Claude::new(&Lane {
+            harness: HarnessKind::Claude,
+            bin: "claude".into(),
+            provider: None,
+            model: Some("group/opus-anywhere".into()),
+            base_url: Some("http://127.0.0.1:3425".into()),
+            effort: Effort::Low,
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+        })
+    }
+
+    #[test]
+    fn a_gateway_lane_spawns_with_the_three_variables_and_still_removes_anthropic_ones() {
+        let spawn = gateway().spawn(&job(Role::Worker, None));
+
+        assert_eq!(
+            spawn.env_set,
+            [
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "http://127.0.0.1:3425".to_string()
+                ),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
+                (
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
+                    "group/opus-anywhere".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            spawn.env_remove,
+            [
+                "CLAUDECODE",
+                "AI_AGENT",
+                "CLAUDE_CODE_ENTRYPOINT",
+                "ANTHROPIC_*"
+            ]
+        );
+        assert!(
+            spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["--model", "group/opus-anywhere"])
+        );
+    }
+
+    #[test]
+    fn a_lane_without_a_gateway_sets_no_variables() {
+        assert!(claude().spawn(&job(Role::Worker, None)).env_set.is_empty());
+    }
+
+    #[test]
+    fn a_gateway_probe_runs_only_the_version_spawn_and_needs_no_login() {
+        let adapter = gateway();
+        let spawns = adapter.probe_spawns();
+
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].args, ["--version"]);
+        assert!(!spawns[0].args.iter().any(|arg| arg == "auth"));
+        let version = Output {
+            exit_code: Some(0),
+            stdout: vec!["2.1.330 (Claude Code)".into()],
+            stderr_tail: String::new(),
+        };
+        assert_eq!(
+            adapter.probe_result(&[version]),
+            Ok(Probe {
+                version: "2.1.330 (Claude Code)".into()
+            })
+        );
     }
 
     #[test]

@@ -50,6 +50,9 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         if lane.accept_vendor_terms_risk {
             line.push_str(" - accepts vendor terms risk");
         }
+        if let Some(url) = &lane.base_url {
+            line.push_str(&format!(" - base_url {url}"));
+        }
         lines.push(line);
     }
     if let Some(command) = &config.run.check {
@@ -154,6 +157,25 @@ accept_vendor_terms_risk = true
                 "  lane review: claude (bin claude)",
                 "  check: cargo test",
             ]
+        );
+    }
+
+    #[test]
+    fn the_summary_shows_a_lanes_gateway_url() {
+        let text = format!(
+            "{BASE}\n[lanes.pool]\nharness = \"claude\"\nmodel = \"group/opus-anywhere\"\n\
+             base_url = \"http://127.0.0.1:3425\"\n"
+        );
+        let config = crate::config::parse(&text, true).unwrap();
+        let path = Path::new("/work/shop/.onerig/config.toml");
+
+        let lines = summary(&config, path);
+
+        assert!(
+            lines.contains(
+                &"  lane pool: claude (bin claude) - base_url http://127.0.0.1:3425".to_string()
+            ),
+            "{lines:?}"
         );
     }
 }
