@@ -254,6 +254,9 @@ Inside interactive chat:
   OpenCode, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the
   shell.
+  With [copass](https://github.com/NecmiKural/copass) installed, `/raw --copass`
+  (or `[raw] handover = "copass"`) lets copass start the agent with its own
+  hand-over, built from the last worker's session log.
 - `/stop` (or `Ctrl-C`) stops the current action; `/quit` (or `Ctrl-D`) exits
   every tab.
 

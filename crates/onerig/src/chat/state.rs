@@ -86,8 +86,8 @@ const SLASH_COMMANDS: [SlashCommand; 16] = [
     },
     SlashCommand {
         name: "/raw",
-        usage: "/raw [<lane>]",
-        description: "open the lane's own screen in the run's folder and come back",
+        usage: "/raw [--copass] [<lane>]",
+        description: "open the lane's own screen, or copass's hand-over, in the run's folder",
         takes_arg: false,
     },
     SlashCommand {
@@ -180,7 +180,7 @@ pub enum CommandAction {
     OpenSessions,
     ToggleMouse,
     Remote(RemoteAction),
-    Raw(Option<String>),
+    Raw { lane: Option<String>, copass: bool },
     Memory,
     MemoryAdd(String),
     MemoryEdit,
@@ -773,17 +773,22 @@ impl Chat {
         }
     }
 
-    /// `/raw` and its optional lane name.
+    /// `/raw`, `/raw --copass` and their optional lane name.
     fn raw_line(&mut self, raw: &str) -> CommandAction {
         let rest = raw.strip_prefix("/raw").unwrap_or(raw).trim();
-        if rest.is_empty() {
-            return CommandAction::Raw(None);
+        let mut lane = None;
+        let mut copass = false;
+        for part in rest.split_whitespace() {
+            if part == "--copass" && !copass {
+                copass = true;
+            } else if lane.is_none() && !part.starts_with('-') {
+                lane = Some(part.to_string());
+            } else {
+                self.push_system("usage: /raw [--copass] [<lane>]");
+                return CommandAction::None;
+            }
         }
-        if rest.contains(char::is_whitespace) {
-            self.push_system("usage: /raw [<lane>]");
-            return CommandAction::None;
-        }
-        CommandAction::Raw(Some(rest.to_string()))
+        CommandAction::Raw { lane, copass }
     }
 
     /// `/memory`, `/memory add <text>` and `/memory edit`.
@@ -1610,15 +1615,64 @@ mod tests {
         let cfg = cfg();
         let mut chat = Chat::new(&cfg);
 
-        assert_eq!(type_line(&mut chat, &cfg, "/raw"), CommandAction::Raw(None));
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw"),
+            CommandAction::Raw {
+                lane: None,
+                copass: false
+            }
+        );
         assert_eq!(
             type_line(&mut chat, &cfg, "/raw deepseek"),
-            CommandAction::Raw(Some("deepseek".into()))
+            CommandAction::Raw {
+                lane: Some("deepseek".into()),
+                copass: false
+            }
         );
         assert_eq!(
             type_line(&mut chat, &cfg, "/raw two words"),
             CommandAction::None
         );
+        assert!(chat.lines.last().unwrap().contains("usage: /raw"));
+    }
+
+    #[test]
+    fn raw_copass_takes_a_lane_before_or_after_the_flag() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw --copass"),
+            CommandAction::Raw {
+                lane: None,
+                copass: true
+            }
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw --copass deepseek"),
+            CommandAction::Raw {
+                lane: Some("deepseek".into()),
+                copass: true
+            }
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw deepseek --copass"),
+            CommandAction::Raw {
+                lane: Some("deepseek".into()),
+                copass: true
+            }
+        );
+        for bad in [
+            "/raw --copass --copass",
+            "/raw --copass a b",
+            "/raw --other",
+        ] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+        }
         assert!(chat.lines.last().unwrap().contains("usage: /raw"));
     }
 }

@@ -445,7 +445,7 @@ impl Tab {
             | CommandAction::CloseTab
             | CommandAction::OpenSessions
             | CommandAction::ToggleMouse
-            | CommandAction::Raw(_)
+            | CommandAction::Raw { .. }
             | CommandAction::Memory
             | CommandAction::MemoryAdd(_)
             | CommandAction::MemoryEdit
@@ -880,7 +880,7 @@ impl Tab {
 
     /// Plans a raw session in this tab's latest run (or in the repository),
     /// with the run or folder lock already held.
-    fn prepare_raw(&self, lane: Option<&str>) -> Result<crate::raw::RawRun, String> {
+    fn prepare_raw(&self, lane: Option<&str>, copass: bool) -> Result<crate::raw::RawRun, String> {
         let runs = session_runs(&self.main_repo, &self.transcript);
         let run = runs
             .latest_resumable
@@ -893,6 +893,7 @@ impl Tab {
             repo: &self.main_repo,
             plain_folder: self.plain_folder,
             session: Some(session.as_str()),
+            handover: copass.then_some(crate::raw::Handover::Copass),
             run,
         };
         let plan = crate::raw::plan(lane, &context).map_err(|error| error.to_string())?;

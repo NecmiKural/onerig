@@ -73,6 +73,9 @@ enum Command {
     Raw {
         /// The lane to open; the run's lane or the first worker lane by default.
         lane: Option<String>,
+        /// Let copass build the hand-over from the worker's own session.
+        #[arg(long)]
+        copass: bool,
     },
 }
 
@@ -152,8 +155,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Login { lane } = &command {
         return run_login(&config, lane, &data);
     }
-    if let Command::Raw { lane } = &command {
-        return run_raw(&config, &cwd, &data, lane.as_deref());
+    if let Command::Raw { lane, copass } = &command {
+        return run_raw(&config, &cwd, &data, lane.as_deref(), *copass);
     }
     check_run_profile(&config, &command)?;
     dispatch_command(&command, &config, &cwd, &data, &stop)
@@ -417,6 +420,7 @@ fn run_raw(
     cwd: &Path,
     data: &Path,
     lane: Option<&str>,
+    copass: bool,
 ) -> anyhow::Result<ExitCode> {
     let git = Git::new();
     let (repo, is_git) = git.workspace(cwd)?;
@@ -437,6 +441,7 @@ fn run_raw(
         repo: &repo,
         plain_folder: !is_git,
         session: None,
+        handover: copass.then_some(raw::Handover::Copass),
         run,
     };
     let plan = raw::plan(lane, &context).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -447,10 +452,15 @@ fn run_raw(
     let code = raw::run_attached(&session.plan)?;
     session.clear_kept_session();
     let changed = session.changed_files();
-    println!(
-        "back from {} ({}), exit {code}",
-        session.plan.lane, session.plan.harness
-    );
+    match session.plan.handover {
+        raw::Handover::Onerig => println!(
+            "back from {} ({}), exit {code}",
+            session.plan.lane, session.plan.harness
+        ),
+        raw::Handover::Copass => {
+            println!("back from {} via copass, exit {code}", session.plan.lane);
+        }
+    }
     changed.iter().for_each(|line| println!("  {line}"));
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
@@ -1173,14 +1183,26 @@ model = "deepseek-flash"
     }
 
     #[test]
-    fn raw_takes_an_optional_lane() {
+    fn raw_takes_an_optional_lane_and_a_copass_flag() {
         let cli = Cli::try_parse_from(["onerig", "raw"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Raw { lane: None })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Raw {
+                lane: None,
+                copass: false
+            })
+        ));
 
         let cli = Cli::try_parse_from(["onerig", "raw", "work"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Raw { lane: Some(ref lane) }) if lane == "work"
+            Some(Command::Raw { lane: Some(ref lane), copass: false }) if lane == "work"
+        ));
+
+        let cli = Cli::try_parse_from(["onerig", "raw", "--copass", "work"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Raw { lane: Some(ref lane), copass: true }) if lane == "work"
         ));
         assert!(Cli::command().render_help().to_string().contains("raw"));
     }
@@ -1211,11 +1233,54 @@ model = "deepseek-flash"
         let config = config::parse(&text, true).unwrap();
         let data = tempfile::tempdir().unwrap();
 
-        let code = run_raw(&config, &cwd, data.path(), None).unwrap();
+        let code = run_raw(&config, &cwd, data.path(), None, false).unwrap();
 
         assert_eq!(code, ExitCode::from(3));
         let passed = std::fs::read_to_string(&marker).unwrap();
         assert!(passed.contains("no run is in progress"), "{passed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_copass_runs_copass_in_the_folder_and_reports_its_exit() {
+        use crate::raw::{PATH_LOCK, PathGuard};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = PATH_LOCK.lock().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let marker = bin.path().join("copass-args.txt");
+        let copass = bin.path().join("copass");
+        std::fs::write(
+            &copass,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 3\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&copass, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = PathGuard::prepend(&[bin.path()]);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = onerig_core::worktree::canonical(dir.path()).unwrap();
+        let text = "[roles]\nplanner = [\"w\"]\nreviewer = [\"w\"]\nworker = [\"w\"]\n\n\
+                    [lanes.w]\nharness = \"claude\"\nmodel = \"m\"\n";
+        let config = config::parse(text, true).unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        let code = run_raw(&config, &cwd, data.path(), None, true).unwrap();
+
+        assert_eq!(code, ExitCode::from(3));
+        let passed = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            passed.contains(&format!("--dir\n{}\n", cwd.display())),
+            "{passed}"
+        );
+        assert!(passed.contains("--to\nclaude-code\n"), "{passed}");
+        assert!(passed.contains("--exclude\nonerig\n"), "{passed}");
+        assert!(
+            passed.contains("Continue the work in this repository."),
+            "{passed}"
+        );
     }
 
     fn profile_config() -> Config {

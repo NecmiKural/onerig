@@ -17,6 +17,8 @@ pub struct Config {
     pub policy: PolicySettings,
     pub ui: UiSettings,
     pub memory: MemorySettings,
+    /// How `/raw` hands the work over to an agent (build step 15b).
+    pub raw: RawSettings,
     pub roles: Roles,
     /// Named sets of the three chains, switched in one move (step 22).
     pub profiles: BTreeMap<String, Roles>,
@@ -36,6 +38,24 @@ pub struct MemorySettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSettings {
     pub mouse: bool,
+}
+
+/// How `/raw` hands the work over: onerig's own hand-over, or copass's
+/// (build step 15b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawSettings {
+    pub handover: RawHandover,
+}
+
+/// Where `/raw` takes its hand-over from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawHandover {
+    /// The hand-over onerig's planner wrote (step 15).
+    #[default]
+    Onerig,
+    /// copass builds it from the worker's own session (step 15b).
+    Copass,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,6 +378,7 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
             read: raw.memory.read.unwrap_or(true),
             record_runs: raw.memory.record_runs.unwrap_or(true),
         },
+        raw: raw_settings(&raw.raw)?,
         roles,
         profiles,
         lanes,
@@ -377,6 +398,8 @@ struct RawConfig {
     ui: RawUi,
     #[serde(default)]
     memory: RawMemory,
+    #[serde(default)]
+    raw: RawRaw,
     roles: RawRoles,
     #[serde(default)]
     profiles: BTreeMap<String, RawRoles>,
@@ -412,6 +435,12 @@ struct RawUi {
 struct RawMemory {
     read: Option<bool>,
     record_runs: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawRaw {
+    handover: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -517,6 +546,15 @@ fn routing_of(text: Option<&str>) -> Result<Routing, ConfigError> {
         "pace" => Ok(Routing::Pace),
         _ => Err(invalid("policy.routing", "use order, smart or pace")),
     }
+}
+
+fn raw_settings(raw: &RawRaw) -> Result<RawSettings, ConfigError> {
+    let handover = match raw.handover.as_deref().unwrap_or("onerig") {
+        "onerig" => RawHandover::Onerig,
+        "copass" => RawHandover::Copass,
+        _ => return Err(invalid("raw.handover", "use onerig or copass")),
+    };
+    Ok(RawSettings { handover })
 }
 
 fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, ConfigError> {
@@ -1148,6 +1186,9 @@ pub fn to_toml(config: &Config) -> String {
             read: (!config.memory.read).then_some(false),
             record_runs: (!config.memory.record_runs).then_some(false),
         }),
+        raw: (config.raw.handover != RawHandover::Onerig).then_some(OutRaw {
+            handover: config.raw.handover,
+        }),
         roles: OutRoles {
             planner: &config.roles.planner,
             reviewer: &config.roles.reviewer,
@@ -1234,6 +1275,9 @@ struct OutConfig<'a> {
     ui: Option<OutUi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<OutMemory>,
+    /// Written only when it is not the default (step 15b).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw: Option<OutRaw>,
     roles: OutRoles<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, OutRoles<'a>>,
@@ -1271,6 +1315,11 @@ struct OutMemory {
     read: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     record_runs: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct OutRaw {
+    handover: RawHandover,
 }
 
 #[derive(Serialize)]
@@ -1571,6 +1620,35 @@ model = "deepseek-flash"
         let error = parse(&with("\n[memory]\nremember = true"), false).unwrap_err();
 
         assert!(matches!(error, ConfigError::Syntax(_)), "{error}");
+    }
+
+    #[test]
+    fn the_hand_over_is_onerigs_own_until_copass_is_asked_for() {
+        let default = parse(BASE, false).unwrap();
+        assert_eq!(default.raw.handover, RawHandover::Onerig);
+        assert!(!to_toml(&default).contains("[raw]"));
+
+        let copass = parse(&with("\n[raw]\nhandover = \"copass\""), false).unwrap();
+        assert_eq!(copass.raw.handover, RawHandover::Copass);
+        let text = to_toml(&copass);
+        assert!(text.contains("[raw]"), "{text}");
+        assert!(text.contains("handover = \"copass\""), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), copass);
+
+        let explicit = parse(&with("\n[raw]\nhandover = \"onerig\""), false).unwrap();
+        assert_eq!(to_toml(&explicit), to_toml(&default));
+    }
+
+    #[test]
+    fn the_hand_over_takes_only_onerig_or_copass() {
+        assert_eq!(
+            invalid_key(&with("\n[raw]\nhandover = \"copilot\"")),
+            "raw.handover"
+        );
+        assert!(matches!(
+            parse(&with("\n[raw]\nhelper = true"), false).unwrap_err(),
+            ConfigError::Syntax(_)
+        ));
     }
 
     #[test]

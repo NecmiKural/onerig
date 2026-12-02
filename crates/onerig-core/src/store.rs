@@ -63,6 +63,10 @@ pub struct State {
     /// The harness session of the task's last worker attempt, when it kept one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<TaskSession>,
+    /// The last worker session the run saw, kept across pauses as a pointer
+    /// for copass (step 15b); a new task clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_worker_session: Option<WorkerSession>,
     /// Numbers every job of the run; names the raw log files.
     pub job_seq: u64,
     pub lanes: BTreeMap<String, LaneMark>,
@@ -152,6 +156,19 @@ pub struct TaskSession {
     /// The last usage this session reported, for a resumed job's difference.
     #[serde(default)]
     pub usage: Usage,
+}
+
+/// The last worker's own session in the run, which copass can read back
+/// (step 15b). Unlike `TaskSession` it is not cleared by a pause, since it is
+/// only a pointer for copass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerSession {
+    pub lane: String,
+    /// The lane's account when the session was stored; `None` for the
+    /// harness's usual login (step 13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -974,8 +991,29 @@ mod tests {
 
         assert!(state.last_steps.is_empty());
         assert!(state.session.is_none());
+        assert!(state.last_worker_session.is_none());
         assert!(state.usage.is_empty());
         assert_eq!(state.cost_allowance_micros, None);
+    }
+
+    #[test]
+    fn a_last_worker_session_reads_back_and_is_absent_when_unset() {
+        let mut state = sample_state("r1", Phase::Paused);
+        let without = serde_json::to_value(&state).unwrap();
+        assert!(without.get("last_worker_session").is_none());
+
+        state.last_worker_session = Some(WorkerSession {
+            lane: "deepseek".into(),
+            account: Some("work".into()),
+            id: "ses_1".into(),
+        });
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            value["last_worker_session"],
+            json!({ "lane": "deepseek", "account": "work", "id": "ses_1" })
+        );
+        let back: State = serde_json::from_value(value).unwrap();
+        assert_eq!(back.last_worker_session, state.last_worker_session);
     }
 
     #[test]
@@ -1078,6 +1116,7 @@ mod tests {
             last_output_tail: String::new(),
             last_steps: vec![],
             session: None,
+            last_worker_session: None,
             job_seq: 0,
             lanes: BTreeMap::new(),
             usage: BTreeMap::new(),
@@ -1181,6 +1220,11 @@ mod tests {
             id: "ses_1".into(),
             account: Some("work".into()),
             usage: Usage::default(),
+        });
+        state.last_worker_session = Some(WorkerSession {
+            lane: "deepseek".into(),
+            account: Some("work".into()),
+            id: "ses_1".into(),
         });
         let plan = Plan { tasks: vec![] };
 
