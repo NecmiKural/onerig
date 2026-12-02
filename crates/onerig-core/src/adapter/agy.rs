@@ -22,7 +22,8 @@ const PARSER: TagParser = TagParser {
 };
 use crate::config::Lane;
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, QuotaWindow, Role,
+    Usage,
 };
 use crate::store::parse_utc_ms;
 
@@ -144,12 +145,24 @@ impl Adapter for Agy {
         let lowest = group["buckets"]
             .as_array()?
             .iter()
-            .filter_map(|b| Some((b["remaining_fraction"].as_f64()?, b["reset_time"].as_str())))
+            .filter_map(|b| {
+                Some((
+                    b["remaining_fraction"].as_f64()?,
+                    b["reset_time"].as_str(),
+                    b["window"].as_str(),
+                ))
+            })
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         Some(QuotaReport {
             remaining_fraction: lowest.0,
             // An unused bucket reports the epoch, which is no reset time.
             reset_at: lowest.1.and_then(parse_utc_ms).filter(|&ms| ms != 0),
+            window: lowest.2.map(|name| match name {
+                "5h" => QuotaWindow::FiveHour,
+                "weekly" => QuotaWindow::SevenDay,
+                _ => QuotaWindow::Other,
+            }),
+            overage: false,
         })
     }
 

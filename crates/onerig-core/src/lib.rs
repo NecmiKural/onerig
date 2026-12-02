@@ -14,6 +14,7 @@ pub mod policy;
 pub mod process;
 pub mod project_config;
 pub mod prompt;
+pub mod quota;
 pub mod run;
 pub mod runner;
 pub mod session;

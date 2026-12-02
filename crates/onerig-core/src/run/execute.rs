@@ -11,20 +11,6 @@ struct AttemptRun {
     had_output: bool,
 }
 
-/// Lanes that share one quota pool: the same gateway URL and model, or the
-/// same harness and account. Different accounts are different pools.
-fn shares_pool(current: &Lane, other: &Lane) -> bool {
-    match (&current.base_url, &current.account) {
-        (Some(gateway), _) => {
-            other.base_url.as_deref() == Some(gateway.as_str()) && other.model == current.model
-        }
-        (None, Some(account)) => {
-            other.harness == current.harness && other.account.as_deref() == Some(account.as_str())
-        }
-        (None, None) => false,
-    }
-}
-
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
         if self.state.task_base.is_none() {
@@ -63,7 +49,7 @@ impl Machine<'_> {
             new_marks,
         } = self.select();
         for (lane, mark) in new_marks {
-            self.mark_exhausted(&lane, mark.exhausted_until);
+            self.apply_mark(&lane, mark);
         }
         match selection {
             Selection::NoLane { message, until } => {
@@ -75,9 +61,10 @@ impl Machine<'_> {
 
     fn select(&mut self) -> Selected {
         let now = self.now();
+        let store = crate::quota::QuotaStore::read(&self.data_home);
         // An owner's task pinned to a lane never falls back to another one.
         let pinned = self.task().and_then(|task| task.lane.clone());
-        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _)> = self
+        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _, _)> = self
             .config
             .roles
             .worker
@@ -86,10 +73,17 @@ impl Machine<'_> {
             .map(|name| {
                 let lane = &self.config.lanes[name];
                 let automatic = !lane.is_off() && !lane.is_manual();
-                let quota = if automatic {
+                let live = if automatic {
                     self.runner.quota(name)
                 } else {
                     None
+                };
+                let (quota, seen_at) = match live {
+                    Some(report) => (Some(report), None),
+                    None => match store.current_seen(&crate::quota::pool_key(lane), now) {
+                        Some((report, seen_at)) => (Some(report), Some(seen_at)),
+                        None => (None, None),
+                    },
                 };
                 let mark = self.state.lanes.get(name).copied().unwrap_or_default();
                 let probe = self.probes.failed.get(name).cloned();
@@ -100,10 +94,14 @@ impl Machine<'_> {
                     probe,
                     mark,
                     quota,
+                    seen_at,
                 )
             })
             .collect();
-        for (lane, report) in infos.iter().filter_map(|i| Some((&i.0, i.5?))) {
+        for (lane, report) in infos
+            .iter()
+            .filter_map(|i| i.6.is_none().then_some((&i.0, i.5?)))
+        {
             self.log.record(
                 self.state.task_index,
                 None,
@@ -117,14 +115,17 @@ impl Machine<'_> {
         }
         let views: Vec<LaneView<'_>> = infos
             .iter()
-            .map(|(name, off, manual, probe, mark, quota)| LaneView {
-                name,
-                off: *off,
-                manual: *manual,
-                probe_error: probe.as_deref(),
-                mark: *mark,
-                quota: *quota,
-            })
+            .map(
+                |(name, off, manual, probe, mark, quota, seen_at)| LaneView {
+                    name,
+                    off: *off,
+                    manual: *manual,
+                    probe_error: probe.as_deref(),
+                    mark: *mark,
+                    quota: *quota,
+                    quota_seen_at: *seen_at,
+                },
+            )
             .collect();
         policy::select(
             &views,
@@ -139,20 +140,34 @@ impl Machine<'_> {
         let mark = LaneMark {
             exhausted: true,
             exhausted_until: until,
+            marked_at: Some(self.now()),
         };
         self.mark_lane(lane, mark, until);
         let Some(current) = self.config.lanes.get(lane) else {
             return;
         };
+        let key = crate::quota::pool_key(current);
         let shared: Vec<String> = self
             .config
             .lanes
             .iter()
-            .filter(|(name, other)| name.as_str() != lane && shares_pool(current, other))
+            .filter(|(name, other)| name.as_str() != lane && crate::quota::pool_key(other) == key)
             .map(|(name, _)| name.clone())
             .collect();
         for name in shared {
             self.mark_lane(&name, mark, until);
+        }
+    }
+
+    /// Application of a mark selection made: an exhausted mark is shared by
+    /// the pool, while a cleared one only touches the lane that reported.
+    fn apply_mark(&mut self, lane: &str, mark: LaneMark) {
+        if mark.exhausted {
+            self.mark_exhausted(lane, mark.exhausted_until);
+        } else {
+            self.state
+                .lanes
+                .insert(lane.to_string(), LaneMark::default());
         }
     }
 

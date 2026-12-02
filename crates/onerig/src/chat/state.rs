@@ -1,7 +1,7 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
 use onerig_core::config::{Config, HarnessKind};
-use onerig_core::runner::Usage;
+use onerig_core::runner::{HarnessEvent, Usage};
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTotals};
 use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
@@ -103,6 +103,8 @@ pub struct PanelLane {
     pub name: String,
     pub harness: &'static str,
     pub status: String,
+    /// The pool's current report, as the panel shows it (step 14b).
+    pub quota: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,8 +221,11 @@ impl Chat {
     }
 
     pub fn refresh_config(&mut self, config: &Config) {
-        let prev: std::collections::BTreeMap<String, String> =
-            self.lanes.drain(..).map(|l| (l.name, l.status)).collect();
+        let prev: std::collections::BTreeMap<String, (String, Option<String>)> = self
+            .lanes
+            .drain(..)
+            .map(|l| (l.name, (l.status, l.quota)))
+            .collect();
         self.lanes = lanes_in_roles(config)
             .into_iter()
             .map(|name| {
@@ -230,12 +235,15 @@ impl Chat {
                 } else if lane.is_manual() {
                     "manual".to_string()
                 } else {
-                    prev.get(name).cloned().unwrap_or_else(|| "…".to_string())
+                    prev.get(name)
+                        .map(|(status, _)| status.clone())
+                        .unwrap_or_else(|| "…".to_string())
                 };
                 PanelLane {
                     name: name.clone(),
                     harness: lane.harness.name(),
                     status,
+                    quota: prev.get(name).and_then(|(_, quota)| quota.clone()),
                 }
             })
             .collect();
@@ -252,6 +260,21 @@ impl Chat {
         ];
         if let Some(picker) = &mut self.picker {
             picker.sync_config(config.clone());
+        }
+    }
+
+    /// Reads each lane's pool report from the store for the panel. A stored
+    /// report older than a window's reset is not shown.
+    pub fn refresh_quota(&mut self, config: &Config, data_home: &std::path::Path, now_ms: u64) {
+        let store = onerig_core::quota::QuotaStore::read(data_home);
+        for row in &mut self.lanes {
+            let Some(lane) = config.lanes.get(&row.name) else {
+                continue;
+            };
+            let key = onerig_core::quota::pool_key(lane);
+            row.quota = store
+                .current(&key, now_ms)
+                .map(|report| onerig_core::quota::panel_text(&report));
         }
     }
 
@@ -326,7 +349,25 @@ impl Chat {
         match &record.entry {
             LogEntry::State(event) => self.update_run_panel(record, event),
             LogEntry::Policy(event) => self.update_lane_panel(record, event),
+            LogEntry::Harness(HarnessEvent::Quota(event)) => {
+                self.update_lane_quota(record, event);
+            }
             LogEntry::Harness(_) | LogEntry::Outcome(_) => {}
+        }
+    }
+
+    /// A quota event a job streamed updates its lane's row before the job
+    /// ends, so the panel shows a spent window as soon as it is reported.
+    fn update_lane_quota(&mut self, record: &LogRecord, event: &onerig_core::runner::QuotaEvent) {
+        let Some(lane) = record.lane.as_deref() else {
+            return;
+        };
+        let now = onerig_core::quota::now_ms();
+        let Some(report) = onerig_core::quota::tightest(&event.windows, event.overage, now) else {
+            return;
+        };
+        if let Some(row) = self.lanes.iter_mut().find(|row| row.name == lane) {
+            row.quota = Some(onerig_core::quota::panel_text(&report));
         }
     }
 
@@ -852,6 +893,75 @@ mod tests {
             chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), cfg);
         }
         chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cfg)
+    }
+
+    #[test]
+    fn refresh_quota_reads_each_lanes_pool_into_the_panel() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let data = tempfile::tempdir().unwrap();
+        let now = 1_795_464_900_000;
+        let reset = now + 3 * 86_400_000;
+        let lane = &cfg.lanes["deepseek"];
+        let mut store = onerig_core::quota::QuotaStore::default();
+        store.record(
+            &onerig_core::quota::pool_key(lane),
+            &[onerig_core::runner::QuotaWindowReport {
+                window: onerig_core::runner::QuotaWindow::SevenDay,
+                remaining_fraction: 0.14,
+                reset_at: Some(reset),
+            }],
+            true,
+            now,
+        );
+        store.save(data.path()).unwrap();
+
+        chat.refresh_quota(&cfg, data.path(), now);
+
+        let row = chat
+            .lanes
+            .iter()
+            .find(|row| row.name == "deepseek")
+            .unwrap();
+        let report = onerig_core::quota::QuotaStore::read(data.path())
+            .current("codex:default", now)
+            .unwrap();
+        assert_eq!(
+            row.quota.as_deref(),
+            Some(onerig_core::quota::panel_text(&report).as_str())
+        );
+    }
+
+    #[test]
+    fn a_quota_record_updates_the_lanes_panel_text() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let now = onerig_core::quota::now_ms();
+        let record = LogRecord {
+            ts: now,
+            task: None,
+            attempt: None,
+            lane: Some("deepseek".into()),
+            entry: LogEntry::Harness(HarnessEvent::Quota(onerig_core::runner::QuotaEvent {
+                windows: vec![onerig_core::runner::QuotaWindowReport {
+                    window: onerig_core::runner::QuotaWindow::SevenDay,
+                    remaining_fraction: 0.14,
+                    reset_at: Some(now + 3_600_000),
+                }],
+                overage: true,
+            })),
+        };
+
+        chat.apply_log(&record, &mut LogFormatter::default());
+
+        let row = chat
+            .lanes
+            .iter()
+            .find(|row| row.name == "deepseek")
+            .unwrap();
+        let text = row.quota.as_deref().unwrap();
+        assert!(text.starts_with("14% of 7-day left"), "{text}");
+        assert!(text.ends_with(", using overage"), "{text}");
     }
 
     #[test]

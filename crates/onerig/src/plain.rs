@@ -47,6 +47,8 @@ impl Printer {
             LogEntry::Harness(HarnessEvent::Session { .. }) => return None,
             // Usage is counted in the `JobUsage` line, not printed event by event.
             LogEntry::Harness(HarnessEvent::Usage(_)) => return None,
+            // Quota is shown in the panel and in `doctor`, not in the stream.
+            LogEntry::Harness(HarnessEvent::Quota(_)) => return None,
             LogEntry::Harness(event) => format!("{}  {}", who(record), harness_text(event)),
             LogEntry::Outcome(outcome) => format!("{}  {}", who(record), outcome_text(outcome)),
         };
@@ -195,7 +197,9 @@ fn harness_text(event: &HarnessEvent) -> String {
         HarnessEvent::Tool { name, detail } => format!("tool {name} {detail}"),
         HarnessEvent::Blocked { command } => format!("blocked   {command}"),
         // Printed by no caller: `line` stops at a session or usage event above.
-        HarnessEvent::Session { .. } | HarnessEvent::Usage(_) => String::new(),
+        HarnessEvent::Session { .. } | HarnessEvent::Usage(_) | HarnessEvent::Quota(_) => {
+            String::new()
+        }
     }
 }
 

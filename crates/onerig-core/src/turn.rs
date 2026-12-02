@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::halt::Halt;
 use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks};
-use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, Role, Runner, Usage};
+use crate::quota;
+use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, QuotaEvent, Role, Runner, Usage};
 use crate::store::format_time;
 
 pub const MAX_CONTEXT_MESSAGES: usize = 40;
@@ -220,6 +221,7 @@ fn closing_rules(is_side_turn: bool) -> String {
 
 /// Runs one chat planner turn across `config.roles.planner` in fail-over order
 /// (retrying each lane once on invalid structured output or non-quota error).
+/// Quota windows the jobs report are recorded under `data_home`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn(
     config: &Config,
@@ -227,6 +229,7 @@ pub fn run_turn(
     stop: &Halt,
     cwd: &Path,
     raw_dir: &Path,
+    data_home: &Path,
     raw_seq: &mut u64,
     input: &TurnPrompt<'_>,
     on_event: &mut dyn FnMut(HarnessEvent),
@@ -235,7 +238,8 @@ pub fn run_turn(
     let mut usage = Usage::default();
     for lane in &config.roles.planner {
         match run_turn_on_lane(
-            lane, runner, stop, cwd, raw_dir, raw_seq, input, on_event, &mut usage,
+            config, lane, runner, stop, cwd, raw_dir, data_home, raw_seq, input, on_event,
+            &mut usage,
         ) {
             TurnResult::Answered(mut answer) => {
                 answer.usage = usage;
@@ -250,11 +254,13 @@ pub fn run_turn(
 
 #[allow(clippy::too_many_arguments)]
 fn run_turn_on_lane(
+    config: &Config,
     lane: &str,
     runner: &mut dyn Runner,
     stop: &Halt,
     cwd: &Path,
     raw_dir: &Path,
+    data_home: &Path,
     raw_seq: &mut u64,
     input: &TurnPrompt<'_>,
     on_event: &mut dyn FnMut(HarnessEvent),
@@ -266,13 +272,17 @@ fn run_turn_on_lane(
             return TurnResult::Stopped;
         }
         let job = build_job(cwd, raw_dir, raw_seq, input, retry_error.as_deref());
+        let mut quotas: Vec<QuotaEvent> = Vec::new();
         let mut collect = |event: HarnessEvent| {
-            if let HarnessEvent::Usage(reported) = &event {
-                usage.add(*reported);
+            match &event {
+                HarnessEvent::Usage(reported) => usage.add(*reported),
+                HarnessEvent::Quota(reported) => quotas.push(reported.clone()),
+                _ => {}
             }
             on_event(event);
         };
         let outcome = runner.run(lane, &job, &mut |_| {}, &mut collect);
+        record_quota(config, data_home, lane, &quotas);
         if stop.is_set() {
             return TurnResult::Stopped;
         }
@@ -283,6 +293,16 @@ fn run_turn_on_lane(
         }
     }
     TurnResult::Failed(retry_error.unwrap_or_else(|| "planner turn failed".to_string()))
+}
+
+/// Records the windows a planner job reported under its lane's pool, so the
+/// panel and later selections see them even though a chat turn does not filter.
+fn record_quota(config: &Config, data_home: &Path, lane: &str, events: &[QuotaEvent]) {
+    let Some(config_lane) = config.lanes.get(lane) else {
+        return;
+    };
+    let pool = quota::pool_key(config_lane);
+    let _ = quota::record(data_home, &pool, events, quota::now_ms());
 }
 
 fn build_job(
@@ -549,6 +569,7 @@ mod tests {
             &stop,
             dir.path(),
             dir.path(),
+            dir.path(),
             &mut seq,
             &TurnPrompt {
                 messages: &msgs,
@@ -574,6 +595,7 @@ mod tests {
             &cfg(),
             &mut runner,
             &stop,
+            dir.path(),
             dir.path(),
             dir.path(),
             &mut seq,
@@ -632,6 +654,7 @@ mod tests {
             &stop,
             dir.path(),
             dir.path(),
+            dir.path(),
             &mut seq,
             &prompt,
             &mut |_| {},
@@ -640,6 +663,7 @@ mod tests {
             &cfg(),
             &mut runner,
             &stop,
+            dir.path(),
             dir.path(),
             dir.path(),
             &mut seq,
@@ -651,6 +675,7 @@ mod tests {
             &cfg(),
             &mut runner,
             &stop,
+            dir.path(),
             dir.path(),
             dir.path(),
             &mut seq,
@@ -793,6 +818,7 @@ mod tests {
             &stop,
             dir.path(),
             dir.path(),
+            dir.path(),
             &mut seq,
             &prompt,
             &mut |_| {},
@@ -820,6 +846,7 @@ mod tests {
             &config,
             &mut failed_over,
             &stop,
+            dir.path(),
             dir.path(),
             dir.path(),
             &mut seq,
@@ -870,6 +897,7 @@ mod tests {
             &config,
             &mut runner,
             &stop,
+            dir.path(),
             dir.path(),
             dir.path(),
             &mut seq,

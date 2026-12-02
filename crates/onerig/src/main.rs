@@ -216,7 +216,7 @@ fn dispatch_command(
         eprintln!("{warning}");
     }
     if matches!(command, Command::Doctor) {
-        return Ok(run_doctor(config, &mut runner, stop));
+        return Ok(run_doctor(config, &mut runner, data, stop));
     }
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
@@ -326,11 +326,11 @@ fn opened_sessions(main_repo: &Path, ids: &[String]) -> anyhow::Result<Vec<Sessi
         .collect()
 }
 
-fn run_doctor(config: &Config, runner: &mut lanes::Lanes, stop: &Halt) -> ExitCode {
+fn run_doctor(config: &Config, runner: &mut lanes::Lanes, data: &Path, stop: &Halt) -> ExitCode {
     let enabled = update::check_enabled(std::env::var_os(update::NO_CHECK_ENV).as_deref());
     let checks = enabled.then(|| harness_update::Checks::new(stop.clone()));
     let checker = checks.as_ref().map(|checks| checks as &dyn doctor::Checker);
-    let (lines, ready) = doctor::report(config, runner, checker);
+    let (lines, ready) = doctor::report(config, runner, data, checker);
     lines.iter().for_each(|line| println!("{line}"));
     if ready {
         ExitCode::SUCCESS

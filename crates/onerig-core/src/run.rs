@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, Config, Lane};
+use crate::config::{self, Config};
 use crate::halt::Halt;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
@@ -13,7 +13,9 @@ use crate::plan::{
 };
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
 use crate::prompt::{self, Previous, Step, WorkerPrompt};
-use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, Runner, Usage};
+use crate::runner::{
+    FailureKind, HarnessEvent, Job, Outcome, ProbeError, QuotaEvent, Role, Runner, Usage,
+};
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
     LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
@@ -478,6 +480,8 @@ struct Machine<'a> {
     job_steps: Vec<Step>,
     /// Whether the last job reported any text or tool event.
     job_had_output: bool,
+    /// Where the quota store lives, `<data home>/onerig/quota.json`.
+    data_home: PathBuf,
 }
 
 impl<'a> Machine<'a> {
@@ -515,6 +519,7 @@ impl<'a> Machine<'a> {
             job_text: String::new(),
             job_steps: Vec::new(),
             job_had_output: false,
+            data_home: env.data_home.to_path_buf(),
         };
         machine.log_probes();
         machine
@@ -803,6 +808,20 @@ impl<'a> Machine<'a> {
         Ok(Asked::Failed(problem))
     }
 
+    /// Writes the windows a job reported into its lane's pool, after the job.
+    /// A store that cannot be written only loses the report.
+    fn record_quota(&mut self, lane: &str, events: &[QuotaEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let Some(config_lane) = self.config.lanes.get(lane) else {
+            return;
+        };
+        let pool = crate::quota::pool_key(config_lane);
+        let seen_at = self.now();
+        let _ = crate::quota::record(&self.data_home, &pool, events, seen_at);
+    }
+
     /// Adds one job's usage to its lane and writes the one `JobUsage` entry.
     fn record_job_usage(
         &mut self,
@@ -869,6 +888,7 @@ impl<'a> Machine<'a> {
         let mut session = None;
         let mut had_output = false;
         let mut usage = Usage::default();
+        let mut quotas: Vec<QuotaEvent> = Vec::new();
         let previous = job.resume.as_deref().and_then(|id| {
             self.state
                 .session
@@ -904,6 +924,7 @@ impl<'a> Machine<'a> {
                         session = Some(id.clone());
                     }
                     HarnessEvent::Usage(reported) => usage.add(*reported),
+                    HarnessEvent::Quota(reported) => quotas.push(reported.clone()),
                     _ => {}
                 }
                 // Usage is counted from the `JobUsage` entry, not event by event.
@@ -913,6 +934,7 @@ impl<'a> Machine<'a> {
             },
         );
         let _ = self.lock.set_pgid(None);
+        self.record_quota(lane, &quotas);
         self.record_job_usage(lane, role, usage, previous)?;
         let text = texts.join("\n");
         self.job_text = text.clone();

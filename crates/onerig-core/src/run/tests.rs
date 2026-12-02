@@ -104,8 +104,13 @@ fn fixture_with_settings(
         fake("w1"),
         fake("w2"),
     );
+    let mut config = config::parse(&text, true).unwrap();
+    // Two worker lanes with their own logins: a quota mark on one must not
+    // spill onto the other unless a test asks for that.
+    make_claude_account(config.lanes.get_mut("w1").unwrap(), "one");
+    make_claude_account(config.lanes.get_mut("w2").unwrap(), "two");
     Fixture {
-        config: config::parse(&text, true).unwrap(),
+        config,
         data: root.join("data"),
         _tmp: tmp,
         main,
@@ -710,6 +715,165 @@ fn exhausting_a_gateway_lane_marks_every_lane_on_the_same_gateway() {
     }
 }
 
+/// Adds a `quota` map to a fixture script, as the fake runner answers
+/// `quota()` calls.
+fn script_quota(f: &Fixture, quota: Value) {
+    let text = std::fs::read_to_string(&f.script).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    value["quota"] = quota;
+    std::fs::write(&f.script, value.to_string()).unwrap();
+}
+
+/// Writes one stored report under the fixture's data home for the fake lanes'
+/// shared pool.
+fn stored_report(f: &Fixture, remaining: f64, reset_at: Option<u64>, seen_at: u64) {
+    let mut store = crate::quota::QuotaStore::default();
+    let key = crate::quota::pool_key(&f.config.lanes["w1"]);
+    store.record(
+        &key,
+        &[crate::runner::QuotaWindowReport {
+            window: crate::runner::QuotaWindow::SevenDay,
+            remaining_fraction: remaining,
+            reset_at,
+        }],
+        false,
+        seen_at,
+    );
+    store.save(&f.data).unwrap();
+}
+
+#[test]
+fn two_lanes_without_an_account_share_an_exhausted_mark() {
+    let mut f = fixture(r#"["w1", "w2"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+    for lane in ["w1", "w2"] {
+        let lane = f.config.lanes.get_mut(lane).unwrap();
+        lane.harness = HarnessKind::Fake;
+        lane.account = None;
+        lane.model = None;
+    }
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    for lane in ["w1", "w2"] {
+        assert!(finished.state.lanes[lane].exhausted, "{lane}");
+        assert!(
+            records.iter().any(|record| matches!(&record.entry,
+                LogEntry::Policy(PolicyEvent::LaneExhausted { lane: marked, .. }) if marked == lane)),
+            "{lane} was not marked exhausted"
+        );
+    }
+}
+
+#[test]
+fn a_live_report_below_the_minimum_passes_the_lane_over_until_its_reset() {
+    let reset = NOW + 3_600_000;
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w2", "a.txt"), approve()],
+    );
+    script_quota(
+        &f,
+        json!({ "w1": { "remaining_fraction": 0.01, "reset_at": reset } }),
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        finished.state.lanes["w1"],
+        LaneMark {
+            exhausted: true,
+            exhausted_until: Some(reset),
+            marked_at: Some(NOW),
+        }
+    );
+}
+
+#[test]
+fn an_expired_stored_report_is_ignored_by_selection() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    stored_report(&f, 0.0, Some(NOW - 1), NOW - 10);
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!finished.state.lanes.contains_key("w1"));
+}
+
+#[test]
+fn a_live_report_wins_over_a_stored_one() {
+    let reset = NOW + 3_600_000;
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w2", "a.txt"), approve()],
+    );
+    stored_report(&f, 0.9, Some(reset), NOW);
+    script_quota(
+        &f,
+        json!({ "w1": { "remaining_fraction": 0.01, "reset_at": reset } }),
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.lanes["w1"].exhausted_until, Some(reset));
+}
+
+#[test]
+fn overage_in_use_keeps_a_spent_lane_in_play() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    script_quota(
+        &f,
+        json!({ "w1": { "remaining_fraction": 0.0, "reset_at": NOW + 3_600_000,
+                        "overage": true } }),
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!finished.state.lanes.contains_key("w1"));
+}
+
+#[test]
+fn a_jobs_quota_event_is_written_to_the_store() {
+    let reset = NOW + 100_000;
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "quota": { "windows": [{ "window": "seven_day",
+                                             "remaining_fraction": 0.14,
+                                             "reset_at": reset }] },
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let store = crate::quota::QuotaStore::read(&f.data);
+    let key = crate::quota::pool_key(&f.config.lanes["w1"]);
+    let report = store.current(&key, NOW).unwrap();
+    assert_eq!(report.remaining_fraction, 0.14);
+    assert_eq!(report.reset_at, Some(reset));
+    assert_eq!(report.window, Some(crate::runner::QuotaWindow::SevenDay));
+}
+
 #[test]
 fn lanes_on_one_account_share_an_exhausted_mark() {
     let reset = NOW + 3_600_000;
@@ -730,7 +894,8 @@ fn lanes_on_one_account_share_an_exhausted_mark() {
             finished.state.lanes[lane],
             LaneMark {
                 exhausted: true,
-                exhausted_until: Some(reset)
+                exhausted_until: Some(reset),
+                marked_at: Some(NOW)
             },
             "{lane}"
         );
@@ -769,7 +934,8 @@ fn two_claude_accounts_move_the_task_on_quota() {
         finished.state.lanes["w1"],
         LaneMark {
             exhausted: true,
-            exhausted_until: Some(reset)
+            exhausted_until: Some(reset),
+            marked_at: Some(NOW)
         }
     );
     assert!(!finished.state.lanes.contains_key("w2"));
@@ -1557,6 +1723,7 @@ fn sample_state(phase: Phase) -> State {
         LaneMark {
             exhausted: true,
             exhausted_until: Some(NOW),
+            marked_at: Some(NOW),
         },
     );
     state
@@ -1920,6 +2087,9 @@ fn planner_and_reviewer_fail_over_when_the_first_lane_hits_quota() {
     let mut cfg = f.config.clone();
     cfg.roles.planner.push("w2".into());
     cfg.roles.reviewer.push("w2".into());
+    // The planner and the reviewer sit on different logins here, so one
+    // running out does not mark the other.
+    make_claude_account(cfg.lanes.get_mut("review").unwrap(), "review");
     let git = Git::new();
     let stop = Halt::new();
     let mut runner = FakeRunner::new(&f.script, stop.clone()).unwrap();

@@ -202,6 +202,9 @@ pub struct LaneMark {
     /// Unix milliseconds; `None` with `exhausted` means until the next resume.
     #[serde(default)]
     pub exhausted_until: Option<u64>,
+    /// When the mark was set, so a newer quota report can clear it.
+    #[serde(default)]
+    pub marked_at: Option<u64>,
 }
 
 /// One line of `log.jsonl`.
@@ -573,6 +576,22 @@ pub(crate) fn write_text_atomically(path: &Path, text: &str) -> std::io::Result<
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let temporary = PathBuf::from(tmp_name);
+    let mut file = File::create(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        file.write_all(b"\n")?;
+    }
+    file.sync_all()?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Replaces `path` atomically through a temporary file whose name is unique to
+/// this process and this call, so two writers cannot share one temporary.
+pub(crate) fn write_text_atomically_unique(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = path.with_extension(format!("tmp-{}-{suffix}", std::process::id()));
     let mut file = File::create(&temporary)?;
     file.write_all(text.as_bytes())?;
     if !text.ends_with('\n') {
