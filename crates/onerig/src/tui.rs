@@ -55,6 +55,8 @@ pub struct Screen {
     lane: Option<String>,
     lanes: Vec<LaneRow>,
     activity: VecDeque<String>,
+    /// The plain lines, with the run's running usage totals.
+    printer: plain::Printer,
     /// The plain line of the record that ended the run.
     ending: Option<String>,
     done: bool,
@@ -90,18 +92,18 @@ impl Screen {
         if let Some(task) = record.task {
             self.current = Some(task);
         }
-        match &record.entry {
-            LogEntry::State(event) => self.apply_state(event, record),
-            LogEntry::Policy(event) => self.apply_policy(event, record),
-            LogEntry::Harness(_) | LogEntry::Outcome(_) => {}
-        }
         let line = match &record.entry {
             LogEntry::Harness(HarnessEvent::Blocked { command }) => Some(format!(
                 "onerig  blocked {}: {command}",
                 record.lane.as_deref().unwrap_or("?")
             )),
-            _ => plain::line(record),
+            _ => self.printer.line(record),
         };
+        match &record.entry {
+            LogEntry::State(event) => self.apply_state(event, line.clone()),
+            LogEntry::Policy(event) => self.apply_policy(event, record),
+            LogEntry::Harness(_) | LogEntry::Outcome(_) => {}
+        }
         if let Some(line) = line {
             self.activity.extend(line.lines().map(str::to_string));
             let excess = self.activity.len().saturating_sub(ACTIVITY_LINES);
@@ -109,21 +111,20 @@ impl Screen {
         }
     }
 
-    fn apply_state(&mut self, event: &StateEvent, record: &LogRecord) {
+    fn apply_state(&mut self, event: &StateEvent, line: Option<String>) {
         match event {
             StateEvent::Run { run_id, goal, .. } => self.run = Some((run_id.clone(), goal.clone())),
             StateEvent::Plan { titles, .. } => self.tasks = titles.clone(),
             StateEvent::Done { .. } => {
                 self.done = true;
-                self.ending = plain::line(record);
+                self.ending = line;
             }
-            StateEvent::Paused { .. } | StateEvent::Failed { .. } => {
-                self.ending = plain::line(record)
-            }
+            StateEvent::Paused { .. } | StateEvent::Failed { .. } => self.ending = line,
             StateEvent::Phase { .. }
             | StateEvent::Verdict { .. }
             | StateEvent::Commit { .. }
-            | StateEvent::Check { .. } => {}
+            | StateEvent::Check { .. }
+            | StateEvent::JobUsage { .. } => {}
         }
     }
 
@@ -248,6 +249,12 @@ impl Screen {
         let footer_text = match &self.ending {
             Some(ending) => format!(" {}", ending.lines().next().unwrap_or_default()),
             None => " q quit (the run can be resumed)".to_string(),
+        };
+        let totals = self.printer.totals();
+        let footer_text = if totals.is_empty() {
+            footer_text
+        } else {
+            format!("{footer_text}   {}", totals.summary())
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
     }
@@ -625,6 +632,57 @@ model = "m"
         });
 
         assert!(stop.is_set());
+    }
+
+    #[test]
+    fn the_footer_shows_run_totals_and_unpriced_jobs() {
+        let mut records = a_run_on_task_two();
+        records.push(record(
+            None,
+            None,
+            None,
+            LogEntry::State(StateEvent::JobUsage {
+                lane: "deepseek".into(),
+                role: onerig_core::runner::Role::Worker,
+                usage: onerig_core::runner::Usage {
+                    input: 10,
+                    output: 20,
+                    cache_read: 5,
+                    cache_write: 0,
+                    cost_micros: Some(12_300),
+                },
+                cost_micros: Some(12_300),
+            }),
+        ));
+        records.push(record(
+            None,
+            None,
+            None,
+            LogEntry::State(StateEvent::JobUsage {
+                lane: "plan".into(),
+                role: onerig_core::runner::Role::Planner,
+                usage: onerig_core::runner::Usage::default(),
+                cost_micros: None,
+            }),
+        ));
+
+        let screen = screen_after(&records);
+        let mut terminal = Terminal::new(TestBackend::new(140, 16)).unwrap();
+        terminal.draw(|frame| screen.render(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            text.contains("in 10 out 20 (cache 5 read) $0.01 + 1 job unpriced"),
+            "{text}"
+        );
     }
 
     #[test]

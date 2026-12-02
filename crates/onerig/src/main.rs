@@ -383,9 +383,13 @@ fn run_session(
     if let Some(warning) = lanes::vendor_terms_warning(session.config) {
         eprintln!("{warning}");
     }
+    if let Some(warning) = lanes::cost_warning(session.config, session.data) {
+        eprintln!("{warning}");
+    }
     if plain_wanted || !std::io::stdout().is_terminal() {
+        let mut printer = plain::Printer::default();
         execute(session, runner, &mut |record| {
-            if let Some(line) = plain::line(record) {
+            if let Some(line) = printer.line(record) {
                 println!("{line}");
             }
         })

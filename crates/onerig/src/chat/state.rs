@@ -1,8 +1,9 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
 use onerig_core::config::{Config, HarnessKind};
+use onerig_core::runner::Usage;
 use onerig_core::session::TranscriptEntry;
-use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent};
+use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTotals};
 use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -112,6 +113,8 @@ pub struct RunPanel {
     pub lane: Option<String>,
     pub attempt: Option<u32>,
     pub phase: Option<String>,
+    /// The run's usage totals so far.
+    pub usage: UsageTotals,
 }
 
 /// The `/remote` subcommands the screen answers.
@@ -167,6 +170,8 @@ pub struct Chat {
     pub opencode_models: Vec<(String, String)>,
     pub slash_selected: usize,
     pub update_note: Option<String>,
+    /// The session's usage across its runs and planner turns.
+    pub session_usage: UsageTotals,
     /// Counts lines pushed since the screen started, so a remote command can
     /// collect only the lines its own handling pushed.
     pub push_count: u64,
@@ -193,6 +198,7 @@ impl Chat {
             opencode_models: Vec::new(),
             slash_selected: 0,
             update_note: None,
+            session_usage: UsageTotals::default(),
             push_count: 0,
         };
         chat.refresh_config(config);
@@ -278,6 +284,11 @@ impl Chat {
         self.push_lines(text.lines().map(|l| format!("onerig  {l}")));
     }
 
+    /// Adds one planner turn's or job's usage to the session total.
+    pub fn add_session_usage(&mut self, usage: &Usage, cost_micros: Option<u64>) {
+        self.session_usage.add_job(usage, cost_micros);
+    }
+
     pub fn apply_transcript(&mut self, entry: &TranscriptEntry) {
         if let TranscriptEntry::Owner {
             text,
@@ -329,6 +340,7 @@ impl Chat {
                     lane: None,
                     attempt: None,
                     phase: None,
+                    usage: UsageTotals::default(),
                 });
             }
             StateEvent::Plan { titles, .. } => {
@@ -364,6 +376,13 @@ impl Chat {
                 }
             }
             StateEvent::Verdict { .. } | StateEvent::Commit { .. } | StateEvent::Check { .. } => {}
+            StateEvent::JobUsage {
+                usage, cost_micros, ..
+            } => {
+                if let Some(panel) = &mut self.active_run {
+                    panel.usage.add_job(usage, *cost_micros);
+                }
+            }
         }
         if let Some(task) = record.task {
             self.mark_active_task(task);

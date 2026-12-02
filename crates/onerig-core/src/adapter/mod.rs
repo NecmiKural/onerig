@@ -36,12 +36,7 @@ pub(crate) fn json_lines(stdout: &[String]) -> Vec<Value> {
 
 /// Millionths of a dollar from a dollar amount, rounded. A negative or
 /// non-finite amount yields `None`.
-pub(crate) fn usd_micros(usd: f64) -> Option<u64> {
-    if !usd.is_finite() || usd < 0.0 {
-        return None;
-    }
-    Some((usd * 1_000_000.0).round() as u64)
-}
+pub(crate) use crate::config::usd_micros;
 
 pub(crate) struct TagParser {
     pub tag_key: &'static str,

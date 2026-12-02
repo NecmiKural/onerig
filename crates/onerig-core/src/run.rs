@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Lane};
+use crate::config::{self, Config, Lane};
 use crate::halt::Halt;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
@@ -13,11 +13,11 @@ use crate::plan::{
 };
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
 use crate::prompt::{self, Previous, Step, WorkerPrompt};
-use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, Runner};
+use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, Runner, Usage};
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
     LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
-    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession,
+    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession, money,
 };
 use crate::worktree::{Committed, Git, GitError, worktree_path};
 
@@ -108,7 +108,9 @@ pub fn start_with<'a>(
         env.git.preflight(&main)?;
     }
     let probes = probe_lanes(config, env.runner)?;
-    let (dir, lock, state, git, folder_lock) = create_run(&env, main, is_git, new.goal, new.base)?;
+    let (dir, lock, mut state, git, folder_lock) =
+        create_run(&env, main, is_git, new.goal, new.base)?;
+    state.cost_allowance_micros = config.run.max_cost_usd.and_then(config::usd_micros);
     let mut machine = Machine::new(
         config,
         env,
@@ -202,7 +204,7 @@ pub fn resume<'a>(
     let (git, folder_lock) = resume_git(&env, &state)?;
     let probes = probe_lanes(config, env.runner)?;
     let plan = state.task_index.map(|_| dir.read_plan()).transpose()?;
-    prepare_resume(&mut state);
+    prepare_resume(&mut state, config);
     let mut machine = Machine::new(
         config,
         env,
@@ -293,12 +295,24 @@ fn new_state(
         session: None,
         job_seq: 0,
         lanes: BTreeMap::new(),
+        usage: BTreeMap::new(),
+        cost_allowance_micros: None,
     }
 }
 
 /// A run found in a working phase had no live process: it was interrupted.
-fn prepare_resume(state: &mut State) {
-    let resume_phase = match state.paused.take() {
+fn prepare_resume(state: &mut State, config: &Config) {
+    let paused = state.paused.take();
+    if let Some(paused) = &paused
+        && paused.reason == PauseReason::CostLimit
+    {
+        // Each resume after a cost pause grants one more budget of the same size.
+        state.cost_allowance_micros = match config.run.max_cost_usd.and_then(config::usd_micros) {
+            Some(max) => Some(state.cost_allowance_micros.unwrap_or(0).saturating_add(max)),
+            None => None,
+        };
+    }
+    let resume_phase = match paused {
         Some(paused) if state.phase == Phase::Paused => paused.resume_phase,
         _ => {
             if state.phase == Phase::Executing {
@@ -598,6 +612,52 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    fn known_cost_micros(&self) -> u64 {
+        self.state
+            .usage
+            .values()
+            .map(|usage| usage.cost_micros)
+            .fold(0, u64::saturating_add)
+    }
+
+    fn unpriced_jobs(&self) -> u64 {
+        self.state
+            .usage
+            .values()
+            .map(|usage| usage.unpriced)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Pauses when the run's known cost has reached its allowance; `false`
+    /// when it did, so the caller returns.
+    fn brake(&mut self, resume_phase: Phase) -> Result<bool, RunError> {
+        let Some(max) = self.config.run.max_cost_usd else {
+            return Ok(true);
+        };
+        let Some(max_micros) = config::usd_micros(max) else {
+            return Ok(true);
+        };
+        let allowance = *self.state.cost_allowance_micros.get_or_insert(max_micros);
+        let known = self.known_cost_micros();
+        if known < allowance {
+            return Ok(true);
+        }
+        let mut message = format!(
+            "the run's known cost {} reached its allowance of {} (max_cost_usd); `onerig resume` \
+             allows another {}",
+            money(known),
+            money(allowance),
+            money(max_micros)
+        );
+        let unpriced = self.unpriced_jobs();
+        if unpriced > 0 {
+            let noun = if unpriced == 1 { "job" } else { "jobs" };
+            message.push_str(&format!("; {unpriced} {noun} unpriced"));
+        }
+        self.pause(PauseReason::CostLimit, resume_phase, message, None)?;
+        Ok(false)
+    }
+
     fn task(&self) -> Option<&Task> {
         let index = self.state.task_index?;
         self.plan.as_ref()?.tasks.get(index.checked_sub(1)?)
@@ -617,6 +677,9 @@ impl<'a> Machine<'a> {
     // ---- planning
 
     fn plan(&mut self) -> Result<(), RunError> {
+        if !self.brake(Phase::Planning)? {
+            return Ok(());
+        }
         let lanes = self.config.roles.planner.clone();
         let prompt = prompt::planner_prompt(&self.state.goal);
         match self.ask(&lanes, Role::Planner, &prompt, PLAN_SCHEMA, parse_plan)? {
@@ -740,6 +803,41 @@ impl<'a> Machine<'a> {
         Ok(Asked::Failed(problem))
     }
 
+    /// Adds one job's usage to its lane and writes the one `JobUsage` entry.
+    fn record_job_usage(
+        &mut self,
+        lane: &str,
+        role: Role,
+        reported: Usage,
+        previous: Option<Usage>,
+    ) -> Result<(), RunError> {
+        let counted = previous.map_or(reported, |previous| session_difference(reported, previous));
+        let price = self
+            .config
+            .lanes
+            .get(lane)
+            .and_then(|lane| lane.price.as_ref());
+        let cost = config::job_cost(Some(&counted), price);
+        self.state
+            .usage
+            .entry(lane.to_string())
+            .or_default()
+            .add_job(&counted, cost);
+        let (task, attempt) = (self.state.task_index, self.state.attempt);
+        self.log.record(
+            task,
+            attempt,
+            Some(lane),
+            LogEntry::State(StateEvent::JobUsage {
+                lane: lane.to_string(),
+                role,
+                usage: counted,
+                cost_micros: cost,
+            }),
+        );
+        self.save()
+    }
+
     /// Runs one job. `None` means the stop flag was set: the outcome is
     /// discarded and the caller returns so the loop can pause.
     fn job(
@@ -770,6 +868,14 @@ impl<'a> Machine<'a> {
         let mut steps: Vec<Step> = Vec::new();
         let mut session = None;
         let mut had_output = false;
+        let mut usage = Usage::default();
+        let previous = job.resume.as_deref().and_then(|id| {
+            self.state
+                .session
+                .as_ref()
+                .filter(|stored| stored.id == id)
+                .map(|stored| stored.usage)
+        });
         let log = &mut self.log;
         let lock = &mut self.lock;
         // A lock that cannot be updated only weakens the orphan check of the
@@ -781,6 +887,7 @@ impl<'a> Machine<'a> {
                 let _ = lock.set_pgid(Some(pgid));
             },
             &mut |event| {
+                let is_usage = matches!(&event, HarnessEvent::Usage(_));
                 match &event {
                     HarnessEvent::Text { text } => {
                         had_output = true;
@@ -796,12 +903,17 @@ impl<'a> Machine<'a> {
                     HarnessEvent::Session { id } if role == Role::Worker => {
                         session = Some(id.clone());
                     }
+                    HarnessEvent::Usage(reported) => usage.add(*reported),
                     _ => {}
                 }
-                log.record(task, attempt, Some(lane), LogEntry::Harness(event));
+                // Usage is counted from the `JobUsage` entry, not event by event.
+                if !is_usage {
+                    log.record(task, attempt, Some(lane), LogEntry::Harness(event));
+                }
             },
         );
         let _ = self.lock.set_pgid(None);
+        self.record_job_usage(lane, role, usage, previous)?;
         let text = texts.join("\n");
         self.job_text = text.clone();
         self.job_steps = steps;
@@ -815,7 +927,14 @@ impl<'a> Machine<'a> {
                     .lanes
                     .get(lane)
                     .and_then(|lane| lane.account.clone()),
+                usage,
             });
+            self.save()?;
+        } else if previous.is_some()
+            && let Some(stored) = self.state.session.as_mut()
+            && stored.lane == lane
+        {
+            stored.usage = usage;
             self.save()?;
         }
         if self.stop.is_set() {
@@ -897,6 +1016,32 @@ fn finish_unanswered<T>(
     match last_pause {
         Some((reason, message, until)) => Asked::Pause(reason, message, until),
         None => Asked::Failed(last_failed.unwrap_or_else(|| "no usable lane".to_string())),
+    }
+}
+
+/// A resumed job may report its session's running total. When none of its
+/// token kinds is smaller than the session's last figure, the difference is
+/// this job's usage; otherwise the figures were per job and count as they are.
+fn session_difference(reported: Usage, previous: Usage) -> Usage {
+    let tokens_not_smaller = reported.input >= previous.input
+        && reported.output >= previous.output
+        && reported.cache_read >= previous.cache_read
+        && reported.cache_write >= previous.cache_write;
+    let cost_micros = match (reported.cost_micros, previous.cost_micros) {
+        (Some(theirs), Some(theirs_before)) if theirs < theirs_before => return reported,
+        (Some(theirs), Some(theirs_before)) => Some(theirs - theirs_before),
+        (Some(theirs), None) => Some(theirs),
+        (None, _) => None,
+    };
+    if !tokens_not_smaller {
+        return reported;
+    }
+    Usage {
+        input: reported.input - previous.input,
+        output: reported.output - previous.output,
+        cache_read: reported.cache_read - previous.cache_read,
+        cache_write: reported.cache_write - previous.cache_write,
+        cost_micros,
     }
 }
 

@@ -59,6 +59,7 @@ enum Step {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // `Apply` carries one configuration per picker choice.
 pub enum PickerAction {
     None,
     Close,

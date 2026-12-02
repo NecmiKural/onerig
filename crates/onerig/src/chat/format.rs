@@ -95,7 +95,7 @@ impl LogFormatter {
             StateEvent::Paused { .. } | StateEvent::Failed { .. } | StateEvent::Done { .. } => {
                 format_end(event)
             }
-            StateEvent::Phase { .. } => Vec::new(),
+            StateEvent::Phase { .. } | StateEvent::JobUsage { .. } => Vec::new(),
         }
     }
 
@@ -194,6 +194,7 @@ pub(crate) fn pause_reason_word(reason: PauseReason) -> &'static str {
         PauseReason::JobFailed => "job_failed",
         PauseReason::GitError => "git_error",
         PauseReason::Interrupted => "interrupted",
+        PauseReason::CostLimit => "cost_limit",
     }
 }
 

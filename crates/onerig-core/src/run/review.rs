@@ -9,6 +9,9 @@ impl Machine<'_> {
         if self.state.approved {
             return self.commit();
         }
+        if !self.brake(Phase::Reviewing)? {
+            return Ok(());
+        }
         if !matches!(self.check_before_review()?, Some(true)) {
             return Ok(());
         }

@@ -93,6 +93,26 @@ reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
 
+### Tokens, cost and a cost brake
+
+The panel, the dashboard and `--plain` show each run's tokens and its
+known cost, read from what each harness reports (Claude Code's cost is the
+list price, so on a subscription it is what the work would cost, not what
+is billed). For a lane whose harness reports tokens but no cost, give its
+price per million tokens:
+
+```toml
+[lanes.deepseek]
+harness = "codex"
+model = "deepseek-flash"
+price = { input = 0.27, output = 1.10, cache_read = 0.07 }
+```
+
+`[run] max_cost_usd = 5.0` pauses a run before its next job once the known
+cost reaches $5; `onerig resume` (or `/go`) allows another $5. Jobs whose
+cost is unknown do not count toward the limit, and the pause says how many
+there were.
+
 ### Revisions continue the worker's own session
 
 When the reviewer asks for changes, or the check fails, and the next attempt

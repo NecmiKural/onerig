@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::{Issue, Plan, VerdictKind};
 use crate::prompt::Step;
-use crate::runner::{HarnessEvent, Outcome};
+use crate::runner::{HarnessEvent, Outcome, Role, Usage};
 
 /// Version of the `state.json` and `plan.json` format other tools may read.
 /// Within one version fields are only added.
@@ -65,6 +65,71 @@ pub struct State {
     /// Numbers every job of the run; names the raw log files.
     pub job_seq: u64,
     pub lanes: BTreeMap<String, LaneMark>,
+    /// Tokens and known cost of each lane's jobs (step 14a); state format stays 1.
+    #[serde(default)]
+    pub usage: BTreeMap<String, UsageTotals>,
+    /// The known-cost allowance in millionths of a dollar; `None` without
+    /// `[run] max_cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_allowance_micros: Option<u64>,
+}
+
+/// Tokens by kind, known cost and the number of unpriced jobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Known cost in millionths of a dollar.
+    pub cost_micros: u64,
+    /// Jobs whose cost was unknown.
+    pub unpriced: u64,
+}
+
+impl UsageTotals {
+    /// Adds one job's usage and its cost, counting it as unpriced when `None`.
+    pub fn add_job(&mut self, usage: &Usage, cost_micros: Option<u64>) {
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+        self.cache_read = self.cache_read.saturating_add(usage.cache_read);
+        self.cache_write = self.cache_write.saturating_add(usage.cache_write);
+        match cost_micros {
+            Some(cost) => self.cost_micros = self.cost_micros.saturating_add(cost),
+            None => self.unpriced = self.unpriced.saturating_add(1),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// One short line for a panel: tokens in and out, cache reads and cost.
+    pub fn summary(&self) -> String {
+        format!("{} {}", self.tokens_line(), self.cost_line())
+    }
+
+    pub fn tokens_line(&self) -> String {
+        format!(
+            "in {} out {} (cache {} read)",
+            self.input, self.output, self.cache_read
+        )
+    }
+
+    pub fn cost_line(&self) -> String {
+        let mut text = money(self.cost_micros);
+        if self.unpriced > 0 {
+            let noun = if self.unpriced == 1 { "job" } else { "jobs" };
+            text.push_str(&format!(" + {} {noun} unpriced", self.unpriced));
+        }
+        text
+    }
+}
+
+/// `$0.42`: millionths of a dollar with two decimals.
+pub fn money(micros: u64) -> String {
+    format!("${:.2}", micros as f64 / 1_000_000.0)
 }
 
 /// A worker session a harness may continue on the lane that ran it.
@@ -76,6 +141,9 @@ pub struct TaskSession {
     /// harness's usual login (step 13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The last usage this session reported, for a resumed job's difference.
+    #[serde(default)]
+    pub usage: Usage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +178,8 @@ pub enum PauseReason {
     JobFailed,
     GitError,
     Interrupted,
+    /// The run's known cost reached its allowance (step 14a).
+    CostLimit,
 }
 
 /// How the last worker attempt ended; gives the next hand-over its reason.
@@ -186,6 +256,13 @@ pub enum StateEvent {
         passed: bool,
         exit_code: Option<i32>,
         tail: String,
+    },
+    /// One finished job's usage, so a reader need not add the raw events.
+    JobUsage {
+        lane: String,
+        role: Role,
+        usage: Usage,
+        cost_micros: Option<u64>,
     },
     Commit {
         hash: String,
@@ -790,6 +867,8 @@ mod tests {
 
         assert!(state.last_steps.is_empty());
         assert!(state.session.is_none());
+        assert!(state.usage.is_empty());
+        assert_eq!(state.cost_allowance_micros, None);
     }
 
     #[test]
@@ -798,6 +877,72 @@ mod tests {
             serde_json::from_value(json!({ "lane": "w1", "id": "ses_1" })).unwrap();
 
         assert_eq!(session.account, None);
+        assert_eq!(session.usage, Usage::default());
+    }
+
+    #[test]
+    fn usage_totals_add_tokens_cost_and_unpriced_jobs() {
+        let mut totals = UsageTotals::default();
+        totals.add_job(
+            &Usage {
+                input: 10,
+                output: 20,
+                cache_read: 30,
+                cache_write: 40,
+                cost_micros: Some(1_000),
+            },
+            Some(1_000),
+        );
+        totals.add_job(
+            &Usage {
+                input: 1,
+                output: 2,
+                cache_read: 0,
+                cache_write: 0,
+                cost_micros: None,
+            },
+            None,
+        );
+
+        assert_eq!(
+            totals,
+            UsageTotals {
+                input: 11,
+                output: 22,
+                cache_read: 30,
+                cache_write: 40,
+                cost_micros: 1_000,
+                unpriced: 1,
+            }
+        );
+        assert_eq!(
+            totals.summary(),
+            "in 11 out 22 (cache 30 read) $0.00 + 1 job unpriced"
+        );
+        assert_eq!(money(420_000), "$0.42");
+    }
+
+    #[test]
+    fn state_usage_and_cost_allowance_round_trip() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(repo.path(), "r1").unwrap();
+        let mut state = sample_state("r1", Phase::Executing);
+        state.usage.insert(
+            "deepseek".into(),
+            UsageTotals {
+                input: 10,
+                output: 20,
+                cache_read: 30,
+                cache_write: 40,
+                cost_micros: 500,
+                unpriced: 2,
+            },
+        );
+        state.cost_allowance_micros = Some(5_000_000);
+
+        dir.write_state(&state).unwrap();
+
+        assert_eq!(dir.read_state().unwrap(), state);
     }
 
     fn sample_state(run_id: &str, phase: Phase) -> State {
@@ -828,6 +973,8 @@ mod tests {
             session: None,
             job_seq: 0,
             lanes: BTreeMap::new(),
+            usage: BTreeMap::new(),
+            cost_allowance_micros: None,
         }
     }
 
@@ -912,6 +1059,7 @@ mod tests {
             lane: "deepseek".into(),
             id: "ses_1".into(),
             account: Some("work".into()),
+            usage: Usage::default(),
         });
         let plan = Plan { tasks: vec![] };
 

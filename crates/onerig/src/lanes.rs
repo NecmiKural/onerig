@@ -240,6 +240,25 @@ fn vendor_warning(name: &str, message: &str) -> String {
     format!("onerig: warning: lane {name} {message}")
 }
 
+/// Warns when `max_cost_usd` is set but no lane in the run can report a cost
+/// or work one out from its tokens, so the brake could never fire.
+pub fn cost_warning(config: &Config, data_home: &Path) -> Option<String> {
+    let max = config.run.max_cost_usd?;
+    let can_price = lanes_in_roles(config).into_iter().any(|name| {
+        let lane = &config.lanes[name];
+        if lane.is_off() || lane.is_manual() {
+            return false;
+        }
+        lane.price.is_some() || adapter_for(name, lane, data_home).is_ok_and(|a| a.reports_cost())
+    });
+    (!can_price).then(|| {
+        format!(
+            "onerig: warning: max_cost_usd = {max} is set, but no lane in this run reports or \
+             can work out a cost; the brake cannot stop the run"
+        )
+    })
+}
+
 impl Runner for Lanes {
     fn preflight(&mut self, lane: &str) -> Result<Probe, ProbeError> {
         self.pick(lane).preflight(lane)
@@ -498,6 +517,55 @@ mod tests {
                 "{harness:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn max_cost_warns_when_no_lane_can_report_or_work_out_a_cost() {
+        let text = r#"
+[run]
+max_cost_usd = 5.0
+
+[roles]
+planner = ["d"]
+reviewer = ["d"]
+worker = ["d"]
+
+[lanes.d]
+harness = "codex"
+model = "deepseek-flash"
+"#;
+        let mut config = config::parse(text, false).unwrap();
+        let data = Path::new("/data");
+
+        let warning = cost_warning(&config, data).unwrap();
+        assert!(warning.contains("max_cost_usd = 5"), "{warning}");
+
+        config.lanes.get_mut("d").unwrap().price = Some(config::Price {
+            input: Some(0.27),
+            output: None,
+            cache_read: None,
+            cache_write: None,
+        });
+        assert_eq!(cost_warning(&config, data), None);
+    }
+
+    #[test]
+    fn max_cost_is_quiet_when_a_lane_reports_cost_or_is_unset() {
+        let text = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan"]
+
+[lanes.plan]
+harness = "claude"
+model = "sonnet"
+"#;
+        let mut config = config::parse(text, false).unwrap();
+        assert_eq!(cost_warning(&config, Path::new("/data")), None);
+
+        config.run.max_cost_usd = Some(5.0);
+        assert_eq!(cost_warning(&config, Path::new("/data")), None);
     }
 
     #[test]

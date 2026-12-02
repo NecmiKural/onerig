@@ -26,7 +26,7 @@ pub struct UiSettings {
     pub mouse: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunSettings {
     pub max_attempts: u32,
     pub idle_timeout: Duration,
@@ -35,6 +35,8 @@ pub struct RunSettings {
     pub check: Option<String>,
     /// Continue the same worker session on the same lane after a review.
     pub resume_sessions: bool,
+    /// Stop the run before it spends more than this, in US dollars.
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +305,7 @@ struct RawRun {
     job_timeout: Option<String>,
     check: Option<String>,
     resume_sessions: Option<bool>,
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -354,7 +357,19 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
         check: check_setting(raw.check.as_deref())?,
         resume_sessions: raw.resume_sessions.unwrap_or(true),
+        max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
     })
+}
+
+/// A positive, finite dollar amount.
+fn max_cost_setting(value: Option<f64>) -> Result<Option<f64>, ConfigError> {
+    match value {
+        Some(value) if !value.is_finite() || value <= 0.0 => Err(invalid(
+            "run.max_cost_usd",
+            "use a positive, finite dollar amount",
+        )),
+        value => Ok(value),
+    }
 }
 
 fn check_setting(command: Option<&str>) -> Result<Option<String>, ConfigError> {
@@ -859,6 +874,7 @@ pub fn to_toml(config: &Config) -> String {
             job_timeout: format_duration(config.run.job_timeout),
             check: config.run.check.clone(),
             resume_sessions: (!config.run.resume_sessions).then_some(false),
+            max_cost_usd: config.run.max_cost_usd,
         },
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -888,6 +904,15 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
         std::fs::create_dir_all(parent).map_err(err)?;
     }
     write_text_atomically(path, &to_toml(config)).map_err(err)
+}
+
+/// Millionths of a dollar from a dollar amount, rounded. A negative or
+/// non-finite amount yields `None`.
+pub fn usd_micros(usd: f64) -> Option<u64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    Some((usd * 1_000_000.0).round() as u64)
 }
 
 /// Millionths of a dollar for `usage` at `price`.
@@ -938,6 +963,8 @@ struct OutRun {
     check: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_sessions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -1696,6 +1723,22 @@ script = "s.json"
         assert_eq!(reloaded, config);
         assert_eq!(format_duration(Duration::from_secs(3601)), "3601s");
         assert_eq!(format_duration(Duration::from_secs(60)), "1m");
+    }
+
+    #[test]
+    fn max_cost_usd_loads_saves_and_needs_a_positive_finite_amount() {
+        let config = parse(&with("\n[run]\nmax_cost_usd = 5.0"), false).unwrap();
+        assert_eq!(config.run.max_cost_usd, Some(5.0));
+        let saved = to_toml(&config);
+        assert!(saved.contains("max_cost_usd = 5.0"), "{saved}");
+        assert_eq!(parse(&saved, false).unwrap(), config);
+
+        for bad in ["0.0", "-1.0", "inf"] {
+            assert_eq!(
+                invalid_key(&with(&format!("\n[run]\nmax_cost_usd = {bad}"))),
+                "run.max_cost_usd"
+            );
+        }
     }
 
     #[test]
