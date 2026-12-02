@@ -1,6 +1,7 @@
 # Several accounts of one harness (build step 13)
 
-Draft 1, 2026-12-02. Step 13 in `docs/STATUS.md`: multi-account isolation
+Draft 2, 2026-12-02, after one independent review of draft 1 (section 9
+lists what changed). Step 13 in `docs/STATUS.md`: multi-account isolation
 per provider, so several accounts of the same harness can sit in one
 failover chain without signing out. The owner chose it as the next step on
 2026-12-02.
@@ -36,12 +37,17 @@ account = "home"
   `opencode`. Elsewhere it is refused at load: a `deepseek` Codex lane uses
   a key from the environment, a gateway lane uses the gateway, `agy` keeps
   its own Google sign-in, and `pi` already has a home per lane.
-- Lanes with the same harness and account share the login; lanes with
-  different accounts are different quota pools (step 28's shared pools are
-  only for gateway lanes and do not change).
+- `account` cannot go with `base_url`: a gateway lane uses the gateway's
+  accounts. A separate check refuses the pair (today's per-key rule cannot
+  express it).
+- Lanes with the same harness and account share the login and its quota:
+  when one is marked exhausted, every lane of that harness and account is
+  marked with the same time, as step 28 does for lanes on one gateway.
+  Lanes with different accounts are different pools.
 - `config::save` writes `account`; the `/model` picker keeps a lane's
-  `account` when it changes the model of a lane of the same harness (as
-  `keep_gateway` keeps a gateway); the project approval summary shows it.
+  `account` when the new lane can take one (same harness, and for Codex the
+  OpenAI provider) and drops it otherwise; the project approval summary
+  shows it.
 
 ## 3. Where a login lives
 
@@ -57,8 +63,37 @@ there:
 
 The variable is set with `env_set`, after the adapter's `env_remove`, so a
 `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in onerig's own environment does not
-leak into a lane that names an account. A lane without an account keeps
-today's environment.
+leak into a lane that names an account. Variables are added to `env_set`,
+never replacing it (Claude's gateway variables and Codex's own
+`CODEX_HOME` for DeepSeek stay as they are; Codex gets a separate
+`account_home`).
+
+Credentials in onerig's environment would override the account's login, so
+an account lane also removes them:
+
+| Harness | Removed on an account lane |
+|---|---|
+| `claude` | `CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_*`, as today) |
+| `codex` | `CODEX_API_KEY`, `OPENAI_API_KEY` |
+| `opencode` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` |
+
+A lane without an account keeps today's environment.
+
+What else moves with the variable:
+
+- `CLAUDE_CONFIG_DIR` moves all of Claude Code's user configuration: the
+  owner's settings, hooks, user `CLAUDE.md` and MCP servers are not read on
+  an account lane. The account folder starts empty; the owner can add
+  settings there.
+- `XDG_DATA_HOME` reaches everything an OpenCode worker runs, so their data
+  lands in the account folder too.
+- On macOS, Claude Code keeps its login in the Keychain. Versions that name
+  the Keychain entry after the configuration folder keep two accounts
+  apart; older ones share one entry, so a second login would replace the
+  first. The live check of section 8 confirms this on the owner's Mac
+  (`security find-generic-password` shows one entry per folder); if they
+  share, `claude` accounts are refused on macOS until a version that keeps
+  them apart.
 
 Step 18's worker sessions follow the account: they are saved in that
 account's folder, so a resume finds them.
@@ -76,9 +111,13 @@ attached to the terminal, with the variable of section 3:
 
 It refuses a lane without `account` ("this lane uses <harness>'s usual
 login; sign in with <harness> itself") and a harness that has none. It
-needs a terminal. `onerig doctor` probes each account lane with its
+needs a terminal. It runs the lane's `bin`, so it reads the same
+configuration a run would, and a project's own configuration only after
+the owner approved it, as for a run. `onerig doctor` probes each account lane with its
 variable, so a lane that is not signed in says "not logged in; run
-`onerig login <lane>`".
+`onerig login <lane>`". For OpenCode this is weak: `opencode models` can
+list free or key-based models without a login; the doctor line says the
+models it found, and a missing login shows at the first job.
 
 ## 5. Safety
 
@@ -91,6 +130,15 @@ variable, so a lane that is not signed in says "not logged in; run
   pick among the owner's own logins on this computer); the approval
   summary shows `account <name>` so the owner sees which login a project
   would use.
+
+## 5a. Code the draft left out
+
+- `Claude::new` and `OpenCode::new` get the data home (as `Codex::new` and
+  `Pi::new` do), from `lanes.rs` and the chat path (`turn.rs`).
+- Step 18's `TaskSession` also records the lane's account; a resume whose
+  lane's account differs now starts cold.
+- Quota marks shared by harness and account (section 2) in
+  `mark_exhausted`.
 
 ## 6. Tests
 
@@ -108,6 +156,11 @@ variable, so a lane that is not signed in says "not logged in; run
   <lane>`.
 - Run: a chain of two Claude lanes on two accounts moves to the second on
   quota (fake runner).
+- The variables of the removal table are removed on account lanes and
+  kept on others; `account` with `base_url` is refused; the picker drops
+  `account` when the new lane cannot take it; a resume after the lane's
+  account changed starts cold; two lanes on one account share an
+  exhausted mark, two accounts do not.
 - No test runs a real login or reaches a network.
 
 ## 7. Known and not done here
@@ -122,4 +175,17 @@ variable, so a lane that is not signed in says "not logged in; run
 
 The tests pass, and the owner signs in two accounts of one harness with
 `onerig login` and sees a run move from one to the other on quota, with the
-go-ahead for that live run.
+go-ahead for that live run; on macOS, for Claude Code, the Keychain shows
+one entry per account folder.
+
+## 9. Changes from draft 1
+
+- Credentials in the environment are removed on account lanes, since they
+  would override the account's login.
+- The macOS Keychain question is named, with its check and its fallback.
+- `account` with `base_url` is refused; variables are added to `env_set`,
+  never replacing it; Codex gets a separate `account_home`.
+- What `CLAUDE_CONFIG_DIR` and `XDG_DATA_HOME` move besides the login.
+- The picker drops `account` when the new lane cannot take it; `onerig
+  login` reads only an approved project configuration.
+- Step 18 resumes check the account; quota marks are shared by account.
