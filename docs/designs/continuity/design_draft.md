@@ -313,9 +313,17 @@ base_url = "http://127.0.0.1:3425" # the gateway, on this computer
 - `config::save` writes `base_url` for `opencode` lanes; the project
   summary already shows it.
 - The `/model` picker keeps an `opencode` lane's `base_url` when the owner
-  changes its model (`keep_gateway`, as for `claude`). The picker lists
-  OpenCode's own models; for a gateway lane the owner picks or types a name
-  the gateway knows. The picker labels the lane `opencode/gateway`.
+  changes its model (`keep_gateway`, as for `claude`). OpenCode's own model
+  ids would make a broken gateway lane (`onerig-gateway/opencode-go/…`), so
+  for a gateway `opencode` lane the model step opens straight on the typed
+  name entry. The picker labels the lane `opencode/gateway`.
+- A `#` variant suffix in a gateway lane's model is refused at load.
+- Code to change in `config.rs`: `check_keys_apply` (`base_url` for
+  OpenCode), `check_gateway_lane` (an OpenCode arm with the loopback check
+  and the `#` refusal), `base_url_of` (OpenCode keeps `/v1`), `out_lane`,
+  and the doc comments of `Lane.base_url` and `check_gateway_lane`.
+  Elsewhere: `catalog::keep_gateway`, the picker's lane label and model
+  step.
 
 ### 3c.2 The job
 
@@ -323,12 +331,21 @@ The lane's model is used as the gateway knows it; onerig adds a provider of
 its own in `OPENCODE_CONFIG_CONTENT`, for every role:
 
 ```json
-{"provider":{"onerig-gateway":{
+{"enabled_providers":["onerig-gateway"],
+ "small_model":"onerig-gateway/<model>",
+ "provider":{"onerig-gateway":{
   "npm":"@ai-sdk/openai-compatible",
   "name":"onerig gateway",
   "options":{"baseURL":"<base_url>","apiKey":"onerig"},
   "models":{"<model>":{}}}}}
 ```
+
+`OPENCODE_CONFIG_CONTENT` is merged over the global and the project's own
+configuration, and a project's `opencode.json` could name a remote model
+for titles and summaries (`small_model`) or for a subagent. On a gateway
+lane `enabled_providers` turns every other provider off and `small_model`
+points at the gateway, so no part of the work leaves through another
+provider (the same reason as `ANTHROPIC_DEFAULT_HAIKU_MODEL` in 3.2).
 
 and runs `opencode run … -m onerig-gateway/<model>`. For a worker the same
 JSON also carries today's bash `permission` block (one object, both keys).
@@ -343,10 +360,11 @@ npm would then fail the lane's first job, which moves on.
 
 ### 3c.3 Probe and quota
 
-- The probe stays `opencode --version` and `opencode models`, with the same
-  `OPENCODE_CONFIG_CONTENT` set on both, so `models` lists
-  `onerig-gateway/<model>` from the configuration without calling the
-  gateway; the check looks for that full name.
+- With `base_url`, the probe is `opencode --version` only: `models` would
+  list `onerig-gateway/<model>` only because onerig configured it, so it
+  proves nothing about the gateway (as `auth status` is skipped in 3.3).
+  onerig does not call the gateway; one that does not know the model fails
+  the lane's first job, which moves on.
 - A spent gateway fails with an HTTP error that the existing OpenCode signs
   (`429`, `rate limit`, `quota`, …) classify as `Quota`; the live run checks
   this and adds a fixture. Shared pools work as in 3.3.
@@ -356,14 +374,18 @@ npm would then fail the lane's first job, which moves on.
 - `config`: an `opencode` lane accepts `http://127.0.0.1:3425` (kept as
   `http://127.0.0.1:3425/v1`) and refuses the remote URLs of 3.4; save and
   load keep `base_url`.
+- `config`: a gateway `opencode` lane with `#` in its model is refused.
 - `adapter/opencode`: a gateway planner and a gateway worker both get the
-  provider JSON with the URL, the fixed key and the model, the worker also
-  the permission block (parsed back with `serde_json`, not compared as
-  text); `-m onerig-gateway/<model>`; a model with a quote in its name stays
-  valid JSON; a lane without `base_url` keeps today's spawns; the probe sets
-  the configuration on both spawns and passes when `models` lists
-  `onerig-gateway/<model>`, and fails when it does not.
+  provider JSON with the URL, the fixed key, the model,
+  `enabled_providers` and `small_model`, the worker also the permission
+  block (parsed back with `serde_json`, not compared as text);
+  `-m onerig-gateway/<model>`; a model with a quote in its name stays valid
+  JSON; a lane without `base_url` keeps today's spawns; the gateway probe
+  is `--version` alone and passes on it.
 - `catalog`: a model change on a gateway `opencode` lane keeps `base_url`.
+- picker: a gateway `opencode` lane is labelled `opencode/gateway` and its
+  model step opens on the typed name entry.
+- `doctor`: a gateway `opencode` lane is reported `ok`.
 - No test reaches a network.
 
 ### 3c.5 Done when
