@@ -293,6 +293,84 @@ provider cannot silently miss its `CODEX_HOME`, configuration or schema.
 The tests pass, and the owner runs one task through magpie on a `codex`
 gateway lane (live, with the owner's go-ahead for that run).
 
+## 3c. Step 28c: an `opencode` lane behind a gateway
+
+Added 2026-12-02; the rules of section 3 hold unless said otherwise here.
+
+### 3c.1 Configuration
+
+```toml
+[lanes.pool-oc]
+harness = "opencode"
+model = "group/coder-anywhere"     # the gateway's name for it
+base_url = "http://127.0.0.1:3425" # the gateway, on this computer
+```
+
+- `base_url` is now accepted for `opencode`, with the loopback rule of 3.1.
+  A lane with `base_url` is a gateway lane; one without is as today.
+- OpenCode's OpenAI-compatible provider appends `/chat/completions`, so the
+  URL is kept ending in `/v1`, as for `codex` (3b.1).
+- `config::save` writes `base_url` for `opencode` lanes; the project
+  summary already shows it.
+- The `/model` picker keeps an `opencode` lane's `base_url` when the owner
+  changes its model (`keep_gateway`, as for `claude`). The picker lists
+  OpenCode's own models; for a gateway lane the owner picks or types a name
+  the gateway knows. The picker labels the lane `opencode/gateway`.
+
+### 3c.2 The job
+
+The lane's model is used as the gateway knows it; onerig adds a provider of
+its own in `OPENCODE_CONFIG_CONTENT`, for every role:
+
+```json
+{"provider":{"onerig-gateway":{
+  "npm":"@ai-sdk/openai-compatible",
+  "name":"onerig gateway",
+  "options":{"baseURL":"<base_url>","apiKey":"onerig"},
+  "models":{"<model>":{}}}}}
+```
+
+and runs `opencode run … -m onerig-gateway/<model>`. For a worker the same
+JSON also carries today's bash `permission` block (one object, both keys).
+The JSON is built with `serde_json`, not by hand, so a model name cannot
+break it. A lane without `base_url` is unchanged: planners and reviewers get
+no `OPENCODE_CONFIG_CONTENT`, workers get today's permission block. A `#`
+variant suffix is not used on gateway lanes.
+
+OpenCode loads `@ai-sdk/openai-compatible` from npm on first use if it does
+not ship it; the live run shows which, and a computer without network to
+npm would then fail the lane's first job, which moves on.
+
+### 3c.3 Probe and quota
+
+- The probe stays `opencode --version` and `opencode models`, with the same
+  `OPENCODE_CONFIG_CONTENT` set on both, so `models` lists
+  `onerig-gateway/<model>` from the configuration without calling the
+  gateway; the check looks for that full name.
+- A spent gateway fails with an HTTP error that the existing OpenCode signs
+  (`429`, `rate limit`, `quota`, …) classify as `Quota`; the live run checks
+  this and adds a fixture. Shared pools work as in 3.3.
+
+### 3c.4 Tests
+
+- `config`: an `opencode` lane accepts `http://127.0.0.1:3425` (kept as
+  `http://127.0.0.1:3425/v1`) and refuses the remote URLs of 3.4; save and
+  load keep `base_url`.
+- `adapter/opencode`: a gateway planner and a gateway worker both get the
+  provider JSON with the URL, the fixed key and the model, the worker also
+  the permission block (parsed back with `serde_json`, not compared as
+  text); `-m onerig-gateway/<model>`; a model with a quote in its name stays
+  valid JSON; a lane without `base_url` keeps today's spawns; the probe sets
+  the configuration on both spawns and passes when `models` lists
+  `onerig-gateway/<model>`, and fails when it does not.
+- `catalog`: a model change on a gateway `opencode` lane keeps `base_url`.
+- No test reaches a network.
+
+### 3c.5 Done when
+
+The tests pass, and the owner runs one task through magpie on an `opencode`
+gateway lane (live, with the owner's go-ahead for that run).
+
 ## 4. Build order
 
 | Step | Content | Waits for |
