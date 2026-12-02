@@ -20,6 +20,8 @@ ratatui = "0.30"
 serde = "1"
 serde_json = "1.0.154"
 signal-hook = "0.3"
+toml = "1.2.2"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]
 tempfile = "3"
