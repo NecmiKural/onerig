@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use onerig_core::config::Config;
-use onerig_core::session::SessionDir;
+use onerig_core::session::{SessionDir, TranscriptEntry};
 use onerig_core::store::LockError;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -24,6 +24,7 @@ use super::{
     ChatExit, Tab, TabBase, TerminalEvent, classify_event, config_cmd, join_thread, new_session_id,
     read_terminal_event, render,
 };
+use crate::raw;
 use crate::update;
 
 /// How long a second `×` click is taken as the same double click.
@@ -43,6 +44,44 @@ impl CloseOutcome {
     }
 }
 
+/// What a suspended screen must do around a raw session.
+pub(super) trait ScreenControl {
+    fn set_mouse(&mut self, on: bool);
+    fn suspend(&mut self);
+    fn resume(&mut self);
+}
+
+impl ScreenControl for TerminalGuard {
+    fn set_mouse(&mut self, on: bool) {
+        TerminalGuard::set_mouse(self, on);
+    }
+
+    fn suspend(&mut self) {
+        TerminalGuard::suspend(self);
+    }
+
+    fn resume(&mut self) {
+        TerminalGuard::resume(self);
+    }
+}
+
+/// Used by the tests and by any screen without a terminal to leave.
+#[cfg(test)]
+struct NoScreenControl;
+
+#[cfg(test)]
+impl ScreenControl for NoScreenControl {
+    fn set_mouse(&mut self, _on: bool) {}
+    fn suspend(&mut self) {}
+    fn resume(&mut self) {}
+}
+
+/// A planned raw session waiting for the loop to leave the screen.
+pub(super) struct PendingRaw {
+    index: usize,
+    run: raw::RawRun,
+}
+
 pub(super) struct Screen {
     pub(super) base: TabBase,
     pub(super) tabs: Vec<Tab>,
@@ -58,6 +97,8 @@ pub(super) struct Screen {
     pub(super) sessions: Option<SessionPicker>,
     pub(super) remote: Option<RemoteControl>,
     pub(super) remote_target: usize,
+    pub(super) raw_pending: Option<PendingRaw>,
+    pub(super) declining_remote: bool,
 }
 
 impl Screen {
@@ -81,6 +122,8 @@ impl Screen {
             sessions: None,
             remote: None,
             remote_target: active,
+            raw_pending: None,
+            declining_remote: false,
         }
     }
 
@@ -100,10 +143,7 @@ impl Screen {
         let result = Terminal::new(CrosstermBackend::new(std::io::stdout()))
             .map_err(anyhow::Error::from)
             .and_then(|mut terminal| {
-                self.run_loop(&mut terminal, |wanted| {
-                    guard.set_mouse(wanted);
-                    read_terminal_event()
-                })
+                self.run_loop_with(&mut terminal, &mut guard, |_| read_terminal_event())
             });
         // Mouse reports must stop before the tabs are joined: a report must not
         // reach the shell or the onerig `/update` starts.
@@ -138,16 +178,31 @@ impl Screen {
         self.run_loop(terminal, |_| read_terminal_event())
     }
 
+    #[cfg(test)]
     pub(super) fn run_loop<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
         mut next_event: impl FnMut(bool) -> anyhow::Result<Option<Event>>,
     ) -> anyhow::Result<()> {
+        let mut control = NoScreenControl;
+        self.run_loop_with(terminal, &mut control, &mut next_event)
+    }
+
+    pub(super) fn run_loop_with<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        control: &mut dyn ScreenControl,
+        mut next_event: impl FnMut(bool) -> anyhow::Result<Option<Event>>,
+    ) -> anyhow::Result<()> {
         self.draw(terminal);
         while !self.quit_requested() {
+            control.set_mouse(self.mouse);
             let ev = next_event(self.mouse)?;
             if !self.apply_frame(terminal, ev)? {
                 break;
+            }
+            if let Some(pending) = self.raw_pending.take() {
+                self.execute_raw(terminal, control, pending);
             }
         }
         Ok(())
@@ -342,6 +397,10 @@ impl Screen {
                 Ok(false)
             }
             CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
+            CommandAction::Raw(lane) => {
+                self.request_raw(index, lane);
+                Ok(false)
+            }
             other => self.tabs[index].handle_action(other),
         }
     }
@@ -591,6 +650,92 @@ impl Screen {
                     && matches!(tab.chat.main_busy.as_deref(), Some("run" | "resuming run"))
             })
             .map(|(other, _)| other + 1)
+    }
+
+    /// `/raw`: plans the session and leaves it for the event loop to run, or
+    /// says why it cannot.
+    fn request_raw(&mut self, index: usize, lane: Option<String>) {
+        if let Some(line) = self.busy_line(index) {
+            self.say_to(index, &line);
+            return;
+        }
+        match self.tabs[index].prepare_raw(lane.as_deref()) {
+            Ok(run) => {
+                let label = format!("raw {} in progress", run.plan.lane);
+                self.tabs[index].chat.main_busy = Some(label);
+                self.sync_web_status();
+                self.raw_pending = Some(PendingRaw { index, run });
+            }
+            Err(error) => self.say_to(index, &error),
+        }
+    }
+
+    /// Every tab's work refuses a raw session; the message names whose.
+    fn busy_line(&self, index: usize) -> Option<String> {
+        if let Some(action) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.chat.main_busy.clone())
+        {
+            return Some(format!("busy: {action} — wait or /stop it"));
+        }
+        if self.tabs.get(index).is_some_and(|tab| tab.chat.side_busy) {
+            return Some("busy: btw — wait for its answer".to_string());
+        }
+        self.other_working_tab(index)
+            .map(|number| format!("busy: tab {number} works — wait or /stop it"))
+    }
+
+    /// Leaves the screen, runs the harness attached to the terminal, then
+    /// redraws and reports what happened; the run itself is not continued.
+    pub(super) fn execute_raw<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        control: &mut dyn ScreenControl,
+        pending: PendingRaw,
+    ) {
+        let PendingRaw { index, run } = pending;
+        let lane = run.plan.lane.clone();
+        let harness = run.plan.harness;
+        control.suspend();
+        if let Some(note) = &run.plan.note {
+            println!("{note}");
+        }
+        let outcome = raw::run_attached(&run.plan);
+        let changed = run.changed_files();
+        if outcome.is_ok() {
+            run.clear_kept_session();
+        }
+        control.resume();
+        let _ = terminal.clear();
+        let code = match outcome {
+            Ok(code) => code,
+            Err(error) => {
+                self.say_to(index, &format!("raw {lane}: {error}"));
+                1
+            }
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.chat.main_busy = None;
+        }
+        self.decline_queued_remote();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.append_record(TranscriptEntry::System {
+                text: format!("raw {lane} ({harness}), exit {code}"),
+            });
+            tab.chat
+                .push_system(&format!("back from {lane} ({harness}), exit {code}"));
+            tab.chat.push_lines(
+                changed
+                    .into_iter()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| format!("  {line}")),
+            );
+            tab.chat
+                .refresh_quota(&tab.config, &tab.data_home, super::now_ms());
+        }
+        self.sync_web_status();
+        self.draw(terminal);
     }
 
     pub(super) fn say(&mut self, text: &str) {
@@ -1909,5 +2054,193 @@ mod tests {
                 .unwrap()
                 .contains("busy: tab 2 works")
         );
+    }
+
+    #[test]
+    fn raw_is_refused_while_a_tab_works_and_on_lanes_without_a_screen() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        screen.handle_action(CommandAction::Raw(None)).unwrap();
+
+        assert!(screen.raw_pending.is_none());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("busy: tab 2 works")
+        );
+
+        screen.tabs[1].chat.main_busy = None;
+        screen.handle_action(CommandAction::Raw(None)).unwrap();
+
+        assert!(screen.raw_pending.is_none());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("no interactive screen")
+        );
+
+        let lane = screen.tabs[0].config.lanes.get_mut("w1").unwrap();
+        lane.harness = onerig_core::config::HarnessKind::Command;
+        lane.command = vec!["/bin/true".into()];
+        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        assert!(screen.raw_pending.is_none());
+    }
+
+    struct TestControl {
+        events: Vec<&'static str>,
+    }
+
+    impl TestControl {
+        fn new() -> TestControl {
+            TestControl { events: Vec::new() }
+        }
+    }
+
+    impl ScreenControl for TestControl {
+        fn set_mouse(&mut self, _on: bool) {}
+
+        fn suspend(&mut self) {
+            self.events.push("suspend");
+        }
+
+        fn resume(&mut self) {
+            self.events.push("resume");
+        }
+    }
+
+    #[cfg(unix)]
+    fn harness_script(dir: &Path, log: &Path, exit: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("raw-harness.sh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {exit}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn claude_lane(base: &mut TabBase, script: &Path) {
+        let lane = base.config.lanes.get_mut("w1").unwrap();
+        lane.harness = onerig_core::config::HarnessKind::Claude;
+        lane.bin = script.display().to_string();
+        lane.model = Some("m".into());
+        lane.mode = onerig_core::config::Mode::Direct;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_suspends_runs_the_lane_and_comes_back_with_a_transcript_line() {
+        let case = fixture(vec![]);
+        let args = case.base.data_home.join("args.txt");
+        std::fs::create_dir_all(&case.base.data_home).unwrap();
+        let script = harness_script(case._tmp.path(), &args, 7);
+        let mut base = case.base.clone();
+        claude_lane(&mut base, &script);
+        let session = SessionDir::create(&base.main_repo, "raw1").unwrap();
+        let mut screen = Screen::new(base.clone(), vec![Tab::new(&base, session, false).unwrap()]);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut control = TestControl::new();
+
+        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        let pending = screen.raw_pending.take().expect("a raw plan");
+        screen.execute_raw(&mut terminal, &mut control, pending);
+
+        assert_eq!(control.events, ["suspend", "resume"]);
+        let args = std::fs::read_to_string(&args).unwrap();
+        assert!(args.contains("onerig session raw1"), "{args}");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("back from w1 (claude), exit 7"), "{lines}");
+        assert!(
+            screen.tabs[0].transcript.iter().any(
+                |record| matches!(&record.entry, TranscriptEntry::System { text }
+                    if text == "raw w1 (claude), exit 7")
+            ),
+            "{:?}",
+            screen.tabs[0].transcript
+        );
+        assert!(screen.tabs[0].chat.main_busy.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_resumes_a_kept_session_and_clears_it_afterwards() {
+        use onerig_core::store::{Phase, RunDir, TaskSession};
+
+        let case = fixture(vec![]);
+        let args = case.base.data_home.join("args.txt");
+        std::fs::create_dir_all(&case.base.data_home).unwrap();
+        let script = harness_script(case._tmp.path(), &args, 0);
+        let mut base = case.base.clone();
+        claude_lane(&mut base, &script);
+        onerig_core::worktree::Git::new()
+            .ensure_excluded(&base.main_repo)
+            .unwrap();
+        let run_id = "20261202-101010-abcd";
+        let dir = RunDir::create(&base.main_repo, run_id).unwrap();
+        let mut state = raw::state_for_tests(&base.main_repo);
+        state.run_id = run_id.into();
+        state.phase = Phase::Paused;
+        state.lane = Some("w1".into());
+        state.task_index = Some(1);
+        state.task_base = None;
+        state.attempt = Some(1);
+        state.session = Some(TaskSession {
+            lane: "w1".into(),
+            id: "sess-1".into(),
+            account: None,
+            usage: Default::default(),
+        });
+        dir.write_state(&state).unwrap();
+        dir.write_plan(&onerig_core::plan::Plan {
+            tasks: vec![onerig_core::plan::Task {
+                id: "t1".into(),
+                title: "Do it".into(),
+                instructions: "Do it.".into(),
+                acceptance: vec!["Done".into()],
+                lane: None,
+                from_owner: false,
+            }],
+        })
+        .unwrap();
+        let session = SessionDir::create(&base.main_repo, "raw2").unwrap();
+        let mut tab = Tab::new(&base, session, false).unwrap();
+        tab.append_record(TranscriptEntry::Run {
+            run: run_id.into(),
+            from_owner: false,
+        });
+        let mut screen = Screen::new(base.clone(), vec![tab]);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut control = TestControl::new();
+
+        screen.handle_action(CommandAction::Raw(None)).unwrap();
+        assert_eq!(
+            screen.tabs[0].chat.main_busy.as_deref(),
+            Some("raw w1 in progress")
+        );
+        let pending = screen.raw_pending.take().unwrap_or_else(|| {
+            panic!("no raw plan: {:?}", screen.tabs[0].chat.lines);
+        });
+        screen.execute_raw(&mut terminal, &mut control, pending);
+
+        let passed = std::fs::read_to_string(&args).unwrap();
+        assert!(passed.contains("--resume"), "{passed}");
+        assert!(passed.contains("sess-1"), "{passed}");
+        let after = dir.read_state().unwrap();
+        assert!(after.session.is_none());
     }
 }

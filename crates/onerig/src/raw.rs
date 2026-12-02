@@ -1,0 +1,1173 @@
+//! The harness's own interactive screen in the run's folder (build step 15):
+//! the command per lane, what to hand over, the folder, and the attached child.
+//! Planning is pure apart from writing the hand-over file the job would have;
+//! `run_attached` is the only part that starts a process.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use onerig_core::adapter::agy::Agy;
+use onerig_core::adapter::claude::Claude;
+use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::opencode::OpenCode;
+use onerig_core::adapter::pi::Pi;
+use onerig_core::adapter::{Adapter, Spawn};
+use onerig_core::config::{Config, HarnessKind, Lane};
+use onerig_core::plan::Plan;
+use onerig_core::prompt::{self, Previous, WorkerPrompt};
+use onerig_core::shadow::{Shadow, ShadowError};
+use onerig_core::store::{Lock, LockError, RunDir, State, StoreError};
+use onerig_core::worktree::Git;
+
+/// cmd.exe refuses an argument over this many characters.
+const CMD_PROMPT_LIMIT: usize = 6_000;
+/// Linux takes at most 128 KiB per argument; leave room for the rest.
+const PROMPT_LIMIT: usize = 100 * 1024;
+const READ_FIRST: &str = "Read {} first; it holds this task and what was done.";
+
+/// What a raw session is planned from.
+pub struct RawContext<'a> {
+    pub config: &'a Config,
+    pub data_home: &'a Path,
+    /// The main checkout, or the plain folder.
+    pub repo: &'a Path,
+    /// The folder is not a git repository, so its changes come from the
+    /// shadow history.
+    pub plain_folder: bool,
+    /// The tab's session id, for the note when no run is in progress.
+    pub session: Option<&'a str>,
+    pub run: Option<RunContext>,
+}
+
+/// The paused or waiting run a raw session works in.
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    pub state: State,
+    /// The next worker attempt's hand-over, when the run has a task.
+    pub prompt: Option<String>,
+    /// Where that hand-over was written.
+    pub handover: Option<PathBuf>,
+}
+
+/// What `/raw` will start.
+#[derive(Debug, Clone)]
+pub struct RawPlan {
+    pub lane: String,
+    pub harness: &'static str,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    /// Files the command needs first, such as a codex `config.toml`.
+    pub files: Vec<(PathBuf, String)>,
+    /// Folders it needs first, such as an account's home.
+    pub dirs: Vec<PathBuf>,
+    pub folder: PathBuf,
+    /// A line onerig prints after leaving its screen and before the harness.
+    pub note: Option<String>,
+    pub kept_session: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RawError {
+    #[error("there is no lane named {0}")]
+    UnknownLane(String),
+    #[error("lane {0} is off")]
+    LaneOff(String),
+    #[error("lane {lane} is a {harness} lane, which has no interactive screen of its own")]
+    NoInteractive { lane: String, harness: &'static str },
+    #[error("there is no worker lane to open raw")]
+    NoWorker,
+    #[error(transparent)]
+    Lock(#[from] LockError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Shadow(#[from] ShadowError),
+}
+
+/// Chooses the lane, the folder, the first message and the command.
+pub fn plan(lane: Option<&str>, ctx: &RawContext<'_>) -> Result<RawPlan, RawError> {
+    let name = choose_lane(lane, ctx)?;
+    let lane = &ctx.config.lanes[&name];
+    if lane.is_off() {
+        return Err(RawError::LaneOff(name));
+    }
+    if !has_interactive(lane.harness) {
+        return Err(RawError::NoInteractive {
+            lane: name,
+            harness: lane.harness.name(),
+        });
+    }
+    let (prompt, handover) = prompt_for(ctx);
+    let program = PathBuf::from(&lane.bin);
+    let first = first_message(&prompt, handover.as_deref(), &program, cfg!(windows));
+    let kept = kept_session(ctx, &name, lane);
+    let agy = lane.harness == HarnessKind::Agy;
+    let message = if agy { "" } else { first.as_str() };
+    let spawn = interactive_spawn(
+        &name,
+        lane,
+        ctx.data_home,
+        lane.model.as_deref(),
+        kept.as_deref(),
+        message,
+    )
+    .ok_or_else(|| RawError::NoInteractive {
+        lane: name.clone(),
+        harness: lane.harness.name(),
+    })?;
+    let note = agy.then(|| match &handover {
+        Some(path) => format!("hand-over: {}", path.display()),
+        None => first.clone(),
+    });
+    Ok(RawPlan {
+        lane: name,
+        harness: lane.harness.name(),
+        program: spawn.program,
+        args: spawn.args,
+        env: spawn.env_set,
+        env_remove: spawn.env_remove,
+        files: spawn.files,
+        dirs: spawn.dirs,
+        folder: folder_for(ctx),
+        note,
+        kept_session: kept,
+        run_id: ctx.run.as_ref().map(|run| run.state.run_id.clone()),
+    })
+}
+
+/// A raw session whose locks are held and whose plain-folder snapshot is taken.
+#[derive(Debug)]
+pub struct RawRun {
+    pub plan: RawPlan,
+    repo: PathBuf,
+    _locks: Vec<Lock>,
+    shadow: Option<Shadow>,
+    start: Option<String>,
+}
+
+impl RawRun {
+    /// Takes the run lock (or the plain folder's lock) and records where the
+    /// folder started, so the changes can be listed on return.
+    pub fn begin(plan: RawPlan, ctx: &RawContext<'_>) -> Result<RawRun, RawError> {
+        let mut locks = Vec::new();
+        if let Some(run_id) = plan.run_id.as_deref() {
+            let dir = RunDir::open(ctx.repo, run_id)?;
+            locks.push(Lock::acquire(&dir)?);
+        }
+        let mut shadow = None;
+        let mut start = None;
+        if ctx.plain_folder {
+            let opened = Shadow::open(ctx.data_home, &plan.folder)?;
+            locks.push(opened.lock()?);
+            start = Some(opened.snapshot(&unique_branch(&plan, "start"), "before a raw session")?);
+            shadow = Some(opened);
+        }
+        Ok(RawRun {
+            plan,
+            repo: ctx.repo.to_path_buf(),
+            _locks: locks,
+            shadow,
+            start,
+        })
+    }
+
+    /// The files the raw session changed: `git status --short` in a worktree,
+    /// or the names that differ from the snapshot taken when it began.
+    pub fn changed_files(&self) -> Vec<String> {
+        match (&self.shadow, &self.start) {
+            (Some(shadow), Some(start)) => shadow
+                .snapshot(&unique_branch(&self.plan, "end"), "after a raw session")
+                .map(|end| shadow_names(shadow, start, &end))
+                .unwrap_or_default(),
+            _ => git_status(&self.plan.folder),
+        }
+    }
+
+    /// The owner's turns changed a kept session, so the next attempt starts cold.
+    pub fn clear_kept_session(&self) {
+        let (Some(run_id), Some(_)) =
+            (self.plan.run_id.as_deref(), self.plan.kept_session.as_ref())
+        else {
+            return;
+        };
+        clear_kept_session(&self.repo, run_id);
+    }
+}
+
+/// Forgets the task's kept session after the owner worked in a raw screen.
+pub fn clear_kept_session(repo: &Path, run_id: &str) {
+    let Ok(dir) = RunDir::open(repo, run_id) else {
+        return;
+    };
+    let Ok(mut state) = dir.read_state() else {
+        return;
+    };
+    if state.session.take().is_some() {
+        let _ = dir.write_state(&state);
+    }
+}
+
+/// Builds the next worker attempt's hand-over and writes it as a job would.
+pub fn prepare_run(repo: &Path, run_id: &str) -> Option<RunContext> {
+    let dir = RunDir::open(repo, run_id).ok()?;
+    let state = dir.read_state().ok()?;
+    let plan = dir.read_plan().ok();
+    let written = next_prompt(&dir, &state, plan.as_ref());
+    let (prompt, handover) = match written {
+        Some((prompt, path)) => (Some(prompt), Some(path)),
+        None => (None, None),
+    };
+    Some(RunContext {
+        state,
+        prompt,
+        handover,
+    })
+}
+
+/// The prompt of `state`'s next attempt, written to the run's archive and the
+/// worktree note; `None` when the run has no current task.
+fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(String, PathBuf)> {
+    let index = state.task_index?;
+    let plan = plan?;
+    let task = plan.tasks.get(index.checked_sub(1)?)?;
+    let attempt = state.attempt.unwrap_or(0) + 1;
+    let git = Git::new();
+    let diff = state
+        .task_base
+        .as_deref()
+        .filter(|_| state.last_end.is_some())
+        .and_then(|base| git.task_diff(&state.worktree, base).ok());
+    let previous = state
+        .last_end
+        .zip(diff.as_ref())
+        .map(|(reason, diff)| Previous {
+            reason,
+            diff_stat: &diff.stat,
+            diff: &diff.diff,
+            last_output: &state.last_output_tail,
+            steps: &state.last_steps,
+        });
+    let text = prompt::worker_prompt(&WorkerPrompt {
+        run_id: &state.run_id,
+        goal: &state.goal,
+        task,
+        task_number: index,
+        task_total: plan.tasks.len(),
+        attempt,
+        worktree: &state.worktree,
+        branch: &state.branch,
+        previous,
+        issues: &state.issues,
+        tell_user_to_resume: true,
+    });
+    let archive = dir.handover_path(index, attempt);
+    write_handover(&archive, &state.worktree, &text);
+    Some((text, archive))
+}
+
+fn write_handover(archive: &Path, worktree: &Path, text: &str) {
+    let note = worktree.join(".onerig").join("handover.md");
+    for path in [archive, &note] {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Spawns the planned command attached to this terminal, in this process
+/// group, and waits for it. Ctrl-C reaches the harness while onerig keeps
+/// waiting: the do-nothing signal handlers live only for the wait.
+pub fn run_attached(plan: &RawPlan) -> anyhow::Result<i32> {
+    for dir in &plan.dirs {
+        onerig_core::config::create_private_dir(dir)?;
+    }
+    write_files(&plan.files)?;
+    let _signals = SignalHold::install();
+    let program =
+        onerig_core::process::which(&plan.program).unwrap_or_else(|| plan.program.clone());
+    let mut command = Command::new(&program);
+    command
+        .args(&plan.args)
+        .current_dir(&plan.folder)
+        .envs(plan.env.iter().map(|(key, value)| (key, value)));
+    for name in &plan.env_remove {
+        command.env_remove(name);
+    }
+    let status = command
+        .status()
+        .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", plan.program.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn write_files(files: &[(PathBuf, String)]) -> anyhow::Result<()> {
+    for (path, text) in files {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+fn choose_lane(given: Option<&str>, ctx: &RawContext<'_>) -> Result<String, RawError> {
+    if let Some(name) = given {
+        return ctx
+            .config
+            .lanes
+            .contains_key(name)
+            .then(|| name.to_string())
+            .ok_or_else(|| RawError::UnknownLane(name.to_string()));
+    }
+    let run_lane = ctx
+        .run
+        .as_ref()
+        .and_then(|run| run.state.lane.clone())
+        .filter(|name| ctx.config.lanes.contains_key(name));
+    run_lane
+        .or_else(|| ctx.config.roles.worker.first().cloned())
+        .ok_or(RawError::NoWorker)
+}
+
+fn has_interactive(harness: HarnessKind) -> bool {
+    matches!(
+        harness,
+        HarnessKind::Claude
+            | HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::Pi
+            | HarnessKind::Agy
+    )
+}
+
+fn interactive_spawn(
+    name: &str,
+    lane: &Lane,
+    data_home: &Path,
+    model: Option<&str>,
+    session: Option<&str>,
+    prompt: &str,
+) -> Option<Spawn> {
+    match lane.harness {
+        HarnessKind::Claude => Claude::new(lane, data_home).interactive(model, session, prompt),
+        HarnessKind::Codex => Codex::new(name, lane, data_home).interactive(model, session, prompt),
+        HarnessKind::OpenCode => OpenCode::new(lane, data_home).interactive(model, session, prompt),
+        HarnessKind::Pi => Pi::new(name, lane, data_home).interactive(model, session, prompt),
+        HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
+        HarnessKind::Command | HarnessKind::Fake => None,
+    }
+}
+
+fn kept_session(ctx: &RawContext<'_>, lane_name: &str, lane: &Lane) -> Option<String> {
+    if !ctx.config.run.resume_sessions {
+        return None;
+    }
+    let session = ctx.run.as_ref()?.state.session.as_ref()?;
+    (session.lane == lane_name && session.account == lane.account).then(|| session.id.clone())
+}
+
+fn folder_for(ctx: &RawContext<'_>) -> PathBuf {
+    ctx.run
+        .as_ref()
+        .map(|run| run.state.worktree.clone())
+        .unwrap_or_else(|| ctx.repo.to_path_buf())
+}
+
+fn prompt_for(ctx: &RawContext<'_>) -> (String, Option<PathBuf>) {
+    if let Some(run) = &ctx.run
+        && let (Some(prompt), Some(handover)) = (&run.prompt, &run.handover)
+    {
+        return (prompt.clone(), Some(handover.clone()));
+    }
+    (short_note(ctx), None)
+}
+
+/// Without a run, the harness gets the session and the repository, and the
+/// owner types the task itself.
+fn short_note(ctx: &RawContext<'_>) -> String {
+    let repo = ctx.repo.display();
+    match ctx.session {
+        Some(session) => format!(
+            "onerig session {session} in {repo}; no run is in progress there. \
+             The owner will type the task."
+        ),
+        None => {
+            format!("onerig in {repo}; no run is in progress there. The owner will type the task.")
+        }
+    }
+}
+
+/// The first message: the hand-over itself, or a short pointer to its file on
+/// Windows cmd.exe or when it is too long for one argument.
+fn first_message(prompt: &str, handover: Option<&Path>, program: &Path, windows: bool) -> String {
+    if let (true, Some(path)) = (needs_file_prompt(prompt, program, windows), handover) {
+        return READ_FIRST.replace("{}", &path.display().to_string());
+    }
+    prompt.to_string()
+}
+
+/// Whether `prompt` cannot go on the command line as one argument.
+fn needs_file_prompt(prompt: &str, program: &Path, windows: bool) -> bool {
+    if prompt.len() > PROMPT_LIMIT {
+        return true;
+    }
+    if !windows || !is_cmd_script(program) {
+        return false;
+    }
+    // cmd.exe reads a quote as syntax, not as text.
+    prompt.chars().count() > CMD_PROMPT_LIMIT || prompt.contains(['"', '\''])
+}
+
+fn is_cmd_script(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        })
+}
+
+fn unique_branch(plan: &RawPlan, stage: &str) -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "raw-{}-{stage}-{}-{stamp}",
+        plan.run_id.as_deref().unwrap_or("repo"),
+        std::process::id()
+    )
+}
+
+fn git_status(folder: &Path) -> Vec<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["status", "--short"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn shadow_names(shadow: &Shadow, from: &str, to: &str) -> Vec<String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(&shadow.git_dir)
+        .arg("--work-tree")
+        .arg(&shadow.folder)
+        .args(["diff", "--name-only", from, to])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// SIGINT/SIGQUIT do nothing while the harness runs, so Ctrl-C reaches it and
+/// onerig keeps waiting. A real handler, not `SIG_IGN`: the child resets
+/// handled signals on exec but inherits an ignored one.
+struct SignalHold {
+    #[cfg(unix)]
+    old: Vec<(libc::c_int, libc::sigaction)>,
+    #[cfg(windows)]
+    installed: bool,
+}
+
+#[cfg(unix)]
+unsafe extern "C" fn do_nothing(_: libc::c_int) {}
+
+#[cfg(windows)]
+unsafe extern "system" fn keep_waiting(_: u32) -> i32 {
+    1
+}
+
+impl SignalHold {
+    #[cfg(unix)]
+    fn install() -> SignalHold {
+        let mut old = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = do_nothing as *const () as libc::sighandler_t;
+            action.sa_flags = 0;
+            // SAFETY: an empty set is valid for sigaction.
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+            }
+            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: both pointers are valid for the call.
+            if unsafe { libc::sigaction(signal, &action, &mut previous) } == 0 {
+                old.push((signal, previous));
+            }
+        }
+        SignalHold { old }
+    }
+
+    #[cfg(windows)]
+    fn install() -> SignalHold {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        // SAFETY: the handler has the required signature and stays alive.
+        let installed = unsafe { SetConsoleCtrlHandler(Some(keep_waiting), 1) } != 0;
+        SignalHold { installed }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn install() -> SignalHold {
+        SignalHold {}
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalHold {
+    fn drop(&mut self) {
+        for (signal, action) in &self.old {
+            // SAFETY: the saved action came from a successful sigaction.
+            unsafe {
+                libc::sigaction(*signal, action, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SignalHold {
+    fn drop(&mut self) {
+        if self.installed {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            // SAFETY: the same handler is removed again.
+            unsafe {
+                SetConsoleCtrlHandler(Some(keep_waiting), 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Drop for SignalHold {
+    fn drop(&mut self) {}
+}
+
+#[cfg(test)]
+pub(crate) fn state_for_tests(worktree: &Path) -> State {
+    use std::collections::BTreeMap;
+    State {
+        v: onerig_core::store::STATE_VERSION,
+        run_id: "r1".into(),
+        goal: "goal".into(),
+        updated_at: 1,
+        repo: worktree.to_path_buf(),
+        worktree: worktree.to_path_buf(),
+        branch: "onerig/r1".into(),
+        shadow_branch: String::new(),
+        shadow_start: String::new(),
+        phase: onerig_core::store::Phase::Paused,
+        paused: None,
+        task_index: Some(1),
+        task_base: None,
+        attempt: Some(1),
+        attempts_used: 1,
+        lane: Some("work".into()),
+        unknown_streak: 0,
+        skipped: Vec::new(),
+        last_end: None,
+        approved: false,
+        issues: Vec::new(),
+        last_output_tail: String::new(),
+        last_steps: Vec::new(),
+        session: None,
+        job_seq: 0,
+        lanes: BTreeMap::new(),
+        usage: BTreeMap::new(),
+        cost_allowance_micros: None,
+        run_roles: None,
+        run_profile: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onerig_core::config;
+    use onerig_core::plan::Task;
+    use onerig_core::runner::Role;
+    use onerig_core::store::TaskSession;
+
+    fn config(text: &str) -> Config {
+        config::parse(text, true).unwrap()
+    }
+
+    /// The signal tests change a process-wide disposition.
+    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const LANES: &str = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["review"]
+worker = ["work"]
+
+[lanes.plan]
+harness = "claude"
+model = "opus"
+
+[lanes.review]
+harness = "claude"
+model = "sonnet"
+
+[lanes.work]
+harness = "claude"
+model = "sonnet"
+
+[lanes.deepseek]
+harness = "codex"
+model = "deepseek-flash"
+"#;
+
+    fn ctx<'a>(config: &'a Config, repo: &'a Path, data: &'a Path) -> RawContext<'a> {
+        RawContext {
+            config,
+            data_home: data,
+            repo,
+            plain_folder: false,
+            session: Some("s1"),
+            run: None,
+        }
+    }
+
+    fn state(worktree: &Path) -> State {
+        state_for_tests(worktree)
+    }
+
+    fn task() -> Task {
+        Task {
+            id: "t1".into(),
+            title: "Do it".into(),
+            instructions: "Do it.".into(),
+            acceptance: vec!["Done".into()],
+            lane: None,
+            from_owner: false,
+        }
+    }
+
+    fn run_with(prompt: &str) -> RunContext {
+        RunContext {
+            state: state(Path::new("/w")),
+            prompt: Some(prompt.to_string()),
+            handover: Some(Path::new("/w/.onerig/handover.md").to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn each_harness_gets_its_own_command_line() {
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        let plan = plan(None, &base).unwrap();
+
+        assert_eq!(plan.lane, "work");
+        assert_eq!(plan.args[0..2], ["--model", "sonnet"]);
+        assert!(plan.args.last().unwrap().contains("no run is in progress"));
+        assert!(plan.args.last().unwrap().contains("s1"));
+    }
+
+    #[test]
+    fn a_model_and_a_kept_session_shape_each_harness() {
+        let text = format!(
+            "{LANES}\n[lanes.codex]\nharness = \"codex\"\nmodel = \"gpt\"\n\n\
+             [lanes.oc]\nharness = \"opencode\"\nmodel = \"m\"\n\n\
+             [lanes.pi]\nharness = \"pi\"\nmodel = \"p\"\nbase_url = \"http://127.0.0.1:1/v1\"\naccept_vendor_terms_risk = true\n\n\
+             [lanes.agy]\nharness = \"agy\"\nmodel = \"a\"\n"
+        );
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+        let plan_for = |lane: &str| {
+            let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+            base.run = Some(run_with("hello"));
+            plan(Some(lane), &base).unwrap()
+        };
+
+        let claude = plan_for("work");
+        assert_eq!(claude.args[0..3], ["--model", "sonnet", "hello"]);
+        let codex = plan_for("codex");
+        assert_eq!(codex.args, ["--model", "gpt", "hello"]);
+        let oc = plan_for("oc");
+        assert_eq!(oc.args, ["-m", "m", "--prompt", "hello"]);
+        let pi = plan_for("pi");
+        assert_eq!(pi.args[0], "--session-dir");
+        assert_eq!(pi.args[2], "--provider");
+        assert_eq!(pi.args[3], "onerig");
+        assert!(pi.args.windows(2).any(|w| w == ["--model", "p"]));
+        assert_eq!(pi.args.last().unwrap(), "hello");
+        let agy = plan_for("agy");
+        assert!(agy.args.is_empty(), "{:?}", agy.args);
+        assert!(agy.note.as_deref().unwrap().contains("handover.md"));
+
+        // A kept session on the same lane and account is resumed.
+        let mut resumed = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("hello");
+        run.state.session = Some(TaskSession {
+            lane: "work".into(),
+            id: "sess-1".into(),
+            account: None,
+            usage: Default::default(),
+        });
+        resumed.run = Some(run);
+        let claude = plan(Some("work"), &resumed).unwrap();
+        assert_eq!(
+            claude.args[0..4],
+            ["--model", "sonnet", "--resume", "sess-1"]
+        );
+        assert_eq!(claude.kept_session.as_deref(), Some("sess-1"));
+
+        let codex = plan(Some("codex"), &resumed).unwrap();
+        assert!(
+            codex
+                .args
+                .starts_with(&["--model".to_string(), "gpt".to_string()])
+        );
+    }
+
+    #[test]
+    fn an_omitted_model_and_a_kept_session_shape_every_harness() {
+        use onerig_core::adapter::Adapter;
+        use onerig_core::adapter::agy::Agy;
+        use onerig_core::adapter::claude::Claude;
+        use onerig_core::adapter::codex::Codex;
+        use onerig_core::adapter::opencode::OpenCode;
+        use onerig_core::adapter::pi::Pi;
+
+        let text = format!(
+            "{LANES}\n[lanes.codex]\nharness = \"codex\"\nmodel = \"gpt\"\n\n\
+             [lanes.oc]\nharness = \"opencode\"\nmodel = \"m\"\n\n\
+             [lanes.pi]\nharness = \"pi\"\nmodel = \"p\"\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             accept_vendor_terms_risk = true\n\n\
+             [lanes.agy]\nharness = \"agy\"\nmodel = \"a\"\n"
+        );
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+
+        let claude = Claude::new(&cfg.lanes["work"], data.path());
+        assert_eq!(claude.interactive(None, None, "hi").unwrap().args, ["hi"]);
+        let codex = Codex::new("codex", &cfg.lanes["codex"], data.path());
+        assert_eq!(codex.interactive(None, None, "hi").unwrap().args, ["hi"]);
+        assert_eq!(
+            codex.interactive(Some("m"), Some("s"), "hi").unwrap().args,
+            ["resume", "s", "hi"]
+        );
+        let oc = OpenCode::new(&cfg.lanes["oc"], data.path());
+        assert_eq!(
+            oc.interactive(None, None, "hi").unwrap().args,
+            ["--prompt", "hi"]
+        );
+        assert_eq!(
+            oc.interactive(Some("m"), Some("s"), "hi").unwrap().args,
+            ["-m", "m", "--session", "s", "--prompt", "hi"]
+        );
+        let pi = Pi::new("pi", &cfg.lanes["pi"], data.path());
+        let args = pi.interactive(None, Some("s"), "hi").unwrap().args;
+        assert!(!args.iter().any(|arg| arg == "--model"), "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["--session", "s"]));
+        assert_eq!(args.last().unwrap(), "hi");
+        let agy = Agy::new(&cfg.lanes["agy"]);
+        assert!(
+            agy.interactive(Some("m"), Some("s"), "hi")
+                .unwrap()
+                .args
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_session_on_another_account_is_not_resumed() {
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        let mut run = run_with("hello");
+        run.state.session = Some(TaskSession {
+            lane: "work".into(),
+            id: "sess-1".into(),
+            account: Some("work".into()),
+            usage: Default::default(),
+        });
+        base.run = Some(run);
+
+        let plan = plan(Some("work"), &base).unwrap();
+
+        assert!(plan.kept_session.is_none());
+        assert!(!plan.args.iter().any(|arg| arg == "--resume"));
+    }
+
+    #[test]
+    fn a_long_hand_over_or_a_windows_cmd_prompt_names_the_file_instead() {
+        let handover = Path::new("/w/.onerig/handover.md");
+        let long = "x".repeat(PROMPT_LIMIT + 1);
+
+        let message = first_message(&long, Some(handover), Path::new("claude"), false);
+
+        assert_eq!(
+            message,
+            "Read /w/.onerig/handover.md first; it holds this task and what was done."
+        );
+        assert!(needs_file_prompt(
+            "say \"hi\"",
+            Path::new("agent.CMD"),
+            true
+        ));
+        assert!(needs_file_prompt(
+            &"y".repeat(6_001),
+            Path::new("agent.bat"),
+            true
+        ));
+        assert!(!needs_file_prompt(
+            "say \"hi\"",
+            Path::new("agent.CMD"),
+            false
+        ));
+        assert!(!needs_file_prompt("short", Path::new("agent.bat"), true));
+        assert!(!needs_file_prompt("short", Path::new("claude"), true));
+    }
+
+    #[test]
+    fn the_folder_is_the_worktree_with_a_run_and_the_repository_without() {
+        let cfg = config(LANES);
+        let data = tempfile::tempdir().unwrap();
+        let mut base = ctx(&cfg, Path::new("/repo"), data.path());
+        assert_eq!(plan(None, &base).unwrap().folder, Path::new("/repo"));
+        base.run = Some(run_with("hello"));
+
+        assert_eq!(plan(None, &base).unwrap().folder, Path::new("/w"));
+    }
+
+    #[test]
+    fn fake_and_command_lanes_have_no_interactive_screen() {
+        let cfg = config(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["fake", "cmd"]
+
+[lanes.plan]
+harness = "claude"
+model = "opus"
+
+[lanes.fake]
+harness = "fake"
+script = "/tmp/none.json"
+
+[lanes.cmd]
+harness = "command"
+command = ["/bin/true"]
+"#,
+        );
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        for lane in ["fake", "cmd"] {
+            let error = plan(Some(lane), &base).unwrap_err();
+            assert!(
+                error.to_string().contains("no interactive screen"),
+                "{error}"
+            );
+        }
+        assert!(matches!(
+            plan(Some("missing"), &base).unwrap_err(),
+            RawError::UnknownLane(_)
+        ));
+    }
+
+    #[test]
+    fn the_environment_is_the_lanes_job_environment_without_the_guard() {
+        let text = format!(
+            "{LANES}\n[lanes.gw]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             base_url = \"http://127.0.0.1:11434/v1\"\n\n\
+             [lanes.acct]\nharness = \"claude\"\nmodel = \"opus\"\naccount = \"work\"\n"
+        );
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+        let job = onerig_core::runner::Job {
+            role: Role::Worker,
+            prompt: "hi".into(),
+            cwd: PathBuf::from("/w"),
+            run_dir: PathBuf::from("/r"),
+            raw_log: PathBuf::from("/r/raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+        };
+        for lane_name in ["gw", "acct"] {
+            let plan = plan(Some(lane_name), &base).unwrap();
+            let lane = &cfg.lanes[lane_name];
+            let spawn = Claude::new(lane, data.path()).spawn(&job);
+            assert_eq!(plan.env, spawn.env_set, "{lane_name}");
+            assert_eq!(plan.env_remove, spawn.env_remove, "{lane_name}");
+            assert!(!plan.env.iter().any(|(key, _)| key == "PATH"));
+        }
+        let gateway = plan(Some("gw"), &base).unwrap();
+        let account = plan(Some("acct"), &base).unwrap();
+        assert!(
+            gateway
+                .env
+                .iter()
+                .any(|(key, _)| key == "ANTHROPIC_BASE_URL")
+        );
+        assert!(
+            account
+                .env
+                .iter()
+                .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        );
+    }
+
+    #[test]
+    fn the_next_hand_over_is_written_as_a_job_would() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        dir.write_state(&state(&worktree)).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let run = prepare_run(repo, "r1").unwrap();
+
+        let prompt = run.prompt.unwrap();
+        assert!(prompt.contains("# onerig task"));
+        assert!(prompt.contains("Goal: goal"));
+        let handover = run.handover.unwrap();
+        assert_eq!(std::fs::read_to_string(&handover).unwrap(), prompt);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join(".onerig/handover.md")).unwrap(),
+            prompt
+        );
+        assert_eq!(handover.file_name().unwrap(), "handover-1-2.md");
+    }
+
+    #[test]
+    fn a_raw_session_leaves_the_run_state_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut before = state(&worktree);
+        before.run_id = "r1".into();
+        dir.write_state(&before).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+        let state_path = dir.path().join("state.json");
+        let bytes = std::fs::read(&state_path).unwrap();
+        let cfg = config(LANES);
+        let context = RawContext {
+            config: &cfg,
+            data_home: data.path(),
+            repo,
+            plain_folder: false,
+            session: None,
+            run: prepare_run(repo, "r1"),
+        };
+
+        let plan = plan(Some("work"), &context).unwrap();
+        let run = RawRun::begin(plan, &context).unwrap();
+        drop(run);
+
+        assert_eq!(std::fs::read(&state_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_run_locked_by_another_onerig_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut before = state(&worktree);
+        before.run_id = "r1".into();
+        dir.write_state(&before).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+        let held = Lock::acquire(&dir).unwrap();
+        let cfg = config(LANES);
+        let context = RawContext {
+            config: &cfg,
+            data_home: data.path(),
+            repo,
+            plain_folder: false,
+            session: None,
+            run: prepare_run(repo, "r1"),
+        };
+        let plan = plan(Some("work"), &context).unwrap();
+
+        let error = RawRun::begin(plan, &context).unwrap_err();
+
+        assert!(
+            matches!(error, RawError::Lock(LockError::Held { .. })),
+            "{error}"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn clearing_a_kept_session_leaves_the_rest_of_the_run_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut before = state(repo);
+        before.session = Some(TaskSession {
+            lane: "work".into(),
+            id: "sess".into(),
+            account: None,
+            usage: Default::default(),
+        });
+        dir.write_state(&before).unwrap();
+        let mut expected = before.clone();
+        expected.session = None;
+
+        clear_kept_session(repo, "r1");
+
+        let after = dir.read_state().unwrap();
+        assert_eq!(after, expected);
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_signal_handlers_are_installed_for_the_wait_and_restored_after() {
+        let _signals = SIGNALS.lock().unwrap();
+        let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null action only reads the current handler.
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before);
+        }
+        {
+            let hold = SignalHold::install();
+            let mut during: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: a null action only reads the current handler.
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut during);
+            }
+            assert_eq!(
+                during.sa_sigaction,
+                do_nothing as *const () as libc::sighandler_t
+            );
+            drop(hold);
+        }
+        let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null action only reads the current handler.
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after);
+        }
+        assert_eq!(after.sa_sigaction, before.sa_sigaction);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_script_survives_a_sigint_sent_to_onerig() {
+        let _signals = SIGNALS.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let started = dir.path().join("started");
+        let program = script(
+            dir.path(),
+            "wait.sh",
+            &format!(
+                "touch {}\nsleep 0.6\ntouch {}",
+                started.display(),
+                done.display()
+            ),
+        );
+        let plan = RawPlan {
+            lane: "work".into(),
+            harness: "claude",
+            program,
+            args: Vec::new(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            folder: dir.path().to_path_buf(),
+            note: None,
+            kept_session: None,
+            run_id: None,
+        };
+        let pid = std::process::id() as libc::c_int;
+        // The signal goes only once the script runs, so the handler is in
+        // place; if the script never starts, no signal is sent at all, since
+        // a SIGINT without the handler would end the whole test process.
+        let sender = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !started.exists() {
+                if std::time::Instant::now() > deadline {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // SAFETY: a signal to this process, which has the no-op handler
+            // while the started script is being waited for.
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
+            }
+        });
+
+        let code = run_attached(&plan).unwrap();
+
+        sender.join().unwrap();
+        assert_eq!(code, 0);
+        assert!(done.exists(), "onerig's SIGINT stopped the harness");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_folder_shows_the_files_the_raw_session_changed() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let folder = onerig_core::worktree::canonical(folder.path()).unwrap();
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        let cfg = config(LANES);
+        let ctx = RawContext {
+            config: &cfg,
+            data_home: data.path(),
+            repo: &folder,
+            plain_folder: true,
+            session: None,
+            run: None,
+        };
+        let plan = plan(Some("work"), &ctx).unwrap();
+        let run = RawRun::begin(plan, &ctx).unwrap();
+        std::fs::write(folder.join("a.txt"), "two\n").unwrap();
+        std::fs::write(folder.join("b.txt"), "new\n").unwrap();
+
+        let changed = run.changed_files();
+
+        assert_eq!(changed, ["a.txt", "b.txt"]);
+    }
+}

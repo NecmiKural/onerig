@@ -254,6 +254,8 @@ mod tests {
         let mut first = c.tab.config.clone();
         first.run.max_attempts = 6;
         assert!(c.tab.apply_new_config(first, "first change"));
+        // Two revisions made in the same millisecond share their file name.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let mut second = c.tab.config.clone();
         second.run.max_attempts = 7;
         assert!(c.tab.apply_new_config(second, "second change"));

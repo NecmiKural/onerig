@@ -169,6 +169,29 @@ impl Adapter for Pi {
         }
     }
 
+    fn interactive(
+        &self,
+        model: Option<&str>,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Option<Spawn> {
+        // The lane's own agent directory and provider, as its jobs have them.
+        let mut args: Vec<String> = vec![
+            "--session-dir".to_string(),
+            self.home.display().to_string(),
+            "--provider".to_string(),
+            PROVIDER.to_string(),
+        ];
+        if let Some(model) = model {
+            args.extend(["--model".to_string(), model.to_string()]);
+        }
+        if let Some(id) = session {
+            args.extend(["--session".to_string(), id.to_string()]);
+        }
+        args.push(prompt.to_string());
+        Some(self.command(args))
+    }
+
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();

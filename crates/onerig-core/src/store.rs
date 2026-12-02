@@ -683,6 +683,17 @@ pub(crate) fn sorted_entries(root: &Path) -> Result<Vec<String>, StoreError> {
     Ok(ids)
 }
 
+/// The newest run whose state can be read, whatever its phase. Runs that
+/// cannot be read are skipped.
+pub fn latest_run(repo: &Path) -> Result<Option<State>, StoreError> {
+    for id in sorted_entries(&runs_root(repo))? {
+        if let Ok(state) = RunDir::open(repo, &id).and_then(|dir| dir.read_state()) {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
+}
+
 /// The greatest run id whose phase is neither done nor failed. Runs that
 /// cannot be read are skipped.
 pub fn latest_resumable(repo: &Path) -> Result<Option<String>, StoreError> {

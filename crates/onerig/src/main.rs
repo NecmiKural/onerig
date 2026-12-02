@@ -6,6 +6,7 @@ mod doctor;
 mod harness_update;
 mod lanes;
 mod plain;
+mod raw;
 mod remote;
 mod tui;
 mod update;
@@ -68,6 +69,11 @@ enum Command {
     /// Put a folder that is not a git repository back as it was before its
     /// latest onerig run.
     Undo,
+    /// Open a harness's own interactive screen in the latest run's folder.
+    Raw {
+        /// The lane to open; the run's lane or the first worker lane by default.
+        lane: Option<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -145,6 +151,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     if let Command::Login { lane } = &command {
         return run_login(&config, lane, &data);
+    }
+    if let Command::Raw { lane } = &command {
+        return run_raw(&config, &cwd, &data, lane.as_deref());
     }
     check_run_profile(&config, &command)?;
     dispatch_command(&command, &config, &cwd, &data, &stop)
@@ -250,8 +259,8 @@ fn dispatch_command(
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
         Command::Doctor => true,
-        Command::Login { .. } | Command::Undo => {
-            unreachable!("login and undo are answered before a run starts")
+        Command::Login { .. } | Command::Undo | Command::Raw { .. } => {
+            unreachable!("login, undo and raw are answered before a run starts")
         }
     };
     let session = Session {
@@ -401,6 +410,51 @@ fn require_terminal(is_terminal: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `onerig raw [<lane>]`: the same plan and attached run as `/raw`, for the
+/// latest run of the repository (or the repository itself), with its lock.
+fn run_raw(
+    config: &Config,
+    cwd: &Path,
+    data: &Path,
+    lane: Option<&str>,
+) -> anyhow::Result<ExitCode> {
+    let git = Git::new();
+    let (repo, is_git) = git.workspace(cwd)?;
+    if is_git {
+        git.preflight(&repo)?;
+    }
+    let state = if is_git {
+        onerig_core::store::latest_run(&repo)?
+    } else {
+        onerig_core::store::latest_plain_run(&repo)?
+    };
+    let run = state
+        .as_ref()
+        .and_then(|state| raw::prepare_run(&repo, &state.run_id));
+    let context = raw::RawContext {
+        config,
+        data_home: data,
+        repo: &repo,
+        plain_folder: !is_git,
+        session: None,
+        run,
+    };
+    let plan = raw::plan(lane, &context).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let session = raw::RawRun::begin(plan, &context).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if let Some(note) = &session.plan.note {
+        println!("{note}");
+    }
+    let code = raw::run_attached(&session.plan)?;
+    session.clear_kept_session();
+    let changed = session.changed_files();
+    println!(
+        "back from {} ({}), exit {code}",
+        session.plan.lane, session.plan.harness
+    );
+    changed.iter().for_each(|line| println!("  {line}"));
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
 fn run_session(
     session: &Session<'_>,
     runner: &mut lanes::Lanes,
@@ -485,6 +539,7 @@ fn dispatch<'a>(
         Command::Doctor => unreachable!("doctor is answered before a run starts"),
         Command::Login { .. } => unreachable!("login is answered before a run starts"),
         Command::Undo => unreachable!("undo is answered before a run starts"),
+        Command::Raw { .. } => unreachable!("raw is answered before a run starts"),
     }
 }
 
@@ -1115,6 +1170,52 @@ model = "deepseek-flash"
         };
         assert_eq!(goal, "the goal");
         assert_eq!(profile.as_deref(), Some("cheap"));
+    }
+
+    #[test]
+    fn raw_takes_an_optional_lane() {
+        let cli = Cli::try_parse_from(["onerig", "raw"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Raw { lane: None })));
+
+        let cli = Cli::try_parse_from(["onerig", "raw", "work"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Raw { lane: Some(ref lane) }) if lane == "work"
+        ));
+        assert!(Cli::command().render_help().to_string().contains("raw"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_runs_the_lane_attached_and_returns_its_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = onerig_core::worktree::canonical(dir.path()).unwrap();
+        let marker = cwd.join("ran.txt");
+        let script = cwd.join("raw-harness.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 3\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!(
+            "[roles]\nplanner = [\"w\"]\nreviewer = [\"w\"]\nworker = [\"w\"]\n\n\
+             [lanes.w]\nharness = \"claude\"\nmodel = \"m\"\nbin = '{}'\n",
+            script.display()
+        );
+        let config = config::parse(&text, true).unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        let code = run_raw(&config, &cwd, data.path(), None).unwrap();
+
+        assert_eq!(code, ExitCode::from(3));
+        let passed = std::fs::read_to_string(&marker).unwrap();
+        assert!(passed.contains("no run is in progress"), "{passed}");
     }
 
     fn profile_config() -> Config {

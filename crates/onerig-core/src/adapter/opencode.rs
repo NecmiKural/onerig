@@ -123,9 +123,14 @@ impl OpenCode {
 
     /// The model id OpenCode is asked for: onerig's provider on a gateway lane.
     fn model_arg(&self) -> String {
+        self.requested_model(&self.model)
+    }
+
+    /// The model id OpenCode is asked for when `model` is named.
+    fn requested_model(&self, model: &str) -> String {
         match self.base_url {
-            Some(_) => format!("{GATEWAY_PROVIDER}/{}", self.model),
-            None => self.model.clone(),
+            Some(_) => format!("{GATEWAY_PROVIDER}/{model}"),
+            None => model.to_string(),
         }
     }
 
@@ -234,6 +239,30 @@ impl Adapter for OpenCode {
                 .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
         }
         spawn
+    }
+
+    fn interactive(
+        &self,
+        model: Option<&str>,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Option<Spawn> {
+        let mut args: Vec<String> = Vec::new();
+        if let Some(model) = model {
+            args.extend(["-m".to_string(), self.requested_model(model)]);
+        }
+        if let Some(id) = session {
+            args.extend(["--session".to_string(), id.to_string()]);
+        }
+        args.extend(["--prompt".to_string(), prompt.to_string()]);
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut spawn = self.command(&borrowed);
+        if let Some(config) = self.config_content(Role::Worker) {
+            spawn
+                .env_set
+                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
+        }
+        Some(spawn)
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {

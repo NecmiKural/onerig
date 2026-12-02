@@ -334,6 +334,14 @@ impl Screen {
         changed
     }
 
+    /// Answers everything the phone queued during a raw session instead of
+    /// running it.
+    pub(super) fn decline_queued_remote(&mut self) {
+        self.declining_remote = true;
+        self.drain_remote();
+        self.declining_remote = false;
+    }
+
     fn on_remote_state(&mut self, state: &str) {
         let mut stopped = None;
         let web_live = self.remote.as_ref().is_some_and(RemoteControl::web_live);
@@ -479,6 +487,10 @@ impl Screen {
         }
         self.ensure_remote_target();
         let index = self.remote_target;
+        if self.declining_remote {
+            self.remote_record_and_answer(index, raw, "not run: onerig was in a raw session");
+            return;
+        }
         match command {
             RemoteCommand::Status => {
                 let answer = self.remote_status_text();
@@ -984,6 +996,40 @@ mod tests {
         screen.drain_all();
         assert!(screen.tabs[0].chat.waiting_plan.is_none());
         assert!(screen.tabs[0].chat.waiting_plan_id.is_none());
+    }
+
+    #[test]
+    fn commands_queued_during_a_raw_session_are_answered_and_not_run() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.tabs[0].chat.waiting_plan = Some(proposal());
+        screen.tabs[0].chat.waiting_plan_id = Some("abcd".into());
+        screen.tabs[0].runner = None;
+
+        screen.inject_remote_update(update_text(700, 800, "private", "please work"));
+        screen.inject_remote_update(update_text(700, 800, "private", "/go abcd"));
+        screen.decline_queued_remote();
+
+        assert!(screen.tabs[0].chat.waiting_plan.is_some());
+        assert!(screen.tabs[0].chat.main_busy.is_none());
+        let sent = outbound_text(&out).join("\n");
+        assert_eq!(
+            sent.matches("not run: onerig was in a raw session").count(),
+            2,
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_raw_session_shows_in_the_tab_status() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0].chat.main_busy = Some("raw w1 in progress".to_string());
+
+        let status = tab_remote_status(&screen.tabs[0]);
+
+        assert!(status.contains("raw w1 in progress"), "{status}");
     }
 
     #[test]

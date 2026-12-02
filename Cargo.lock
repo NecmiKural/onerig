@@ -997,6 +997,7 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom 0.3.4",
+ "libc",
  "onerig-core",
  "ratatui",
  "serde",
@@ -1005,9 +1006,11 @@ dependencies = [
  "signal-hook",
  "subtle",
  "tempfile",
+ "thiserror 2.0.21",
  "tiny_http",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

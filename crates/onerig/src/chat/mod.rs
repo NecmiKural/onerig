@@ -170,6 +170,8 @@ struct Tab {
     session: SessionDir,
     /// Held for the tab's life; releasing it is the drop of this field.
     _lock: Lock,
+    /// The folder is not a git repository.
+    plain_folder: bool,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
     chat: Chat,
@@ -209,6 +211,7 @@ impl Tab {
             main_halt,
             session,
             _lock: lock,
+            plain_folder: base.plain_folder,
             transcript: Vec::new(),
             raw_seq,
             formatter: LogFormatter::default(),
@@ -441,6 +444,7 @@ impl Tab {
             | CommandAction::CloseTab
             | CommandAction::OpenSessions
             | CommandAction::ToggleMouse
+            | CommandAction::Raw(_)
             | CommandAction::Remote(_) => {}
         }
     }
@@ -861,6 +865,27 @@ impl Tab {
             .path()
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    }
+
+    /// Plans a raw session in this tab's latest run (or in the repository),
+    /// with the run or folder lock already held.
+    fn prepare_raw(&self, lane: Option<&str>) -> Result<crate::raw::RawRun, String> {
+        let runs = session_runs(&self.main_repo, &self.transcript);
+        let run = runs
+            .latest_resumable
+            .as_deref()
+            .and_then(|id| crate::raw::prepare_run(&self.main_repo, id));
+        let session = self.session_id();
+        let context = crate::raw::RawContext {
+            config: &self.config,
+            data_home: &self.data_home,
+            repo: &self.main_repo,
+            plain_folder: self.plain_folder,
+            session: Some(session.as_str()),
+            run,
+        };
+        let plan = crate::raw::plan(lane, &context).map_err(|error| error.to_string())?;
+        crate::raw::RawRun::begin(plan, &context).map_err(|error| error.to_string())
     }
 }
 

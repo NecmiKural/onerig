@@ -145,6 +145,17 @@ pub trait Adapter: Send {
     fn quota_spawn(&self) -> Option<Spawn>;
     fn quota_result(&self, output: &Output) -> Option<QuotaReport>;
     fn spawn(&self, job: &Job) -> Spawn;
+    /// The harness's own interactive command for `/raw`: the same program and
+    /// environment its jobs use, an optional model and kept session, and the
+    /// first message. `None` for a lane with no interactive screen.
+    fn interactive(
+        &self,
+        _model: Option<&str>,
+        _session: Option<&str>,
+        _prompt: &str,
+    ) -> Option<Spawn> {
+        None
+    }
     /// One stdout line to zero or more events. Unknown lines yield nothing.
     fn parse(&self, line: &str) -> Vec<HarnessEvent>;
     /// The outcome of a job that ended by itself.
