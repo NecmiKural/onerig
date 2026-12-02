@@ -287,6 +287,35 @@ impl Adapter for Codex {
         spawn
     }
 
+    fn interactive(
+        &self,
+        model: Option<&str>,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Option<Spawn> {
+        let mut args: Vec<&str> = Vec::new();
+        match session {
+            // `codex resume <id> "<prompt>"` takes the message after the id.
+            Some(id) => args.extend(["resume", id]),
+            None => {
+                if let Some(model) = model {
+                    args.extend(["--model", model]);
+                }
+            }
+        }
+        args.push(prompt);
+        let mut spawn = self.command(&args);
+        if matches!(
+            self.provider,
+            CodexProvider::Deepseek | CodexProvider::Gateway
+        ) {
+            spawn
+                .files
+                .push((self.home.join("config.toml"), self.config_toml()));
+        }
+        Some(spawn)
+    }
+
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();

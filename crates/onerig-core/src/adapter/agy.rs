@@ -166,6 +166,16 @@ impl Adapter for Agy {
         })
     }
 
+    fn interactive(
+        &self,
+        _model: Option<&str>,
+        _session: Option<&str>,
+        _prompt: &str,
+    ) -> Option<Spawn> {
+        // agy takes no first message; onerig prints the hand-over's path.
+        Some(self.command(&[]))
+    }
+
     /// Headless runs cannot answer approval prompts, so worker permissions are
     /// granted and `--sandbox` restricts what the terminal tool can reach.
     /// Planner and reviewer runs use `--mode plan --sandbox` without write permissions.

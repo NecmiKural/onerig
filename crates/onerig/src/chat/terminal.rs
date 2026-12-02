@@ -15,6 +15,7 @@ use ratatui::crossterm::terminal::{
 
 pub(super) struct TerminalGuard {
     mouse: bool,
+    suspended: bool,
 }
 
 impl TerminalGuard {
@@ -22,7 +23,10 @@ impl TerminalGuard {
     pub(super) fn enter(mouse: bool) -> std::io::Result<TerminalGuard> {
         install_panic_hook();
         enable_raw_mode().and_then(|()| execute!(stdout(), EnterAlternateScreen, Show))?;
-        let mut guard = TerminalGuard { mouse: false };
+        let mut guard = TerminalGuard {
+            mouse: false,
+            suspended: false,
+        };
         guard.set_mouse(mouse);
         Ok(guard)
     }
@@ -39,6 +43,37 @@ impl TerminalGuard {
     pub(super) fn release_mouse(&mut self) {
         self.set_mouse(false);
         drain_events();
+    }
+
+    /// Leaves the screen for a harness's own: mouse reports and pending input
+    /// off, the alternate screen left, raw mode disabled. The mouse setting is
+    /// kept so `resume` turns it back on.
+    pub(super) fn suspend(&mut self) {
+        self.begin_suspend();
+        apply_mouse(false);
+        drain_events();
+        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        let _ = disable_raw_mode();
+    }
+
+    /// The reverse of `suspend`; the caller clears the terminal so everything
+    /// is drawn again.
+    pub(super) fn resume(&mut self) {
+        let _ = enable_raw_mode();
+        let _ = execute!(stdout(), EnterAlternateScreen, Show);
+        if self.finish_resume() {
+            apply_mouse(true);
+        }
+    }
+
+    fn begin_suspend(&mut self) {
+        self.suspended = true;
+    }
+
+    /// Ends the suspension and says whether mouse reporting was on.
+    fn finish_resume(&mut self) -> bool {
+        self.suspended = false;
+        self.mouse
     }
 }
 
@@ -86,5 +121,39 @@ fn panic_restore(
     if std::thread::current().id() == mine {
         restore_terminal();
         previous(info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard(mouse: bool) -> TerminalGuard {
+        TerminalGuard {
+            mouse,
+            suspended: false,
+        }
+    }
+
+    #[test]
+    fn suspend_keeps_the_mouse_setting_and_resume_restores_it() {
+        let mut guard = guard(true);
+
+        guard.begin_suspend();
+        assert!(guard.suspended);
+        assert!(guard.mouse);
+
+        assert!(guard.finish_resume());
+        assert!(!guard.suspended);
+        assert!(guard.mouse);
+    }
+
+    #[test]
+    fn a_mouse_off_guard_resumes_without_turning_it_on() {
+        let mut guard = guard(false);
+
+        guard.begin_suspend();
+        assert!(!guard.finish_resume());
+        assert!(!guard.mouse);
     }
 }

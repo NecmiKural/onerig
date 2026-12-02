@@ -637,6 +637,9 @@ mod tests {
             parse_command("@pi run it", &lanes),
             RemoteCommand::Refused("@pi is not open to remote control".to_string())
         );
+        for text in ["/raw", "/raw work"] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
     }
 
     #[test]

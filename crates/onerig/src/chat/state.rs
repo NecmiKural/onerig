@@ -23,7 +23,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 14] = [
+const SLASH_COMMANDS: [SlashCommand; 15] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -82,6 +82,12 @@ const SLASH_COMMANDS: [SlashCommand; 14] = [
         name: "/mouse",
         usage: "/mouse",
         description: "turn mouse clicks on or off",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/raw",
+        usage: "/raw [<lane>]",
+        description: "open the lane's own screen in the run's folder and come back",
         takes_arg: false,
     },
     SlashCommand {
@@ -168,6 +174,7 @@ pub enum CommandAction {
     OpenSessions,
     ToggleMouse,
     Remote(RemoteAction),
+    Raw(Option<String>),
 }
 
 #[derive(Debug)]
@@ -744,6 +751,7 @@ impl Chat {
             "/go" => CommandAction::Go,
             "/model" => CommandAction::OpenModelPicker,
             "/update" => CommandAction::Update,
+            _ if raw == "/raw" || raw.starts_with("/raw ") => self.raw_line(raw),
             _ if raw == "/config" || raw.starts_with("/config ") => self.config_line(raw),
             _ if raw == "/profile" || raw.starts_with("/profile ") => self.profile_line(raw),
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
@@ -753,6 +761,19 @@ impl Chat {
             }
             _ => CommandAction::SendPlanner(raw.to_string()),
         }
+    }
+
+    /// `/raw` and its optional lane name.
+    fn raw_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/raw").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Raw(None);
+        }
+        if rest.contains(char::is_whitespace) {
+            self.push_system("usage: /raw [<lane>]");
+            return CommandAction::None;
+        }
+        CommandAction::Raw(Some(rest.to_string()))
     }
 
     fn config_line(&mut self, raw: &str) -> CommandAction {
@@ -1523,5 +1544,23 @@ mod tests {
         assert!(names.contains(&"/sessions"));
         assert!(names.contains(&"/mouse"));
         assert!(names.contains(&"/remote"));
+        assert!(names.contains(&"/raw"));
+    }
+
+    #[test]
+    fn raw_takes_an_optional_lane_and_refuses_two_words() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(type_line(&mut chat, &cfg, "/raw"), CommandAction::Raw(None));
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw deepseek"),
+            CommandAction::Raw(Some("deepseek".into()))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/raw two words"),
+            CommandAction::None
+        );
+        assert!(chat.lines.last().unwrap().contains("usage: /raw"));
     }
 }

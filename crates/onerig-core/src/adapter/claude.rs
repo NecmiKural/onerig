@@ -140,6 +140,21 @@ impl Claude {
         );
         spawn
     }
+
+    /// The gateway's three variables, on a lane that sits behind one.
+    fn add_gateway_env(&self, spawn: &mut Spawn) {
+        if let Some(url) = &self.base_url {
+            // The gateway takes any key; onerig reads no secret.
+            spawn.env_set.extend([
+                ("ANTHROPIC_BASE_URL".to_string(), url.clone()),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
+                (
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
+                    self.model.clone(),
+                ),
+            ]);
+        }
+    }
 }
 
 impl Adapter for Claude {
@@ -220,18 +235,27 @@ impl Adapter for Claude {
             stdin: Some(job.prompt.clone()),
             ..self.command(&args)
         };
-        if let Some(url) = &self.base_url {
-            // The gateway takes any key; onerig reads no secret.
-            spawn.env_set.extend([
-                ("ANTHROPIC_BASE_URL".to_string(), url.clone()),
-                ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
-                (
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
-                    self.model.clone(),
-                ),
-            ]);
-        }
+        self.add_gateway_env(&mut spawn);
         spawn
+    }
+
+    fn interactive(
+        &self,
+        model: Option<&str>,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Option<Spawn> {
+        let mut args: Vec<&str> = Vec::new();
+        if let Some(model) = model {
+            args.extend(["--model", model]);
+        }
+        if let Some(id) = session {
+            args.extend(["--resume", id]);
+        }
+        args.push(prompt);
+        let mut spawn = self.command(&args);
+        self.add_gateway_env(&mut spawn);
+        Some(spawn)
     }
 
     fn parse(&self, line: &str) -> Vec<HarnessEvent> {
