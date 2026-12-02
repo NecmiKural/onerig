@@ -21,7 +21,7 @@ use super::sessions::{SessionPick, SessionPicker, list_sessions};
 use super::state::CommandAction;
 use super::terminal::TerminalGuard;
 use super::{
-    ChatExit, Tab, TabBase, TerminalEvent, classify_event, join_thread, new_session_id,
+    ChatExit, Tab, TabBase, TerminalEvent, classify_event, config_cmd, join_thread, new_session_id,
     read_terminal_event, render,
 };
 use crate::update;
@@ -313,8 +313,56 @@ impl Screen {
                 self.save_config_on(index, config, &summary);
                 Ok(false)
             }
+            CommandAction::ConfigHistory => {
+                config_cmd::history(&mut self.tabs[index]);
+                Ok(false)
+            }
+            CommandAction::ConfigUndo => {
+                let outcome = config_cmd::undo(&mut self.tabs[index]);
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
+            CommandAction::ConfigUndoYes => {
+                let outcome = config_cmd::undo_yes(&mut self.tabs[index]);
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
+            CommandAction::Profiles => {
+                config_cmd::profiles(&mut self.tabs[index]);
+                Ok(false)
+            }
+            CommandAction::ProfileApply(name) => {
+                let outcome = config_cmd::apply(&mut self.tabs[index], &name);
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
+            CommandAction::ProfileSave(name) => {
+                let outcome = config_cmd::save(&mut self.tabs[index], &name);
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
             CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
             other => self.tabs[index].handle_action(other),
+        }
+    }
+
+    /// A configuration this tab wrote is adopted without a second save; every
+    /// other tab takes it from the same value.
+    fn apply_config_outcome(&mut self, index: usize, outcome: config_cmd::ConfigOutcome) {
+        match outcome {
+            config_cmd::ConfigOutcome::Handled => {}
+            config_cmd::ConfigOutcome::Save(config, summary) => {
+                self.save_config_on(index, config, &summary);
+            }
+            config_cmd::ConfigOutcome::Reload(config) => {
+                self.tabs[index].adopt_config(config.clone());
+                for (other, tab) in self.tabs.iter_mut().enumerate() {
+                    if other != index {
+                        tab.reload_config(&config);
+                    }
+                }
+                self.base.config = config;
+            }
         }
     }
 
@@ -354,9 +402,15 @@ impl Screen {
     /// Actions another tab's work rules out, the refusal is already said.
     fn refused_on(&mut self, index: usize, action: &CommandAction) -> bool {
         match action {
-            CommandAction::OpenModelPicker | CommandAction::Update => {
-                self.refuse_other_tab_work(index)
-            }
+            CommandAction::OpenModelPicker
+            | CommandAction::Update
+            | CommandAction::SaveConfig(_, _)
+            | CommandAction::ConfigHistory
+            | CommandAction::ConfigUndo
+            | CommandAction::ConfigUndoYes
+            | CommandAction::Profiles
+            | CommandAction::ProfileApply(_)
+            | CommandAction::ProfileSave(_) => self.refuse_other_tab_work(index),
             CommandAction::Go | CommandAction::DirectLane { .. } => self.folder_in_use(index),
             _ => false,
         }
@@ -1748,6 +1802,112 @@ mod tests {
             seen.last(),
             Some(&false),
             "the flip did not reach the source: {seen:?}"
+        );
+    }
+
+    fn profile() -> onerig_core::config::Roles {
+        onerig_core::config::Roles {
+            planner: vec!["plan".into()],
+            reviewer: vec!["w1".into()],
+            worker: vec!["w1".into()],
+        }
+    }
+
+    #[test]
+    fn a_profile_switch_reloads_every_tab_and_keeps_a_revision() {
+        let mut case = fixture(vec![]);
+        case.base.config.profiles.insert("cheap".into(), profile());
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        let path = screen.tabs[0].config_path.clone();
+        let data = screen.tabs[0].data_home.clone();
+
+        assert!(
+            !screen
+                .handle_action_on(0, CommandAction::ProfileApply("cheap".into()))
+                .unwrap()
+        );
+
+        assert_eq!(screen.tabs[0].config.roles, profile());
+        assert_eq!(screen.tabs[1].config.roles, profile());
+        assert_eq!(screen.base.config.roles, profile());
+        let revisions = onerig_core::config_history::list(&data, &path).unwrap();
+        assert_eq!(revisions[0].summary, "profile cheap");
+    }
+
+    #[test]
+    fn saving_a_profile_from_the_screen_reaches_every_tab() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        let roles = screen.tabs[0].config.roles.clone();
+
+        assert!(
+            !screen
+                .handle_action_on(0, CommandAction::ProfileSave("best".into()))
+                .unwrap()
+        );
+
+        for tab in &screen.tabs {
+            assert_eq!(tab.config.profiles["best"], roles);
+        }
+        assert_eq!(screen.base.config.profiles["best"], roles);
+    }
+
+    #[test]
+    fn an_open_picker_in_another_tab_closes_on_a_reload() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        screen.tabs[0].agy_fetched = true;
+        screen
+            .handle_action_on(1, CommandAction::OpenModelPicker)
+            .unwrap();
+        assert!(screen.tabs[1].chat.picker.is_some());
+        let mut updated = screen.base.config.clone();
+        updated.run.max_attempts = 7;
+
+        assert!(
+            !screen
+                .handle_action_on(
+                    0,
+                    CommandAction::SaveConfig(updated, "max_attempts=7".into())
+                )
+                .unwrap()
+        );
+
+        assert!(screen.tabs[1].chat.picker.is_none());
+        assert!(
+            screen.tabs[1].chat.lines.iter().any(|line| line
+                .contains("the configuration changed in another tab")
+                && line.contains("/model picker was closed")),
+            "{:?}",
+            screen.tabs[1].chat.lines
+        );
+    }
+
+    #[test]
+    fn a_config_command_is_refused_while_another_tab_works() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        let before = std::fs::read(&screen.tabs[0].config_path).unwrap();
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        assert!(
+            !screen
+                .handle_action_on(0, CommandAction::ConfigUndo)
+                .unwrap()
+        );
+
+        assert_eq!(std::fs::read(&screen.tabs[0].config_path).unwrap(), before);
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("busy: tab 2 works")
         );
     }
 }

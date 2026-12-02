@@ -1,0 +1,479 @@
+//! `/config` and `/profile` (design sections 1 and 2 of the profiles
+//! design): configuration revisions, undo, and named sets of role chains.
+
+use onerig_core::config::{self, Config};
+use onerig_core::config_history;
+use onerig_core::project_config;
+use onerig_core::session::TranscriptEntry;
+use onerig_core::store::{local_time_text, write_text_atomically};
+
+use super::Tab;
+
+/// What the screen should do after a configuration command.
+pub(super) enum ConfigOutcome {
+    /// The tab already said what happened.
+    Handled,
+    /// Save this configuration (and route it through every tab).
+    Save(Config, String),
+    /// The file is already written; adopt it and reload every tab.
+    Reload(Config),
+}
+
+/// A project revision that differs from the approved copy, waiting for
+/// `/config undo yes`.
+pub(super) struct PendingUndo {
+    config: Config,
+    bytes: Vec<u8>,
+    time: u64,
+}
+
+/// `/config history`: every kept revision, newest first.
+pub(super) fn history(tab: &mut Tab) -> ConfigOutcome {
+    match config_history::list(&tab.data_home, &tab.config_path) {
+        Err(error) => tab
+            .chat
+            .push_system(&format!("cannot read config history: {error}")),
+        Ok(revisions) if revisions.is_empty() => {
+            tab.chat.push_system("no configuration revisions");
+        }
+        Ok(revisions) => {
+            tab.chat.push_system("config revisions, newest first:");
+            for revision in revisions {
+                tab.chat.push_system(&format!(
+                    "  {}  {}",
+                    local_time_text(revision.time),
+                    revision.summary
+                ));
+            }
+        }
+    }
+    ConfigOutcome::Handled
+}
+
+/// `/config undo`: restore the newest revision, asking first for a project
+/// revision that differs from the approved copy.
+pub(super) fn undo(tab: &mut Tab) -> ConfigOutcome {
+    let Some(revision) = newest(tab) else {
+        return ConfigOutcome::Handled;
+    };
+    let bytes = match std::fs::read(&revision.path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tab.chat.push_system(&format!(
+                "cannot read config revision {}: {error}",
+                revision.path.display()
+            ));
+            return ConfigOutcome::Handled;
+        }
+    };
+    let config = match parse_revision(tab, &bytes) {
+        Ok(config) => config,
+        Err(reason) => {
+            tab.chat
+                .push_system(&format!("cannot restore the config revision: {reason}"));
+            return ConfigOutcome::Handled;
+        }
+    };
+    if is_project(tab) && !project_config::is_approved(&tab.data_home, &tab.main_repo, &bytes) {
+        tab.chat.push_system(&format!(
+            "config revision from {}:",
+            local_time_text(revision.time)
+        ));
+        tab.chat
+            .push_lines(project_config::summary(&config, &tab.config_path));
+        tab.chat.push_system(
+            "this revision differs from the approved copy; reply /config undo yes to restore it",
+        );
+        tab.pending_undo = Some(PendingUndo {
+            config,
+            bytes,
+            time: revision.time,
+        });
+        return ConfigOutcome::Handled;
+    }
+    restore(tab, config, bytes, revision.time)
+}
+
+/// `/config undo yes`: restore the project revision shown by `/config undo`.
+pub(super) fn undo_yes(tab: &mut Tab) -> ConfigOutcome {
+    let Some(pending) = tab.pending_undo.take() else {
+        tab.chat
+            .push_system("no configuration revision is waiting for approval");
+        return ConfigOutcome::Handled;
+    };
+    restore(tab, pending.config, pending.bytes, pending.time)
+}
+
+/// `/profile`: the profiles, marking the one equal to `[roles]`.
+pub(super) fn profiles(tab: &mut Tab) -> ConfigOutcome {
+    if tab.config.profiles.is_empty() {
+        tab.chat
+            .push_system("no profiles; /profile save <name> stores the current roles");
+        return ConfigOutcome::Handled;
+    }
+    tab.chat.push_system("profiles:");
+    for (name, roles) in &tab.config.profiles {
+        let active = *roles == tab.config.roles;
+        tab.chat.push_system(&format!(
+            "  {name}{}: plan {}, rev {}, work {}",
+            if active { " (active)" } else { "" },
+            roles.planner.join(","),
+            roles.reviewer.join(","),
+            roles.worker.join(",")
+        ));
+    }
+    ConfigOutcome::Handled
+}
+
+/// `/profile <name>`: copy the profile's chains over `[roles]` and save.
+pub(super) fn apply(tab: &mut Tab, name: &str) -> ConfigOutcome {
+    match config::apply_profile(&tab.config, name) {
+        Ok(config) => ConfigOutcome::Save(config, format!("profile {name}")),
+        Err(error) => {
+            tab.chat
+                .push_system(&format!("cannot switch profile: {error}"));
+            ConfigOutcome::Handled
+        }
+    }
+}
+
+/// `/profile save <name>`: store the current `[roles]` under `name`.
+pub(super) fn save(tab: &mut Tab, name: &str) -> ConfigOutcome {
+    let mut config = tab.config.clone();
+    config
+        .profiles
+        .insert(name.to_string(), config.roles.clone());
+    ConfigOutcome::Save(config, format!("profile save {name}"))
+}
+
+fn newest(tab: &mut Tab) -> Option<config_history::Revision> {
+    match config_history::newest(&tab.data_home, &tab.config_path) {
+        Ok(Some(revision)) => Some(revision),
+        Ok(None) => {
+            tab.chat.push_system("nothing to undo");
+            None
+        }
+        Err(error) => {
+            tab.chat
+                .push_system(&format!("cannot read config history: {error}"));
+            None
+        }
+    }
+}
+
+fn parse_revision(tab: &Tab, bytes: &[u8]) -> Result<Config, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    // A test configuration may use scripted lanes; a real one never can.
+    let allow_fake = std::env::var_os("ONERIG_TEST").is_some()
+        || tab
+            .config
+            .lanes
+            .values()
+            .any(|lane| lane.harness == config::HarnessKind::Fake);
+    config::parse(text, allow_fake).map_err(|error| error.to_string())
+}
+
+/// Keeps the current file, writes the revision's bytes back verbatim, and
+/// asks the screen to reload every tab.
+fn restore(tab: &mut Tab, config: Config, bytes: Vec<u8>, time: u64) -> ConfigOutcome {
+    if let Err(error) = config_history::keep(&tab.data_home, &tab.config_path, "undo") {
+        tab.chat.push_system(&format!(
+            "cannot keep the current config as a revision: {error}"
+        ));
+        return ConfigOutcome::Handled;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            tab.chat
+                .push_system(&format!("cannot restore the config revision: {error}"));
+            return ConfigOutcome::Handled;
+        }
+    };
+    if let Err(error) = write_text_atomically(&tab.config_path, text) {
+        tab.chat
+            .push_system(&format!("cannot restore the config revision: {error}"));
+        return ConfigOutcome::Handled;
+    }
+    if is_project(tab)
+        && let Err(error) = project_config::approve(&tab.data_home, &tab.main_repo, &bytes)
+    {
+        tab.chat.push_system(&format!(
+            "cannot record the restored project configuration as approved: {error}"
+        ));
+    }
+    tab.pending_undo = None;
+    tab.append_record(TranscriptEntry::System {
+        text: format!("restored config revision from {}", local_time_text(time)),
+    });
+    ConfigOutcome::Reload(config)
+}
+
+fn is_project(tab: &Tab) -> bool {
+    tab.config_path == project_config::local_path(&tab.main_repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::test_support::{Fixture, fixture};
+    use onerig_core::config::Roles;
+    use onerig_core::session::SessionDir;
+
+    struct Case {
+        _tmp: tempfile::TempDir,
+        tab: Tab,
+    }
+
+    fn case() -> Case {
+        let Fixture { _tmp, base } = fixture(vec![]);
+        let session = SessionDir::create(&base.main_repo, "s1").unwrap();
+        let tab = Tab::new(&base, session, false).unwrap();
+        Case { _tmp, tab }
+    }
+
+    fn text(tab: &Tab) -> String {
+        std::fs::read_to_string(&tab.config_path).unwrap()
+    }
+
+    fn lines(tab: &Tab) -> String {
+        tab.chat.lines.join("\n")
+    }
+
+    fn chains(reviewer: &str, worker: &str) -> Roles {
+        Roles {
+            planner: vec!["plan".into()],
+            reviewer: vec![reviewer.into()],
+            worker: vec![worker.into()],
+        }
+    }
+
+    #[test]
+    fn history_lists_revisions_newest_first_with_their_summaries() {
+        let mut c = case();
+        let mut first = c.tab.config.clone();
+        first.run.max_attempts = 6;
+        assert!(c.tab.apply_new_config(first, "first change"));
+        let mut second = c.tab.config.clone();
+        second.run.max_attempts = 7;
+        assert!(c.tab.apply_new_config(second, "second change"));
+
+        assert!(matches!(history(&mut c.tab), ConfigOutcome::Handled));
+
+        let joined = lines(&c.tab);
+        let revisions_part = joined
+            .split("config revisions, newest first:")
+            .nth(1)
+            .expect("the history heading");
+        let first_at = revisions_part.find("first change").expect("first summary");
+        let second_at = revisions_part
+            .find("second change")
+            .expect("second summary");
+        assert!(second_at < first_at, "{joined}");
+        assert!(joined.contains("config revisions, newest first"));
+        // The fixture's `--config` path, not the default one, has the history.
+        assert_eq!(
+            config_history::list(&c.tab.data_home, &c.tab.config_path)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn undo_writes_the_revision_bytes_back_with_comments_and_twice_returns() {
+        let mut c = case();
+        let original = format!("# owner's layout\n{}", text(&c.tab));
+        std::fs::write(&c.tab.config_path, &original).unwrap();
+        let mut updated = c.tab.config.clone();
+        updated.run.max_attempts = 7;
+        assert!(c.tab.apply_new_config(updated, "max_attempts=7"));
+        let saved = text(&c.tab);
+        assert!(!saved.contains("# owner's layout"));
+
+        assert!(matches!(undo(&mut c.tab), ConfigOutcome::Reload(_)));
+        assert_eq!(text(&c.tab), original);
+
+        assert!(matches!(undo(&mut c.tab), ConfigOutcome::Reload(_)));
+        assert_eq!(text(&c.tab), saved);
+    }
+
+    #[test]
+    fn undo_with_no_revision_says_there_is_nothing_to_undo() {
+        let mut c = case();
+        let before = text(&c.tab);
+
+        assert!(matches!(undo(&mut c.tab), ConfigOutcome::Handled));
+
+        assert!(
+            lines(&c.tab).contains("nothing to undo"),
+            "{}",
+            lines(&c.tab)
+        );
+        assert_eq!(text(&c.tab), before);
+    }
+
+    #[test]
+    fn an_unloadable_revision_is_refused_with_its_reason() {
+        let mut c = case();
+        let valid = text(&c.tab);
+        std::fs::write(&c.tab.config_path, "not = [").unwrap();
+        config_history::keep(&c.tab.data_home, &c.tab.config_path, "broken").unwrap();
+        std::fs::write(&c.tab.config_path, &valid).unwrap();
+
+        assert!(matches!(undo(&mut c.tab), ConfigOutcome::Handled));
+
+        assert_eq!(text(&c.tab), valid);
+        let joined = lines(&c.tab);
+        assert!(
+            joined.contains("cannot restore the config revision"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("TOML") || joined.contains("expected"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn a_project_revision_that_differs_from_the_approved_copy_asks_then_restores() {
+        let mut c = case();
+        let local = project_config::local_path(&c.tab.main_repo);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        c.tab.config_path = local.clone();
+
+        let mut old = c.tab.config.clone();
+        old.run.max_attempts = 3;
+        let old_bytes = config::to_toml(&old);
+        std::fs::write(&local, &old_bytes).unwrap();
+        config_history::keep(&c.tab.data_home, &local, "old").unwrap();
+
+        let mut current = c.tab.config.clone();
+        current.run.max_attempts = 4;
+        let current_bytes = config::to_toml(&current);
+        std::fs::write(&local, &current_bytes).unwrap();
+        project_config::approve(&c.tab.data_home, &c.tab.main_repo, current_bytes.as_bytes())
+            .unwrap();
+        c.tab.config = current;
+
+        assert!(matches!(undo(&mut c.tab), ConfigOutcome::Handled));
+
+        assert_eq!(std::fs::read(&local).unwrap(), current_bytes.as_bytes());
+        let joined = lines(&c.tab);
+        assert!(joined.contains("project configuration:"), "{joined}");
+        assert!(joined.contains("/config undo yes"), "{joined}");
+        assert!(c.tab.pending_undo.is_some());
+
+        let ConfigOutcome::Reload(restored) = undo_yes(&mut c.tab) else {
+            panic!("the approved revision must restore");
+        };
+        assert_eq!(restored.run.max_attempts, 3);
+        assert_eq!(std::fs::read(&local).unwrap(), old_bytes.as_bytes());
+        assert!(project_config::is_approved(
+            &c.tab.data_home,
+            &c.tab.main_repo,
+            old_bytes.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn a_project_revision_equal_to_the_approved_copy_restores_at_once() {
+        let mut c = case();
+        let local = project_config::local_path(&c.tab.main_repo);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        c.tab.config_path = local.clone();
+
+        let mut approved = c.tab.config.clone();
+        approved.run.max_attempts = 3;
+        let approved_bytes = config::to_toml(&approved);
+        std::fs::write(&local, &approved_bytes).unwrap();
+        config_history::keep(&c.tab.data_home, &local, "approved").unwrap();
+        project_config::approve(
+            &c.tab.data_home,
+            &c.tab.main_repo,
+            approved_bytes.as_bytes(),
+        )
+        .unwrap();
+
+        let mut current = c.tab.config.clone();
+        current.run.max_attempts = 4;
+        std::fs::write(&local, config::to_toml(&current)).unwrap();
+
+        let outcome = undo(&mut c.tab);
+
+        assert!(matches!(outcome, ConfigOutcome::Reload(_)));
+        assert!(c.tab.pending_undo.is_none());
+        assert_eq!(std::fs::read(&local).unwrap(), approved_bytes.as_bytes());
+        assert!(!lines(&c.tab).contains("/config undo yes"));
+    }
+
+    #[test]
+    fn profiles_are_listed_with_the_active_one_marked() {
+        let mut c = case();
+        c.tab
+            .config
+            .profiles
+            .insert("cheap".into(), c.tab.config.roles.clone());
+        c.tab
+            .config
+            .profiles
+            .insert("other".into(), chains("plan", "w1"));
+
+        assert!(matches!(profiles(&mut c.tab), ConfigOutcome::Handled));
+
+        let joined = lines(&c.tab);
+        assert!(joined.contains("cheap (active)"), "{joined}");
+        assert!(!joined.contains("other (active)"), "{joined}");
+    }
+
+    #[test]
+    fn saving_a_profile_stores_the_current_roles() {
+        let mut c = case();
+        let roles = c.tab.config.roles.clone();
+
+        let ConfigOutcome::Save(saved, summary) = save(&mut c.tab, "best") else {
+            panic!("expected a save");
+        };
+
+        assert_eq!(summary, "profile save best");
+        assert_eq!(saved.profiles["best"], roles);
+        assert_eq!(saved.roles, roles);
+    }
+
+    #[test]
+    fn switching_to_a_missing_profile_says_so() {
+        let mut c = case();
+
+        assert!(matches!(apply(&mut c.tab, "nope"), ConfigOutcome::Handled));
+
+        assert!(
+            lines(&c.tab).contains("there is no profile named nope"),
+            "{}",
+            lines(&c.tab)
+        );
+    }
+
+    #[test]
+    fn a_save_that_would_break_a_profile_is_refused_and_the_file_is_kept() {
+        let mut c = case();
+        let mut config = c.tab.config.clone();
+        config.lanes.insert("w2".into(), config.lanes["w1"].clone());
+        config
+            .profiles
+            .insert("cheap".into(), chains("review", "w2"));
+        assert!(c.tab.apply_new_config(config.clone(), "add w2"));
+        let before = text(&c.tab);
+
+        let mut broken = config;
+        broken.lanes.remove("w2");
+
+        assert!(!c.tab.apply_new_config(broken, "remove w2"));
+
+        assert_eq!(text(&c.tab), before);
+        assert!(
+            lines(&c.tab).contains("profiles.cheap"),
+            "{}",
+            lines(&c.tab)
+        );
+    }
+}

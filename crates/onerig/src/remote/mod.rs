@@ -640,6 +640,24 @@ mod tests {
     }
 
     #[test]
+    fn configuration_and_profile_commands_are_refused_from_the_phone() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        for text in [
+            "/config",
+            "/config history",
+            "/config undo",
+            "/config undo yes",
+            "/profile",
+            "/profile cheap",
+            "/profile save best",
+        ] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+    }
+
+    #[test]
     fn a_short_outbound_stays_one_message() {
         assert_eq!(split_outbound("hello\nworld"), vec!["hello\nworld"]);
         assert!(split_outbound("").is_empty());

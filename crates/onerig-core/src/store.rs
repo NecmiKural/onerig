@@ -354,6 +354,44 @@ pub fn format_time(now_ms: u64) -> String {
     )
 }
 
+/// `YYYY-MM-DD HH:MM` in the machine's local time.
+pub fn local_time_text(at_ms: u64) -> String {
+    local_time_text_with_offset(at_ms, local_offset_seconds(at_ms))
+}
+
+/// `YYYY-MM-DD HH:MM`, with the offset given in seconds east of UTC.
+pub fn local_time_text_with_offset(at_ms: u64, offset_seconds: i64) -> String {
+    let shifted = (at_ms as i64).saturating_add(offset_seconds.saturating_mul(1000));
+    let shifted = shifted.max(0) as u64;
+    let (year, month, day) = civil_from_days(shifted / MS_PER_DAY);
+    let seconds = (shifted % MS_PER_DAY) / 1000;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60
+    )
+}
+
+#[cfg(unix)]
+fn local_offset_seconds(at_ms: u64) -> i64 {
+    // SAFETY: localtime_r writes into a zeroed tm and reads a valid time_t.
+    unsafe {
+        let seconds = (at_ms / 1000) as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff
+        }
+    }
+}
+
+/// Windows has no libc equivalent here; times print in UTC.
+#[cfg(not(unix))]
+fn local_offset_seconds(_at_ms: u64) -> i64 {
+    0
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` to unix milliseconds; `None` for any other form.
 pub fn parse_utc_ms(text: &str) -> Option<u64> {
     let [year, month, day, hour, minute, second] = utc_fields(text)?;
@@ -583,7 +621,7 @@ fn write_atomically(path: &Path, value: &impl Serialize) -> Result<(), StoreErro
 }
 
 /// Replaces `path` atomically with `text`, appending a trailing newline if absent.
-pub(crate) fn write_text_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_text_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let temporary = PathBuf::from(tmp_name);
@@ -1070,6 +1108,18 @@ mod tests {
     fn times_print_as_utc_clock_time() {
         assert_eq!(format_time(1_795_464_901_999), "20:15:01");
         assert_eq!(format_time(0), "00:00:00");
+    }
+
+    #[test]
+    fn local_time_prints_the_date_and_moves_with_the_offset() {
+        let utc = local_time_text_with_offset(1_795_464_901_999, 0);
+        let ahead = local_time_text_with_offset(1_795_464_901_999, 2 * 3600);
+        let behind = local_time_text_with_offset(1_795_464_901_999, -5 * 3600);
+
+        assert_eq!(utc, "2026-11-23 20:15");
+        assert_eq!(ahead, "2026-11-23 22:15");
+        assert_eq!(behind, "2026-11-23 15:15");
+        assert_eq!(local_time_text_with_offset(1_795_464_901_999, 0), utc);
     }
 
     #[test]

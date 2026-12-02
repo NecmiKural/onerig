@@ -93,6 +93,24 @@ reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
 
+### Profiles and undo
+
+Named sets of the three role chains can sit beside `[roles]`:
+
+```toml
+[profiles.cheap]
+planner = ["sonnet"]
+reviewer = ["sonnet"]
+worker = ["deepseek", "opencode"]
+```
+
+`/profile` lists them, `/profile cheap` switches every tab to it, and
+`/profile save <name>` stores the chains in use. `onerig run --profile
+cheap "<goal>"` uses a profile for one run without changing the file.
+Before each save onerig keeps the file as it was: `/config history` lists
+the last 20 versions and `/config undo` puts the newest back (run it twice
+to redo).
+
 ### Any command line tool as a lane
 
 A tool that reads a prompt on stdin and writes its answer to stdout can be
