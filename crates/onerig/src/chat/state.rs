@@ -756,7 +756,9 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
             remaining_fraction,
             ..
         } => Some((lane, plain::percent_left(*remaining_fraction))),
-        PolicyEvent::LaneSelected { .. } | PolicyEvent::Handover { .. } => None,
+        PolicyEvent::LaneSelected { .. }
+        | PolicyEvent::Handover { .. }
+        | PolicyEvent::Resumed { .. } => None,
     }
 }
 

@@ -104,6 +104,7 @@ impl Machine<'_> {
         match verdict.verdict {
             VerdictKind::Approve => {
                 self.state.approved = true;
+                self.state.session = None;
                 self.save()?;
                 self.commit()
             }

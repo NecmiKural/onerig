@@ -115,6 +115,9 @@ fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
         PolicyEvent::Handover { path } => {
             format!("{}  hand-over {}", who(record), path.display())
         }
+        PolicyEvent::Resumed { lane, session } => {
+            format!("{lane}  resumed session {session}")
+        }
     }
 }
 

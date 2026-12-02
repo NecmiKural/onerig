@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// What one worker job call left behind.
+struct AttemptRun {
+    outcome: Outcome,
+    text: String,
+    /// A `Text` or `Tool` event: the session was not simply refused.
+    had_output: bool,
+}
+
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
         if self.state.task_base.is_none() {
@@ -162,7 +170,7 @@ impl Machine<'_> {
             lane: name.clone(),
             manual,
         }));
-        let prompt = match self.worker_prompt(attempt, manual) {
+        let full_prompt = match self.worker_prompt(attempt, manual) {
             Ok(prompt) => prompt,
             Err(error) => {
                 return self.pause(
@@ -173,20 +181,118 @@ impl Machine<'_> {
                 );
             }
         };
-        self.write_handover(attempt, &prompt)?;
+        self.write_handover(attempt, &full_prompt)?;
         if manual {
             return self.pause_for_human(&name);
         }
-        let result = self.job(&name, Role::Worker, prompt, None);
+        let resume = self.session_to_resume(&name);
+        let prompt = match &resume {
+            Some(id) => {
+                let Some(short) = self.short_prompt(attempt) else {
+                    return self.pause(
+                        PauseReason::GitError,
+                        Phase::Executing,
+                        "the run has no current task".to_string(),
+                        None,
+                    );
+                };
+                self.archive_short_prompt(attempt, &short)?;
+                self.note(LogEntry::Policy(PolicyEvent::Resumed {
+                    lane: name.clone(),
+                    session: id.clone(),
+                }));
+                short
+            }
+            None => full_prompt.clone(),
+        };
+        let Some(mut run) = self.run_worker_job(&name, prompt, resume.clone())? else {
+            return Ok(());
+        };
+        // A session the harness no longer knows fails before it says anything;
+        // clear it and try the same attempt once more cold.
+        if resume.is_some() && self.session_was_lost(&run) {
+            self.state.session = None;
+            self.save()?;
+            let Some(cold) = self.run_worker_job(&name, full_prompt, None)? else {
+                return Ok(());
+            };
+            run = cold;
+        }
+        self.after_worker(&name, run.outcome, &run.text)
+    }
+
+    /// The session to continue: only after a review or a failed check, on the
+    /// lane that ran it, in a git-worktree run that still has the feature on.
+    fn session_to_resume(&self, lane: &str) -> Option<String> {
+        if !self.config.run.resume_sessions || self.state.branch.is_empty() {
+            return None;
+        }
+        if !matches!(self.state.last_end, Some(LastEnd::Revise | LastEnd::Check)) {
+            return None;
+        }
+        let session = self.state.session.as_ref()?;
+        (session.lane == lane).then(|| session.id.clone())
+    }
+
+    /// A failed resumed job with no text or tool event, other than quota or
+    /// auth, means the harness did not know the session.
+    fn session_was_lost(&self, run: &AttemptRun) -> bool {
+        if run.had_output {
+            return false;
+        }
+        match &run.outcome {
+            Outcome::Failed { kind, .. } => !matches!(kind, FailureKind::Quota | FailureKind::Auth),
+            Outcome::Done { .. } => false,
+        }
+    }
+
+    fn run_worker_job(
+        &mut self,
+        lane: &str,
+        prompt: String,
+        resume: Option<String>,
+    ) -> Result<Option<AttemptRun>, RunError> {
+        let result = self.job(lane, Role::Worker, prompt, None, resume);
         let blocked = self.note_guard_blocks();
         self.note_left_folder();
         let stopped = result.as_ref().is_ok_and(|outcome| outcome.is_none());
         let result = result?;
+        let had_output = self.job_had_output;
         self.remember_attempt(&blocked, stopped)?;
-        let Some((outcome, text)) = result else {
-            return Ok(());
-        };
-        self.after_worker(&name, outcome, &text)
+        Ok(result.map(|(outcome, text)| AttemptRun {
+            outcome,
+            text,
+            had_output,
+        }))
+    }
+
+    /// The short prompt of section 3e.3; the full hand-over is in the file it names.
+    fn short_prompt(&self, attempt: u32) -> Option<String> {
+        let (task, plan, index) = (self.task()?, self.plan.as_ref()?, self.state.task_index?);
+        let handover = self.log.dir.handover_path(index, attempt);
+        Some(prompt::resumed_prompt(&prompt::ResumedPrompt {
+            run_id: &self.state.run_id,
+            goal: &self.state.goal,
+            task,
+            task_number: index,
+            task_total: plan.tasks.len(),
+            attempt,
+            handover: &handover,
+            issues: &self.state.issues,
+        }))
+    }
+
+    /// The short prompt is kept beside the full hand-over for the record.
+    fn archive_short_prompt(&self, attempt: u32, text: &str) -> Result<(), RunError> {
+        let path = self
+            .log
+            .dir
+            .resumed_path(self.state.task_index.unwrap_or(0), attempt);
+        std::fs::write(&path, text).map_err(|e| StoreError::Io {
+            path,
+            message: e.to_string(),
+        })?;
+        Ok(())
     }
 
     /// Keeps what the attempt did for the next lane's hand-over: its tool

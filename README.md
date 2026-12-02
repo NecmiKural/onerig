@@ -93,6 +93,18 @@ reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
 
+### Revisions continue the worker's own session
+
+When the reviewer asks for changes, or the check fails, and the next attempt
+runs on the same lane, the worker continues its own harness session
+(`claude --resume`, `codex exec resume`, `opencode --session`,
+`pi --session`) and gets only the requested changes, so it keeps what it
+already read and the vendor's prompt cache. A move to another lane, a quota
+or a pause starts cold with the full hand-over. For this, Claude Code, Codex
+and pi now save worker sessions in their own stores (planner and reviewer
+sessions stay unsaved); runs in a plain folder never do. Set
+`[run] resume_sessions = false` to turn it off.
+
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
 - **DeepSeek / OpenAI (`codex`)** runs through `codex exec` with its own
   `CODEX_HOME`, so your `~/.codex` and its login are left alone (`provider = "deepseek"`
