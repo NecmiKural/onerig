@@ -546,12 +546,6 @@ impl Screen {
             active.chat.push_system("busy: btw — wait for its answer");
             return false;
         }
-        if cfg!(windows) {
-            active.chat.push_system(
-                "/update is not ready on Windows yet: quit and run `cargo install onerig --locked`",
-            );
-            return false;
-        }
         if let Err(message) = update::install_root(&self.base.exe) {
             active.chat.push_system(&message);
             return false;
@@ -1326,13 +1320,14 @@ mod tests {
         screen.tabs[0].chat.side_busy = false;
         assert!(!screen.request_update());
         assert_eq!(screen.exit, ChatExit::Quit);
-        // Windows says it is not ready before it looks at the install.
-        let refusal = if cfg!(windows) {
-            "not ready on Windows"
-        } else {
-            "not installed with cargo install"
-        };
-        assert!(screen.tabs[0].chat.lines.last().unwrap().contains(refusal));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("not installed with cargo install")
+        );
     }
 
     #[test]

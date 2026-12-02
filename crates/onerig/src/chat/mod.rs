@@ -1189,13 +1189,14 @@ mod tests {
         let mut screen = Screen::new(h.base, vec![h.tab]);
 
         assert!(!screen.request_update());
-        // Windows says it is not ready before it looks at the install.
-        let refusal = if cfg!(windows) {
-            "not ready on Windows"
-        } else {
-            "not installed with cargo install"
-        };
-        assert!(screen.tabs[0].chat.lines.last().unwrap().contains(refusal));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("not installed with cargo install")
+        );
 
         screen.tabs[0].chat.side_busy = true;
         assert!(!screen.request_update());
@@ -1209,13 +1210,10 @@ mod tests {
         );
         screen.tabs[0].chat.side_busy = false;
 
-        if cfg!(windows) {
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let exe = bin.join("onerig");
+        let exe = bin.join(format!("onerig{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&exe, "").unwrap();
         std::fs::write(
             tmp.path().join(".crates2.json"),
