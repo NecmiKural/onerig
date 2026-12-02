@@ -218,13 +218,14 @@ fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The search behind `resolve_program`, free of the environment so it can be
-/// tested on every platform.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// The search behind `which` on Windows, free of the environment, with the
+/// bare program as the fallback, so it can be tested on every platform.
+#[cfg(test)]
 fn find_with_pathext(program: &Path, path: Option<&OsStr>, pathext: &str) -> PathBuf {
     find_with_pathext_opt(program, path, pathext).unwrap_or_else(|| program.to_path_buf())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn find_with_pathext_opt(program: &Path, path: Option<&OsStr>, pathext: &str) -> Option<PathBuf> {
     if program.extension().is_some() || program.components().count() > 1 {
         return program.is_file().then(|| program.to_path_buf());
