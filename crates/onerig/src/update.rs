@@ -168,6 +168,47 @@ pub fn restart_command(exe: &Path, sessions: &[String], config: Option<&Path>) -
     command
 }
 
+/// Windows keeps a running binary open, so cargo cannot replace it. Renaming
+/// it aside is allowed; a copy under the old path is what cargo overwrites.
+/// Returns the path it was renamed to.
+pub fn move_aside(exe: &Path, pid: u32) -> std::io::Result<PathBuf> {
+    let name = exe.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the onerig path has no file name",
+        )
+    })?;
+    let mut old_name = name.to_os_string();
+    old_name.push(format!(".old-{pid}"));
+    let old = exe.with_file_name(old_name);
+    std::fs::rename(exe, &old)?;
+    if let Err(error) = std::fs::copy(&old, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(error);
+    }
+    Ok(old)
+}
+
+/// Deletes the copies `move_aside` left beside the binary. A file still in use
+/// stays; every error is ignored.
+pub fn remove_old_copies(exe: &Path) {
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    let Some(name) = exe.file_name() else {
+        return;
+    };
+    let prefix = format!("{}.old-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Replaces this process with a fresh onerig, after cargo had the terminal.
 pub fn install_and_restart(
     exe: &Path,
@@ -179,6 +220,14 @@ pub fn install_and_restart(
     let cwd = data.join("onerig");
     std::fs::create_dir_all(&cwd)?;
     println!("{}", install_line(&root));
+    if cfg!(windows)
+        && let Err(error) = move_aside(exe, std::process::id())
+    {
+        wait_after_failure(&format!(
+            "cannot move the running onerig aside: {error}; onerig was not updated"
+        ));
+        return restart(exe, sessions, config);
+    }
     run_install(exe, &root, &cwd);
     restart(exe, sessions, config)
 }
@@ -382,6 +431,68 @@ mod tests {
             r#"{"installs":{"onerig-core 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
         );
         assert!(install_root(&core_exe).is_err());
+    }
+
+    fn exe_in(dir: &Path) -> PathBuf {
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        bin.join(format!("onerig{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    #[test]
+    fn moving_the_binary_aside_keeps_a_copy_under_an_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe_in(dir.path());
+        fs::write(&exe, "the binary").unwrap();
+
+        let old = move_aside(&exe, 42).unwrap();
+
+        assert_eq!(
+            old,
+            exe.with_file_name(format!("onerig{}.old-42", std::env::consts::EXE_SUFFIX))
+        );
+        assert_eq!(old.parent(), exe.parent());
+        assert_eq!(fs::read(&exe).unwrap(), b"the binary");
+        assert_eq!(fs::read(&old).unwrap(), b"the binary");
+    }
+
+    #[test]
+    fn moving_a_binary_that_is_not_there_aside_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe_in(dir.path());
+
+        let error = move_aside(&exe, 7).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!exe.exists());
+    }
+
+    #[test]
+    fn old_copies_beside_the_binary_are_removed_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe_in(dir.path());
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let old_one = exe.with_file_name(format!("onerig{suffix}.old-1"));
+        let old_two = exe.with_file_name(format!("onerig{suffix}.old-99"));
+        let unrelated = exe.with_file_name(format!("onerig{suffix}-backup"));
+        fs::write(&exe, "the binary").unwrap();
+        fs::write(&old_one, "old").unwrap();
+        fs::write(&old_two, "old").unwrap();
+        fs::write(&unrelated, "unrelated").unwrap();
+
+        remove_old_copies(&exe);
+
+        assert_eq!(fs::read(&exe).unwrap(), b"the binary");
+        assert!(unrelated.exists());
+        assert!(!old_one.exists());
+        assert!(!old_two.exists());
+    }
+
+    #[test]
+    fn removing_old_copies_without_a_binary_or_folder_is_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_old_copies(&dir.path().join("missing/onerig"));
+        remove_old_copies(Path::new("onerig"));
     }
 
     #[test]

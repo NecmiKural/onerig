@@ -114,6 +114,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .context("cannot find onerig's own binary")?;
+    if cfg!(windows) {
+        update::remove_old_copies(&exe);
+    }
     lanes::remember_exe(exe.clone());
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let (cfg_path, is_default, data) = select_config(&cli, &cwd)?;
