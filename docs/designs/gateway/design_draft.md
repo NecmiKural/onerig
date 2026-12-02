@@ -430,21 +430,22 @@ No test reaches a network: fake upstreams are `tiny_http` servers on
 - 31b: the tests pass, and the owner sees a group's state in the panel and
   in `doctor` during a live run.
 
-## 13. Questions for the owner
+## 13. Decisions (owner, 2026-12-02)
 
-1. **The token.** Recommended: the automatic token file of section 5. The
-   alternative is magpie's way (any key accepted on loopback), which lets
-   every program and every user of the computer spend the keys. This does
-   not settle step 28d's `key_env` for other gateways, which stays open.
-2. **One vendor per group first.** Recommended: yes, with mixed groups in
-   31c. Starting with mixed groups means handling foreign reasoning blocks
-   from the first version.
-3. **The live run's upstream.** Recommended: DeepSeek, since its key is
-   already in the owner's shell. Anthropic or OpenAI API keys work too if
-   the owner has them; a `codex` lane needs an OpenAI key, as DeepSeek has
-   no Responses API.
-4. **The name.** `onerig-gateway` for the crate and the binary, and
-   `onerig gateway` as the way in from onerig.
+The owner took the four recommendations of draft 1:
+
+1. **The token** is the automatic token file of section 5. magpie's way
+   (any key accepted on loopback) would let every program and every user
+   of the computer spend the keys. Step 28d's `key_env` for other gateways
+   stays a separate, open question.
+2. **One vendor per group first**; groups with members of several vendors
+   come in 31c.
+3. **The live run uses DeepSeek**, whose key is already in the owner's
+   shell: a `claude` lane on DeepSeek's Anthropic-compatible endpoint and an
+   `opencode` lane on its Chat Completions endpoint. A `codex` lane would
+   need an OpenAI key, as DeepSeek has no Responses API.
+4. **The name** is `onerig-gateway` for the crate and the binary, and
+   `onerig gateway` the way in from onerig.
 
 ## 14. Later
 
