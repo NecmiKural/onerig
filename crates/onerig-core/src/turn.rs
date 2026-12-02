@@ -288,6 +288,8 @@ fn build_job(
         run_dir: raw_dir.to_path_buf(),
         raw_log: raw_dir.join(format!("raw-{seq}.log")),
         schema: Some(TURN_SCHEMA),
+        resume: None,
+        persist: false,
     }
 }
 
@@ -671,6 +673,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema: Some(TURN_SCHEMA),
+            resume: None,
+            persist: false,
         };
         let to_out = |s: &str| Output {
             exit_code: Some(0),

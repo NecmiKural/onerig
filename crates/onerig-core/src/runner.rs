@@ -27,6 +27,10 @@ pub struct Job {
     pub raw_log: PathBuf,
     /// JSON Schema text, when a structured result is wanted.
     pub schema: Option<&'static str>,
+    /// A harness session to continue, when the lane kept one.
+    pub resume: Option<String>,
+    /// Whether the harness may keep this job's session for a later job.
+    pub persist: bool,
 }
 
 /// What a harness reports while a job runs, reduced to what onerig shows.
@@ -34,6 +38,7 @@ pub struct Job {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     Started { model: Option<String> },
+    Session { id: String },
     Text { text: String },
     Tool { name: String, detail: String },
     Blocked { command: String },
@@ -146,6 +151,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&blocked).unwrap(),
             json!({ "type": "blocked", "command": "git push" })
+        );
+    }
+
+    #[test]
+    fn a_session_event_is_written_with_its_id() {
+        let session = HarnessEvent::Session {
+            id: "ses_abcd".into(),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&session).unwrap(),
+            json!({ "type": "session", "id": "ses_abcd" })
         );
     }
 

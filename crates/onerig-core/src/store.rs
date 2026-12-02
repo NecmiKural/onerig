@@ -59,9 +59,19 @@ pub struct State {
     /// What the last worker attempt did, for the next hand-over.
     #[serde(default)]
     pub last_steps: Vec<Step>,
+    /// The harness session of the task's last worker attempt, when it kept one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<TaskSession>,
     /// Numbers every job of the run; names the raw log files.
     pub job_seq: u64,
     pub lanes: BTreeMap<String, LaneMark>,
+}
+
+/// A worker session a harness may continue on the lane that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSession {
+    pub lane: String,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +226,11 @@ pub enum PolicyEvent {
     },
     Handover {
         path: PathBuf,
+    },
+    /// A worker job continued a harness session on its lane.
+    Resumed {
+        lane: String,
+        session: String,
     },
 }
 
@@ -412,6 +427,12 @@ impl RunDir {
     pub fn handover_path(&self, task_index: usize, attempt: u32) -> PathBuf {
         self.path
             .join(format!("handover-{task_index}-{attempt}.md"))
+    }
+
+    /// The short prompt a resumed worker got, archived beside its hand-over.
+    pub fn resumed_path(&self, task_index: usize, attempt: u32) -> PathBuf {
+        self.path
+            .join(format!("handover-{task_index}-{attempt}.resumed.md"))
     }
 
     pub fn raw_log_path(&self, job_seq: u64) -> PathBuf {
@@ -764,6 +785,7 @@ mod tests {
         let state: State = serde_json::from_value(text).unwrap();
 
         assert!(state.last_steps.is_empty());
+        assert!(state.session.is_none());
     }
 
     fn sample_state(run_id: &str, phase: Phase) -> State {
@@ -791,6 +813,7 @@ mod tests {
             issues: vec![],
             last_output_tail: String::new(),
             last_steps: vec![],
+            session: None,
             job_seq: 0,
             lanes: BTreeMap::new(),
         }
@@ -861,6 +884,10 @@ mod tests {
             dir.handover_path(2, 3).file_name().unwrap(),
             "handover-2-3.md"
         );
+        assert_eq!(
+            dir.resumed_path(2, 3).file_name().unwrap(),
+            "handover-2-3.resumed.md"
+        );
         assert_eq!(dir.raw_log_path(7).file_name().unwrap(), "raw-7.log");
     }
 
@@ -868,7 +895,11 @@ mod tests {
     fn state_and_plan_are_written_and_read_back() {
         let repo = tempfile::tempdir().unwrap();
         let dir = RunDir::create(repo.path(), "r1").unwrap();
-        let state = sample_state("r1", Phase::Executing);
+        let mut state = sample_state("r1", Phase::Executing);
+        state.session = Some(TaskSession {
+            lane: "deepseek".into(),
+            id: "ses_1".into(),
+        });
         let plan = Plan { tasks: vec![] };
 
         dir.write_state(&state).unwrap();

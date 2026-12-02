@@ -32,6 +32,8 @@ pub struct RunSettings {
     pub job_timeout: Duration,
     /// A command run after each worker attempt and before the reviewer.
     pub check: Option<String>,
+    /// Continue the same worker session on the same lane after a review.
+    pub resume_sessions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +280,7 @@ struct RawRun {
     idle_timeout: Option<String>,
     job_timeout: Option<String>,
     check: Option<String>,
+    resume_sessions: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -326,6 +329,7 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         idle_timeout: duration_setting("run.idle_timeout", raw.idle_timeout.as_deref(), 300)?,
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
         check: check_setting(raw.check.as_deref())?,
+        resume_sessions: raw.resume_sessions.unwrap_or(true),
     })
 }
 
@@ -757,6 +761,7 @@ pub fn to_toml(config: &Config) -> String {
             idle_timeout: format_duration(config.run.idle_timeout),
             job_timeout: format_duration(config.run.job_timeout),
             check: config.run.check.clone(),
+            resume_sessions: (!config.run.resume_sessions).then_some(false),
         },
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -805,6 +810,8 @@ struct OutRun {
     job_timeout: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_sessions: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -969,10 +976,24 @@ model = "deepseek-flash"
         assert_eq!(config.run.idle_timeout, Duration::from_secs(300));
         assert_eq!(config.run.job_timeout, Duration::from_secs(1800));
         assert_eq!(config.run.check, None);
+        assert!(config.run.resume_sessions);
         assert_eq!(config.policy.min_remaining, 0.05);
         assert_eq!(config.lanes["deepseek"].bin, "codex");
         assert_eq!(config.lanes["plan"].effort, Effort::Medium);
         assert_eq!(config.roles.planner, ["plan"]);
+    }
+
+    #[test]
+    fn to_toml_writes_resume_sessions_only_when_it_is_off() {
+        let config = parse(EXAMPLE, false).unwrap();
+        assert!(!to_toml(&config).contains("resume_sessions"));
+
+        let mut off = config.clone();
+        off.run.resume_sessions = false;
+        let text = to_toml(&off);
+
+        assert!(text.contains("resume_sessions = false"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), off);
     }
 
     #[test]

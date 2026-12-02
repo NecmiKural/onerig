@@ -134,7 +134,8 @@ impl LogFormatter {
             }
             PolicyEvent::Quota { .. }
             | PolicyEvent::Probe { .. }
-            | PolicyEvent::LaneSkipped { .. } => Vec::new(),
+            | PolicyEvent::LaneSkipped { .. }
+            | PolicyEvent::Resumed { .. } => Vec::new(),
         }
     }
 }

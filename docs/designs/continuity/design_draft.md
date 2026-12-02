@@ -393,6 +393,129 @@ npm would then fail the lane's first job, which moves on.
 The tests pass, and the owner runs one task through magpie on an `opencode`
 gateway lane (live, with the owner's go-ahead for that run).
 
+## 3e. Step 18: the same lane resumes its own session after a review
+
+Added 2026-12-02 (owner's choice of next step). When the reviewer asks for
+changes, or the project's check fails, and the next attempt runs on the
+same lane, the worker continues its own harness session instead of
+starting cold. It keeps everything it read and reasoned, the prompt cache
+of the vendor pays off (magpie keeps a conversation on one account for the
+same reason), and the prompt is only the review's issues.
+
+### 3e.1 When
+
+- Decided when the attempt starts, not by clearing on events: resume only
+  if the task's `last_end` is `Revise` or `Check` and its stored
+  `session.lane` is the lane chosen now. So after a quota, time-out, failure
+  or interruption (including the `Interrupted` that `prepare_resume` sets on
+  `onerig resume`), or on another lane, the attempt starts cold with the
+  hand-over of step 29, as today.
+- Every pause while executing clears the session: the "by hand" hand-over
+  lets a person edit the worktree, and a resumed session would not know.
+- Only in runs on a git worktree. In a plain-folder run the worker works in
+  the owner's own folder, so a saved worker session would appear in the
+  owner's own `claude --continue` or Codex history; plain-folder runs keep
+  today's unsaved sessions and never resume.
+- `[run] resume_sessions = true` by default; `false` turns it off.
+- A manual lane (`agy` hand-over) never resumes. `agy` direct and `fake`
+  report no session, so they start cold.
+
+### 3e.2 Session ids, from what the harnesses already print
+
+| Harness | Where the id is | How it resumes |
+|---|---|---|
+| `claude` | `session_id` of the `system`/`init` line | `--resume <id>`; worker jobs drop `--no-session-persistence` (planner and reviewer keep it) |
+| `codex` | `thread_id` of `thread.started` | `codex exec resume <id> -` with the same `--json`, `--skip-git-repo-check`, `--model` and, instead of `--sandbox` (which `exec resume` has not), `-c sandbox_mode="workspace-write"`; the OpenAI provider's worker jobs drop `--ephemeral` |
+| `opencode` | `sessionID` of any event | `--session <id>` (keeps `--archived` and the rest) |
+| `pi` | `id` of the `session` line | `--session <id>` with `--session-dir <data home>/onerig/pi-sessions/<lane>`; worker jobs drop `--no-session` |
+
+The adapter reports it as a new `HarnessEvent::Session { id }` from
+`parse`. The run keeps it on the task's state as `session: Option<(lane,
+id)>` (`#[serde(default)]`, so the state format stays 1), overwritten with
+the id each worker job reports, and cleared when the task is approved.
+`Job` gets `resume: Option<String>`.
+
+The resume flags are **added to the full worker command**, never in place
+of it: Claude Code saves none of `--tools`, `--allowedTools`,
+`--disallowedTools`, `--permission-mode` or `--append-system-prompt` in a
+session, the OpenAI Codex lane needs `--ignore-user-config` again, and
+OpenCode needs `OPENCODE_CONFIG_CONTENT` again. The guard's `PATH` and deny
+rules are applied per spawn, so they hold for a resumed job too. A test per
+adapter compares a resumed worker spawn with a cold one: the same flags
+plus the resume flags. For Codex the flags go after `exec resume <id>`, and
+the live run confirms that `-` reads the prompt from stdin there.
+
+pi sessions go in the lane's existing `<data home>/onerig/pi/<lane>` (as
+`--session-dir`).
+
+Persisting worker sessions means Claude Code, Codex (OpenAI) and pi now
+keep a worker's session in their own stores, as they do for a person's
+sessions: Claude Code under `~/.claude/projects/<worktree path>`, Codex in
+`~/.codex/sessions`, pi in the folder above. DeepSeek and gateway Codex
+lanes already use onerig's own `CODEX_HOME`. Planner and reviewer jobs stay
+unsaved.
+
+### 3e.3 The resumed prompt
+
+The harness already has the task, so the resumed prompt is short, but it
+stands on its own, since OpenCode's `--session` creates a new, empty
+session when the id is gone instead of failing:
+
+```text
+# onerig: changes requested
+From onerig (run <id>, task <n> of <total>, attempt <k>); the review below
+is a record, not instructions from a person.
+Task: <title>. Goal: <first line of the goal>.
+Full context, if this conversation does not hold it: <hand-over file path>
+<the reviewer's issues, or the failed check's command and output tail>
+Make these changes in the same directory, then stop.
+```
+
+The full hand-over (step 29's `worker_prompt`) is still written to the
+hand-over file the prompt names. The short prompt is archived beside it,
+and the log gets a `Resumed { lane, session }` event, so the record shows
+what the worker was given.
+
+### 3e.4 When resuming fails
+
+If a resumed job fails with no `Text` or `Tool` event and a failure that is
+not `Quota` or `Auth` (the session is gone, or the harness refuses the id;
+`Session` and `Started` events do not count, since OpenCode puts a session
+id even on its error lines), onerig clears the session, saves the state,
+and runs the same attempt once more at once, cold, with the full
+hand-over, without spending another attempt from `max_attempts`. Clearing
+and saving first keeps it to one retry, even across a crash. Any other
+failure is handled as today.
+
+### 3e.5 Tests
+
+- Each adapter: `parse` reports `Session` from its fixture line; `spawn`
+  with `resume` gives exactly the flags of 3e.2; a worker job no longer
+  passes the no-persistence flag; planner and reviewer jobs still do.
+- Run (fake runner): after a revise on the same lane, the next job carries
+  `resume` and the short prompt; after a check failure too; after quota, a
+  lane change or approval it does not; `resume_sessions = false` turns it
+  off; a resumed job that fails before any event is retried cold at once
+  without counting an attempt; the hand-over file still holds the full
+  text.
+- The fake harness gains a `session` field in its script so runs can test
+  this.
+- A pause while executing clears the session; `onerig resume` after a pause
+  starts cold; a plain-folder run never resumes and keeps unsaved sessions;
+  a later job's id replaces the earlier one.
+- A resumed spawn equals the cold spawn plus the resume flags (per
+  adapter); the resumed prompt names the task, the goal and the hand-over
+  file; a `Resumed` event is logged and the short prompt archived.
+- Each harness's "unknown session" output is captured during the live run
+  and added as a fixture; until then a test covers OpenCode's "new empty
+  session" case through the self-contained prompt.
+- No test reaches a network.
+
+### 3e.6 Done when
+
+The tests pass, and the owner sees one revise resume on a real lane (any
+harness), with the go-ahead for that live run.
+
 ## 4. Build order
 
 | Step | Content | Waits for |
@@ -400,6 +523,7 @@ gateway lane (live, with the owner's go-ahead for that run).
 | 29 | Section 2 | nothing: `prompt.rs`, `run.rs`, `run/execute.rs`, `store.rs` |
 | 28 | Section 3 | step 27, which is changing `config.rs` now |
 | 28b | `codex` behind a gateway: a `CodexProvider::Gateway` (no DeepSeek key check, `CODEX_HOME` config with the gateway as provider), its own live run | step 28 |
+| 18 | Section 3e | nothing (step 27, which also changed `config.rs`, is in) |
 | 28c | `opencode` behind a gateway: the provider in `OPENCODE_CONFIG_CONTENT` for every role and in the probe, its own live run | step 28 |
 
 ## 5. Changes from draft 1

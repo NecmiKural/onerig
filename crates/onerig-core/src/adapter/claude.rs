@@ -189,15 +189,16 @@ impl Adapter for Claude {
             Some(role) => format!("{role}\n\n{STANDALONE_NOTE}"),
             None => STANDALONE_NOTE.to_string(),
         };
-        args.extend([
-            "--permission-mode",
-            "dontAsk",
-            "--no-session-persistence",
-            "--append-system-prompt",
-            &system_note,
-        ]);
+        args.extend(["--permission-mode", "dontAsk"]);
+        if !(job.role == Role::Worker && job.persist) {
+            args.push("--no-session-persistence");
+        }
+        args.extend(["--append-system-prompt", &system_note]);
         args.extend(tool_args(job.role));
         args.extend(disallowed_args(job.role));
+        if let Some(id) = job.resume.as_deref() {
+            args.extend(["--resume", id]);
+        }
         let mut spawn = Spawn {
             stdin: Some(job.prompt.clone()),
             ..self.command(&args)
@@ -221,9 +222,15 @@ impl Adapter for Claude {
             return Vec::new();
         };
         match (value["type"].as_str(), value["subtype"].as_str()) {
-            (Some("system"), Some("init")) => vec![HarnessEvent::Started {
-                model: value["model"].as_str().map(str::to_string),
-            }],
+            (Some("system"), Some("init")) => {
+                let mut events = vec![HarnessEvent::Started {
+                    model: value["model"].as_str().map(str::to_string),
+                }];
+                if let Some(id) = value["session_id"].as_str() {
+                    events.push(HarnessEvent::Session { id: id.to_string() });
+                }
+                events
+            }
             (Some("assistant"), _) => content_events(&value["message"]["content"]),
             (Some("result"), _) => denial_events(&value["permission_denials"]),
             _ => Vec::new(),
@@ -504,6 +511,15 @@ mod tests {
     }
 
     fn job(role: Role, schema: Option<&'static str>) -> Job {
+        job_with(role, schema, None, false)
+    }
+
+    fn job_with(
+        role: Role,
+        schema: Option<&'static str>,
+        resume: Option<&str>,
+        persist: bool,
+    ) -> Job {
         Job {
             role,
             prompt: "the prompt".into(),
@@ -511,6 +527,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema,
+            resume: resume.map(str::to_string),
+            persist,
         }
     }
 
@@ -569,6 +587,36 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_worker_adds_only_the_resume_flags_to_a_persisted_spawn() {
+        let cold = claude().spawn(&job_with(Role::Worker, None, None, true));
+        let resumed = claude().spawn(&job_with(Role::Worker, None, Some("ses_123"), true));
+
+        assert!(!cold.args.iter().any(|a| a == "--no-session-persistence"));
+        let split = resumed.args.len() - 2;
+        assert_eq!(&resumed.args[..split], cold.args.as_slice());
+        assert_eq!(&resumed.args[split..], ["--resume", "ses_123"]);
+    }
+
+    #[test]
+    fn planner_and_reviewer_sessions_are_never_persisted() {
+        for role in [Role::Planner, Role::Reviewer] {
+            let spawn = claude().spawn(&job_with(role, None, None, true));
+
+            assert!(
+                spawn.args.iter().any(|a| a == "--no-session-persistence"),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unpersisted_worker_session_is_not_kept() {
+        let spawn = claude().spawn(&job_with(Role::Worker, None, None, false));
+
+        assert!(spawn.args.iter().any(|a| a == "--no-session-persistence"));
+    }
+
+    #[test]
     fn worker_spawns_carry_the_destructive_bash_rules_and_planners_do_not() {
         let worker = claude().spawn(&job(Role::Worker, None));
         let tail: Vec<&str> = worker.args[worker.args.len() - 6..]
@@ -603,6 +651,9 @@ mod tests {
             [
                 HarnessEvent::Started {
                     model: Some("claude-sonnet-5-5".into())
+                },
+                HarnessEvent::Session {
+                    id: "6304c8ab-df1c-448d-b763-eddecbdf2b50".into()
                 },
                 HarnessEvent::Tool {
                     name: "Glob".into(),

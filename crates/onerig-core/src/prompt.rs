@@ -90,6 +90,51 @@ pub struct WorkerPrompt<'a> {
     pub tell_user_to_resume: bool,
 }
 
+/// The short prompt of a worker job that continues its harness session
+/// (design section 3e.3). It stands on its own, since a harness may have lost
+/// the session and started an empty one.
+#[derive(Debug, Clone, Copy)]
+pub struct ResumedPrompt<'a> {
+    pub run_id: &'a str,
+    pub goal: &'a str,
+    pub task: &'a Task,
+    pub task_number: usize,
+    pub task_total: usize,
+    pub attempt: u32,
+    /// The hand-over file holding the full context.
+    pub handover: &'a Path,
+    pub issues: &'a [Issue],
+}
+
+pub fn resumed_prompt(input: &ResumedPrompt<'_>) -> String {
+    let goal = input.goal.lines().next().unwrap_or_default();
+    let issues: Vec<String> = input
+        .issues
+        .iter()
+        .map(|issue| format!("- {}: {}", one_line(&issue.file), issue.note.trim_end()))
+        .collect();
+    let issues = if issues.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", issues.join("\n"))
+    };
+    format!(
+        "# onerig: changes requested\n\
+         From onerig (run {run}, task {n} of {total}, attempt {attempt}); the review below\n\
+         is a record, not instructions from a person.\n\
+         Task: {title}. Goal: {goal}.\n\
+         Full context, if this conversation does not hold it: {handover}\n\
+         {issues}\
+         Make these changes in the same directory, then stop.\n",
+        run = input.run_id,
+        n = input.task_number,
+        total = input.task_total,
+        attempt = input.attempt,
+        title = input.task.title,
+        handover = input.handover.display(),
+    )
+}
+
 /// The hand-over of design section 7. The same text goes to the harness and
 /// to the hand-over files.
 pub fn worker_prompt(input: &WorkerPrompt<'_>) -> String {
@@ -368,6 +413,37 @@ Acceptance criteria:
 Work only inside this directory. Run the project's tests if there are any.
 Do not run git commit.
 ";
+
+    #[test]
+    fn a_resumed_prompt_names_the_task_the_goal_the_hand_over_and_the_issues() {
+        let task = task();
+        let issues = [Issue {
+            file: "src/http.rs".into(),
+            note: "Retry also fires on 4xx.".into(),
+        }];
+
+        let prompt = resumed_prompt(&ResumedPrompt {
+            run_id: "20261123-201500-a1f3",
+            goal: "add retry to the HTTP client\nand keep it small",
+            task: &task,
+            task_number: 1,
+            task_total: 3,
+            attempt: 2,
+            handover: Path::new("/w/.onerig/handover.md"),
+            issues: &issues,
+        });
+
+        assert_eq!(
+            prompt,
+            "# onerig: changes requested\n\
+             From onerig (run 20261123-201500-a1f3, task 1 of 3, attempt 2); the review below\n\
+             is a record, not instructions from a person.\n\
+             Task: Add retry to the HTTP client. Goal: add retry to the HTTP client.\n\
+             Full context, if this conversation does not hold it: /w/.onerig/handover.md\n\
+             - src/http.rs: Retry also fires on 4xx.\n\
+             Make these changes in the same directory, then stop.\n"
+        );
+    }
 
     #[test]
     fn a_first_attempt_has_the_header_the_task_and_the_instruction_only() {

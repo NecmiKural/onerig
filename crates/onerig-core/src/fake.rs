@@ -50,6 +50,9 @@ struct Step {
     writes: Vec<(String, String)>,
     #[serde(default)]
     events: Vec<HarnessEvent>,
+    /// A harness session the step opens, reported before its events.
+    #[serde(default)]
+    session: Option<String>,
     #[serde(default)]
     hang: bool,
     outcome: Option<Outcome>,
@@ -59,6 +62,7 @@ struct Step {
 pub struct FakeRunner {
     script: Script,
     position_file: PathBuf,
+    jobs_file: PathBuf,
     position: usize,
     stop: Halt,
 }
@@ -83,9 +87,28 @@ impl FakeRunner {
         Ok(FakeRunner {
             script,
             position_file,
+            jobs_file: jobs_file(script_path),
             position,
             stop,
         })
+    }
+
+    /// Appends the job this call received, for a test that runs the fake from
+    /// another process or drops the runner afterwards.
+    fn record_job(&self, lane: &str, job: &Job) {
+        let record = serde_json::json!({
+            "lane": lane,
+            "role": job.role,
+            "prompt": job.prompt,
+            "resume": job.resume,
+            "persist": job.persist,
+        });
+        use std::io::Write;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.jobs_file)
+            .and_then(|mut file| writeln!(file, "{record}"));
     }
 
     fn consume(&mut self) {
@@ -120,8 +143,17 @@ fn parse_script(text: &str) -> Result<Script, String> {
 
 /// `<script>.pos`, next to the script.
 fn position_file(script: &Path) -> PathBuf {
+    beside(script, ".pos")
+}
+
+/// `<script>.jobs`, next to the script: the JSON lines of jobs the fake got.
+pub fn jobs_file(script: &Path) -> PathBuf {
+    beside(script, ".jobs")
+}
+
+fn beside(script: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(script.as_os_str());
-    name.push(".pos");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -198,15 +230,20 @@ impl Runner for FakeRunner {
                 step.lane
             ));
         }
-        let (writes, events, hang, outcome) = (
+        let (writes, events, session, hang, outcome) = (
             step.writes.clone(),
             step.events.clone(),
+            step.session.clone(),
             step.hang,
             step.outcome.clone(),
         );
+        self.record_job(lane, job);
         self.consume();
         if let Err(message) = apply_writes(&job.cwd, &writes) {
             return unknown(format!("fake step {number} {message}"));
+        }
+        if let Some(id) = session {
+            on_event(HarnessEvent::Session { id });
         }
         events.into_iter().for_each(&mut *on_event);
         match outcome {
@@ -220,7 +257,7 @@ impl Runner for FakeRunner {
 mod tests {
     use super::*;
     use crate::runner::Role;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     struct Setup {
         dir: tempfile::TempDir,
@@ -233,6 +270,10 @@ mod tests {
         }
 
         fn job(&self) -> Job {
+            self.job_with(None, false)
+        }
+
+        fn job_with(&self, resume: Option<&str>, persist: bool) -> Job {
             Job {
                 role: Role::Worker,
                 prompt: "p".into(),
@@ -240,6 +281,8 @@ mod tests {
                 run_dir: self.dir.path().join("run"),
                 raw_log: self.dir.path().join("run/raw-1.log"),
                 schema: None,
+                resume: resume.map(str::to_string),
+                persist,
             }
         }
     }
@@ -357,6 +400,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(job.cwd.join("src/a.txt")).unwrap(),
             "hello"
+        );
+    }
+
+    #[test]
+    fn a_step_session_is_reported_and_its_job_recorded_with_the_resume_value() {
+        let setup = setup(json!({ "steps": [
+            { "lane": "w", "session": "ses_one",
+              "events": [{ "type": "text", "text": "working" }],
+              "outcome": done("ok") }
+        ]}));
+        let mut runner = setup.runner();
+        let job = setup.job_with(Some("ses_old"), true);
+
+        let (outcome, events) = run(&mut runner, "w", &job);
+
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        assert_eq!(
+            events,
+            [
+                HarnessEvent::Session {
+                    id: "ses_one".into()
+                },
+                HarnessEvent::Text {
+                    text: "working".into()
+                },
+            ]
+        );
+        let recorded: Vec<Value> = std::fs::read_to_string(jobs_file(&setup.script))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            recorded,
+            [json!({
+                "lane": "w",
+                "role": "worker",
+                "prompt": "p",
+                "resume": "ses_old",
+                "persist": true,
+            })]
         );
     }
 

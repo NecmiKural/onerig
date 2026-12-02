@@ -17,7 +17,7 @@ use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, ProbeError, Role, R
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
     LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
-    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError,
+    PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession,
 };
 use crate::worktree::{Committed, Git, GitError, worktree_path};
 
@@ -290,6 +290,7 @@ fn new_state(
         issues: Vec::new(),
         last_output_tail: String::new(),
         last_steps: Vec::new(),
+        session: None,
         job_seq: 0,
         lanes: BTreeMap::new(),
     }
@@ -461,6 +462,8 @@ struct Machine<'a> {
     job_text: String,
     /// The tool calls the last job reported, for the next hand-over.
     job_steps: Vec<Step>,
+    /// Whether the last job reported any text or tool event.
+    job_had_output: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -497,6 +500,7 @@ impl<'a> Machine<'a> {
             state,
             job_text: String::new(),
             job_steps: Vec::new(),
+            job_had_output: false,
         };
         machine.log_probes();
         machine
@@ -655,6 +659,7 @@ impl<'a> Machine<'a> {
         state.issues.clear();
         state.last_output_tail.clear();
         state.last_steps.clear();
+        state.session = None;
         state.last_end = None;
         state.approved = false;
         self.set_phase(Phase::Executing);
@@ -719,7 +724,9 @@ impl<'a> Machine<'a> {
     ) -> Result<Asked<T>, RunError> {
         let mut problem = String::new();
         for _ in 0..ASK_TRIES {
-            let Some((outcome, _)) = self.job(lane, role, prompt.to_string(), Some(schema))? else {
+            let Some((outcome, _)) =
+                self.job(lane, role, prompt.to_string(), Some(schema), None)?
+            else {
                 return Ok(Asked::Stopped);
             };
             match classify(outcome, parse) {
@@ -741,9 +748,13 @@ impl<'a> Machine<'a> {
         role: Role,
         prompt: String,
         schema: Option<&'static str>,
+        resume: Option<String>,
     ) -> Result<Option<(Outcome, String)>, RunError> {
         self.state.job_seq += 1;
         self.save()?;
+        let persist = role == Role::Worker
+            && self.config.run.resume_sessions
+            && !self.state.branch.is_empty();
         let job = Job {
             role,
             prompt,
@@ -751,10 +762,14 @@ impl<'a> Machine<'a> {
             run_dir: self.log.dir.path().to_path_buf(),
             raw_log: self.log.dir.raw_log_path(self.state.job_seq),
             schema,
+            resume,
+            persist,
         };
         let (task, attempt) = (self.state.task_index, self.state.attempt);
         let mut texts: Vec<String> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
+        let mut session = None;
+        let mut had_output = false;
         let log = &mut self.log;
         let lock = &mut self.lock;
         // A lock that cannot be updated only weakens the orphan check of the
@@ -767,11 +782,20 @@ impl<'a> Machine<'a> {
             },
             &mut |event| {
                 match &event {
-                    HarnessEvent::Text { text } => texts.push(text.clone()),
-                    HarnessEvent::Tool { name, detail } => steps.push(Step {
-                        name: name.clone(),
-                        detail: detail.clone(),
-                    }),
+                    HarnessEvent::Text { text } => {
+                        had_output = true;
+                        texts.push(text.clone());
+                    }
+                    HarnessEvent::Tool { name, detail } => {
+                        had_output = true;
+                        steps.push(Step {
+                            name: name.clone(),
+                            detail: detail.clone(),
+                        });
+                    }
+                    HarnessEvent::Session { id } if role == Role::Worker => {
+                        session = Some(id.clone());
+                    }
                     _ => {}
                 }
                 log.record(task, attempt, Some(lane), LogEntry::Harness(event));
@@ -781,6 +805,14 @@ impl<'a> Machine<'a> {
         let text = texts.join("\n");
         self.job_text = text.clone();
         self.job_steps = steps;
+        self.job_had_output = had_output;
+        if let Some(id) = session {
+            self.state.session = Some(TaskSession {
+                lane: lane.to_string(),
+                id,
+            });
+            self.save()?;
+        }
         if self.stop.is_set() {
             return Ok(None);
         }
@@ -819,6 +851,11 @@ impl<'a> Machine<'a> {
         mut message: String,
         until: Option<u64>,
     ) -> Result<(), RunError> {
+        if resume_phase == Phase::Executing {
+            // The hand-over lets a person change the worktree; a resumed
+            // session would not know what it did.
+            self.state.session = None;
+        }
         if resume_phase == Phase::Executing && self.write_pause_handover()? {
             message.push_str(&format!(
                 "\nBy hand: cd {}, then tell any agent: Read .onerig/handover.md and follow its \

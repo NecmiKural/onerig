@@ -361,6 +361,8 @@ mod tests {
             run_dir: "/r".into(),
             raw_log: "/r/raw-1.log".into(),
             schema: None,
+            resume: None,
+            persist: false,
         }
     }
 

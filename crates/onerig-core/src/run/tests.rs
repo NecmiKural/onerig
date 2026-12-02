@@ -187,6 +187,22 @@ impl Fixture {
         std::fs::read_to_string(dir.handover_path(task, attempt)).unwrap()
     }
 
+    /// The jobs the fake runner received, in call order.
+    fn jobs(&self) -> Vec<Value> {
+        std::fs::read_to_string(crate::fake::jobs_file(&self.script))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn worker_jobs(&self) -> Vec<Value> {
+        self.jobs()
+            .into_iter()
+            .filter(|job| job["role"] == "worker")
+            .collect()
+    }
+
     /// Stops the run once the hanging step has written `file` in the run's
     /// worktree, so the stop lands inside the worker job and not during planning.
     fn stop_once_written(&self, file: &str) -> thread::JoinHandle<()> {
@@ -217,6 +233,12 @@ fn plan(tasks: usize) -> Value {
 
 fn work(lane: &str, file: &str) -> Value {
     json!({ "lane": lane, "writes": [[file, "content\n"]],
+            "events": [{ "type": "text", "text": format!("{lane} wrote {file}") }],
+            "outcome": { "type": "done", "text": "done", "structured": null } })
+}
+
+fn work_session(lane: &str, file: &str, session: &str) -> Value {
+    json!({ "lane": lane, "session": session, "writes": [[file, "content\n"]],
             "events": [{ "type": "text", "text": format!("{lane} wrote {file}") }],
             "outcome": { "type": "done", "text": "done", "structured": null } })
 }
@@ -332,6 +354,316 @@ fn a_revise_gives_the_next_attempt_the_issues_on_the_same_lane() {
     assert!(second.contains("(review asked for changes)"));
     assert!(second.contains("# Review issues to fix\n- a.txt: Use b."));
     assert!(second.contains("+content"));
+}
+
+#[test]
+fn a_revise_resumes_the_same_lane_with_the_short_prompt() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["resume"], Value::Null);
+    assert_eq!(jobs[0]["persist"], true);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[1]["persist"], true);
+
+    let short = jobs[1]["prompt"].as_str().unwrap();
+    assert!(short.starts_with("# onerig: changes requested\n"));
+    assert!(short.contains("task 1 of 1, attempt 2"));
+    assert!(short.contains("Task: Task 1. Goal: the goal."));
+    assert!(short.contains("- a.txt: Use b."));
+    assert!(short.ends_with("Make these changes in the same directory, then stop.\n"));
+
+    // The path's spelling differs by platform (Windows mixes separators), so
+    // the run and the file name are what is checked.
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    let handover = dir.handover_path(1, 2);
+    let file_name = handover.file_name().unwrap().to_string_lossy();
+    let context = short
+        .lines()
+        .find(|line| line.starts_with("Full context"))
+        .unwrap();
+    assert!(context.contains(&finished.run_id), "{short}");
+    assert!(context.ends_with(file_name.as_ref()), "{short}");
+    assert_eq!(
+        std::fs::read_to_string(dir.resumed_path(1, 2)).unwrap(),
+        short
+    );
+    let full = f.handover(&finished, 1, 2);
+    assert!(full.starts_with("# onerig task\n"));
+    assert!(full.contains("(review asked for changes)"));
+    assert!(full.contains("# Review issues to fix\n- a.txt: Use b."));
+    assert!(records.iter().any(|record| matches!(
+        &record.entry,
+        LogEntry::Policy(PolicyEvent::Resumed { lane, session })
+            if lane == "w1" && session == "ses_one"
+    )));
+    assert_eq!(finished.state.session, None);
+}
+
+#[test]
+fn a_failed_check_resumes_the_same_lane_with_the_check_note() {
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        2,
+        Some("exit 3"),
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            work_session("w1", "b.txt", "ses_two"),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    let short = jobs[1]["prompt"].as_str().unwrap();
+    assert!(short.starts_with("# onerig: changes requested"));
+    assert!(short.contains("- (check): exit 3"), "{short}");
+    assert!(f.handover(&finished, 1, 2).contains("(check failed)"));
+}
+
+#[test]
+fn a_quota_or_a_lane_change_starts_cold() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            fail("w1", "quota"),
+            work("w2", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[2]["resume"], Value::Null);
+    let cold = jobs[2]["prompt"].as_str().unwrap();
+    assert!(cold.starts_with("# onerig task\n"));
+    assert!(cold.contains("(quota exhausted)"));
+}
+
+#[test]
+fn an_approved_task_clears_the_session_for_the_next_task() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            work_session("w1", "a.txt", "ses_one"),
+            approve(),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["resume"], Value::Null);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+    assert_eq!(finished.state.session, None);
+}
+
+#[test]
+fn a_later_worker_job_replaces_the_session_id() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("First."),
+            work_session("w1", "b.txt", "ses_two"),
+            revise("Second."),
+            work_session("w1", "c.txt", "ses_three"),
+            approve(),
+        ],
+    );
+
+    let _finished = f.start();
+
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[2]["resume"], "ses_two");
+}
+
+#[test]
+fn resume_sessions_off_keeps_the_full_prompt_and_unsaved_jobs() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+    f.config.run.resume_sessions = false;
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["persist"], false);
+    assert_eq!(jobs[1]["persist"], false);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+    let cold = jobs[1]["prompt"].as_str().unwrap();
+    assert!(cold.starts_with("# onerig task\n"));
+    assert!(cold.contains("# Review issues to fix"));
+}
+
+#[test]
+fn a_pause_while_executing_clears_the_session_and_resume_starts_cold() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "session": "ses_one", "hang": true,
+                    "writes": [["half.txt", "x\n"]] }),
+            work_session("w1", "a.txt", "ses_two"),
+            approve(),
+        ],
+    );
+    let stopper = f.stop_once_written("half.txt");
+
+    let first = f.start();
+    stopper.join().unwrap();
+    assert_eq!(paused(&first).reason, PauseReason::Interrupted);
+    assert_eq!(first.state.session, None);
+    f.stop.clear_stop();
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["resume"], Value::Null);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+}
+
+#[test]
+fn a_plain_folder_run_never_resumes_and_never_persists_worker_sessions() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, _records) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(finished.state.branch.is_empty());
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["persist"], false);
+    assert_eq!(jobs[1]["persist"], false);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+    assert!(
+        jobs[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("# onerig task\n")
+    );
+}
+
+#[test]
+fn a_resumed_job_that_fails_before_any_output_is_retried_cold_without_another_attempt() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            fail("w1", "unknown"),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.attempts_used, 2);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert!(
+        jobs[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("# onerig: changes requested")
+    );
+    assert_eq!(jobs[2]["resume"], Value::Null);
+    let cold = jobs[2]["prompt"].as_str().unwrap();
+    assert!(cold.starts_with("# onerig task\n"));
+    assert!(cold.contains("(review asked for changes)"));
+}
+
+#[test]
+fn a_resumed_job_is_retried_cold_only_once() {
+    let f = fixture(
+        r#"["w1"]"#,
+        2,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            fail("w1", "unknown"),
+            fail("w1", "unknown"),
+        ],
+    );
+
+    let (result, _records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    assert_eq!(finished.state.attempts_used, 2);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[2]["resume"], Value::Null);
 }
 
 #[test]

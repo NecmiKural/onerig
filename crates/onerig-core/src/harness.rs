@@ -322,6 +322,8 @@ mod tests {
             run_dir: dir.to_path_buf(),
             raw_log: dir.join("raw-1.log"),
             schema: None,
+            resume: None,
+            persist: false,
         }
     }
 

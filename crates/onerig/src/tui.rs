@@ -145,6 +145,7 @@ impl Screen {
                 return;
             }
             PolicyEvent::Handover { .. } => return,
+            PolicyEvent::Resumed { .. } => return,
         };
         if let Some(row) = self.lanes.iter_mut().find(|row| &row.name == lane) {
             row.status = status;
