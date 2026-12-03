@@ -534,6 +534,15 @@ never occurs, and the bot renames such a topic "session N" with
 fallback of 11.5 uses whatever the probe shows and nothing else unmaps a
 topic.
 
+**Probe result (2026-12-04, the owner with the real bot, Threaded Mode and
+Sidebar Mode on).** A1 is false: in Telegram Web and in the phone app a
+message written in "All Messages" opens a new topic named after its text,
+so the owner never writes outside topics; a send without
+`message_thread_id` shows only under "All Messages", in no topic. A2
+holds: a send into a live topic returned `ok`, and after `deleteForumTopic`
+the same send returned HTTP 400 with the description "Bad Request: message
+thread not found".
+
 ### 11.1 Turning it on, and results from the bot
 
 - `/remote topics on` on the screen (the owner is there) queues
@@ -681,8 +690,9 @@ topic:
 
 A send into a thread that fails is retried once without the thread, so the
 text reaches the chat outside topics (this also covers topic mode turned
-off in BotFather mid-session). `UreqBot::call` maps only the description
-"message thread not found" to a new `ApiError::ThreadGone`, so no API text
+off in BotFather mid-session). `UreqBot::call` maps only a description
+ending in "message thread not found" (Telegram sends "Bad Request: message
+thread not found") to a new `ApiError::ThreadGone`, so no API text
 leaves the module; for that error alone the sender also sends
 `BotEvent::ThreadGone`, and the screen removes the thread from the map and
 adds "the topic of tab 3 was deleted; /resume <session id> gives it a new
