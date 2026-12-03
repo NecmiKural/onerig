@@ -10,9 +10,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::body;
-use crate::config::{self, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
+use crate::config::{self, Api, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
 use crate::reply::{self, Refusal, refusal};
 use crate::route::{self, Endpoint, Shape};
+use crate::sse;
 use crate::upstream::upstream_headers;
 
 /// The headers an upstream's answer may pass back to the harness.
@@ -251,10 +252,11 @@ fn agent_for(upstream: &Upstream, limits: &Limits) -> std::io::Result<ureq::Agen
 
 fn handle(shared: Arc<Shared>, request: tiny_http::Request) {
     let started = Instant::now();
-    let (status, group, upstream) = serve_request(&shared, request);
+    let (status, group, upstream, end) = serve_request(&shared, request);
     println!(
-        "{} UTC {group} {upstream} {status} {}ms",
+        "{} UTC {group} {upstream} {status} {} {}ms",
         utc_time(),
+        end_word(end.as_ref()),
         started.elapsed().as_millis()
     );
 }
@@ -271,13 +273,16 @@ struct Inbound<'a> {
     _slot: InFlight<'a>,
 }
 
-fn serve_request(shared: &Shared, mut request: tiny_http::Request) -> (u16, String, String) {
+fn serve_request(
+    shared: &Shared,
+    mut request: tiny_http::Request,
+) -> (u16, String, String, Option<StreamEnd>) {
     let inbound = match accept(shared, &mut request) {
         Ok(inbound) => inbound,
         Err((shape, refusal)) => {
             let status = refusal.status;
             refuse(request, shape, &refusal);
-            return (status, "-".into(), "-".into());
+            return (status, "-".into(), "-".into(), None);
         }
     };
     let Some((member, upstream, key)) = first_keyed_member(shared, inbound.group) else {
@@ -289,24 +294,36 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) -> (u16, Stri
             ),
         );
         refuse(request, inbound.shape, &no_member);
-        return (429, inbound.group.name.clone(), "-".into());
+        return (429, inbound.group.name.clone(), "-".into(), None);
     };
     let response = match send(shared, &inbound, member, upstream, key) {
         Ok(response) => response,
         Err(refusal) => {
             let status = refusal.status;
             refuse(request, inbound.shape, &refusal);
-            return (status, inbound.group.name.clone(), upstream.name.clone());
+            return (
+                status,
+                inbound.group.name.clone(),
+                upstream.name.clone(),
+                None,
+            );
         }
     };
-    let status = pass_back(
+    let shape = inbound.endpoint.shape();
+    let (status, end) = pass_back(
         request,
         response,
-        inbound.endpoint.shape(),
+        shape,
+        inbound.endpoint.api(),
         upstream,
         &shared.limits,
     );
-    (status, inbound.group.name.clone(), upstream.name.clone())
+    (
+        status,
+        inbound.group.name.clone(),
+        upstream.name.clone(),
+        end,
+    )
 }
 
 fn accept<'a>(
@@ -398,16 +415,25 @@ fn pass_back(
     request: tiny_http::Request,
     mut response: ureq::http::Response<ureq::Body>,
     shape: Shape,
+    api: Api,
     upstream: &Upstream,
     limits: &Limits,
-) -> u16 {
+) -> (u16, Option<StreamEnd>) {
     let status = response.status().as_u16();
     let headers = passed_response_headers(response.headers());
     if is_event_stream(response.headers()) {
-        stream_back(request, &mut response, status, &headers);
-        return status;
+        let (status, end) = stream_back(
+            request,
+            &mut response,
+            status,
+            &headers,
+            api,
+            &upstream.name,
+            shape,
+        );
+        return (status, Some(end));
     }
-    match read_answer(response, upstream, limits.max_body) {
+    let status = match read_answer(response, upstream, limits.max_body) {
         Ok(bytes) => {
             let mut writer = request.into_writer();
             if write_head(&mut writer, status, &headers, Some(bytes.len())).is_ok() {
@@ -421,7 +447,8 @@ fn pass_back(
             refuse(request, shape, &refusal);
             status
         }
-    }
+    };
+    (status, None)
 }
 
 fn read_answer(
@@ -507,30 +534,190 @@ fn read_body(request: &mut tiny_http::Request, length: usize) -> std::io::Result
     Ok(body)
 }
 
+/// How a streamed answer ended (design section 4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEnd {
+    Streamed,
+    EndedEarly,
+    FirstEventError(String),
+    NoFirstEvent,
+    HarnessGone,
+}
+
+/// The word the log line shows for how an answer ended.
+fn end_word(end: Option<&StreamEnd>) -> String {
+    match end {
+        None => "passed on".to_string(),
+        Some(StreamEnd::Streamed) => "streamed".to_string(),
+        Some(StreamEnd::EndedEarly) => "ended early".to_string(),
+        Some(StreamEnd::FirstEventError(kind)) => format!("first event error {kind}"),
+        Some(StreamEnd::NoFirstEvent) => "no first event".to_string(),
+        Some(StreamEnd::HarnessGone) => "harness gone".to_string(),
+    }
+}
+
+/// The bytes kept while waiting for the first event that is not a ping.
+const HOLD_LIMIT: usize = 64 * 1024;
+
+/// What holding the first event found.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// A first event that is not a ping arrived, with every byte read so far.
+    Event(Vec<u8>),
+    /// 64 KiB arrived without such an event; go on as if it had.
+    Full(Vec<u8>),
+    /// The body ended or failed before such an event.
+    Ended,
+}
+
+/// Holds the upstream's bytes until the first non-ping event, 64 KiB or the
+/// end; writes the head and that event, then copies the rest (4.3).
 fn stream_back(
     request: tiny_http::Request,
     response: &mut ureq::http::Response<ureq::Body>,
     status: u16,
     headers: &[(String, String)],
-) {
-    let mut writer = request.into_writer();
-    if write_head(&mut writer, status, headers, None).is_err() {
-        return;
-    }
+    api: Api,
+    upstream: &str,
+    shape: Shape,
+) -> (u16, StreamEnd) {
     let mut reader = response.body_mut().as_reader();
+    match hold_first(&mut reader) {
+        Held::Ended => {
+            let early = refusal(
+                502,
+                format!("onerig-gateway: the stream from {upstream} ended before its first event"),
+            );
+            refuse(request, shape, &early);
+            (502, StreamEnd::NoFirstEvent)
+        }
+        Held::Event(held) => {
+            let first_error = held_error(api, &held);
+            let end = relay(request, &mut reader, status, headers, api, upstream, &held);
+            (status, stream_end(first_error, end))
+        }
+        Held::Full(held) => {
+            let end = relay(request, &mut reader, status, headers, api, upstream, &held);
+            (status, end)
+        }
+    }
+}
+
+/// Reads until `held` has a complete event that is not a ping.
+fn hold_first(reader: &mut impl Read) -> Held {
+    let mut held = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return Held::Ended,
             Ok(read) => {
-                if write_chunk(&mut writer, &buffer[..read]).is_err() {
-                    return;
+                held.extend_from_slice(&buffer[..read]);
+                if first_event(&held).is_some() {
+                    return Held::Event(held);
+                }
+                if held.len() >= HOLD_LIMIT {
+                    return Held::Full(held);
                 }
             }
-            Err(_) => break,
+            Err(_) => return Held::Ended,
         }
     }
-    let _ = end_chunks(&mut writer);
+}
+
+/// The first complete event in `held` that is not a ping.
+fn first_event(held: &[u8]) -> Option<sse::Event> {
+    let mut offset = 0;
+    while let Some(end) = sse::event_end(&held[offset..]) {
+        let event = sse::parse(&held[offset..offset + end]);
+        offset += end;
+        if !sse::is_ping(&event) {
+            return Some(event);
+        }
+    }
+    None
+}
+
+/// The error kind of the first non-ping event in `held`, if it is one.
+pub(crate) fn held_error(api: Api, held: &[u8]) -> Option<String> {
+    first_event(held).and_then(|event| sse::error_kind(api, &event))
+}
+
+/// A first event that is an error outranks whatever the rest of the stream
+/// did until the next slice fails over instead (4.3, step 3).
+pub(crate) fn stream_end(first_error: Option<String>, end: StreamEnd) -> StreamEnd {
+    match first_error {
+        Some(kind) => StreamEnd::FirstEventError(kind),
+        None => end,
+    }
+}
+
+/// Writes the head, `held` and then the rest as it arrives; an upstream that
+/// stops before its final event gets the API's ending event first (4.3).
+fn relay(
+    request: tiny_http::Request,
+    reader: &mut impl Read,
+    status: u16,
+    headers: &[(String, String)],
+    api: Api,
+    upstream: &str,
+    held: &[u8],
+) -> StreamEnd {
+    let mut writer = request.into_writer();
+    if write_head(&mut writer, status, headers, None).is_err() {
+        return StreamEnd::HarnessGone;
+    }
+    let mut tracker = sse::Tracker::new(api);
+    if !held.is_empty() && write_chunk(&mut writer, held).is_err() {
+        return StreamEnd::HarnessGone;
+    }
+    tracker.feed(held);
+    let end = copy_rest(&mut writer, reader, api, upstream, &mut tracker);
+    if end == StreamEnd::HarnessGone || end_chunks(&mut writer).is_err() {
+        return StreamEnd::HarnessGone;
+    }
+    end
+}
+
+fn copy_rest(
+    writer: &mut impl Write,
+    reader: &mut impl Read,
+    api: Api,
+    upstream: &str,
+    tracker: &mut sse::Tracker,
+) -> StreamEnd {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(read) if read > 0 => read,
+            _ => return finish_stream(writer, api, upstream, tracker),
+        };
+        tracker.feed(&buffer[..read]);
+        if write_chunk(writer, &buffer[..read]).is_err() {
+            return StreamEnd::HarnessGone;
+        }
+    }
+}
+
+/// The body ended or the read failed: `Streamed` when the API's last event
+/// went by, else the API's ending event first (4.3).
+fn finish_stream(
+    writer: &mut impl Write,
+    api: Api,
+    upstream: &str,
+    tracker: &sse::Tracker,
+) -> StreamEnd {
+    if tracker.saw_final() {
+        return StreamEnd::Streamed;
+    }
+    write_ending(writer, api, upstream)
+}
+
+fn write_ending(writer: &mut impl Write, api: Api, upstream: &str) -> StreamEnd {
+    if write_chunk(writer, &sse::ending(api, upstream)).is_err() {
+        StreamEnd::HarnessGone
+    } else {
+        StreamEnd::EndedEarly
+    }
 }
 
 fn passed_response_headers(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
@@ -608,197 +795,5 @@ fn end_chunks(writer: &mut impl Write) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{Api, KeyHeader};
-
-    fn upstream(proxy: Proxy) -> Upstream {
-        Upstream {
-            name: "u1".into(),
-            api: Api::Messages,
-            url: "https://example.com".into(),
-            key_env: None,
-            key_header: KeyHeader::XApiKey,
-            vendor: "example.com".into(),
-            proxy,
-        }
-    }
-
-    #[test]
-    fn no_proxy_gives_an_agent_with_no_proxy() {
-        let agent = agent_for(&upstream(Proxy::None), &Limits::default()).unwrap();
-
-        assert!(agent.config().proxy().is_none());
-    }
-
-    #[test]
-    fn a_bad_proxy_url_is_an_error_naming_the_upstream() {
-        let error = agent_for(
-            &upstream(Proxy::Url("not a url".into())),
-            &Limits::default(),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("u1"), "{error}");
-    }
-
-    #[test]
-    fn a_head_with_a_length_is_status_then_headers_then_content_length() {
-        let mut out = Vec::new();
-        write_head(
-            &mut out,
-            400,
-            &[("content-type".into(), "application/json".into())],
-            Some(5),
-        )
-        .unwrap();
-
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 5\r\n\r\n"
-        );
-    }
-
-    #[test]
-    fn a_head_without_a_length_is_chunked() {
-        let mut out = Vec::new();
-        write_head(&mut out, 200, &[], None).unwrap();
-
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
-        );
-    }
-
-    #[test]
-    fn a_chunk_is_its_length_in_hex_then_the_bytes() {
-        let mut out = Vec::new();
-        write_chunk(&mut out, b"hello").unwrap();
-
-        assert_eq!(out, b"5\r\nhello\r\n");
-    }
-
-    #[test]
-    fn the_end_of_chunks_is_zero_and_an_empty_line() {
-        let mut out = Vec::new();
-        end_chunks(&mut out).unwrap();
-
-        assert_eq!(out, b"0\r\n\r\n");
-    }
-
-    fn free_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
-    fn written_config(port: u16) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.toml");
-        std::fs::write(
-            &path,
-            format!(
-                r#"listen = "127.0.0.1:{port}"
-
-[upstreams.a]
-api = "messages"
-url = "https://api.anthropic.com"
-key_env = "A_KEY"
-
-[groups.g]
-api = "messages"
-members = [{{ upstream = "a", model = "m" }}]
-"#
-            ),
-        )
-        .unwrap();
-        (dir, path)
-    }
-
-    #[test]
-    fn launch_without_a_path_is_two() {
-        let (code, _) = launch(None, None, |_| None).err().unwrap();
-
-        assert_eq!(code, 2);
-    }
-
-    #[test]
-    fn launch_on_a_missing_file_is_two() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("missing.toml");
-
-        let (code, _) = launch(Some(path), Some(home.path().to_path_buf()), |_| None)
-            .err()
-            .unwrap();
-
-        assert_eq!(code, 2);
-    }
-
-    #[test]
-    fn launch_without_a_data_home_is_two() {
-        let (_dir, path) = written_config(free_port());
-
-        let (code, _) = launch(Some(path), None, |_| None).err().unwrap();
-
-        assert_eq!(code, 2);
-    }
-
-    #[test]
-    fn launch_prints_the_listening_line_and_the_groups() {
-        let (_config_dir, path) = written_config(free_port());
-        let home = tempfile::tempdir().unwrap();
-
-        let launched = launch(Some(path), Some(home.path().to_path_buf()), |name| {
-            (name == "A_KEY").then(|| "secret".to_string())
-        })
-        .unwrap();
-
-        assert!(
-            launched.lines[0].starts_with("onerig-gateway listening on http://127.0.0.1:"),
-            "{}",
-            launched.lines[0]
-        );
-        assert!(launched.lines.iter().any(|line| line == "g (messages): a"));
-        assert!(launched.warnings.is_empty());
-        launched.running.stop();
-    }
-
-    #[test]
-    fn launch_on_a_taken_port_is_one() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (_config_dir, path) = written_config(port);
-        let home = tempfile::tempdir().unwrap();
-
-        let (code, message) = launch(Some(path), Some(home.path().to_path_buf()), |_| None)
-            .err()
-            .unwrap();
-
-        assert_eq!(code, 1);
-        assert!(message.starts_with("cannot listen on"), "{message}");
-    }
-
-    #[test]
-    fn finish_prints_an_error_and_gives_its_code_without_waiting() {
-        let code = finish(Err((2, "x".to_string())), |_| {
-            panic!("the wait must not run")
-        });
-
-        assert_eq!(code, 2);
-    }
-
-    #[test]
-    fn finish_prints_a_launched_server_and_gives_the_wait_code() {
-        let (_config_dir, path) = written_config(free_port());
-        let home = tempfile::tempdir().unwrap();
-        let launched = launch(Some(path), Some(home.path().to_path_buf()), |_| None).unwrap();
-
-        assert_eq!(launched.warnings.len(), 1);
-
-        let code = finish(Ok(launched), |running| {
-            running.stop();
-            7
-        });
-
-        assert_eq!(code, 7);
-    }
-}
+#[cfg(test)]
+mod tests;

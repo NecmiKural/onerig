@@ -178,7 +178,7 @@ fn an_event_stream_comes_back_byte_identical_and_chunked() {
     let pieces = vec![
         b"event: one\n\n".to_vec(),
         b"event: two\n\n".to_vec(),
-        b"event: three\n\n".to_vec(),
+        b"event: message_stop\n\ndata: {}\n\n".to_vec(),
     ];
     let expected = pieces.concat();
     let fake = Fake::start(move |_| Reply::stream(pieces.clone()));
@@ -209,7 +209,7 @@ fn an_event_stream_comes_back_byte_identical_and_chunked() {
 
 #[test]
 fn a_second_request_on_the_same_connection_is_answered() {
-    let fake = Fake::start(|_| Reply::stream(vec![b"data: 1\n\n".to_vec()]));
+    let fake = Fake::start(|_| Reply::stream(vec![b"event: message_stop\ndata: {}\n\n".to_vec()]));
     let config = config(
         "127.0.0.1:0",
         vec![upstream_named(
@@ -237,12 +237,12 @@ fn a_second_request_on_the_same_connection_is_answered() {
     stream.write_all(&request).unwrap();
     let first = read_response(&mut reader);
     assert_eq!(first.status, 200);
-    assert_eq!(first.body, b"data: 1\n\n");
+    assert_eq!(first.body, b"event: message_stop\ndata: {}\n\n");
 
     stream.write_all(&request).unwrap();
     let second = read_response(&mut reader);
     assert_eq!(second.status, 200);
-    assert_eq!(second.body, b"data: 1\n\n");
+    assert_eq!(second.body, b"event: message_stop\ndata: {}\n\n");
 }
 
 #[test]

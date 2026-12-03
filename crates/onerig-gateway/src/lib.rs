@@ -10,5 +10,6 @@ pub mod config;
 pub mod reply;
 pub mod route;
 pub mod serve;
+pub mod sse;
 pub mod token;
 pub mod upstream;

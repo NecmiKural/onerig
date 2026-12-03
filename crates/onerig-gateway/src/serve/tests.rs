@@ -1,0 +1,371 @@
+//! Unit tests of `serve`: the agent, the log word, the first-event hold
+//! and the stream endings (design section 4.3).
+
+use super::*;
+use crate::config::{Api, KeyHeader};
+use std::io::Cursor;
+
+fn upstream(proxy: Proxy) -> Upstream {
+    Upstream {
+        name: "u1".into(),
+        api: Api::Messages,
+        url: "https://example.com".into(),
+        key_env: None,
+        key_header: KeyHeader::XApiKey,
+        vendor: "example.com".into(),
+        proxy,
+    }
+}
+
+#[test]
+fn no_proxy_gives_an_agent_with_no_proxy() {
+    let agent = agent_for(&upstream(Proxy::None), &Limits::default()).unwrap();
+
+    assert!(agent.config().proxy().is_none());
+}
+
+#[test]
+fn a_bad_proxy_url_is_an_error_naming_the_upstream() {
+    let error = agent_for(
+        &upstream(Proxy::Url("not a url".into())),
+        &Limits::default(),
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("u1"), "{error}");
+}
+
+#[test]
+fn a_head_with_a_length_is_status_then_headers_then_content_length() {
+    let mut out = Vec::new();
+    write_head(
+        &mut out,
+        400,
+        &[("content-type".into(), "application/json".into())],
+        Some(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 5\r\n\r\n"
+    );
+}
+
+#[test]
+fn a_head_without_a_length_is_chunked() {
+    let mut out = Vec::new();
+    write_head(&mut out, 200, &[], None).unwrap();
+
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+}
+
+#[test]
+fn a_chunk_is_its_length_in_hex_then_the_bytes() {
+    let mut out = Vec::new();
+    write_chunk(&mut out, b"hello").unwrap();
+
+    assert_eq!(out, b"5\r\nhello\r\n");
+}
+
+#[test]
+fn the_end_of_chunks_is_zero_and_an_empty_line() {
+    let mut out = Vec::new();
+    end_chunks(&mut out).unwrap();
+
+    assert_eq!(out, b"0\r\n\r\n");
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn written_config(port: u16) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"listen = "127.0.0.1:{port}"
+
+[upstreams.a]
+api = "messages"
+url = "https://api.anthropic.com"
+key_env = "A_KEY"
+
+[groups.g]
+api = "messages"
+members = [{{ upstream = "a", model = "m" }}]
+"#
+        ),
+    )
+    .unwrap();
+    (dir, path)
+}
+
+#[test]
+fn launch_without_a_path_is_two() {
+    let (code, _) = launch(None, None, |_| None).err().unwrap();
+
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn launch_on_a_missing_file_is_two() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("missing.toml");
+
+    let (code, _) = launch(Some(path), Some(home.path().to_path_buf()), |_| None)
+        .err()
+        .unwrap();
+
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn launch_without_a_data_home_is_two() {
+    let (_dir, path) = written_config(free_port());
+
+    let (code, _) = launch(Some(path), None, |_| None).err().unwrap();
+
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn launch_prints_the_listening_line_and_the_groups() {
+    let (_config_dir, path) = written_config(free_port());
+    let home = tempfile::tempdir().unwrap();
+
+    let launched = launch(Some(path), Some(home.path().to_path_buf()), |name| {
+        (name == "A_KEY").then(|| "secret".to_string())
+    })
+    .unwrap();
+
+    assert!(
+        launched.lines[0].starts_with("onerig-gateway listening on http://127.0.0.1:"),
+        "{}",
+        launched.lines[0]
+    );
+    assert!(launched.lines.iter().any(|line| line == "g (messages): a"));
+    assert!(launched.warnings.is_empty());
+    launched.running.stop();
+}
+
+#[test]
+fn launch_on_a_taken_port_is_one() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_config_dir, path) = written_config(port);
+    let home = tempfile::tempdir().unwrap();
+
+    let (code, message) = launch(Some(path), Some(home.path().to_path_buf()), |_| None)
+        .err()
+        .unwrap();
+
+    assert_eq!(code, 1);
+    assert!(message.starts_with("cannot listen on"), "{message}");
+}
+
+#[test]
+fn finish_prints_an_error_and_gives_its_code_without_waiting() {
+    let code = finish(Err((2, "x".to_string())), |_| {
+        panic!("the wait must not run")
+    });
+
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn finish_prints_a_launched_server_and_gives_the_wait_code() {
+    let (_config_dir, path) = written_config(free_port());
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(Some(path), Some(home.path().to_path_buf()), |_| None).unwrap();
+
+    assert_eq!(launched.warnings.len(), 1);
+
+    let code = finish(Ok(launched), |running| {
+        running.stop();
+        7
+    });
+
+    assert_eq!(code, 7);
+}
+
+#[test]
+fn a_first_error_event_names_the_error() {
+    let error = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
+    let after_a_ping =
+        b": keep-alive\n\nmessage_start\n\nevent: error\ndata: {\"error\":{\"type\":\"api_error\"}}\n\n";
+
+    assert_eq!(
+        held_error(Api::Messages, error),
+        Some("overloaded_error".to_string())
+    );
+    assert_eq!(
+        held_error(Api::Messages, after_a_ping),
+        Some("api_error".to_string())
+    );
+}
+
+#[test]
+fn a_normal_first_event_is_no_error_and_no_end_override() {
+    let held = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n";
+
+    assert_eq!(held_error(Api::Messages, held), None);
+    assert_eq!(
+        stream_end(None, StreamEnd::EndedEarly),
+        StreamEnd::EndedEarly
+    );
+}
+
+#[test]
+fn a_first_error_outranks_what_the_stream_did_after() {
+    let end = stream_end(Some("overloaded_error".to_string()), StreamEnd::HarnessGone);
+
+    assert_eq!(
+        end,
+        StreamEnd::FirstEventError("overloaded_error".to_string())
+    );
+}
+
+#[test]
+fn the_log_word_says_how_each_answer_ended() {
+    assert_eq!(end_word(None), "passed on");
+    assert_eq!(end_word(Some(&StreamEnd::Streamed)), "streamed");
+    assert_eq!(end_word(Some(&StreamEnd::EndedEarly)), "ended early");
+    assert_eq!(end_word(Some(&StreamEnd::NoFirstEvent)), "no first event");
+    assert_eq!(end_word(Some(&StreamEnd::HarnessGone)), "harness gone");
+    assert_eq!(
+        end_word(Some(&StreamEnd::FirstEventError("api_error".into()))),
+        "first event error api_error"
+    );
+}
+
+/// A `Read` that gives the scripted results in order, then `Ok(0)`.
+struct Scripted {
+    steps: std::vec::IntoIter<Result<Vec<u8>, std::io::ErrorKind>>,
+}
+
+impl Scripted {
+    fn new(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+        Self {
+            steps: steps.into_iter(),
+        }
+    }
+}
+
+impl Read for Scripted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self.steps.next() {
+            Some(Ok(bytes)) => {
+                assert!(bytes.len() <= buffer.len(), "a scripted piece is too large");
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Some(Err(kind)) => Err(std::io::Error::new(kind, "scripted read error")),
+            None => Ok(0),
+        }
+    }
+}
+
+fn chunk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", bytes.len()).into_bytes();
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn chunked_event(event: &[u8]) -> Vec<u8> {
+    let mut out = chunk(event);
+    out.extend_from_slice(&chunk(&sse::ending(Api::Messages, "a")));
+    out
+}
+
+#[test]
+fn copy_rest_after_a_final_event_and_a_read_error_is_streamed() {
+    let event = b"event: message_stop\ndata: {}\n\n".to_vec();
+    let mut reader = Scripted::new(vec![
+        Ok(event.clone()),
+        Err(std::io::ErrorKind::ConnectionReset),
+    ]);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    assert_eq!(end, StreamEnd::Streamed);
+    assert_eq!(writer, chunk(&event));
+}
+
+#[test]
+fn copy_rest_with_a_one_byte_first_read_is_streamed() {
+    let first = b"e".to_vec();
+    let rest = b"vent: message_stop\ndata: {}\n\n".to_vec();
+    let mut reader = Scripted::new(vec![Ok(first.clone()), Ok(rest.clone())]);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    let mut expected = chunk(&first);
+    expected.extend_from_slice(&chunk(&rest));
+    assert_eq!(end, StreamEnd::Streamed);
+    assert_eq!(writer, expected);
+}
+
+#[test]
+fn copy_rest_after_an_ordinary_event_and_a_read_error_ends_early() {
+    let event = b"event: message_start\ndata: {}\n\n".to_vec();
+    let mut reader = Scripted::new(vec![
+        Ok(event.clone()),
+        Err(std::io::ErrorKind::ConnectionReset),
+    ]);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    assert_eq!(end, StreamEnd::EndedEarly);
+    assert_eq!(writer, chunked_event(&event));
+}
+
+#[test]
+fn copy_rest_after_an_ordinary_event_and_a_body_end_ends_early() {
+    let event = b"event: message_start\ndata: {}\n\n".to_vec();
+    let mut reader = Scripted::new(vec![Ok(event.clone())]);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    assert_eq!(end, StreamEnd::EndedEarly);
+    assert_eq!(writer, chunked_event(&event));
+}
+
+#[test]
+fn hold_first_reaches_the_limit_without_an_event() {
+    let bytes = vec![b'x'; HOLD_LIMIT];
+    let mut reader = Cursor::new(bytes.clone());
+
+    assert_eq!(hold_first(&mut reader), Held::Full(bytes));
+}
+
+#[test]
+fn hold_first_that_ends_below_the_limit_is_ended() {
+    let bytes = vec![b'x'; HOLD_LIMIT - 1];
+    let mut reader = Cursor::new(bytes);
+
+    assert_eq!(hold_first(&mut reader), Held::Ended);
+}
+
+#[test]
+fn hold_first_skips_a_ping_and_keeps_every_byte() {
+    let bytes = b": ping\n\nevent: message_start\ndata: {}\n\n".to_vec();
+    let mut reader = Cursor::new(bytes.clone());
+
+    assert_eq!(hold_first(&mut reader), Held::Event(bytes));
+}

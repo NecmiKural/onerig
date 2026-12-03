@@ -3,8 +3,10 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -29,7 +31,7 @@ impl Recorded {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Reply {
     Plain {
         status: u16,
@@ -40,6 +42,36 @@ pub enum Reply {
         content_type: String,
         pieces: Vec<Vec<u8>>,
     },
+    /// An event stream whose body is a `Read` the test controls: pieces go
+    /// down `commands`, and `pulled` counts the pieces read so far.
+    Controlled {
+        content_type: String,
+        commands: Arc<Mutex<Receiver<Command>>>,
+        pulled: Arc<AtomicUsize>,
+    },
+}
+
+/// One step of a [`Reply::Controlled`] body.
+#[derive(Debug)]
+pub enum Command {
+    /// The next bytes of the body.
+    Data(Vec<u8>),
+    /// Wait before asking for more (an upstream that has nothing yet).
+    Pause(Duration),
+    /// The body ends.
+    End,
+}
+
+/// A controlled event-stream reply and the sender that drives it.
+pub fn controlled_stream() -> (Sender<Command>, Reply, Arc<AtomicUsize>) {
+    let (sender, receiver) = channel();
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let reply = Reply::Controlled {
+        content_type: "text/event-stream".to_string(),
+        commands: Arc::new(Mutex::new(receiver)),
+        pulled: Arc::clone(&pulled),
+    };
+    (sender, reply, pulled)
 }
 
 impl Reply {
@@ -67,6 +99,37 @@ impl Reply {
             content_type: "text/event-stream".to_string(),
             pieces,
         }
+    }
+}
+
+struct ControlledReader {
+    commands: Arc<Mutex<Receiver<Command>>>,
+    pulled: Arc<AtomicUsize>,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl Read for ControlledReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        while self.at >= self.pending.len() {
+            self.pending.clear();
+            self.at = 0;
+            match self.commands.lock().unwrap().recv() {
+                Ok(Command::Data(data)) => {
+                    self.pulled.fetch_add(1, Ordering::SeqCst);
+                    self.pending = data;
+                }
+                Ok(Command::Pause(duration)) => std::thread::sleep(duration),
+                Ok(Command::End) | Err(_) => return Ok(0),
+            }
+        }
+        let read = (self.pending.len() - self.at).min(buffer.len());
+        buffer[..read].copy_from_slice(&self.pending[self.at..self.at + read]);
+        self.at += read;
+        Ok(read)
     }
 }
 
@@ -144,6 +207,41 @@ impl Fake {
                         let _ = writer.write_all(b"0\r\n\r\n");
                         let _ = writer.flush();
                     }
+                    Reply::Controlled {
+                        content_type,
+                        commands,
+                        pulled,
+                    } => {
+                        let mut writer = request.into_writer();
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ntransfer-encoding: chunked\r\n\r\n"
+                        );
+                        let mut reader = ControlledReader {
+                            commands,
+                            pulled,
+                            pending: Vec::new(),
+                            at: 0,
+                        };
+                        let mut buffer = [0u8; 8 * 1024];
+                        loop {
+                            match reader.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    if write!(writer, "{read:x}\r\n").is_err()
+                                        || writer.write_all(&buffer[..read]).is_err()
+                                        || writer.write_all(b"\r\n").is_err()
+                                        || writer.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = writer.write_all(b"0\r\n\r\n");
+                        let _ = writer.flush();
+                    }
                 }
             }
         });
@@ -181,11 +279,15 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn start(config: GatewayConfig, keys: Keys, max_requests: usize) -> Self {
-        let data_home = tempfile::tempdir().unwrap();
         let limits = Limits {
             max_requests,
             ..Limits::default()
         };
+        Self::start_with(config, keys, limits)
+    }
+
+    pub fn start_with(config: GatewayConfig, keys: Keys, limits: Limits) -> Self {
+        let data_home = tempfile::tempdir().unwrap();
         let running = serve::start(config, keys, data_home.path(), limits).unwrap();
         let token =
             std::fs::read_to_string(onerig_core::gateway::token_path(data_home.path())).unwrap();
@@ -353,6 +455,26 @@ pub fn raw_exchange(addr: &str, request: &[u8]) -> RawResponse {
 }
 
 pub fn read_response(reader: &mut impl BufRead) -> RawResponse {
+    let (status, headers) = read_head(reader);
+    let chunked = headers
+        .iter()
+        .any(|(name, value)| name == "transfer-encoding" && value.contains("chunked"));
+    let body = if chunked {
+        read_body(reader)
+    } else {
+        let length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .map(|(_, value)| value.parse::<usize>().unwrap())
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).unwrap();
+        body
+    };
+    RawResponse { status, body }
+}
+
+pub fn read_head(reader: &mut impl BufRead) -> (u16, Vec<(String, String)>) {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let status = line
@@ -372,46 +494,64 @@ pub fn read_response(reader: &mut impl BufRead) -> RawResponse {
         let (name, value) = line.split_once(':').expect("a header");
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
     }
-    let chunked = headers
-        .iter()
-        .any(|(name, value)| name == "transfer-encoding" && value.contains("chunked"));
-    let body = if chunked {
-        read_chunks(reader)
-    } else {
-        let length = headers
-            .iter()
-            .find(|(name, _)| name == "content-length")
-            .map(|(_, value)| value.parse::<usize>().unwrap())
-            .unwrap_or(0);
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).unwrap();
-        body
-    };
-    RawResponse { status, body }
+    (status, headers)
 }
 
-pub fn read_chunks(reader: &mut impl BufRead) -> Vec<u8> {
-    let mut body = Vec::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let line = line.trim_end_matches(['\r', '\n']);
-        let size = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16).unwrap();
-        if size == 0 {
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim_end_matches(['\r', '\n']).is_empty() {
-                    break;
-                }
+/// The next chunk of a chunked body, or None at its terminator.
+pub fn read_chunk(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let line = line.trim_end_matches(['\r', '\n']);
+    let size = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16).unwrap();
+    if size == 0 {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim_end_matches(['\r', '\n']).is_empty() {
+                break;
             }
-            break;
         }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk).unwrap();
-        let mut end = [0u8; 2];
-        reader.read_exact(&mut end).unwrap();
+        return None;
+    }
+    let mut chunk = vec![0u8; size];
+    reader.read_exact(&mut chunk).unwrap();
+    let mut end = [0u8; 2];
+    reader.read_exact(&mut end).unwrap();
+    Some(chunk)
+}
+
+/// Chunks up to and including the first blank line: one event.
+pub fn read_event(reader: &mut impl BufRead) -> Vec<u8> {
+    let mut event = Vec::new();
+    while !event.windows(2).any(|window| window == b"\n\n") {
+        match read_chunk(reader) {
+            Some(chunk) => event.extend_from_slice(&chunk),
+            None => break,
+        }
+    }
+    event
+}
+
+/// Every chunk up to the terminator.
+pub fn read_body(reader: &mut impl BufRead) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Some(chunk) = read_chunk(reader) {
         body.extend_from_slice(&chunk);
     }
     body
+}
+
+/// Sends `request` on a new connection and reads the response head.
+pub fn connect(
+    addr: &str,
+    request: &[u8],
+) -> (TcpStream, BufReader<TcpStream>, u16, Vec<(String, String)>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    stream.write_all(request).unwrap();
+    let (status, headers) = read_head(&mut reader);
+    (stream, reader, status, headers)
 }
