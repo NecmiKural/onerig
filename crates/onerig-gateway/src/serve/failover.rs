@@ -84,29 +84,37 @@ pub(super) fn in_conversation_order<'a>(
 }
 
 fn apply(shared: &Shared, candidate: &Candidate<'_>, verdict: &Verdict, now_ms: u64) {
-    shared
-        .states()
-        .apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+    {
+        let mut states = shared.states();
+        states.apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+    }
+    shared.changed();
 }
 
 fn apply_kept(shared: &Shared, kept: &[(&Candidate<'_>, Verdict)], now_ms: u64) {
     if kept.is_empty() {
         return;
     }
-    let mut states = shared.states();
-    for (candidate, verdict) in kept {
-        states.apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+    {
+        let mut states = shared.states();
+        for (candidate, verdict) in kept {
+            states.apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+        }
     }
+    shared.changed();
 }
 
 fn apply_finish(shared: &Shared, candidate: &Candidate<'_>, finish: &[Verdict], now_ms: u64) {
     if finish.is_empty() {
         return;
     }
-    let mut states = shared.states();
-    for verdict in finish {
-        states.apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+    {
+        let mut states = shared.states();
+        for verdict in finish {
+            states.apply(&candidate.key_id, &candidate.id, verdict, now_ms);
+        }
     }
+    shared.changed();
 }
 
 /// Records `candidate` as the conversation's member (design section 4.2):

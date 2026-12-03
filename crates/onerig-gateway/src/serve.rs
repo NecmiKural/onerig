@@ -4,9 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use onerig_core::halt::Halt;
 
 use crate::body;
 use crate::config::{self, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
@@ -38,6 +41,9 @@ pub struct Limits {
     /// The whole time before the first event reaches the harness, over every
     /// member tried (design section 4.3).
     pub first_event: Duration,
+    /// How often the status file is rewritten when no state changes (design
+    /// section 6); tests shorten it.
+    pub status_every: Duration,
     pub max_body: usize,
     pub max_requests: usize,
 }
@@ -49,10 +55,17 @@ impl Default for Limits {
             headers: Duration::from_secs(90),
             idle: Duration::from_secs(300),
             first_event: Duration::from_secs(180),
+            status_every: Duration::from_secs(10),
             max_body: crate::admit::MAX_BODY,
             max_requests: 32,
         }
     }
+}
+
+/// What the status thread is told: a state changed, or the server stops.
+enum Tick {
+    Changed,
+    Stop,
 }
 
 /// A server that is listening and taking requests.
@@ -60,15 +73,24 @@ pub struct Running {
     pub listen: String,
     server: Arc<tiny_http::Server>,
     thread: Option<JoinHandle<()>>,
+    status_thread: Option<JoinHandle<()>>,
+    ticks: Sender<Tick>,
+    data_home: PathBuf,
 }
 
 impl Running {
-    /// Stops accepting requests, then waits for the accept thread.
+    /// Stops accepting requests, then stops the status thread and removes
+    /// the status file (a missing one is fine).
     pub fn stop(mut self) {
         self.server.unblock();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        let _ = self.ticks.send(Tick::Stop);
+        if let Some(thread) = self.status_thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(onerig_core::gateway::status_path(&self.data_home));
     }
 }
 
@@ -82,6 +104,8 @@ struct Shared {
     in_flight: AtomicUsize,
     states: Mutex<state::States>,
     conversations: Mutex<conversation::Conversations>,
+    data_home: PathBuf,
+    ticks: Sender<Tick>,
 }
 
 impl Shared {
@@ -100,6 +124,12 @@ impl Shared {
             Ok(conversations) => conversations,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// Asks the status thread to rewrite the file after a verdict changed a
+    /// key or member. A send error means the thread is gone; nothing to do.
+    fn changed(&self) {
+        let _ = self.ticks.send(Tick::Changed);
     }
 }
 
@@ -139,6 +169,8 @@ pub fn start(
     let listen = address.to_string();
     onerig_core::gateway::write_endpoint(data_home, &listen)?;
 
+    let (ticks, tick_receiver) = std::sync::mpsc::channel();
+    let running_ticks = ticks.clone();
     let shared = Arc::new(Shared {
         config,
         keys,
@@ -149,7 +181,16 @@ pub fn start(
         in_flight: AtomicUsize::new(0),
         states: Mutex::new(state::States::default()),
         conversations: Mutex::new(conversation::Conversations::default()),
+        data_home: data_home.to_path_buf(),
+        ticks,
     });
+    write_status_file(&shared);
+    let status_thread = std::thread::Builder::new()
+        .name("onerig-gateway-status".into())
+        .spawn({
+            let shared = Arc::clone(&shared);
+            move || status_loop(shared, tick_receiver)
+        })?;
     let server = Arc::new(server);
     let accepting = Arc::clone(&server);
     let thread = std::thread::Builder::new()
@@ -164,7 +205,40 @@ pub fn start(
         listen,
         server,
         thread: Some(thread),
+        status_thread: Some(status_thread),
+        ticks: running_ticks,
+        data_home: data_home.to_path_buf(),
     })
+}
+
+/// Rewrites the status file when a state changes or `status_every` passes,
+/// until `Stop` or the sender goes away (design section 6).
+fn status_loop(shared: Arc<Shared>, ticks: Receiver<Tick>) {
+    while let Ok(Tick::Changed) | Err(RecvTimeoutError::Timeout) =
+        ticks.recv_timeout(shared.limits.status_every)
+    {
+        write_status_file(&shared);
+    }
+}
+
+/// Takes the snapshot under the states lock, releases it, then writes the
+/// file. Every write happens on the status thread (or once in `start`
+/// before it begins), so two writes never overlap.
+fn write_status_file(shared: &Shared) {
+    let status = {
+        let states = shared.states();
+        crate::status::snapshot(
+            &shared.config,
+            &shared.keys,
+            &states,
+            std::process::id(),
+            &shared.listen,
+            now_ms(),
+        )
+    };
+    if let Err(error) = onerig_core::gateway::write_status(&shared.data_home, &status) {
+        eprintln!("onerig-gateway: cannot write the status file: {error}");
+    }
 }
 
 /// Everything `serve` does before it waits: the running server and the
@@ -210,7 +284,7 @@ pub fn command(given: Option<PathBuf>) -> u8 {
         launch(given, onerig_core::worktree::env_data_home(), |name| {
             std::env::var(name).ok()
         }),
-        |running| wait_forever(running),
+        wait_for_quit,
     )
 }
 
@@ -238,10 +312,39 @@ fn print(launched: &Launched) {
     }
 }
 
-fn wait_forever(_running: Running) -> ! {
-    loop {
-        std::thread::park();
+fn wait_for_quit(running: Running) -> u8 {
+    let quit = Halt::new();
+    if let Err(error) = watch_signals(&quit) {
+        eprintln!("onerig-gateway: cannot watch signals: {error}");
+        return 1;
     }
+    wait_until_set(&quit);
+    running.stop();
+    0
+}
+
+/// Sleeps in short steps until the quit flag is set, so a signal is noticed
+/// within 100 ms.
+fn wait_until_set(quit: &Halt) {
+    while !quit.is_set() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// SIGINT, SIGTERM and (on Unix) SIGHUP set the quit flag, the way
+/// `watch_signals` does in `crates/onerig/src/main.rs` (design section 6).
+fn watch_signals(quit: &Halt) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let signals = [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ];
+    #[cfg(windows)]
+    let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+    signals
+        .into_iter()
+        .try_for_each(|signal| signal_hook::flag::register(signal, quit.quit_flag()).map(|_| ()))
 }
 
 fn group_lines(config: &GatewayConfig) -> Vec<String> {
@@ -608,7 +711,7 @@ fn utc_time() -> String {
 }
 
 /// The time in milliseconds since the Unix epoch.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

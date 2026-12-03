@@ -436,3 +436,11 @@ fn a_later_member_is_tried_before_the_deadline() {
         deadline - Duration::from_millis(1)
     ));
 }
+
+#[test]
+fn waiting_for_a_quit_returns_once_the_flag_is_set() {
+    let quit = Halt::new();
+    quit.quit_flag().store(true, Ordering::Relaxed);
+
+    wait_until_set(&quit);
+}

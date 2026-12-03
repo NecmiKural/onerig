@@ -304,7 +304,7 @@ impl Drop for Fake {
 
 pub struct Gateway {
     running: Option<Running>,
-    _data_home: tempfile::TempDir,
+    data_home: tempfile::TempDir,
     pub token: String,
 }
 
@@ -324,13 +324,25 @@ impl Gateway {
             std::fs::read_to_string(onerig_core::gateway::token_path(data_home.path())).unwrap();
         Self {
             running: Some(running),
-            _data_home: data_home,
+            data_home,
             token,
         }
     }
 
     pub fn listen(&self) -> &str {
         &self.running.as_ref().unwrap().listen
+    }
+
+    pub fn data_home(&self) -> &std::path::Path {
+        self.data_home.path()
+    }
+
+    /// Stops the server (which removes its status file) and keeps the data
+    /// home, so a test can look at what the stop left behind.
+    pub fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
