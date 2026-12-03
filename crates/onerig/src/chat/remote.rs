@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -34,9 +34,9 @@ const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it o
 const OLD_TAP: &str = "that list is old; send the command again";
 /// The toast for a tap that arrives during a raw session.
 const PAUSED_TAP: &str = "remote control is paused";
-/// How long `shutdown` lets the sender empty the queue after an update, and
-/// how often it looks.
-const SENDER_WAIT: Duration = Duration::from_millis(3_000);
+/// How long `shutdown` lets the sender empty the queue after an update: at
+/// most `SENDER_POLLS` looks, one every `SENDER_POLL` (three seconds in all).
+const SENDER_POLLS: u32 = 60;
 const SENDER_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,13 +135,21 @@ impl RemoteControl {
     /// Waits for the sender to send what it queued on quit, for at most three
     /// seconds; a thread still running is left alone, never joined.
     pub(super) fn wait_for_sender(&mut self) {
-        let Some(sender) = self.sender.as_ref() else {
-            return;
-        };
-        let deadline = Instant::now() + SENDER_WAIT;
-        while !sender.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(SENDER_POLL);
+        if let Some(sender) = self.sender.as_ref() {
+            poll_until(|| sender.is_finished(), SENDER_POLLS, SENDER_POLL);
         }
+    }
+}
+
+/// Looks at `done` at most `polls` times and sleeps `pause` after each look
+/// that finds it false. Counting looks, not comparing clock readings, keeps
+/// the limit exact.
+fn poll_until(done: impl Fn() -> bool, polls: u32, pause: Duration) {
+    for _ in 0..polls {
+        if done() {
+            return;
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -3280,6 +3288,31 @@ mod tests {
         );
         let sent = outbound_text(&out).join("\n");
         assert!(sent.contains("not installed with cargo install"), "{sent}");
+    }
+
+    #[test]
+    fn poll_until_stops_at_the_first_true_look_or_after_the_last_poll() {
+        let looks = std::cell::Cell::new(0);
+        poll_until(
+            || {
+                looks.set(looks.get() + 1);
+                false
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(looks.get(), 3);
+
+        looks.set(0);
+        poll_until(
+            || {
+                looks.set(looks.get() + 1);
+                looks.get() == 2
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(looks.get(), 2);
     }
 
     #[test]
