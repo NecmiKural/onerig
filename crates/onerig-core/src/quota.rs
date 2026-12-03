@@ -525,9 +525,13 @@ mod tests {
 
         assert_eq!(describe(&report), "14% of 7-day left");
         assert_eq!(report_text(&report), "14% of 7-day left, resets Sat 21:00");
+        // The panel shows the machine's local time, so the reset part follows it.
         assert_eq!(
             panel_text(&over),
-            "14% of 7-day left, resets Sat 21:00, using overage"
+            format!(
+                "14% of 7-day left, {}, using overage",
+                reset_text(1_795_899_600_000)
+            )
         );
         assert_eq!(
             describe(&QuotaReport {
