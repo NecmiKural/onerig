@@ -395,6 +395,17 @@ write comes within 10 s anyway.
   key's, with `retry_at`, the time it is tried again, which is not a
   renewal) or `refused`. Times are Unix milliseconds. No URL, key or key
   variable name is in the file.
+- A member's state is the first of these that applies: `refused` when its
+  key is refused, or when its `key_env` variable was unset when `serve`
+  started (then with `reason` `"no key"`); `spent` while its key is spent;
+  `cooling` while the member cools (`until` is left out when it cools until
+  a restart); else `ready`. `reason` is otherwise left out for now.
+- `serve` writes the file when it starts, after a request changed a key or
+  member state, and every 10 s, all from one thread, so two writes never
+  overlap. A failed write is printed on stderr; the next one comes within
+  10 s. `serve` stops cleanly on Ctrl-C or SIGTERM (and SIGHUP on Unix):
+  it stops taking requests, deletes the file and exits 0; requests still
+  running are cut.
 - The format lives in `onerig-core` (`gateway.rs`), so the companion writes
   and onerig reads one type; fields are only added within `"v": 1`.
 - A file not updated for 30 s means the gateway is not running.
@@ -441,7 +452,11 @@ At 10 MiB it is renamed to `log.1.jsonl`, replacing the older one.
   (`responses` groups get a `codex` lane with `provider = "gateway"`,
   `chat` groups an `opencode` lane.) It makes no network call.
 - `onerig-gateway status`: prints the status file in a table (groups,
-  members, state, until), from another terminal.
+  members, state, until), from another terminal. Times are UTC clock times,
+  as `serve` prints them; `until` is when a cooling member is tried again,
+  a spent key's `retry_at`, or `restart` for a refused key or a member
+  cooling until a restart. A missing file, one it cannot read, or one not
+  updated for 30 s prints that the gateway is not running and exits 1.
 - In onerig (31b), `onerig gateway <args>` runs `onerig-gateway <args>`
   from `PATH`, attached, and passes its exit code back; when it is missing
   it says `cargo install onerig-gateway`.
