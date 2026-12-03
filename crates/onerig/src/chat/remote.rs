@@ -584,6 +584,11 @@ impl Screen {
             RemoteCommand::New => self.handle_remote_new(index, raw),
             RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
+            RemoteCommand::Model {
+                role,
+                provider,
+                model,
+            } => self.handle_remote_model(index, raw, role, provider, model),
             _ => {}
         }
     }
@@ -693,7 +698,7 @@ impl Screen {
 
     /// Why the phone may not change the configuration of tab `index` now, if
     /// it may not.
-    fn remote_change_refusal(&self, index: usize) -> Option<String> {
+    pub(super) fn remote_change_refusal(&self, index: usize) -> Option<String> {
         if let Some(line) = self.busy_line(index) {
             return Some(line);
         }
@@ -817,7 +822,7 @@ impl Screen {
 
     /// Records the remote line, shows the text in the tab, makes the offer and
     /// sends it: buttons on the phone, the numbered typed forms on the page.
-    fn remote_offer(
+    pub(super) fn remote_offer(
         &mut self,
         index: usize,
         raw: &str,
@@ -869,7 +874,7 @@ impl Screen {
         self.send_pushed(index, before);
     }
 
-    fn remote_record_and_answer(&mut self, index: usize, raw: &str, answer: &str) {
+    pub(super) fn remote_record_and_answer(&mut self, index: usize, raw: &str, answer: &str) {
         self.tabs[index].append_remote_line(raw);
         let before = self.tabs[index].chat.push_count;
         self.say_to(index, answer);
@@ -879,7 +884,7 @@ impl Screen {
     /// Sends the lines a remote command pushed on its target tab. The remote
     /// line itself was recorded before the marker, so the phone does not get
     /// its own message echoed back.
-    fn send_pushed(&mut self, index: usize, before: u64) {
+    pub(super) fn send_pushed(&mut self, index: usize, before: u64) {
         let text = {
             let tab = &self.tabs[index];
             let added = usize::try_from(tab.chat.push_count.saturating_sub(before)).unwrap_or(0);
@@ -1176,6 +1181,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Resume(_)
         | RemoteCommand::Tab(_)
         | RemoteCommand::Go(_)
+        | RemoteCommand::Model { .. }
         | RemoteCommand::Profile(_)
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
@@ -1284,6 +1290,42 @@ mod tests {
             reviewer: vec!["w1".into()],
             worker: vec!["w1".into()],
         }
+    }
+
+    /// The fixture's config for `/model`: a Claude planner with effort and
+    /// ultracode, an OpenCode worker lane with a fake fail-over lane.
+    fn model_config(case: &mut crate::chat::test_support::Fixture) {
+        let script = case.base.config.lanes["w1"].script.clone().unwrap();
+        let text = format!(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\", \"w2\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\neffort = \"high\"\n\
+             ultracode = true\nbin = \"/nonexistent/claude\"\n\n\
+             [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\n\
+             [lanes.w1]\nharness = \"opencode\"\nmodel = \"opencode-go/deepseek-v4.1-flash\"\n\
+             bin = \"/nonexistent/opencode\"\n\n\
+             [lanes.w2]\nharness = \"fake\"\nscript = '{}'\n",
+            script.display(),
+            script.display()
+        );
+        case.base.config = onerig_core::config::parse(&text, true).unwrap();
+    }
+
+    /// A paired screen on tab 1 whose tabs never start a real model fetch.
+    fn model_screen(
+        case: &crate::chat::test_support::Fixture,
+        ids: &[&str],
+    ) -> (Screen, Receiver<Outbound>) {
+        let mut tabs = open(case, ids);
+        for tab in &mut tabs {
+            tab.agy_fetched = true;
+            tab.opencode_fetched = true;
+        }
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        (screen, out)
     }
 
     fn paired_remote() -> RemoteConfig {
@@ -1981,6 +2023,377 @@ mod tests {
         assert!(sent.contains("cannot switch profile:"), "{sent}");
         let lines = screen.tabs[0].chat.lines.join("\n");
         assert!(lines.contains("you (remote): /profile nope"), "{lines}");
+    }
+
+    #[test]
+    fn a_bare_model_offers_each_role_with_its_chain() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|outbound| matches!(outbound, Outbound::Choices { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(offer_choices(&queued), ["planner", "reviewer", "worker"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("planner: plan [claude · opus (high, ultracode)]"),
+            "{text}"
+        );
+        assert!(text.contains("reviewer: review [fake]"), "{text}");
+        assert!(text.contains("worker: w1 → w2"), "{text}");
+        assert!(text.contains("change which role?"), "{text}");
+    }
+
+    #[test]
+    fn model_refuses_roles_whose_first_lane_the_phone_cannot_change() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model reviewer"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("reviewer: review [fake] — change it on the screen"),
+            "{sent}"
+        );
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        if let Some(lane) = case.base.config.lanes.get_mut("w1") {
+            lane.base_url = Some("http://127.0.0.1:3425".to_string());
+        }
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker"));
+        screen.drain_all();
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains(
+                "worker: w1 [opencode/gateway · opencode-go/deepseek-v4.1-flash] \
+                 — change it on the screen"
+            ),
+            "{sent}"
+        );
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut lane = case.base.config.lanes["w2"].clone();
+        lane.harness = onerig_core::config::HarnessKind::Command;
+        lane.command = vec!["/opt/llm".to_string()];
+        lane.bin = "/opt/llm".to_string();
+        lane.model = None;
+        case.base.config.lanes.insert("shell".to_string(), lane);
+        case.base.config.roles.worker[0] = "shell".to_string();
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker"));
+        screen.drain_all();
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("worker: shell [command · /opt/llm] — change it on the screen"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_bare_model_role_offers_the_providers_the_configuration_already_uses() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["claude", "opencode"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("worker: w1 [opencode · opencode-go/deepseek-v4.1-flash]"),
+            "{text}"
+        );
+        assert!(text.contains("which provider?"), "{text}");
+    }
+
+    #[test]
+    fn model_refuses_a_provider_the_configuration_never_used() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker openai"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("openai has no lane in the configuration; add one on the screen"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_model_provider_offer_lists_the_screens_default_models() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker opencode"));
+        screen.drain_all();
+
+        let expected: Vec<String> =
+            onerig_core::catalog::default_models(onerig_core::catalog::ProviderId::OpenCode)
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect();
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), expected);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.contains("worker opencode: which model?"), "{text}");
+    }
+
+    #[test]
+    fn a_fetched_agy_model_offers_its_label_and_saves_its_id() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut lane = case.base.config.lanes["w2"].clone();
+        lane.harness = onerig_core::config::HarnessKind::Agy;
+        lane.mode = onerig_core::config::Mode::Handover;
+        lane.model = Some("gemini-4-pro".to_string());
+        lane.script = None;
+        case.base.config.lanes.insert("w2".to_string(), lane);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        let state = screen.install_test_web(
+            crate::remote::WebConfig {
+                listen: "127.0.0.1:8766".to_string(),
+                host_names: Vec::new(),
+                lanes: Vec::new(),
+                allow_any_address: false,
+            },
+            &case.base.data_home,
+        );
+        screen.tabs[0].chat.agy_models =
+            vec![("gemini-4-pro".to_string(), "Gemini 4 Pro".to_string())];
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker gemini"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["Gemini 4 Pro"]);
+        let page = state.lock().unwrap().outbound_texts().join("\n");
+        assert!(page.contains("/model worker gemini gemini-4-pro"), "{page}");
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker gemini gemini-4-pro",
+        ));
+        screen.drain_all();
+
+        let worker = &screen.tabs[0].config.roles.worker;
+        let lane = &screen.tabs[0].config.lanes[&worker[0]];
+        assert_eq!(lane.harness, onerig_core::config::HarnessKind::Agy);
+        assert_eq!(lane.mode, onerig_core::config::Mode::Handover);
+        assert_eq!(lane.model.as_deref(), Some("gemini-4-pro"));
+    }
+
+    #[test]
+    fn a_remote_model_choice_saves_the_first_lane_and_keeps_the_chain() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1", "s2"]);
+        let path = screen.tabs[0].config_path.clone();
+        let data = screen.tabs[0].data_home.clone();
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker opencode opencode-go/kimi-k3.1-pro",
+        ));
+        screen.drain_all();
+
+        for tab in &screen.tabs {
+            let worker = &tab.config.roles.worker;
+            assert_eq!(worker.first().map(String::as_str), Some("w1"));
+            assert_eq!(worker.last().map(String::as_str), Some("w2"));
+            let lane = &tab.config.lanes[&worker[0]];
+            assert_eq!(lane.model.as_deref(), Some("opencode-go/kimi-k3.1-pro"));
+        }
+        let revisions = onerig_core::config_history::list(&data, &path).unwrap();
+        assert_eq!(
+            revisions[0].summary,
+            "worker: opencode opencode-go/kimi-k3.1-pro (from remote control)"
+        );
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("you (remote): /model worker opencode opencode-go/kimi-k3.1-pro"),
+            "{lines}"
+        );
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains(
+                "saved config: worker: opencode opencode-go/kimi-k3.1-pro (from remote control)"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("/config undo on the screen reverts it"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_remote_planner_choice_keeps_its_effort_and_ultracode() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, _out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner claude sonnet",
+        ));
+        screen.drain_all();
+
+        let lane = &screen.tabs[0].config.lanes["plan"];
+        assert_eq!(lane.model.as_deref(), Some("sonnet"));
+        assert_eq!(lane.effort, onerig_core::config::Effort::High);
+        assert!(lane.ultracode);
+    }
+
+    #[test]
+    fn tapping_a_model_choice_saves_it_and_answers_the_tap_first() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker opencode"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let labels = offer_choices(&outbound_all(&out));
+        let picked = labels
+            .iter()
+            .position(|label| label == "opencode-go/kimi-k3.1-pro")
+            .unwrap()
+            + 1;
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(update_tap(
+            700,
+            800,
+            "private",
+            &format!("{} {picked}", offer.id),
+        ));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued.first().cloned(),
+            Some(Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: None,
+            })
+        );
+        let worker = &screen.tabs[0].config.roles.worker;
+        assert_eq!(
+            screen.tabs[0].config.lanes[&worker[0]].model.as_deref(),
+            Some("opencode-go/kimi-k3.1-pro")
+        );
+    }
+
+    #[test]
+    fn a_model_the_provider_does_not_list_is_refused_and_saves_nothing() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        let before = screen.tabs[0].config.clone();
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker opencode nope",
+        ));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("no model nope for opencode; /model worker opencode lists them"),
+            "{sent}"
+        );
+        assert_eq!(screen.tabs[0].config, before);
+    }
+
+    #[test]
+    fn a_model_change_is_refused_while_work_or_a_picker_holds_the_screen() {
+        let command = "/model worker opencode opencode-go/kimi-k3.1-pro";
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let before = case.base.config.clone();
+        let (mut target_busy, out) = model_screen(&case, &["s1", "s2"]);
+        target_busy.tabs[0].chat.main_busy = Some("plan".into());
+        target_busy.inject_remote_update(update_text(700, 800, "private", command));
+        target_busy.drain_all();
+        assert_eq!(target_busy.tabs[0].config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: plan — wait or /stop it"), "{sent}");
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let before = case.base.config.clone();
+        let (mut other_busy, out) = model_screen(&case, &["s3", "s4"]);
+        other_busy.tabs[1].chat.main_busy = Some("run".into());
+        other_busy.inject_remote_update(update_text(700, 800, "private", command));
+        other_busy.drain_all();
+        assert_eq!(other_busy.tabs[0].config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: tab 2 works"), "{sent}");
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let before = case.base.config.clone();
+        let (mut picker_open, out) = model_screen(&case, &["s5"]);
+        picker_open.tabs[0]
+            .chat
+            .open_picker(&picker_open.base.config);
+        picker_open.inject_remote_update(update_text(700, 800, "private", command));
+        picker_open.drain_all();
+        assert_eq!(picker_open.tabs[0].config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("the model picker is open on the screen"),
+            "{sent}"
+        );
     }
 
     #[test]

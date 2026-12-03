@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+use onerig_core::catalog::{ProviderId, RoleSlot, providers_for_single_role, providers_for_worker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -376,11 +377,40 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "ask the planner a side question",
     },
     PhoneCommand {
+        name: "model",
+        usage: "/model",
+        description: "show or change each role's lane and model",
+    },
+    PhoneCommand {
         name: "profile",
         usage: "/profile",
         description: "list the profiles or switch to one",
     },
 ];
+
+/// The phone's provider tokens (design 4.1); `AgyDirect` has none on purpose.
+pub(crate) const PROVIDER_TOKENS: [(&str, ProviderId); 5] = [
+    ("claude", ProviderId::Claude),
+    ("openai", ProviderId::CodexOpenai),
+    ("deepseek", ProviderId::CodexDeepseek),
+    ("opencode", ProviderId::OpenCode),
+    ("gemini", ProviderId::AgyHandover),
+];
+
+pub(crate) fn provider_token(provider: ProviderId) -> Option<&'static str> {
+    PROVIDER_TOKENS
+        .iter()
+        .find(|(_, id)| *id == provider)
+        .map(|(token, _)| *token)
+}
+
+/// The providers a role takes, in the picker's order.
+pub(crate) fn role_providers(role: RoleSlot) -> &'static [ProviderId] {
+    match role {
+        RoleSlot::Worker => providers_for_worker(),
+        RoleSlot::Planner | RoleSlot::Reviewer => providers_for_single_role(),
+    }
+}
 
 /// What an accepted message asks the screen to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,8 +423,16 @@ pub(crate) enum RemoteCommand {
     Go(Option<String>),
     Stop,
     Btw(String),
+    Model {
+        role: Option<RoleSlot>,
+        provider: Option<ProviderId>,
+        model: Option<String>,
+    },
     Profile(Option<String>),
-    Lane { lane: String, task: String },
+    Lane {
+        lane: String,
+        task: String,
+    },
     Planner(String),
     Pair(String),
     Refused(String),
@@ -417,6 +455,9 @@ pub(crate) fn parse_command(text: &str, open_lanes: &[String]) -> RemoteCommand 
 }
 
 fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
+    if let Some(command) = parse_change(head, rest) {
+        return command;
+    }
     if rest.is_empty() {
         return parse_bare(head);
     }
@@ -427,18 +468,79 @@ fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
             RemoteCommand::Resume(Some(rest.to_string()))
         }
         "/btw" => RemoteCommand::Btw(rest.to_string()),
-        "/profile" => parse_profile(rest),
         "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
         _ => refused(),
     }
 }
 
+/// The commands that change the configuration, bare or with arguments.
+fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
+    match head {
+        "/profile" => Some(parse_profile(rest)),
+        "/model" => Some(parse_model(rest)),
+        _ => None,
+    }
+}
+
 /// `/profile <name>`: one name with no whitespace, and never `save`.
 fn parse_profile(rest: &str) -> RemoteCommand {
+    if rest.is_empty() {
+        return RemoteCommand::Profile(None);
+    }
     if rest.contains(char::is_whitespace) || rest == "save" {
         return refused();
     }
     RemoteCommand::Profile(Some(rest.to_string()))
+}
+
+/// `/model [role [provider [model]]]`: at most three words, each a value the
+/// configuration can take.
+fn parse_model(rest: &str) -> RemoteCommand {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    if words.len() > 3 {
+        return refused();
+    }
+    let Some((role_word, tail)) = words.split_first() else {
+        return RemoteCommand::Model {
+            role: None,
+            provider: None,
+            model: None,
+        };
+    };
+    let Some(role) = parse_role(role_word) else {
+        return refused();
+    };
+    let Some((provider_word, tail)) = tail.split_first() else {
+        return RemoteCommand::Model {
+            role: Some(role),
+            provider: None,
+            model: None,
+        };
+    };
+    let Some(provider) = provider_by_token(provider_word) else {
+        return refused();
+    };
+    if !role_providers(role).contains(&provider) {
+        return refused();
+    }
+    RemoteCommand::Model {
+        role: Some(role),
+        provider: Some(provider),
+        model: tail.first().map(|word| (*word).to_string()),
+    }
+}
+
+fn parse_role(word: &str) -> Option<RoleSlot> {
+    [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker]
+        .into_iter()
+        .find(|role| role.label() == word)
+}
+
+fn provider_by_token(word: &str) -> Option<ProviderId> {
+    PROVIDER_TOKENS
+        .iter()
+        .find(|(token, _)| *token == word)
+        .map(|(_, provider)| *provider)
 }
 
 fn parse_tab(rest: &str) -> RemoteCommand {
@@ -454,7 +556,6 @@ fn parse_bare(head: &str) -> RemoteCommand {
         "/go" => RemoteCommand::Go(None),
         "/resume" => RemoteCommand::Resume(None),
         "/btw" => usage_refusal(&head[1..]),
-        "/profile" => RemoteCommand::Profile(None),
         _ => plain_command(head).unwrap_or_else(refused),
     }
 }
@@ -1175,12 +1276,91 @@ mod tests {
 
         let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
         let btw = names.iter().position(|name| *name == "btw").unwrap();
-        assert_eq!(names[btw + 1], "profile");
-        assert_eq!(PHONE_COMMANDS[btw + 1].usage, "/profile");
+        assert_eq!(names[btw + 1], "model");
+        assert_eq!(PHONE_COMMANDS[btw + 1].usage, "/model");
         assert_eq!(
             PHONE_COMMANDS[btw + 1].description,
+            "show or change each role's lane and model"
+        );
+        assert_eq!(names[btw + 2], "profile");
+        assert_eq!(PHONE_COMMANDS[btw + 2].usage, "/profile");
+        assert_eq!(
+            PHONE_COMMANDS[btw + 2].description,
             "list the profiles or switch to one"
         );
+    }
+
+    #[test]
+    fn model_parses_every_form_and_refuses_unknown_values() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(
+            parse_command("/model", &lanes),
+            RemoteCommand::Model {
+                role: None,
+                provider: None,
+                model: None,
+            }
+        );
+        assert_eq!(
+            parse_command("/model worker", &lanes),
+            RemoteCommand::Model {
+                role: Some(RoleSlot::Worker),
+                provider: None,
+                model: None,
+            }
+        );
+        assert_eq!(
+            parse_command("/model planner claude", &lanes),
+            RemoteCommand::Model {
+                role: Some(RoleSlot::Planner),
+                provider: Some(ProviderId::Claude),
+                model: None,
+            }
+        );
+        assert_eq!(
+            parse_command("/model worker gemini gemini-4-neon-high", &lanes),
+            RemoteCommand::Model {
+                role: Some(RoleSlot::Worker),
+                provider: Some(ProviderId::AgyHandover),
+                model: Some("gemini-4-neon-high".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_command("/model reviewer opencode", &lanes),
+            RemoteCommand::Model {
+                role: Some(RoleSlot::Reviewer),
+                provider: Some(ProviderId::OpenCode),
+                model: None,
+            }
+        );
+
+        for text in [
+            "/model boss",
+            "/model worker nope",
+            "/model worker antigravity",
+            "/model planner gemini",
+            "/model reviewer gemini",
+            "/model worker claude a b",
+        ] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_provider_but_the_antigravity_direct_lane_has_a_token() {
+        for provider in [
+            ProviderId::Claude,
+            ProviderId::CodexOpenai,
+            ProviderId::CodexDeepseek,
+            ProviderId::OpenCode,
+            ProviderId::AgyHandover,
+        ] {
+            assert!(provider_token(provider).is_some(), "{}", provider.label());
+        }
+        assert_eq!(provider_token(ProviderId::AgyDirect), None);
+        assert_eq!(PROVIDER_TOKENS.len(), 5);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod format;
 mod memory_cmd;
 pub mod picker;
 mod remote;
+mod remote_model;
 mod remote_web;
 pub mod render;
 pub mod sessions;
@@ -455,20 +456,29 @@ impl Tab {
 
     fn open_model_picker(&mut self) {
         self.chat.open_picker(&self.config);
-        spawn_model_fetch(
-            &mut self.agy_fetched,
-            bin_for(&self.config, onerig_core::config::HarnessKind::Agy),
-            onerig_core::config::HarnessKind::Agy,
-            fetch_agy_models,
-            &self.tx,
-        );
-        spawn_model_fetch(
-            &mut self.opencode_fetched,
-            bin_for(&self.config, onerig_core::config::HarnessKind::OpenCode),
-            onerig_core::config::HarnessKind::OpenCode,
-            fetch_opencode_models,
-            &self.tx,
-        );
+        self.fetch_models(onerig_core::config::HarnessKind::Agy);
+        self.fetch_models(onerig_core::config::HarnessKind::OpenCode);
+    }
+
+    /// Starts the target tab's model fetch for a harness that has one, once.
+    fn fetch_models(&mut self, kind: onerig_core::config::HarnessKind) {
+        match kind {
+            onerig_core::config::HarnessKind::Agy => spawn_model_fetch(
+                &mut self.agy_fetched,
+                bin_for(&self.config, kind),
+                kind,
+                fetch_agy_models,
+                &self.tx,
+            ),
+            onerig_core::config::HarnessKind::OpenCode => spawn_model_fetch(
+                &mut self.opencode_fetched,
+                bin_for(&self.config, kind),
+                kind,
+                fetch_opencode_models,
+                &self.tx,
+            ),
+            _ => {}
+        }
     }
 
     /// Checks profiles, keeps the current file as a revision, and saves; true

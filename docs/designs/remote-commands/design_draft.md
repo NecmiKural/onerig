@@ -100,7 +100,7 @@ is one of:
 | `claude` | `Claude` | all |
 | `openai` | `CodexOpenai` | all |
 | `deepseek` | `CodexDeepseek` | all |
-| `opencode` | `OpenCode` | worker |
+| `opencode` | `OpenCode` | all |
 | `gemini` | `AgyHandover` | worker |
 
 (the roles column follows `providers_for_single_role` and

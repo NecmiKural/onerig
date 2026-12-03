@@ -309,9 +309,7 @@ impl ModelPicker {
             KeyCode::Enter => {
                 let provider = list[selected];
                 let current_lane = self.current_lane(target);
-                let claude_lane = current_lane.filter(|l| l.harness == HarnessKind::Claude);
-                let effort = claude_lane.map_or(Effort::Medium, |l| l.effort);
-                let ultracode = claude_lane.is_some_and(|l| l.ultracode);
+                let (effort, ultracode) = initial_effort(current_lane);
                 let models = self.models_for(provider);
                 let model_sel = current_lane
                     .and_then(|l| l.model.as_deref())
@@ -587,18 +585,7 @@ impl ModelPicker {
     }
 
     fn models_for(&self, provider: ProviderId) -> Vec<(String, String)> {
-        if matches!(provider, ProviderId::AgyDirect | ProviderId::AgyHandover)
-            && !self.agy_models.is_empty()
-        {
-            return self.agy_models.clone();
-        }
-        if provider == ProviderId::OpenCode && !self.opencode_models.is_empty() {
-            return self.opencode_models.clone();
-        }
-        default_models(provider)
-            .iter()
-            .map(|m| ((*m).to_string(), (*m).to_string()))
-            .collect()
+        listed_models(provider, &self.agy_models, &self.opencode_models)
     }
 
     pub fn view(&self) -> PickerView {
@@ -922,6 +909,34 @@ pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
     }
 }
 
+/// The effort and ultracode a provider edit starts from: the current lane's
+/// own values when it is a Claude lane, else the defaults.
+pub(crate) fn initial_effort(current: Option<&Lane>) -> (Effort, bool) {
+    match current.filter(|lane| lane.harness == HarnessKind::Claude) {
+        Some(lane) => (lane.effort, lane.ultracode),
+        None => (Effort::Medium, false),
+    }
+}
+
+/// The models a provider offers: its fetched list when that is not empty,
+/// else the catalog's defaults. Only Agy and OpenCode have fetched lists.
+pub(crate) fn listed_models(
+    provider: ProviderId,
+    agy: &[(String, String)],
+    opencode: &[(String, String)],
+) -> Vec<(String, String)> {
+    if matches!(provider, ProviderId::AgyDirect | ProviderId::AgyHandover) && !agy.is_empty() {
+        return agy.to_vec();
+    }
+    if provider == ProviderId::OpenCode && !opencode.is_empty() {
+        return opencode.to_vec();
+    }
+    default_models(provider)
+        .iter()
+        .map(|model| ((*model).to_string(), (*model).to_string()))
+        .collect()
+}
+
 fn fetch_cli_models(
     bin: &str,
     extra_env: Option<(&str, &str)>,
@@ -1013,6 +1028,56 @@ mod tests {
             PickerAction::None
         ));
         assert_eq!(picker.view().title, " Models & Providers ");
+    }
+
+    #[test]
+    fn initial_effort_keeps_a_claude_lanes_effort_and_ultracode_and_defaults_otherwise() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"local\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\neffort = \"high\"\n\
+             ultracode = true\n\n\
+             [lanes.local]\nharness = \"fake\"\nscript = \"/tmp/script.json\"\n",
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(initial_effort(cfg.lanes.get("plan")), (Effort::High, true));
+        assert_eq!(
+            initial_effort(cfg.lanes.get("local")),
+            (Effort::Medium, false)
+        );
+        assert_eq!(initial_effort(None), (Effort::Medium, false));
+    }
+
+    #[test]
+    fn listed_models_prefers_the_fetched_lists_for_agy_and_opencode_only() {
+        let agy = vec![(
+            "gemini-4-carbon-high".to_string(),
+            "gemini-4-carbon-high".to_string(),
+        )];
+        let opencode = vec![("kimi".to_string(), "opencode-go/kimi-k3.1-pro".to_string())];
+
+        assert_eq!(listed_models(ProviderId::AgyDirect, &agy, &opencode), agy);
+        assert_eq!(listed_models(ProviderId::AgyHandover, &agy, &opencode), agy);
+        assert_eq!(
+            listed_models(ProviderId::OpenCode, &agy, &opencode),
+            opencode
+        );
+        assert_eq!(
+            listed_models(ProviderId::OpenCode, &[], &[]),
+            defaults(ProviderId::OpenCode)
+        );
+        assert_eq!(
+            listed_models(ProviderId::Claude, &agy, &opencode),
+            defaults(ProviderId::Claude)
+        );
+    }
+
+    fn defaults(provider: ProviderId) -> Vec<(String, String)> {
+        default_models(provider)
+            .iter()
+            .map(|model| ((*model).to_string(), (*model).to_string()))
+            .collect()
     }
 
     #[test]
