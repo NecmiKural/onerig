@@ -131,7 +131,7 @@ impl OutboundTap {
             return;
         }
         if let Some((chat_id, tx)) = &self.telegram {
-            let _ = tx.send(crate::remote::Outbound {
+            let _ = tx.send(crate::remote::Outbound::Text {
                 chat_id: *chat_id,
                 text: text.to_string(),
             });
@@ -143,7 +143,7 @@ impl OutboundTap {
     fn send_parts(&self, text: &str) {
         if let Some((chat_id, tx)) = &self.telegram {
             for part in crate::remote::split_outbound(text) {
-                let _ = tx.send(crate::remote::Outbound {
+                let _ = tx.send(crate::remote::Outbound::Text {
                     chat_id: *chat_id,
                     text: part,
                 });

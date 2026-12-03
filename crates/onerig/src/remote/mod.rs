@@ -229,9 +229,51 @@ pub(crate) fn accept(
     })
 }
 
+/// One command the phone may send, for the menu, `/help` and the parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhoneCommand {
+    pub(crate) name: &'static str, // Telegram: [a-z0-9_], 1-32 chars
+    pub(crate) usage: &'static str,
+    pub(crate) description: &'static str, // ASCII only, at most 60 chars
+}
+
+pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
+    PhoneCommand {
+        name: "help",
+        usage: "/help",
+        description: "list these commands",
+    },
+    PhoneCommand {
+        name: "status",
+        usage: "/status",
+        description: "tabs, busy state, waiting plan, run phase",
+    },
+    PhoneCommand {
+        name: "tab",
+        usage: "/tab <n>",
+        description: "send the next messages to tab n",
+    },
+    PhoneCommand {
+        name: "go",
+        usage: "/go <id>",
+        description: "approve the plan waiting in the target tab",
+    },
+    PhoneCommand {
+        name: "stop",
+        usage: "/stop",
+        description: "stop the target tab's planner or run",
+    },
+    PhoneCommand {
+        name: "btw",
+        usage: "/btw <question>",
+        description: "ask the planner a side question",
+    },
+];
+
 /// What an accepted message asks the screen to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteCommand {
+    Help,
     Status,
     Tab(u32),
     Go(String),
@@ -250,22 +292,60 @@ pub(crate) fn parse_command(text: &str, open_lanes: &[String]) -> RemoteCommand 
         return refused();
     }
     let (head, rest) = split_head(text);
+    if let Some(lane) = head.strip_prefix('@') {
+        return parse_lane(lane, rest, open_lanes);
+    }
+    if head.starts_with('/') {
+        return parse_slash(head, rest);
+    }
+    RemoteCommand::Planner(text.to_string())
+}
+
+fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
+    if rest.is_empty() {
+        return parse_bare(head);
+    }
     match head {
-        "/status" if rest.is_empty() => RemoteCommand::Status,
-        "/stop" if rest.is_empty() => RemoteCommand::Stop,
         "/tab" => match rest.parse::<u32>() {
             Ok(number) if number >= 1 => RemoteCommand::Tab(number),
             _ => refused(),
         },
         "/go" if is_proposal_id(rest) => RemoteCommand::Go(rest.to_string()),
-        "/btw" if !rest.is_empty() => RemoteCommand::Btw(rest.to_string()),
-        "/pair" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
-            RemoteCommand::Pair(rest.to_string())
-        }
-        _ if head.starts_with('@') => parse_lane(&head[1..], rest, open_lanes),
-        _ if head.starts_with('/') => refused(),
-        _ => RemoteCommand::Planner(text.to_string()),
+        "/btw" => RemoteCommand::Btw(rest.to_string()),
+        "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
+        _ => refused(),
     }
+}
+
+fn parse_bare(head: &str) -> RemoteCommand {
+    match head {
+        "/status" => RemoteCommand::Status,
+        "/stop" => RemoteCommand::Stop,
+        "/help" => RemoteCommand::Help,
+        "/tab" | "/go" | "/btw" => usage_refusal(&head[1..]),
+        _ => refused(),
+    }
+}
+
+fn usage_refusal(name: &str) -> RemoteCommand {
+    let usage = PHONE_COMMANDS
+        .iter()
+        .find(|command| command.name == name)
+        .map_or("", |command| command.usage);
+    RemoteCommand::Refused(format!("usage: {usage}"))
+}
+
+/// The answer to `/help`: one usage line per command, then the plain-text rule.
+pub(crate) fn help_text() -> String {
+    let mut lines: Vec<String> = PHONE_COMMANDS
+        .iter()
+        .map(|command| format!("{}  {}", command.usage, command.description))
+        .collect();
+    lines.push(
+        "plain text goes to the planner; @<lane> <task> works for the lanes open to remote control"
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 fn split_head(text: &str) -> (&str, &str) {
@@ -340,9 +420,15 @@ pub(crate) fn proposal_id() -> String {
 
 /// A message for the sender thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Outbound {
-    pub(crate) chat_id: i64,
-    pub(crate) text: String,
+pub(crate) enum Outbound {
+    Text {
+        chat_id: i64,
+        text: String,
+    },
+    /// setMyCommands for a chat that has just paired (design section 3).
+    Commands {
+        chat_id: i64,
+    },
 }
 
 /// An operating-system random number. Codes, proposal ids and session ids
@@ -630,7 +716,10 @@ mod tests {
         assert_eq!(parse_command("/tab nope", &lanes), plain_refusal);
         assert_eq!(parse_command("/tab 0", &lanes), plain_refusal);
         assert_eq!(parse_command("/go ABC", &lanes), plain_refusal);
-        assert_eq!(parse_command("/btw", &lanes), plain_refusal);
+        assert_eq!(
+            parse_command("/btw", &lanes),
+            RemoteCommand::Refused("usage: /btw <question>".to_string())
+        );
         assert_eq!(parse_command("@", &lanes), plain_refusal);
         assert_eq!(parse_command("@work", &lanes), plain_refusal);
         assert_eq!(
@@ -661,6 +750,84 @@ mod tests {
         ] {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
+    }
+
+    #[test]
+    fn every_phone_command_is_shaped_for_telegram_and_help() {
+        for command in PHONE_COMMANDS {
+            assert!(
+                !command.name.is_empty() && command.name.len() <= 32,
+                "{}",
+                command.name
+            );
+            assert!(
+                command.name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                }),
+                "{}",
+                command.name
+            );
+            assert!(!command.description.is_empty(), "{}", command.name);
+            assert!(command.description.is_ascii(), "{}", command.name);
+            assert!(
+                command.description.chars().count() <= 60,
+                "{}",
+                command.name
+            );
+            assert!(
+                command.usage.starts_with(&format!("/{}", command.name)),
+                "{}",
+                command.name
+            );
+        }
+
+        let mut names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), PHONE_COMMANDS.len());
+    }
+
+    #[test]
+    fn help_takes_no_argument() {
+        let lanes = vec!["work".to_string()];
+        assert_eq!(parse_command("/help", &lanes), RemoteCommand::Help);
+        assert_eq!(
+            parse_command("/help me", &lanes),
+            RemoteCommand::Refused("not from remote control".to_string())
+        );
+    }
+
+    #[test]
+    fn bare_commands_from_the_menu_answer_with_their_usage() {
+        let lanes = vec!["work".to_string()];
+        assert_eq!(
+            parse_command("/btw", &lanes),
+            RemoteCommand::Refused("usage: /btw <question>".to_string())
+        );
+        assert_eq!(
+            parse_command("/tab", &lanes),
+            RemoteCommand::Refused("usage: /tab <n>".to_string())
+        );
+        assert_eq!(
+            parse_command("/go", &lanes),
+            RemoteCommand::Refused("usage: /go <id>".to_string())
+        );
+    }
+
+    #[test]
+    fn help_text_lists_every_command_and_the_plain_text_rule() {
+        let help = help_text();
+        for command in PHONE_COMMANDS {
+            assert!(help.contains(command.usage), "{}", command.usage);
+            assert!(
+                help.contains(command.description),
+                "{}",
+                command.description
+            );
+        }
+        assert!(help.contains(
+            "plain text goes to the planner; @<lane> <task> works for the lanes open to remote control"
+        ));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::remote::pairing::{PairResult, Pairing};
 use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
 };
-use crate::remote::{self, Outbound, RemoteCommand, RemoteConfig, TelegramConfig};
+use crate::remote::{self, Outbound, PHONE_COMMANDS, RemoteCommand, RemoteConfig, TelegramConfig};
 
 /// What to do when the bot token is missing: onerig reads it only at start.
 const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it only at start, so quit and start onerig with your bot token in it (README: Remote control).";
@@ -214,6 +214,11 @@ impl Screen {
         let update_tx = remote.update_tx.clone();
         let state_tx = remote.state_tx.clone();
         let stop = remote.stop.clone();
+        let menu = remote
+            .config
+            .telegram
+            .as_ref()
+            .map(|telegram| telegram.chat_id);
         let poller_stop = stop.clone();
         let poller_update = update_tx.clone();
         let poller_state = state_tx.clone();
@@ -226,6 +231,7 @@ impl Screen {
             run_poller(
                 &mut api,
                 &RealClock,
+                menu.map(|chat_id| (chat_id, PHONE_COMMANDS)),
                 &quit,
                 &mut |update| {
                     let _ = poller_update.send(update);
@@ -473,6 +479,9 @@ impl Screen {
             saved = Some(remote::save(&remote.path, &remote.config));
         }
         self.refresh_remote_taps();
+        if let Some(remote) = &self.remote {
+            let _ = remote.out_tx.send(Outbound::Commands { chat_id });
+        }
         match saved {
             Some(Err(err)) => self.say(&format!(
                 "remote paired with {first_name}, but cannot write remote.toml: {err}"
@@ -491,27 +500,34 @@ impl Screen {
             self.remote_record_and_answer(index, raw, "not run: onerig was in a raw session");
             return;
         }
+        self.run_remote_command(index, command, raw);
+    }
+
+    fn run_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
+        if let Some(line) = submitted_line(&command) {
+            self.remote_submit(index, raw, &line);
+            return;
+        }
         match command {
+            RemoteCommand::Help => {
+                self.remote_record_and_answer(index, raw, &remote::help_text());
+            }
             RemoteCommand::Status => {
                 let answer = self.remote_status_text();
                 self.remote_record_and_answer(index, raw, &answer);
             }
             RemoteCommand::Tab(number) => self.handle_remote_tab(index, raw, number),
             RemoteCommand::Go(id) => self.handle_remote_go(index, raw, &id),
-            RemoteCommand::Stop => self.remote_submit(index, raw, "/stop"),
-            RemoteCommand::Btw(question) => {
-                self.remote_submit(index, raw, &format!("/btw {question}"));
-            }
-            RemoteCommand::Lane { lane, task } => {
-                self.remote_submit(index, raw, &format!("@{lane} {task}"));
-            }
-            RemoteCommand::Planner(text) => self.remote_submit(index, raw, &text),
             RemoteCommand::Refused(reason) => {
                 self.remote_record_and_answer(index, raw, &reason);
             }
             RemoteCommand::Pair(_) => {
                 self.remote_record_and_answer(index, raw, "not from remote control");
             }
+            RemoteCommand::Stop
+            | RemoteCommand::Btw(_)
+            | RemoteCommand::Lane { .. }
+            | RemoteCommand::Planner(_) => {}
         }
     }
 
@@ -595,7 +611,7 @@ impl Screen {
             return;
         };
         if let Some((chat_id, tx)) = remote.telegram_tap() {
-            let _ = tx.send(Outbound {
+            let _ = tx.send(Outbound::Text {
                 chat_id,
                 text: text.to_string(),
             });
@@ -845,6 +861,22 @@ impl Screen {
     }
 }
 
+/// The line a submitted command would have typed, if it is one of them.
+fn submitted_line(command: &RemoteCommand) -> Option<String> {
+    match command {
+        RemoteCommand::Stop => Some("/stop".to_string()),
+        RemoteCommand::Btw(question) => Some(format!("/btw {question}")),
+        RemoteCommand::Lane { lane, task } => Some(format!("@{lane} {task}")),
+        RemoteCommand::Planner(text) => Some(text.clone()),
+        RemoteCommand::Help
+        | RemoteCommand::Status
+        | RemoteCommand::Tab(_)
+        | RemoteCommand::Go(_)
+        | RemoteCommand::Pair(_)
+        | RemoteCommand::Refused(_) => None,
+    }
+}
+
 fn pair_code(update: &Value) -> Option<String> {
     let text = update.get("message")?.get("text")?.as_str()?;
     let rest = text.trim().strip_prefix("/pair")?;
@@ -946,7 +978,46 @@ mod tests {
     }
 
     fn outbound_text(rx: &Receiver<Outbound>) -> Vec<String> {
-        rx.try_iter().map(|outbound| outbound.text).collect()
+        rx.try_iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { text, .. } => Some(text),
+                Outbound::Commands { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn submitted_line_names_the_four_commands_sent_to_the_tab() {
+        assert_eq!(
+            submitted_line(&RemoteCommand::Stop),
+            Some("/stop".to_string())
+        );
+        assert_eq!(
+            submitted_line(&RemoteCommand::Btw("why?".to_string())),
+            Some("/btw why?".to_string())
+        );
+        assert_eq!(
+            submitted_line(&RemoteCommand::Lane {
+                lane: "work".to_string(),
+                task: "fix it".to_string(),
+            }),
+            Some("@work fix it".to_string())
+        );
+        assert_eq!(
+            submitted_line(&RemoteCommand::Planner("hello".to_string())),
+            Some("hello".to_string())
+        );
+
+        for command in [
+            RemoteCommand::Help,
+            RemoteCommand::Status,
+            RemoteCommand::Tab(2),
+            RemoteCommand::Go("abcd".to_string()),
+            RemoteCommand::Pair("123456".to_string()),
+            RemoteCommand::Refused("no".to_string()),
+        ] {
+            assert_eq!(submitted_line(&command), None, "{command:?}");
+        }
     }
 
     #[test]
@@ -1150,6 +1221,110 @@ mod tests {
         };
         screen.tabs[0].on_main_record(&tool);
         assert!(outbound_text(&out).is_empty());
+    }
+
+    #[test]
+    fn remote_help_shows_the_commands_and_sends_them_to_the_phone() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/help"));
+        screen.drain_all();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("/help  list these commands"), "{lines}");
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("/help  list these commands"), "{sent}");
+        assert!(sent.contains("plain text goes to the planner"), "{sent}");
+    }
+
+    #[test]
+    fn a_remote_stop_is_submitted_to_the_target_tab() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/stop"));
+        screen.drain_all();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /stop"), "{lines}");
+        assert!(screen.tabs[0].main_thread.is_none());
+        assert!(screen.tabs[0].chat.main_busy.is_none());
+        assert!(screen.remote.is_some());
+    }
+
+    #[test]
+    fn a_remote_tab_moves_the_target_and_a_missing_tab_is_named() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab 2"));
+        screen.drain_all();
+
+        assert_eq!(screen.remote_target, 1);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("remote target: tab 2"), "{sent}");
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab 5"));
+        screen.drain_all();
+
+        assert_eq!(screen.remote_target, 1);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("no tab 5"), "{sent}");
+    }
+
+    #[test]
+    fn a_paired_owner_sending_pair_is_told_it_is_not_a_remote_command() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/pair 123456"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("not from remote control"), "{sent}");
+    }
+
+    #[test]
+    fn a_bare_btw_from_the_phone_answers_with_its_usage_and_runs_nothing() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/btw"));
+        screen.drain_all();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("usage: /btw <question>"), "{lines}");
+        assert!(screen.tabs[0].chat.main_busy.is_none());
+        assert!(!screen.tabs[0].chat.side_busy);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("usage: /btw <question>"), "{sent}");
+    }
+
+    #[test]
+    fn pairing_from_the_phone_queues_the_menu_for_that_chat() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out =
+            screen.install_test_remote(RemoteConfig::default(), case.base.remote_path.clone());
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Pair))
+            .unwrap();
+        let code = screen.remote_pairing_code().unwrap();
+        screen.inject_remote_update(update_text(700, 800, "private", &format!("/pair {code}")));
+        screen.drain_all();
+
+        let queued: Vec<Outbound> = out.try_iter().collect();
+        assert!(
+            queued.contains(&Outbound::Commands { chat_id: 700 }),
+            "{queued:?}"
+        );
     }
 
     #[test]

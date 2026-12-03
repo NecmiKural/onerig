@@ -414,7 +414,13 @@ mod tests {
             btw: false,
         });
 
-        let sent: Vec<String> = out.try_iter().map(|outbound| outbound.text).collect();
+        let sent: Vec<String> = out
+            .try_iter()
+            .filter_map(|outbound| match outbound {
+                crate::remote::Outbound::Text { text, .. } => Some(text),
+                crate::remote::Outbound::Commands { .. } => None,
+            })
+            .collect();
         assert_eq!(sent, ["an answer"]);
         assert_eq!(events_texts(&state, &session), ["an answer"]);
     }

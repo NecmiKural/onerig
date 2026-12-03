@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::Outbound;
-use super::split_outbound;
+use super::{PHONE_COMMANDS, PhoneCommand, split_outbound};
 
 /// Long-poll seconds Telegram should hold a request open.
 const POLL_TIMEOUT_SECS: u64 = 10;
@@ -60,6 +60,7 @@ pub(crate) trait BotApi {
         timeout_secs: u64,
     ) -> Result<Vec<Value>, ApiError>;
     fn send_message(&mut self, chat_id: i64, text: &str) -> Result<(), ApiError>;
+    fn set_my_commands(&mut self, chat_id: i64, commands: &[PhoneCommand]) -> Result<(), ApiError>;
 }
 
 /// The only code that knows the token.
@@ -140,6 +141,21 @@ impl BotApi for UreqBot {
         self.call("sendMessage", &json!({ "chat_id": chat_id, "text": text }))?;
         Ok(())
     }
+
+    fn set_my_commands(&mut self, chat_id: i64, commands: &[PhoneCommand]) -> Result<(), ApiError> {
+        let commands: Vec<Value> = commands
+            .iter()
+            .map(|command| json!({ "command": command.name, "description": command.description }))
+            .collect();
+        self.call(
+            "setMyCommands",
+            &json!({
+                "commands": commands,
+                "scope": { "type": "chat", "chat_id": chat_id },
+            }),
+        )?;
+        Ok(())
+    }
 }
 
 /// Time and sleep, injectable so the thread tests run instantly.
@@ -169,10 +185,15 @@ impl Clock for RealClock {
 pub(crate) fn run_poller(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
+    menu: Option<(i64, &[PhoneCommand])>,
     quit: &dyn Fn() -> bool,
     on_update: &mut dyn FnMut(Value),
     on_state: &mut dyn FnMut(&str),
 ) {
+    if quit() {
+        return;
+    }
+    set_menu(api, menu);
     let started = clock.now_ms();
     let mut offset: Option<i64> = Some(-1);
     let mut skipping = true;
@@ -191,21 +212,7 @@ pub(crate) fn run_poller(
         match result {
             Ok(updates) => {
                 backoff = FIRST_BACKOFF_MS;
-                let last = updates
-                    .iter()
-                    .filter_map(|update| update.get("update_id").and_then(Value::as_i64))
-                    .max();
-                if skipping {
-                    offset = Some(last.map_or(0, |id| id + 1));
-                    skipping = false;
-                } else {
-                    if let Some(id) = last {
-                        offset = Some(id + 1);
-                    }
-                    for update in updates {
-                        on_update(update);
-                    }
-                }
+                take_updates(updates, &mut offset, &mut skipping, on_update);
                 change_state(&mut state, on_state, STATE_POLLING);
             }
             Err(error) => match error_action(&error, clock.now_ms(), started, &mut backoff) {
@@ -219,6 +226,38 @@ pub(crate) fn run_poller(
                 }
             },
         }
+    }
+}
+
+/// Sets the phone menu once, before the first poll; a failure is ignored.
+fn set_menu(api: &mut dyn BotApi, menu: Option<(i64, &[PhoneCommand])>) {
+    if let Some((chat_id, commands)) = menu {
+        let _ = api.set_my_commands(chat_id, commands);
+    }
+}
+
+/// Advances the offset and hands a polled batch to the screen, or skips the
+/// old updates left over from before this run.
+fn take_updates(
+    updates: Vec<Value>,
+    offset: &mut Option<i64>,
+    skipping: &mut bool,
+    on_update: &mut dyn FnMut(Value),
+) {
+    let last = updates
+        .iter()
+        .filter_map(|update| update.get("update_id").and_then(Value::as_i64))
+        .max();
+    if *skipping {
+        *offset = Some(last.map_or(0, |id| id + 1));
+        *skipping = false;
+        return;
+    }
+    if let Some(id) = last {
+        *offset = Some(id + 1);
+    }
+    for update in updates {
+        on_update(update);
     }
 }
 
@@ -278,29 +317,48 @@ pub(crate) fn run_sender(
                 Err(TryRecvError::Disconnected) => return,
             },
         };
-        let chat_id = first.chat_id;
-        let mut texts = vec![first.text];
-        while let Ok(next) = rx.try_recv() {
-            if next.chat_id == chat_id {
-                texts.push(next.text);
-            } else {
-                pending = Some(next);
-                break;
+        let (chat_id, first_text) = match first {
+            Outbound::Text { chat_id, text } => (chat_id, text),
+            Outbound::Commands { chat_id } => {
+                wait_for_slot(&mut last_sent, clock);
+                let _ = api.set_my_commands(chat_id, PHONE_COMMANDS);
+                last_sent = Some(clock.now_ms());
+                continue;
             }
-        }
-        let mut joined = texts.remove(0);
-        for text in texts {
-            if !joined.ends_with('\n') {
-                joined.push('\n');
-            }
-            joined.push_str(&text);
-        }
+        };
+        let (joined, next) = join_waiting_texts(rx, chat_id, first_text);
+        pending = next;
         for part in split_outbound(&joined) {
             wait_for_slot(&mut last_sent, clock);
             let _ = api.send_message(chat_id, &part);
             last_sent = Some(clock.now_ms());
         }
     }
+}
+
+/// Joins the texts waiting for `chat_id`, stopping at anything else and
+/// handing it back for the next round.
+fn join_waiting_texts(
+    rx: &Receiver<Outbound>,
+    chat_id: i64,
+    first: String,
+) -> (String, Option<Outbound>) {
+    let mut joined = first;
+    while let Ok(next) = rx.try_recv() {
+        match next {
+            Outbound::Text {
+                chat_id: next_chat,
+                text,
+            } if next_chat == chat_id => {
+                if !joined.ends_with('\n') {
+                    joined.push('\n');
+                }
+                joined.push_str(&text);
+            }
+            other => return (joined, Some(other)),
+        }
+    }
+    (joined, None)
 }
 
 fn wait_for_slot(last_sent: &mut Option<u64>, clock: &dyn Clock) {
@@ -341,6 +399,9 @@ mod tests {
         responses: VecDeque<Result<Vec<Value>, ApiError>>,
         calls: Vec<(Option<i64>, u64)>,
         sent: Vec<(i64, String)>,
+        commands: Vec<(i64, Vec<String>)>,
+        fail_commands: bool,
+        events: Vec<&'static str>,
         sent_count: Rc<Cell<usize>>,
         next_on_send: VecDeque<Outbound>,
         outbound: Option<Sender<Outbound>>,
@@ -352,6 +413,9 @@ mod tests {
                 responses: VecDeque::new(),
                 calls: Vec::new(),
                 sent: Vec::new(),
+                commands: Vec::new(),
+                fail_commands: false,
+                events: Vec::new(),
                 sent_count: Rc::new(Cell::new(0)),
                 next_on_send: VecDeque::new(),
                 outbound: None,
@@ -365,6 +429,7 @@ mod tests {
             offset: Option<i64>,
             timeout_secs: u64,
         ) -> Result<Vec<Value>, ApiError> {
+            self.events.push("updates");
             self.calls.push((offset, timeout_secs));
             self.responses.pop_front().unwrap_or(Ok(Vec::new()))
         }
@@ -377,6 +442,30 @@ mod tests {
             }
             Ok(())
         }
+
+        fn set_my_commands(
+            &mut self,
+            chat_id: i64,
+            commands: &[PhoneCommand],
+        ) -> Result<(), ApiError> {
+            self.events.push("commands");
+            if self.fail_commands {
+                return Err(ApiError::Network);
+            }
+            let names = commands
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect();
+            self.commands.push((chat_id, names));
+            Ok(())
+        }
+    }
+
+    fn phone_names() -> Vec<String> {
+        PHONE_COMMANDS
+            .iter()
+            .map(|command| command.name.to_string())
+            .collect()
     }
 
     #[test]
@@ -393,12 +482,13 @@ mod tests {
         let rounds = Cell::new(0);
         let quit = || {
             rounds.set(rounds.get() + 1);
-            rounds.get() > 3
+            rounds.get() > 4
         };
 
         run_poller(
             &mut api,
             &clock,
+            None,
             &quit,
             &mut |update| got.borrow_mut().push(update),
             &mut |state| states.borrow_mut().push(state.to_string()),
@@ -418,9 +508,14 @@ mod tests {
         api.responses.push_back(Err(ApiError::Http(401)));
         let states = RefCell::new(Vec::new());
 
-        run_poller(&mut api, &clock, &|| false, &mut |_| {}, &mut |state| {
-            states.borrow_mut().push(state.to_string())
-        });
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &|| false,
+            &mut |_| {},
+            &mut |state| states.borrow_mut().push(state.to_string()),
+        );
 
         assert_eq!(api.calls.len(), 2);
         assert_eq!(
@@ -438,9 +533,14 @@ mod tests {
         }
         let states = RefCell::new(Vec::new());
 
-        run_poller(&mut api, &clock, &|| false, &mut |_| {}, &mut |state| {
-            states.borrow_mut().push(state.to_string())
-        });
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &|| false,
+            &mut |_| {},
+            &mut |state| states.borrow_mut().push(state.to_string()),
+        );
 
         assert_eq!(clock.now_ms(), CONFLICT_WINDOW_MS);
         assert_eq!(
@@ -463,12 +563,13 @@ mod tests {
         let rounds = Cell::new(0);
         let quit = || {
             rounds.set(rounds.get() + 1);
-            rounds.get() > 6
+            rounds.get() > 7
         };
 
         run_poller(
             &mut api,
             &clock,
+            None,
             &quit,
             &mut |update| got.borrow_mut().push(update),
             &mut |state| states.borrow_mut().push(state.to_string()),
@@ -502,9 +603,130 @@ mod tests {
         let clock = FakeClock::default();
         let mut api = FakeApi::default();
 
-        run_poller(&mut api, &clock, &|| true, &mut |_| {}, &mut |_| {});
+        run_poller(
+            &mut api,
+            &clock,
+            Some((700, PHONE_COMMANDS)),
+            &|| true,
+            &mut |_| {},
+            &mut |_| {},
+        );
 
         assert!(api.calls.is_empty());
+        assert!(api.commands.is_empty());
+    }
+
+    #[test]
+    fn the_menu_is_set_once_before_polling() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.responses.push_back(Ok(Vec::new()));
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_poller(
+            &mut api,
+            &clock,
+            Some((700, PHONE_COMMANDS)),
+            &quit,
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        assert_eq!(api.commands, vec![(700, phone_names())]);
+        assert_eq!(api.events.first(), Some(&"commands"));
+    }
+
+    #[test]
+    fn no_menu_means_no_commands_call() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.responses.push_back(Ok(Vec::new()));
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_poller(&mut api, &clock, None, &quit, &mut |_| {}, &mut |_| {});
+
+        assert!(api.commands.is_empty());
+        assert!(api.calls.len() == 1);
+    }
+
+    #[test]
+    fn an_empty_skip_pass_polls_from_offset_zero() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.responses.push_back(Ok(Vec::new()));
+        api.responses.push_back(Ok(Vec::new()));
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 3
+        };
+
+        run_poller(&mut api, &clock, None, &quit, &mut |_| {}, &mut |_| {});
+
+        assert_eq!(api.calls[1].0, Some(0));
+    }
+
+    #[test]
+    fn a_failed_menu_call_does_not_stop_polling() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi {
+            fail_commands: true,
+            ..FakeApi::default()
+        };
+        api.responses.push_back(Ok(Vec::new()));
+        api.responses.push_back(Ok(vec![json!({ "update_id": 1 })]));
+        let got = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 3
+        };
+
+        run_poller(
+            &mut api,
+            &clock,
+            Some((700, PHONE_COMMANDS)),
+            &quit,
+            &mut |update| got.borrow_mut().push(update),
+            &mut |_| {},
+        );
+
+        assert_eq!(got.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_sender_sets_the_menu_and_keeps_text_around_it_separate() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 5,
+            text: "before".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Commands { chat_id: 5 }).unwrap();
+        tx.send(Outbound::Text {
+            chat_id: 5,
+            text: "after".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let sent_count = Rc::clone(&api.sent_count);
+
+        run_sender(&mut api, &rx, &clock, &|| sent_count.get() >= 2);
+
+        assert_eq!(
+            api.sent,
+            vec![(5, "before".to_string()), (5, "after".to_string())]
+        );
+        assert_eq!(api.commands, vec![(5, phone_names())]);
     }
 
     #[test]
@@ -517,9 +739,14 @@ mod tests {
         api.responses.push_back(Err(ApiError::Http(401)));
         let states = RefCell::new(Vec::new());
 
-        run_poller(&mut api, &clock, &|| false, &mut |_| {}, &mut |state| {
-            states.borrow_mut().push(state.to_string())
-        });
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &|| false,
+            &mut |_| {},
+            &mut |state| states.borrow_mut().push(state.to_string()),
+        );
 
         for state in states.borrow().iter() {
             assert!(!state.contains(TOKEN));
@@ -534,12 +761,12 @@ mod tests {
     fn the_sender_joins_messages_that_wait() {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
-        tx.send(Outbound {
+        tx.send(Outbound::Text {
             chat_id: 700,
             text: "first".to_string(),
         })
         .unwrap();
-        tx.send(Outbound {
+        tx.send(Outbound::Text {
             chat_id: 700,
             text: "second".to_string(),
         })
@@ -557,7 +784,7 @@ mod tests {
     fn the_sender_keeps_one_message_per_second() {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
-        tx.send(Outbound {
+        tx.send(Outbound::Text {
             chat_id: 700,
             text: "one".to_string(),
         })
@@ -565,11 +792,11 @@ mod tests {
         let mut api = FakeApi::default();
         let sent_count = Rc::clone(&api.sent_count);
         api.outbound = Some(tx.clone());
-        api.next_on_send.push_back(Outbound {
+        api.next_on_send.push_back(Outbound::Text {
             chat_id: 700,
             text: "two".to_string(),
         });
-        api.next_on_send.push_back(Outbound {
+        api.next_on_send.push_back(Outbound::Text {
             chat_id: 700,
             text: "three".to_string(),
         });
