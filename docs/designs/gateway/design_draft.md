@@ -532,8 +532,9 @@ finds the key with `gateway::key_for` and gives it to those adapters.
   `platform-verifier` (client: `http_status_as_error(false)` so error
   bodies are read, `proxy(None)` unless the configuration names one,
   `max_redirects(0)`), `serde`, `serde_json`, `toml`, `sha2`, `getrandom`,
-  `subtle`, `clap` and `anyhow` are all in `Cargo.lock` already. The
-  workspace's `serde_json` gains its `raw_value` feature.
+  `subtle`, `clap`, `anyhow` and `signal-hook` (the clean stop of section 6)
+  are all in `Cargo.lock` already. The workspace's `serde_json` gains its
+  `raw_value` feature.
 - One thread per request, under the cap of 4.3; states behind one `Mutex`,
   never held across a network call.
 - The workspace gains the member; `cargo publish --workspace` publishes it

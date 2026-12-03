@@ -1037,6 +1037,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "subtle",
  "tempfile",
  "tiny_http",

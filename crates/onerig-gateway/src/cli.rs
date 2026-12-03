@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::{check, serve};
+use crate::{check, serve, status};
 
 /// Optional companion of onerig: a gateway on this computer that moves one
 /// lane's requests between API keys.
@@ -30,6 +30,8 @@ pub enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Print the state of the running gateway as a table.
+    Status,
 }
 
 /// Runs one subcommand and gives its exit code.
@@ -37,6 +39,7 @@ pub fn run(command: Command) -> u8 {
     match command {
         Command::Serve { config } => serve::command(config),
         Command::Check { config } => check::command(config),
+        Command::Status => status::command(),
     }
 }
 

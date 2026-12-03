@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use onerig_core::gateway::MemberState;
+
 use crate::config::Upstream;
 use crate::verdict::{SPENT_RETRY_MS, Verdict};
 
@@ -93,6 +95,33 @@ impl States {
             None => until_ms,
         };
         self.members.insert(member.clone(), kept);
+    }
+
+    /// What one member reports in the status file (design section 6): the
+    /// first of refused, spent, cooling and ready that applies, with the
+    /// `until` of a cooling member and the `retry_at` of a spent key. A
+    /// member cooling until a restart has no `until`; a time that has passed
+    /// no longer counts.
+    pub fn member_state(
+        &self,
+        key: &str,
+        member: &MemberId,
+        now_ms: u64,
+    ) -> (MemberState, Option<u64>, Option<u64>) {
+        match self.keys.get(key) {
+            Some(KeyState::Refused) => return (MemberState::Refused, None, None),
+            Some(KeyState::Spent(until)) if *until > now_ms => {
+                return (MemberState::Spent, None, Some(*until));
+            }
+            _ => {}
+        }
+        match self.members.get(member) {
+            Some(until) if *until > now_ms => {
+                let until = (*until != u64::MAX).then_some(*until);
+                (MemberState::Cooling, until, None)
+            }
+            _ => (MemberState::Ready, None, None),
+        }
     }
 
     /// When the first of these (key id, member) pairs is ready again:
@@ -474,5 +503,123 @@ mod tests {
     fn the_clock_is_the_utc_time_of_day() {
         assert_eq!(clock(0), "00:00:00");
         assert_eq!(clock(86_400 + 3_661), "01:01:01");
+    }
+
+    #[test]
+    fn a_ready_member_reports_ready_with_no_times() {
+        let states = States::default();
+
+        assert_eq!(
+            states.member_state("A_KEY", &member("a", "m"), 0),
+            (MemberState::Ready, None, None)
+        );
+    }
+
+    #[test]
+    fn a_refused_key_reports_refused() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::KeyRefused, 0);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 0),
+            (MemberState::Refused, None, None)
+        );
+    }
+
+    #[test]
+    fn a_spent_key_reports_spent_with_its_retry_time() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::KeySpent, 1_000);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 1_000),
+            (MemberState::Spent, None, Some(1_000 + SPENT_RETRY_MS))
+        );
+    }
+
+    #[test]
+    fn a_spent_key_whose_time_has_passed_reports_ready() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::KeySpent, 1_000);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 1_000 + SPENT_RETRY_MS),
+            (MemberState::Ready, None, None)
+        );
+    }
+
+    #[test]
+    fn a_cooling_member_reports_cooling_with_its_until() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply(
+            "A_KEY",
+            &m,
+            &Verdict::RateLimited { until_ms: 5_000 },
+            1_000,
+        );
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 1_000),
+            (MemberState::Cooling, Some(5_000), None)
+        );
+    }
+
+    #[test]
+    fn a_member_cooling_until_restart_reports_cooling_without_an_until() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::Cool { for_ms: None }, 0);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 0),
+            (MemberState::Cooling, None, None)
+        );
+    }
+
+    #[test]
+    fn a_cooling_member_whose_time_has_passed_reports_ready() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply(
+            "A_KEY",
+            &m,
+            &Verdict::RateLimited { until_ms: 5_000 },
+            1_000,
+        );
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 5_000),
+            (MemberState::Ready, None, None)
+        );
+    }
+
+    #[test]
+    fn a_refused_key_comes_before_a_cooling_member() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::KeyRefused, 0);
+        states.apply("A_KEY", &m, &Verdict::RateLimited { until_ms: 5_000 }, 0);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 0),
+            (MemberState::Refused, None, None)
+        );
+    }
+
+    #[test]
+    fn a_spent_key_comes_before_a_cooling_member() {
+        let mut states = States::default();
+        let m = member("a", "m");
+        states.apply("A_KEY", &m, &Verdict::KeySpent, 0);
+        states.apply("A_KEY", &m, &Verdict::RateLimited { until_ms: 5_000 }, 0);
+
+        assert_eq!(
+            states.member_state("A_KEY", &m, 0),
+            (MemberState::Spent, None, Some(SPENT_RETRY_MS))
+        );
     }
 }
