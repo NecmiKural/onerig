@@ -189,11 +189,12 @@ pub fn ending(api: Api, upstream: &str) -> Vec<u8> {
 }
 
 /// Follows a stream chunk by chunk and remembers whether the API's last
-/// event went by.
+/// event went by and the kind of the first error event it saw.
 pub struct Tracker {
     api: Api,
     pending: Vec<u8>,
     saw_final: bool,
+    error: Option<String>,
 }
 
 impl Tracker {
@@ -202,6 +203,7 @@ impl Tracker {
             api,
             pending: Vec::new(),
             saw_final: false,
+            error: None,
         }
     }
 
@@ -214,6 +216,9 @@ impl Tracker {
         while let Some(end) = event_end(&self.pending[consumed..]) {
             let event = parse(&self.pending[consumed..consumed + end]);
             consumed += end;
+            if self.error.is_none() {
+                self.error = error_kind(self.api, &event);
+            }
             if is_final(self.api, &event) {
                 self.saw_final = true;
                 consumed = self.pending.len();
@@ -228,6 +233,11 @@ impl Tracker {
 
     pub fn saw_final(&self) -> bool {
         self.saw_final
+    }
+
+    /// The kind of the first error event in the stream, if one went by.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -436,5 +446,32 @@ mod tests {
         tracker.feed(b"\n\n");
 
         assert!(!tracker.saw_final());
+    }
+
+    #[test]
+    fn a_tracker_remembers_a_first_event_that_is_an_error() {
+        let mut tracker = Tracker::new(Api::Messages);
+
+        tracker.feed(
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+        );
+
+        assert_eq!(tracker.error(), Some("overloaded_error"));
+    }
+
+    #[test]
+    fn a_tracker_remembers_an_error_after_the_first_event_once() {
+        let mut tracker = Tracker::new(Api::Messages);
+
+        tracker.feed(b"event: message_start\ndata: {}\n\n");
+        assert_eq!(tracker.error(), None);
+        tracker.feed(
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+        );
+        tracker.feed(
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}\n\n",
+        );
+
+        assert_eq!(tracker.error(), Some("overloaded_error"));
     }
 }

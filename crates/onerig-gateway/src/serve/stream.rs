@@ -5,31 +5,22 @@
 use std::io::{Read, Write};
 
 use crate::config::Api;
-use crate::reply::refusal;
-use crate::route::Shape;
 use crate::sse;
-
-use super::refuse;
 
 /// How a streamed answer ended (design section 4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEnd {
     Streamed,
     EndedEarly,
-    FirstEventError(String),
-    NoFirstEvent,
     HarnessGone,
 }
 
-/// The word the log line shows for how an answer ended.
-pub(super) fn end_word(end: Option<&StreamEnd>) -> String {
+/// The word the log line shows for how a stream ended.
+pub(super) fn end_word(end: &StreamEnd) -> &'static str {
     match end {
-        None => "passed on".to_string(),
-        Some(StreamEnd::Streamed) => "streamed".to_string(),
-        Some(StreamEnd::EndedEarly) => "ended early".to_string(),
-        Some(StreamEnd::FirstEventError(kind)) => format!("first event error {kind}"),
-        Some(StreamEnd::NoFirstEvent) => "no first event".to_string(),
-        Some(StreamEnd::HarnessGone) => "harness gone".to_string(),
+        StreamEnd::Streamed => "streamed",
+        StreamEnd::EndedEarly => "ended early",
+        StreamEnd::HarnessGone => "harness gone",
     }
 }
 
@@ -45,39 +36,6 @@ pub(super) enum Held {
     Full(Vec<u8>),
     /// The body ended or failed before such an event.
     Ended,
-}
-
-/// Holds the upstream's bytes until the first non-ping event, 64 KiB or the
-/// end; writes the head and that event, then copies the rest (4.3).
-pub(super) fn stream_back(
-    request: tiny_http::Request,
-    response: &mut ureq::http::Response<ureq::Body>,
-    status: u16,
-    headers: &[(String, String)],
-    api: Api,
-    upstream: &str,
-    shape: Shape,
-) -> (u16, StreamEnd) {
-    let mut reader = response.body_mut().as_reader();
-    match hold_first(&mut reader) {
-        Held::Ended => {
-            let early = refusal(
-                502,
-                format!("onerig-gateway: the stream from {upstream} ended before its first event"),
-            );
-            refuse(request, shape, &early);
-            (502, StreamEnd::NoFirstEvent)
-        }
-        Held::Event(held) => {
-            let first_error = held_error(api, &held);
-            let end = relay(request, &mut reader, status, headers, api, upstream, &held);
-            (status, stream_end(first_error, end))
-        }
-        Held::Full(held) => {
-            let end = relay(request, &mut reader, status, headers, api, upstream, &held);
-            (status, end)
-        }
-    }
 }
 
 /// Reads until `held` has a complete event that is not a ping.
@@ -115,44 +73,65 @@ fn first_event(held: &[u8]) -> Option<sse::Event> {
 }
 
 /// The error kind of the first non-ping event in `held`, if it is one.
-pub(crate) fn held_error(api: Api, held: &[u8]) -> Option<String> {
+pub(super) fn held_error(api: Api, held: &[u8]) -> Option<String> {
     first_event(held).and_then(|event| sse::error_kind(api, &event))
 }
 
-/// A first event that is an error outranks whatever the rest of the stream
-/// did until the next slice fails over instead (4.3, step 3).
-pub(crate) fn stream_end(first_error: Option<String>, end: StreamEnd) -> StreamEnd {
-    match first_error {
-        Some(kind) => StreamEnd::FirstEventError(kind),
-        None => end,
-    }
+/// What a streamed answer is: its status and headers and the upstream that
+/// sent them.
+pub(super) struct Head<'a> {
+    pub status: u16,
+    pub headers: &'a [(String, String)],
+    pub api: Api,
+    pub upstream: &'a str,
 }
 
 /// Writes the head, `held` and then the rest as it arrives; an upstream that
 /// stops before its final event gets the API's ending event first (4.3).
-fn relay(
+/// `finished` gets how the stream ended and the kind of the first error event
+/// before the terminator is written, so what the end says is in place before
+/// the harness can send its next request. `finished` also runs when the
+/// harness went away, so what the upstream did (an error event it sent, an
+/// early end) is still applied.
+pub(super) fn relay(
     request: tiny_http::Request,
     reader: &mut impl Read,
-    status: u16,
-    headers: &[(String, String)],
-    api: Api,
-    upstream: &str,
+    head: Head<'_>,
     held: &[u8],
+    finished: impl FnOnce(&StreamEnd, Option<&str>),
 ) -> StreamEnd {
+    let Head {
+        status,
+        headers,
+        api,
+        upstream,
+    } = head;
     let mut writer = request.into_writer();
-    if write_head(&mut writer, status, headers, None).is_err() {
-        return StreamEnd::HarnessGone;
-    }
     let mut tracker = sse::Tracker::new(api);
-    if !held.is_empty() && write_chunk(&mut writer, held).is_err() {
+    tracker.feed(held);
+    let end = match write_start(&mut writer, status, headers, held) {
+        Ok(()) => copy_rest(&mut writer, reader, api, upstream, &mut tracker),
+        Err(_) => StreamEnd::HarnessGone,
+    };
+    finished(&end, tracker.error());
+    if end == StreamEnd::HarnessGone {
         return StreamEnd::HarnessGone;
     }
-    tracker.feed(held);
-    let end = copy_rest(&mut writer, reader, api, upstream, &mut tracker);
-    if end == StreamEnd::HarnessGone || end_chunks(&mut writer).is_err() {
+    if end_chunks(&mut writer).is_err() {
         return StreamEnd::HarnessGone;
     }
     end
+}
+
+/// The head and the held bytes as the first chunk of the body.
+fn write_start(
+    writer: &mut impl Write,
+    status: u16,
+    headers: &[(String, String)],
+    held: &[u8],
+) -> std::io::Result<()> {
+    write_head(writer, status, headers, None)?;
+    write_chunk(writer, held)
 }
 
 pub(super) fn copy_rest(
@@ -176,7 +155,10 @@ pub(super) fn copy_rest(
 }
 
 /// The body ended or the read failed: `Streamed` when the API's last event
-/// went by, else the API's ending event first (4.3).
+/// went by, else the API's ending event is written and it is `EndedEarly`.
+/// A write error is ignored: the upstream ended early whether or not the
+/// harness is still there, and relay reports `HarnessGone` when the
+/// terminator write fails.
 fn finish_stream(
     writer: &mut impl Write,
     api: Api,
@@ -186,15 +168,8 @@ fn finish_stream(
     if tracker.saw_final() {
         return StreamEnd::Streamed;
     }
-    write_ending(writer, api, upstream)
-}
-
-fn write_ending(writer: &mut impl Write, api: Api, upstream: &str) -> StreamEnd {
-    if write_chunk(writer, &sse::ending(api, upstream)).is_err() {
-        StreamEnd::HarnessGone
-    } else {
-        StreamEnd::EndedEarly
-    }
+    let _ = write_chunk(writer, &sse::ending(api, upstream));
+    StreamEnd::EndedEarly
 }
 
 /// The status line and the headers of a response; `content_length` chooses
@@ -217,8 +192,27 @@ pub(super) fn write_head(
     writer.write_all(b"\r\n")
 }
 
-/// One chunk of a chunked body, flushed at once.
+/// A whole answer with its length (design section 4.3: a non-streamed
+/// answer is read whole and sent with its length).
+pub(super) fn write_whole(
+    request: tiny_http::Request,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) {
+    let mut writer = request.into_writer();
+    if write_head(&mut writer, status, headers, Some(body.len())).is_ok() {
+        let _ = writer.write_all(body);
+        let _ = writer.flush();
+    }
+}
+
+/// One chunk of a chunked body, flushed at once; an empty chunk writes
+/// nothing because it would be the terminator.
 pub(super) fn write_chunk(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     write!(writer, "{:x}\r\n", bytes.len())?;
     writer.write_all(bytes)?;
     writer.write_all(b"\r\n")?;

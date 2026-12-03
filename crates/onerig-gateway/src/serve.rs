@@ -2,21 +2,22 @@
 //! (design sections 4.3, 5 and 7).
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::body;
-use crate::config::{self, Api, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
+use crate::config::{self, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
 use crate::reply::{self, Refusal, refusal};
 use crate::route::{self, Endpoint, Shape};
+use crate::state;
 use crate::upstream::upstream_headers;
 
+use failover::Ending;
 pub use stream::StreamEnd;
-use stream::{end_word, stream_back, write_head};
+use stream::write_whole;
 
 /// The headers an upstream's answer may pass back to the harness.
 const PASSED_RESPONSE: [&str; 5] = [
@@ -33,6 +34,9 @@ pub struct Limits {
     pub connect: Duration,
     pub headers: Duration,
     pub idle: Duration,
+    /// The whole time before the first event reaches the harness, over every
+    /// member tried (design section 4.3).
+    pub first_event: Duration,
     pub max_body: usize,
     pub max_requests: usize,
 }
@@ -43,6 +47,7 @@ impl Default for Limits {
             connect: Duration::from_secs(10),
             headers: Duration::from_secs(90),
             idle: Duration::from_secs(300),
+            first_event: Duration::from_secs(180),
             max_body: crate::admit::MAX_BODY,
             max_requests: 32,
         }
@@ -74,6 +79,17 @@ struct Shared {
     limits: Limits,
     agents: BTreeMap<String, ureq::Agent>,
     in_flight: AtomicUsize,
+    states: Mutex<state::States>,
+}
+
+impl Shared {
+    /// The key and member states; the lock is never held across a network
+    /// call (design section 10).
+    fn states(&self) -> MutexGuard<'_, state::States> {
+        self.states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 struct InFlight<'a> {
@@ -120,6 +136,7 @@ pub fn start(
         limits,
         agents,
         in_flight: AtomicUsize::new(0),
+        states: Mutex::new(state::States::default()),
     });
     let server = Arc::new(server);
     let accepting = Arc::clone(&server);
@@ -254,11 +271,11 @@ fn agent_for(upstream: &Upstream, limits: &Limits) -> std::io::Result<ureq::Agen
 
 fn handle(shared: Arc<Shared>, request: tiny_http::Request) {
     let started = Instant::now();
-    let (status, group, upstream, end) = serve_request(&shared, request);
+    let (status, group, upstream, ending) = serve_request(&shared, request);
     println!(
         "{} UTC {group} {upstream} {status} {} {}ms",
         utc_time(),
-        end_word(end.as_ref()),
+        failover::word(&ending),
         started.elapsed().as_millis()
     );
 }
@@ -278,54 +295,71 @@ struct Inbound<'a> {
 fn serve_request(
     shared: &Shared,
     mut request: tiny_http::Request,
-) -> (u16, String, String, Option<StreamEnd>) {
+) -> (u16, String, String, Ending) {
+    let started = Instant::now();
     let inbound = match accept(shared, &mut request) {
         Ok(inbound) => inbound,
         Err((shape, refusal)) => {
             let status = refusal.status;
             refuse(request, shape, &refusal);
-            return (status, "-".into(), "-".into(), None);
+            return (status, "-".into(), "-".into(), Ending::PassedOn);
         }
     };
-    let Some((member, upstream, key)) = first_keyed_member(shared, inbound.group) else {
+    let group = inbound.group.name.clone();
+    let keyed = failover::keyed_members(shared, inbound.group);
+    if keyed.is_empty() {
         let no_member = refusal(
             429,
-            format!(
-                "onerig-gateway: group {} has no member with a key",
-                inbound.group.name
-            ),
+            format!("onerig-gateway: group {group} has no member with a key"),
         );
         refuse(request, inbound.shape, &no_member);
-        return (429, inbound.group.name.clone(), "-".into(), None);
-    };
-    let response = match send(shared, &inbound, member, upstream, key) {
+        return (429, group, "-".into(), Ending::PassedOn);
+    }
+    let ready = failover::ready_candidates(shared, &keyed, now_ms());
+    if ready.is_empty() {
+        let status = failover::group_answer(shared, &inbound, &keyed, now_ms(), request);
+        return (status, group, "-".into(), Ending::GroupOut);
+    }
+    if inbound.endpoint == Endpoint::CountTokens {
+        return count_tokens(shared, inbound, &ready[0], request, group);
+    }
+    let (status, upstream, ending) =
+        failover::run(shared, &inbound, &keyed, &ready, request, started);
+    (status, group, upstream, ending)
+}
+
+/// `count_tokens` goes to the first ready member and passes its answer back
+/// whatever it is: no verdict, no fail-over (design sections 4.2 and 4.4).
+fn count_tokens(
+    shared: &Shared,
+    inbound: Inbound<'_>,
+    candidate: &failover::Candidate<'_>,
+    request: tiny_http::Request,
+    group: String,
+) -> (u16, String, String, Ending) {
+    let upstream = candidate.upstream.name.clone();
+    let response = match send(
+        shared,
+        &inbound,
+        &candidate.member,
+        &candidate.upstream,
+        candidate.key,
+    ) {
         Ok(response) => response,
         Err(refusal) => {
             let status = refusal.status;
             refuse(request, inbound.shape, &refusal);
-            return (
-                status,
-                inbound.group.name.clone(),
-                upstream.name.clone(),
-                None,
-            );
+            return (status, group, upstream, Ending::PassedOn);
         }
     };
-    let shape = inbound.endpoint.shape();
-    let (status, end) = pass_back(
+    let status = pass_back(
         request,
         response,
-        shape,
-        inbound.endpoint.api(),
-        upstream,
+        inbound.shape,
+        &candidate.upstream,
         &shared.limits,
     );
-    (
-        status,
-        inbound.group.name.clone(),
-        upstream.name.clone(),
-        end,
-    )
+    (status, group, upstream, Ending::PassedOn)
 }
 
 fn accept<'a>(
@@ -362,26 +396,6 @@ fn accept<'a>(
     })
 }
 
-fn first_keyed_member<'a>(
-    shared: &'a Shared,
-    group: &'a Group,
-) -> Option<(&'a Member, &'a Upstream, Option<&'a str>)> {
-    for member in &group.members {
-        let Some(upstream) = shared.config.upstreams.get(&member.upstream) else {
-            continue;
-        };
-        let key = match upstream.key_env.as_deref() {
-            None => None,
-            Some(variable) => match shared.keys.by_env.get(variable) {
-                Some(key) => Some(key.as_str()),
-                None => continue,
-            },
-        };
-        return Some((member, upstream, key));
-    }
-    None
-}
-
 fn send(
     shared: &Shared,
     inbound: &Inbound<'_>,
@@ -413,44 +427,27 @@ fn send(
     })
 }
 
+/// `count_tokens`' answer, read whole and sent with its length (design
+/// section 4.3: a non-streamed answer).
 fn pass_back(
     request: tiny_http::Request,
-    mut response: ureq::http::Response<ureq::Body>,
+    response: ureq::http::Response<ureq::Body>,
     shape: Shape,
-    api: Api,
     upstream: &Upstream,
     limits: &Limits,
-) -> (u16, Option<StreamEnd>) {
+) -> u16 {
     let status = response.status().as_u16();
     let headers = passed_response_headers(response.headers());
-    if is_event_stream(response.headers()) {
-        let (status, end) = stream_back(
-            request,
-            &mut response,
-            status,
-            &headers,
-            api,
-            &upstream.name,
-            shape,
-        );
-        return (status, Some(end));
-    }
-    let status = match read_answer(response, upstream, limits.max_body) {
-        Ok(bytes) => {
-            let mut writer = request.into_writer();
-            if write_head(&mut writer, status, &headers, Some(bytes.len())).is_ok() {
-                let _ = writer.write_all(&bytes);
-                let _ = writer.flush();
-            }
+    match read_answer(response, upstream, limits.max_body) {
+        Ok(body) => {
+            write_whole(request, status, &headers, &body);
             status
         }
         Err(refusal) => {
-            let status = refusal.status;
             refuse(request, shape, &refusal);
-            status
+            refusal.status
         }
-    };
-    (status, None)
+    }
 }
 
 fn read_answer(
@@ -575,8 +572,16 @@ fn utc_time() -> String {
     crate::state::clock(seconds)
 }
 
+/// The time in milliseconds since the Unix epoch.
+pub(super) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+mod failover;
 mod stream;
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests;

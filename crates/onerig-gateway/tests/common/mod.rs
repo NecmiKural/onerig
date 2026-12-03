@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onerig_gateway::config::{Api, GatewayConfig, Group, KeyHeader, Keys, Member, Proxy, Upstream};
 use onerig_gateway::serve::{self, Limits, Running};
@@ -43,11 +43,12 @@ pub enum Reply {
         pieces: Vec<Vec<u8>>,
     },
     /// An event stream whose body is a `Read` the test controls: pieces go
-    /// down `commands`, and `pulled` counts the pieces read so far.
+    /// down `commands`, and `ended` counts the bodies that have ended (the
+    /// commands ran out or the gateway stopped reading).
     Controlled {
         content_type: String,
         commands: Arc<Mutex<Receiver<Command>>>,
-        pulled: Arc<AtomicUsize>,
+        ended: Arc<AtomicUsize>,
     },
 }
 
@@ -65,13 +66,47 @@ pub enum Command {
 /// A controlled event-stream reply and the sender that drives it.
 pub fn controlled_stream() -> (Sender<Command>, Reply, Arc<AtomicUsize>) {
     let (sender, receiver) = channel();
-    let pulled = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(AtomicUsize::new(0));
     let reply = Reply::Controlled {
         content_type: "text/event-stream".to_string(),
         commands: Arc::new(Mutex::new(receiver)),
-        pulled: Arc::clone(&pulled),
+        ended: Arc::clone(&ended),
     };
-    (sender, reply, pulled)
+    (sender, reply, ended)
+}
+
+/// A thread that sends a tick event every 50 ms until the flag is set or a
+/// send fails.
+pub fn produce_ticks(sender: Sender<Command>) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if sender
+                    .send(Command::Data(b"data: tick\n\n".to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    (stop, thread)
+}
+
+/// Waits until a controlled body has ended: the gateway closed the
+/// upstream connection, so whatever it does when a stream ends has run.
+pub fn wait_until_ended(ended: &AtomicUsize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ended.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the fake kept producing after the harness left"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl Reply {
@@ -104,7 +139,6 @@ impl Reply {
 
 struct ControlledReader {
     commands: Arc<Mutex<Receiver<Command>>>,
-    pulled: Arc<AtomicUsize>,
     pending: Vec<u8>,
     at: usize,
 }
@@ -118,10 +152,7 @@ impl Read for ControlledReader {
             self.pending.clear();
             self.at = 0;
             match self.commands.lock().unwrap().recv() {
-                Ok(Command::Data(data)) => {
-                    self.pulled.fetch_add(1, Ordering::SeqCst);
-                    self.pending = data;
-                }
+                Ok(Command::Data(data)) => self.pending = data,
                 Ok(Command::Pause(duration)) => std::thread::sleep(duration),
                 Ok(Command::End) | Err(_) => return Ok(0),
             }
@@ -210,7 +241,7 @@ impl Fake {
                     Reply::Controlled {
                         content_type,
                         commands,
-                        pulled,
+                        ended,
                     } => {
                         let mut writer = request.into_writer();
                         let _ = write!(
@@ -219,7 +250,6 @@ impl Fake {
                         );
                         let mut reader = ControlledReader {
                             commands,
-                            pulled,
                             pending: Vec::new(),
                             at: 0,
                         };
@@ -241,6 +271,7 @@ impl Fake {
                         }
                         let _ = writer.write_all(b"0\r\n\r\n");
                         let _ = writer.flush();
+                        ended.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }
