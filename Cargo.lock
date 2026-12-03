@@ -1035,8 +1035,12 @@ dependencies = [
  "getrandom 0.3.4",
  "onerig-core",
  "serde",
+ "serde_json",
+ "subtle",
  "tempfile",
+ "tiny_http",
  "toml",
+ "ureq",
 ]
 
 [[package]]
