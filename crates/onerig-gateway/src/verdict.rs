@@ -156,7 +156,8 @@ fn rate_limit_until(headers: &[(String, String)], now_ms: u64) -> u64 {
     now_ms.saturating_add(RATE_LIMIT_DEFAULT_MS)
 }
 
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+/// The value of a header (names are lowercase), if it is there.
+pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(key, _)| key == name)

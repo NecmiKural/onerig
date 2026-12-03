@@ -1036,6 +1036,7 @@ dependencies = [
  "onerig-core",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tempfile",
  "tiny_http",

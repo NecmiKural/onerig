@@ -7,6 +7,7 @@ pub mod body;
 pub mod check;
 pub mod cli;
 pub mod config;
+pub mod conversation;
 pub mod reply;
 pub mod route;
 pub mod serve;
