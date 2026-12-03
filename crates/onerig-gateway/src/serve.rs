@@ -278,13 +278,20 @@ pub fn launch(
     })
 }
 
-/// The `serve` subcommand: launches the server, prints its lines and waits.
+/// The `serve` subcommand: watches for a quit signal, launches the server,
+/// prints its lines and waits. The signals are watched before the server
+/// starts, so one that comes while it starts still stops it cleanly.
 pub fn command(given: Option<PathBuf>) -> u8 {
+    let quit = Halt::new();
+    if let Err(error) = watch_signals(&quit) {
+        eprintln!("onerig-gateway: cannot watch signals: {error}");
+        return 1;
+    }
     finish(
         launch(given, onerig_core::worktree::env_data_home(), |name| {
             std::env::var(name).ok()
         }),
-        wait_for_quit,
+        |running| wait_for_quit(&quit, running),
     )
 }
 
@@ -312,13 +319,9 @@ fn print(launched: &Launched) {
     }
 }
 
-fn wait_for_quit(running: Running) -> u8 {
-    let quit = Halt::new();
-    if let Err(error) = watch_signals(&quit) {
-        eprintln!("onerig-gateway: cannot watch signals: {error}");
-        return 1;
-    }
-    wait_until_set(&quit);
+/// Waits for a quit signal, then stops the server cleanly (design section 6).
+fn wait_for_quit(quit: &Halt, running: Running) -> u8 {
+    wait_until_set(quit);
     running.stop();
     0
 }
