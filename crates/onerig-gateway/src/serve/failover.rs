@@ -14,7 +14,8 @@ use super::stream::{
     self, Held, StreamEnd, end_chunks, end_word, write_chunk, write_head, write_whole,
 };
 use super::{
-    Inbound, Shared, header, is_event_stream, passed_response_headers, read_answer, refuse, send,
+    Inbound, Shared, Unread, header, is_event_stream, passed_response_headers, read_answer, refuse,
+    send,
 };
 
 /// One member that has its key, with the id its state is kept under.
@@ -307,8 +308,10 @@ fn attempt(
     let status = response.status().as_u16();
     let headers = passed_response_headers(response.headers());
     if !(200..=299).contains(&status) {
-        let answer = read_answer(response, upstream, shared.limits.max_body);
-        return whole_or_failed(answer, status, headers, &candidate.member.model, now_ms);
+        return match read_answer(response, upstream, shared.limits.max_body) {
+            Ok(body) => whole_or_failed(body, status, headers, &candidate.member.model, now_ms),
+            Err(unread) => unread_answer(unread),
+        };
     }
     if !is_event_stream(response.headers()) {
         return match read_answer(response, upstream, shared.limits.max_body) {
@@ -321,11 +324,7 @@ fn attempt(
                 }),
                 ending: Ending::PassedOn,
             },
-            Err(refusal) => Attempt::Done {
-                status: refusal.status,
-                answer: Some(Answer::Refusal(refusal)),
-                ending: Ending::PassedOn,
-            },
+            Err(unread) => unread_answer(unread),
         };
     }
     streamed(shared, candidate, response, status, headers, request, kept)
@@ -333,22 +332,12 @@ fn attempt(
 
 /// A non-2xx answer: failed over when its verdict says so, else passed on.
 fn whole_or_failed(
-    answer: Result<Vec<u8>, Refusal>,
+    body: Vec<u8>,
     status: u16,
     headers: Vec<(String, String)>,
     model: &str,
     now_ms: u64,
 ) -> Attempt {
-    let body = match answer {
-        Ok(body) => body,
-        Err(refusal) => {
-            return Attempt::Done {
-                status: refusal.status,
-                answer: Some(Answer::Refusal(refusal)),
-                ending: Ending::PassedOn,
-            };
-        }
-    };
     let verdict = verdict::of_status(status, &headers, &body, model, now_ms);
     let answer = Answer::Whole {
         status,
@@ -363,6 +352,23 @@ fn whole_or_failed(
             answer: Some(answer),
             ending: Ending::PassedOn,
         }
+    }
+}
+
+/// An answer that could not be read whole after its headers: a failed read
+/// cools the member and moves on, an answer over the size limit is passed on
+/// as a refusal.
+fn unread_answer(unread: Unread) -> Attempt {
+    match unread {
+        Unread::Failed(refusal) => Attempt::Failed {
+            verdict: verdict::of_transport_error(),
+            answer: Answer::Refusal(refusal),
+        },
+        Unread::TooLarge(refusal) => Attempt::Done {
+            status: refusal.status,
+            answer: Some(Answer::Refusal(refusal)),
+            ending: Ending::PassedOn,
+        },
     }
 }
 
