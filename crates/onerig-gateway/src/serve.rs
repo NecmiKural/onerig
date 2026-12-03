@@ -427,6 +427,20 @@ fn send(
     })
 }
 
+/// Why an answer could not be read whole: too large, or the read failed.
+pub(super) enum Unread {
+    TooLarge(Refusal),
+    Failed(Refusal),
+}
+
+impl Unread {
+    pub(super) fn into_refusal(self) -> Refusal {
+        match self {
+            Self::TooLarge(refusal) | Self::Failed(refusal) => refusal,
+        }
+    }
+}
+
 /// `count_tokens`' answer, read whole and sent with its length (design
 /// section 4.3: a non-streamed answer).
 fn pass_back(
@@ -443,7 +457,8 @@ fn pass_back(
             write_whole(request, status, &headers, &body);
             status
         }
-        Err(refusal) => {
+        Err(unread) => {
+            let refusal = unread.into_refusal();
             refuse(request, shape, &refusal);
             refusal.status
         }
@@ -454,7 +469,7 @@ fn read_answer(
     mut response: ureq::http::Response<ureq::Body>,
     upstream: &Upstream,
     max_body: usize,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<u8>, Unread> {
     match response
         .body_mut()
         .with_config()
@@ -462,20 +477,20 @@ fn read_answer(
         .read_to_vec()
     {
         Ok(bytes) => Ok(bytes),
-        Err(ureq::Error::BodyExceedsLimit(_)) => Err(refusal(
+        Err(ureq::Error::BodyExceedsLimit(_)) => Err(Unread::TooLarge(refusal(
             502,
             format!(
                 "onerig-gateway: the answer of {} is too large",
                 upstream.name
             ),
-        )),
-        Err(error) => Err(refusal(
+        ))),
+        Err(error) => Err(Unread::Failed(refusal(
             502,
             format!(
                 "onerig-gateway: {} could not be reached ({error})",
                 upstream.name
             ),
-        )),
+        ))),
     }
 }
 

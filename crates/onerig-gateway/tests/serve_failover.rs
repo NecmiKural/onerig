@@ -1,6 +1,6 @@
 //! Fail-over across a group's members, the states it leaves behind, the
-//! starred rows, `count_tokens`, the time cap and an error later in a stream
-//! (design sections 4.2, 4.3, 4.4 and 4.5).
+//! starred rows, `count_tokens`, the time cap, an answer that stalls and an
+//! error later in a stream (design sections 4.2, 4.3, 4.4 and 4.5).
 
 mod common;
 
@@ -412,6 +412,82 @@ fn the_time_before_the_first_event_is_capped_across_members() {
 
     assert_eq!(status, 503);
     assert_eq!(body, b"slow 503");
+    assert_eq!(a.records().len(), 1);
+    assert!(b.records().is_empty());
+}
+
+#[test]
+fn a_non_streamed_answer_that_stalls_moves_the_request_to_the_next_member() {
+    let (sender, mut reply, _ended) = controlled_stream();
+    if let Reply::Controlled { content_type, .. } = &mut reply {
+        *content_type = "application/json".to_string();
+    }
+    sender
+        .send(Command::Data(br#"{"partial":"#.to_vec()))
+        .unwrap();
+    sender.send(Command::Pause(Duration::from_secs(3))).unwrap();
+    sender.send(Command::End).unwrap();
+    let a = Fake::start(move |_| reply.clone());
+    let b = Fake::start(|_| Reply::plain(200, b"second".to_vec()));
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let gateway = Gateway::start_with(
+        gateway_config(
+            "127.0.0.1:0",
+            vec![
+                upstream_named("a", Api::Messages, &a, KeyHeader::XApiKey),
+                upstream_named("b", Api::Messages, &b, KeyHeader::XApiKey),
+            ],
+            vec![group("g", Api::Messages, &[("a", "m-a"), ("b", "m-b")])],
+        ),
+        keys_for(&[("a", "key-a"), ("b", "key-b")]),
+        limits,
+    );
+
+    let (status, _, body) = send(&gateway, Api::Messages);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"second");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 1);
+
+    let (status, _, body) = send(&gateway, Api::Messages);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"second");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 2);
+}
+
+#[test]
+fn an_answer_over_the_size_limit_is_refused_without_trying_the_next_member() {
+    let a = Fake::start(|_| Reply::plain(200, vec![b'x'; 4096]));
+    let b = Fake::start(|_| Reply::plain(200, b"second".to_vec()));
+    let limits = Limits {
+        max_body: 32,
+        ..Limits::default()
+    };
+    let gateway = Gateway::start_with(
+        gateway_config(
+            "127.0.0.1:0",
+            vec![
+                upstream_named("a", Api::Messages, &a, KeyHeader::XApiKey),
+                upstream_named("b", Api::Messages, &b, KeyHeader::XApiKey),
+            ],
+            vec![group("g", Api::Messages, &[("a", "m-a"), ("b", "m-b")])],
+        ),
+        keys_for(&[("a", "key-a"), ("b", "key-b")]),
+        limits,
+    );
+
+    let (status, _, body) = send(&gateway, Api::Messages);
+
+    assert_eq!(status, 502);
+    assert!(
+        String::from_utf8_lossy(&body).contains("too large"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     assert_eq!(a.records().len(), 1);
     assert!(b.records().is_empty());
 }

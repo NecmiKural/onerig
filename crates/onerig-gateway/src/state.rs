@@ -65,13 +65,16 @@ impl States {
     /// `SPENT_RETRY_MS`. `KeyRefused`: refused. `RateLimited { until_ms }`:
     /// the member cooling until then. `Cool { Some(d) }`: cooling until now +
     /// d; `Cool { None }`: until restart. A member already cooling longer
-    /// keeps the longer time.
+    /// keeps the longer time. A refused key stays refused: a later spent
+    /// answer does not change it.
     pub fn apply(&mut self, key: &str, member: &MemberId, verdict: &Verdict, now_ms: u64) {
         match verdict {
             Verdict::Ready | Verdict::PassOn => {}
             Verdict::KeySpent => {
-                self.keys
-                    .insert(key.to_string(), KeyState::Spent(now_ms + SPENT_RETRY_MS));
+                if !matches!(self.keys.get(key), Some(KeyState::Refused)) {
+                    self.keys
+                        .insert(key.to_string(), KeyState::Spent(now_ms + SPENT_RETRY_MS));
+                }
             }
             Verdict::KeyRefused => {
                 self.keys.insert(key.to_string(), KeyState::Refused);
@@ -253,6 +256,18 @@ mod tests {
         assert!(!states.is_ready(&key_id(&a), &first, 0));
         assert!(!states.is_ready(&key_id(&b), &second, 0));
         assert_eq!(states.renews_at(&[(key_id(&b), second)], 0), None);
+    }
+
+    #[test]
+    fn a_refused_key_stays_refused_when_a_spent_answer_comes_later() {
+        let mut states = States::default();
+        let m = member("a", "m");
+
+        states.apply("A_KEY", &m, &Verdict::KeyRefused, 0);
+        states.apply("A_KEY", &m, &Verdict::KeySpent, 0);
+
+        assert!(!states.is_ready("A_KEY", &m, SPENT_RETRY_MS + 1));
+        assert!(states.all_refused(&["A_KEY".to_string()]));
     }
 
     #[test]
