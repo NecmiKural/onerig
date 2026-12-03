@@ -116,8 +116,8 @@ fn string_value(raw: &RawValue) -> Option<String> {
 /// anything else is empty.
 fn content_text(raw: &RawValue) -> String {
     match first_byte(raw) {
-        b'"' => string_value(raw).unwrap_or_default(),
-        b'[' => serde_json::from_str::<Vec<&RawValue>>(raw.get())
+        Some(b'"') => string_value(raw).unwrap_or_default(),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(raw.get())
             .unwrap_or_default()
             .iter()
             .map(|element| element_text(element))
@@ -130,8 +130,8 @@ fn content_text(raw: &RawValue) -> String {
 /// block's string `text`.
 fn element_text(raw: &RawValue) -> String {
     match first_byte(raw) {
-        b'"' => string_value(raw).unwrap_or_default(),
-        b'{' => serde_json::from_str::<Block<'_>>(raw.get())
+        Some(b'"') => string_value(raw).unwrap_or_default(),
+        Some(b'{') => serde_json::from_str::<Block<'_>>(raw.get())
             .ok()
             .and_then(|block| block.text)
             .and_then(string_value)
@@ -141,13 +141,8 @@ fn element_text(raw: &RawValue) -> String {
 }
 
 /// The first byte of a raw JSON value, past whitespace.
-fn first_byte(raw: &RawValue) -> u8 {
-    raw.get()
-        .trim_start()
-        .as_bytes()
-        .first()
-        .copied()
-        .unwrap_or(0)
+fn first_byte(raw: &RawValue) -> Option<u8> {
+    raw.get().trim_start().bytes().next()
 }
 
 /// The content text of the first item of `messages` whose role is one of
@@ -181,7 +176,7 @@ fn first_input_text(input: Option<&RawValue>) -> String {
     let Some(input) = input else {
         return String::new();
     };
-    if first_byte(input) == b'"' {
+    if first_byte(input) == Some(b'"') {
         return string_value(input).unwrap_or_default();
     }
     first_message_text(Some(input), &["user"])
