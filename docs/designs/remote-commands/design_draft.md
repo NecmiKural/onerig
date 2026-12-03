@@ -181,7 +181,7 @@ rest are listed in the text with their typed forms.
 A new helper `remote_offer(index, raw, text, choices)` in
 `chat/remote.rs` records the remote line, shows the text in the tab, makes
 the offer, sends one `Choices` to Telegram and the text with
-`n. <label>: <typed form>` lines to the web page (`push_outbound`). It does
+`<label>: <typed form>` lines to the web page (`push_outbound`). It does
 not go through `send_pushed`, so the phone does not get the text twice.
 
 `BotApi` (`telegram.rs:56`) gains `send_message(chat_id, text,
@@ -464,7 +464,8 @@ New tests:
 - The sender: `Choices` not merged with text, the keyboard on the last
   part of a long message, an `Answer` ahead of queued text, the queue
   drained on quit.
-- `remote_offer`: the phone gets one `Choices`, the web page numbered text.
+- `remote_offer`: the phone gets one `Choices`, the web page the text with
+  every choice's typed form.
 - Screen: `/new` targets the new tab and keeps the active one; a failed
   `/resume` tells the phone; `/resume` offers sessions date first and opens
   one; `/model worker opencode <model>` saves a revision and keeps the

@@ -480,6 +480,15 @@ impl WebState {
         self.offer.as_ref().map(|offer| offer.code().to_string())
     }
 
+    /// The queued outbound texts, for the screen's tests.
+    #[cfg(test)]
+    pub(crate) fn outbound_texts(&self) -> Vec<String> {
+        self.outbound
+            .iter()
+            .map(|numbered| numbered.text.clone())
+            .collect()
+    }
+
     /// A session without the pairing handshake, for the screen's tests.
     #[cfg(test)]
     pub(crate) fn test_session(&mut self, now: u64) -> String {

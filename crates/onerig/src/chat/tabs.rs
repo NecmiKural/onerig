@@ -543,6 +543,7 @@ impl Screen {
                 tab.chat.update_note.clone_from(&self.update_note);
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
+                self.clear_remote_offer();
             }
             Err(err) => self.say(&format!("{error}: {err}")),
         }
@@ -572,6 +573,7 @@ impl Screen {
         let was_target = index == self.remote_target;
         self.tabs[index].close();
         self.tabs.remove(index);
+        self.clear_remote_offer();
         if self.tabs.is_empty() {
             return CloseOutcome::Quit;
         }

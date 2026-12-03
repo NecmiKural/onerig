@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The environment variable that carries the bot token.
 pub(crate) const TOKEN_VARIABLE: &str = "ONERIG_TELEGRAM_TOKEN";
@@ -25,6 +25,9 @@ pub(crate) const MAX_OUTBOUND_CHARS: usize = 3500;
 
 /// A message is accepted only if it is no older than this.
 const MAX_AGE_MS: u64 = 60_000;
+
+/// Telegram allows `callback_data` no longer than this.
+const MAX_CALLBACK_BYTES: usize = 64;
 
 static TOKEN: OnceLock<Option<String>> = OnceLock::new();
 
@@ -144,16 +147,27 @@ pub(crate) enum Dropped {
     Stale,
     NoText,
     Malformed,
+    BadData,
 }
 
-/// An accepted update: the owner's text in the paired private chat.
+/// An accepted update: the owner's text in the paired private chat, or a tap
+/// on one of the buttons onerig sent there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Accepted {
-    pub(crate) update_id: i64,
-    pub(crate) chat_id: i64,
-    pub(crate) user_id: i64,
-    pub(crate) first_name: String,
-    pub(crate) text: String,
+pub(crate) enum Accepted {
+    Message {
+        update_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        first_name: String,
+        text: String,
+    },
+    Tap {
+        update_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        callback_id: String,
+        data: String,
+    },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
@@ -166,11 +180,86 @@ pub(crate) fn accept(
         .get("update_id")
         .and_then(Value::as_i64)
         .ok_or(Dropped::Malformed)?;
+    if update.get("message").is_none() {
+        let callback = update
+            .get("callback_query")
+            .and_then(Value::as_object)
+            .ok_or(Dropped::NoMessage)?;
+        return accept_tap(update_id, callback, config);
+    }
+    accept_message(update_id, update, config, now)
+}
+
+fn accept_message(
+    update_id: i64,
+    update: &Value,
+    config: &TelegramConfig,
+    now: u64,
+) -> std::result::Result<Accepted, Dropped> {
     let message = update
         .get("message")
         .and_then(Value::as_object)
         .ok_or(Dropped::NoMessage)?;
+    let chat_id = private_chat(message, config)?;
+    let (user_id, from) = paired_sender(message, config)?;
+    check_not_forwarded(message)?;
+    check_fresh(message, now)?;
+    let text = message
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(Dropped::NoText)?;
+    let first_name = from
+        .get("first_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(Accepted::Message {
+        update_id,
+        chat_id,
+        user_id,
+        first_name,
+        text: text.to_string(),
+    })
+}
 
+/// A tap on a button: the `callback_query` carries the message it belongs to.
+/// It has no date of its own, so there is no age check here.
+fn accept_tap(
+    update_id: i64,
+    callback: &serde_json::Map<String, Value>,
+    config: &TelegramConfig,
+) -> std::result::Result<Accepted, Dropped> {
+    let message = callback
+        .get("message")
+        .and_then(Value::as_object)
+        .ok_or(Dropped::NoMessage)?;
+    let chat_id = private_chat(message, config)?;
+    let from = callback.get("from").ok_or(Dropped::Malformed)?;
+    let user_id = check_sender(from, config)?;
+    let callback_id = callback
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(Dropped::Malformed)?;
+    let data = callback
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or(Dropped::BadData)?;
+    if data.len() > MAX_CALLBACK_BYTES {
+        return Err(Dropped::BadData);
+    }
+    Ok(Accepted::Tap {
+        update_id,
+        chat_id,
+        user_id,
+        callback_id: callback_id.to_string(),
+        data: data.to_string(),
+    })
+}
+
+fn private_chat(
+    message: &serde_json::Map<String, Value>,
+    config: &TelegramConfig,
+) -> std::result::Result<i64, Dropped> {
     let chat = message.get("chat").ok_or(Dropped::Malformed)?;
     if chat.get("type").and_then(Value::as_str) != Some("private") {
         return Err(Dropped::NotPrivate);
@@ -182,8 +271,20 @@ pub(crate) fn accept(
     if chat_id != config.chat_id {
         return Err(Dropped::WrongChat);
     }
+    Ok(chat_id)
+}
 
+fn paired_sender<'a>(
+    message: &'a serde_json::Map<String, Value>,
+    config: &TelegramConfig,
+) -> std::result::Result<(i64, &'a Value), Dropped> {
     let from = message.get("from").ok_or(Dropped::Malformed)?;
+    let user_id = check_sender(from, config)?;
+    Ok((user_id, from))
+}
+
+/// The paired owner, awake and not a bot.
+fn check_sender(from: &Value, config: &TelegramConfig) -> std::result::Result<i64, Dropped> {
     let user_id = from
         .get("id")
         .and_then(Value::as_i64)
@@ -196,13 +297,25 @@ pub(crate) fn accept(
         Some(true) => return Err(Dropped::FromBot),
         None => return Err(Dropped::Malformed),
     }
+    Ok(user_id)
+}
+
+fn check_not_forwarded(
+    message: &serde_json::Map<String, Value>,
+) -> std::result::Result<(), Dropped> {
     if message.contains_key("forward_origin") {
         return Err(Dropped::Forwarded);
     }
     if message.contains_key("via_bot") {
         return Err(Dropped::ViaBot);
     }
+    Ok(())
+}
 
+fn check_fresh(
+    message: &serde_json::Map<String, Value>,
+    now: u64,
+) -> std::result::Result<(), Dropped> {
     let date = message
         .get("date")
         .and_then(Value::as_u64)
@@ -210,23 +323,7 @@ pub(crate) fn accept(
     if now.abs_diff(date.saturating_mul(1000)) > MAX_AGE_MS {
         return Err(Dropped::Stale);
     }
-
-    let text = message
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or(Dropped::NoText)?;
-    let first_name = from
-        .get("first_name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Ok(Accepted {
-        update_id,
-        chat_id,
-        user_id,
-        first_name,
-        text: text.to_string(),
-    })
+    Ok(())
 }
 
 /// One command the phone may send, for the menu, `/help` and the parser.
@@ -275,8 +372,8 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
 pub(crate) enum RemoteCommand {
     Help,
     Status,
-    Tab(u32),
-    Go(String),
+    Tab(Option<u32>),
+    Go(Option<String>),
     Stop,
     Btw(String),
     Lane { lane: String, task: String },
@@ -306,13 +403,17 @@ fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
         return parse_bare(head);
     }
     match head {
-        "/tab" => match rest.parse::<u32>() {
-            Ok(number) if number >= 1 => RemoteCommand::Tab(number),
-            _ => refused(),
-        },
-        "/go" if is_proposal_id(rest) => RemoteCommand::Go(rest.to_string()),
+        "/tab" => parse_tab(rest),
+        "/go" if is_proposal_id(rest) => RemoteCommand::Go(Some(rest.to_string())),
         "/btw" => RemoteCommand::Btw(rest.to_string()),
         "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
+        _ => refused(),
+    }
+}
+
+fn parse_tab(rest: &str) -> RemoteCommand {
+    match rest.parse::<u32>() {
+        Ok(number) if number >= 1 => RemoteCommand::Tab(Some(number)),
         _ => refused(),
     }
 }
@@ -322,7 +423,9 @@ fn parse_bare(head: &str) -> RemoteCommand {
         "/status" => RemoteCommand::Status,
         "/stop" => RemoteCommand::Stop,
         "/help" => RemoteCommand::Help,
-        "/tab" | "/go" | "/btw" => usage_refusal(&head[1..]),
+        "/tab" => RemoteCommand::Tab(None),
+        "/go" => RemoteCommand::Go(None),
+        "/btw" => usage_refusal(&head[1..]),
         _ => refused(),
     }
 }
@@ -418,12 +521,85 @@ pub(crate) fn proposal_id() -> String {
         .collect()
 }
 
+/// At most this many choices get a button; the rest are listed in the text.
+pub(crate) const MAX_CHOICES: usize = 40;
+/// A tap on an older offer must not run its line late (design section 4.2).
+const OFFER_LIFETIME_MS: u64 = 10 * 60 * 1000;
+/// How many characters of a label one button shows.
+const MAX_LABEL_CHARS: usize = 40;
+
+/// Choices sent as buttons; a tap names the offer and a 1-based choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Offer {
+    pub(crate) id: String,
+    made_ms: u64,
+    lines: Vec<String>,
+}
+
+impl Offer {
+    pub(crate) fn new(lines: Vec<String>, now_ms: u64) -> Self {
+        Self {
+            id: proposal_id(),
+            made_ms: now_ms,
+            lines,
+        }
+    }
+
+    /// The typed line of the tapped choice, when `data` is "<this id> <n>", the
+    /// offer is under 10 minutes old and n is in 1..=lines.len().
+    pub(crate) fn honour(&self, data: &str, now_ms: u64) -> Option<String> {
+        if now_ms.saturating_sub(self.made_ms) >= OFFER_LIFETIME_MS {
+            return None;
+        }
+        let (id, number) = data.split_once(' ')?;
+        if id != self.id {
+            return None;
+        }
+        let number = number.parse::<usize>().ok()?;
+        let line = self.lines.get(number.checked_sub(1)?)?;
+        Some(line.clone())
+    }
+}
+
+/// The `reply_markup` for a message with buttons: two a row, labels cut to
+/// 40 characters, `callback_data` "<offer id> <n>" counted from 1.
+pub(crate) fn inline_keyboard(offer_id: &str, labels: &[String]) -> Value {
+    let buttons: Vec<Value> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let text: String = label.chars().take(MAX_LABEL_CHARS).collect();
+            json!({
+                "text": text,
+                "callback_data": format!("{offer_id} {}", index + 1),
+            })
+        })
+        .collect();
+    let rows: Vec<Value> = buttons
+        .chunks(2)
+        .map(|chunk| Value::Array(chunk.to_vec()))
+        .collect();
+    json!({ "inline_keyboard": rows })
+}
+
 /// A message for the sender thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outbound {
     Text {
         chat_id: i64,
         text: String,
+    },
+    /// A text with one button per choice of an offer.
+    Choices {
+        chat_id: i64,
+        text: String,
+        offer: String,
+        labels: Vec<String>,
+    },
+    /// The answer to a tap; `None` just stops the button spinning.
+    Answer {
+        callback_id: String,
+        text: Option<String>,
     },
     /// setMyCommands for a chat that has just paired (design section 3).
     Commands {
@@ -476,6 +652,21 @@ mod tests {
                 "chat": { "id": 700, "type": "private" },
                 "from": { "id": 800, "is_bot": false, "first_name": "Owner" },
                 "text": "/status"
+            }
+        })
+    }
+
+    fn tap() -> Value {
+        json!({
+            "update_id": 43,
+            "callback_query": {
+                "id": "cb1",
+                "from": { "id": 800, "is_bot": false, "first_name": "Owner" },
+                "message": {
+                    "message_id": 9,
+                    "chat": { "id": 700, "type": "private" }
+                },
+                "data": "abcd 1"
             }
         })
     }
@@ -667,7 +858,7 @@ mod tests {
         let accepted = accept(&update(), &telegram(), now_ms()).unwrap();
         assert_eq!(
             accepted,
-            Accepted {
+            Accepted::Message {
                 update_id: 42,
                 chat_id: 700,
                 user_id: 800,
@@ -678,13 +869,132 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_tap_carries_the_owner_and_callback() {
+        let accepted = accept(&tap(), &telegram(), now_ms()).unwrap();
+        assert_eq!(
+            accepted,
+            Accepted::Tap {
+                update_id: 43,
+                chat_id: 700,
+                user_id: 800,
+                callback_id: "cb1".to_string(),
+                data: "abcd 1".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_tap_data_of_exactly_the_limit_is_accepted() {
+        let data = "x".repeat(MAX_CALLBACK_BYTES);
+        let mut update = tap();
+        update["callback_query"]["data"] = json!(data);
+        assert_eq!(data.len(), 64);
+
+        match accept(&update, &telegram(), now_ms()).unwrap() {
+            Accepted::Tap { data: accepted, .. } => assert_eq!(accepted, data),
+            other => panic!("expected a tap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_tap_rule_drops_its_tap() {
+        let config = telegram();
+
+        let mut other_user = tap();
+        other_user["callback_query"]["from"]["id"] = json!(801);
+        assert_eq!(
+            accept(&other_user, &config, now_ms()).unwrap_err(),
+            Dropped::WrongUser
+        );
+
+        let mut other_chat = tap();
+        other_chat["callback_query"]["message"]["chat"]["id"] = json!(701);
+        assert_eq!(
+            accept(&other_chat, &config, now_ms()).unwrap_err(),
+            Dropped::WrongChat
+        );
+
+        let mut group = tap();
+        group["callback_query"]["message"]["chat"]["type"] = json!("group");
+        assert_eq!(
+            accept(&group, &config, now_ms()).unwrap_err(),
+            Dropped::NotPrivate
+        );
+
+        let mut bot = tap();
+        bot["callback_query"]["from"]["is_bot"] = json!(true);
+        assert_eq!(
+            accept(&bot, &config, now_ms()).unwrap_err(),
+            Dropped::FromBot
+        );
+
+        let mut no_bot_flag = tap();
+        no_bot_flag["callback_query"]["from"]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_bot");
+        assert_eq!(
+            accept(&no_bot_flag, &config, now_ms()).unwrap_err(),
+            Dropped::Malformed
+        );
+
+        let mut no_message = tap();
+        no_message["callback_query"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        assert_eq!(
+            accept(&no_message, &config, now_ms()).unwrap_err(),
+            Dropped::NoMessage
+        );
+
+        let mut inline_only = tap();
+        inline_only["callback_query"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        inline_only["callback_query"]["inline_message_id"] = json!("inline");
+        assert_eq!(
+            accept(&inline_only, &config, now_ms()).unwrap_err(),
+            Dropped::NoMessage
+        );
+
+        let mut long_data = tap();
+        long_data["callback_query"]["data"] = json!("x".repeat(65));
+        assert_eq!(
+            accept(&long_data, &config, now_ms()).unwrap_err(),
+            Dropped::BadData
+        );
+
+        let mut no_data = tap();
+        no_data["callback_query"]
+            .as_object_mut()
+            .unwrap()
+            .remove("data");
+        assert_eq!(
+            accept(&no_data, &config, now_ms()).unwrap_err(),
+            Dropped::BadData
+        );
+
+        let mut no_id = tap();
+        no_id["callback_query"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert_eq!(
+            accept(&no_id, &config, now_ms()).unwrap_err(),
+            Dropped::Malformed
+        );
+    }
+
+    #[test]
     fn the_allowlist_maps_as_designed() {
         let lanes = vec!["work".to_string()];
         assert_eq!(parse_command("/status", &lanes), RemoteCommand::Status);
-        assert_eq!(parse_command("/tab 2", &lanes), RemoteCommand::Tab(2));
+        assert_eq!(parse_command("/tab 2", &lanes), RemoteCommand::Tab(Some(2)));
         assert_eq!(
             parse_command("/go abcd", &lanes),
-            RemoteCommand::Go("abcd".to_string())
+            RemoteCommand::Go(Some("abcd".to_string()))
         );
         assert_eq!(parse_command("/stop", &lanes), RemoteCommand::Stop);
         assert_eq!(
@@ -804,14 +1114,64 @@ mod tests {
             parse_command("/btw", &lanes),
             RemoteCommand::Refused("usage: /btw <question>".to_string())
         );
+        assert_eq!(parse_command("/tab", &lanes), RemoteCommand::Tab(None));
+        assert_eq!(parse_command("/go", &lanes), RemoteCommand::Go(None));
+    }
+
+    #[test]
+    fn only_the_current_offers_choice_is_honoured() {
+        let made = now_ms();
+        let offer = Offer::new(vec!["/tab 1".to_string(), "/tab 2".to_string()], made);
+        let wrong = if offer.id == "aaaa" { "bbbb" } else { "aaaa" };
+
         assert_eq!(
-            parse_command("/tab", &lanes),
-            RemoteCommand::Refused("usage: /tab <n>".to_string())
+            offer.honour(&format!("{} 2", offer.id), made),
+            Some("/tab 2".to_string())
+        );
+        assert_eq!(offer.honour(&format!("{wrong} 2"), made), None);
+        assert_eq!(offer.honour(&format!("{} 0", offer.id), made), None);
+        assert_eq!(offer.honour(&format!("{} 3", offer.id), made), None);
+        assert_eq!(offer.honour(&format!("{} nope", offer.id), made), None);
+        assert_eq!(offer.honour(&format!("{}2", offer.id), made), None);
+        assert_eq!(
+            offer.honour(&format!("{} 2", offer.id), made + OFFER_LIFETIME_MS),
+            None
         );
         assert_eq!(
-            parse_command("/go", &lanes),
-            RemoteCommand::Refused("usage: /go <id>".to_string())
+            offer.honour(&format!("{} 2", offer.id), made + OFFER_LIFETIME_MS - 1),
+            Some("/tab 2".to_string())
         );
+    }
+
+    #[test]
+    fn the_keyboard_packs_two_buttons_a_row_and_cuts_labels() {
+        let labels = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+        let keyboard = inline_keyboard("abcd", &labels);
+        let rows = keyboard["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].as_array().unwrap().len(), 2);
+        assert_eq!(rows[1].as_array().unwrap().len(), 1);
+        assert_eq!(rows[0][0]["text"], json!("one"));
+        assert_eq!(rows[0][0]["callback_data"], json!("abcd 1"));
+        assert_eq!(rows[0][1]["text"], json!("two"));
+        assert_eq!(rows[0][1]["callback_data"], json!("abcd 2"));
+        assert_eq!(rows[1][0]["text"], json!("three"));
+        assert_eq!(rows[1][0]["callback_data"], json!("abcd 3"));
+
+        let long = vec!["x".repeat(50)];
+        let cut = inline_keyboard("abcd", &long);
+        assert_eq!(
+            cut["inline_keyboard"][0][0]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            40
+        );
+
+        let multi = vec!["é".repeat(50)];
+        let cut = inline_keyboard("abcd", &multi);
+        assert_eq!(cut["inline_keyboard"][0][0]["text"], json!("é".repeat(40)));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! No URL and no API error text ever leaves this module: the token sits in a
 //! private field and every failure is reduced to a kind.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::Outbound;
-use super::{PHONE_COMMANDS, PhoneCommand, split_outbound};
+use super::{PHONE_COMMANDS, PhoneCommand, inline_keyboard, split_outbound};
 
 /// Long-poll seconds Telegram should hold a request open.
 const POLL_TIMEOUT_SECS: u64 = 10;
@@ -52,14 +53,24 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// The two calls onerig makes. Tests supply a fake.
+/// The calls onerig makes. Tests supply a fake.
 pub(crate) trait BotApi {
     fn get_updates(
         &mut self,
         offset: Option<i64>,
         timeout_secs: u64,
     ) -> Result<Vec<Value>, ApiError>;
-    fn send_message(&mut self, chat_id: i64, text: &str) -> Result<(), ApiError>;
+    fn send_message(
+        &mut self,
+        chat_id: i64,
+        text: &str,
+        reply_markup: Option<&Value>,
+    ) -> Result<(), ApiError>;
+    fn answer_callback_query(
+        &mut self,
+        callback_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), ApiError>;
     fn set_my_commands(&mut self, chat_id: i64, commands: &[PhoneCommand]) -> Result<(), ApiError>;
 }
 
@@ -116,6 +127,24 @@ fn map_ureq_error(error: ureq::Error) -> ApiError {
     }
 }
 
+/// The `sendMessage` body; `reply_markup` is left out when there is none.
+fn send_message_payload(chat_id: i64, text: &str, reply_markup: Option<&Value>) -> Value {
+    let mut payload = json!({ "chat_id": chat_id, "text": text });
+    if let Some(reply_markup) = reply_markup {
+        payload["reply_markup"] = reply_markup.clone();
+    }
+    payload
+}
+
+/// The `answerCallbackQuery` body; `text` is left out when there is none.
+fn answer_callback_payload(callback_id: &str, text: Option<&str>) -> Value {
+    let mut payload = json!({ "callback_query_id": callback_id });
+    if let Some(text) = text {
+        payload["text"] = json!(text);
+    }
+    payload
+}
+
 impl BotApi for UreqBot {
     fn get_updates(
         &mut self,
@@ -124,7 +153,7 @@ impl BotApi for UreqBot {
     ) -> Result<Vec<Value>, ApiError> {
         let mut payload = json!({
             "timeout": timeout_secs,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         });
         if let Some(offset) = offset {
             payload["offset"] = json!(offset);
@@ -137,9 +166,29 @@ impl BotApi for UreqBot {
             .unwrap_or_default())
     }
 
-    fn send_message(&mut self, chat_id: i64, text: &str) -> Result<(), ApiError> {
-        self.call("sendMessage", &json!({ "chat_id": chat_id, "text": text }))?;
-        Ok(())
+    fn send_message(
+        &mut self,
+        chat_id: i64,
+        text: &str,
+        reply_markup: Option<&Value>,
+    ) -> Result<(), ApiError> {
+        self.call(
+            "sendMessage",
+            &send_message_payload(chat_id, text, reply_markup),
+        )
+        .map(|_| ())
+    }
+
+    fn answer_callback_query(
+        &mut self,
+        callback_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), ApiError> {
+        self.call(
+            "answerCallbackQuery",
+            &answer_callback_payload(callback_id, text),
+        )
+        .map(|_| ())
     }
 
     fn set_my_commands(&mut self, chat_id: i64, commands: &[PhoneCommand]) -> Result<(), ApiError> {
@@ -291,8 +340,8 @@ fn change_state(current: &mut &'static str, on_state: &mut dyn FnMut(&str), next
     }
 }
 
-/// Sends outbound messages, joining the ones already waiting and keeping at
-/// most one message per second.
+/// Sends outbound messages, answering taps first, joining the texts already
+/// waiting and keeping at most one message per second.
 pub(crate) fn run_sender(
     api: &mut dyn BotApi,
     rx: &Receiver<Outbound>,
@@ -300,51 +349,90 @@ pub(crate) fn run_sender(
     quit: &dyn Fn() -> bool,
 ) {
     let mut last_sent = None;
-    let mut pending = None;
+    let mut queue: VecDeque<Outbound> = VecDeque::new();
 
     loop {
         if quit() {
             return;
         }
-        let first = match pending.take() {
-            Some(outbound) => outbound,
-            None => match rx.try_recv() {
-                Ok(outbound) => outbound,
-                Err(TryRecvError::Empty) => {
-                    clock.sleep_ms(SENDER_IDLE_MS);
-                    continue;
-                }
-                Err(TryRecvError::Disconnected) => return,
-            },
+        if !fill_queue(rx, &mut queue) {
+            return;
+        }
+        if queue.is_empty() {
+            clock.sleep_ms(SENDER_IDLE_MS);
+            continue;
+        }
+        answer_queued(api, &mut queue);
+        let Some(front) = queue.pop_front() else {
+            continue;
         };
-        let (chat_id, first_text) = match first {
-            Outbound::Text { chat_id, text } => (chat_id, text),
-            Outbound::Commands { chat_id } => {
-                wait_for_slot(&mut last_sent, clock);
-                let _ = api.set_my_commands(chat_id, PHONE_COMMANDS);
-                last_sent = Some(clock.now_ms());
-                continue;
+        send_round(api, clock, &mut last_sent, &mut queue, front);
+    }
+}
+
+/// Moves everything waiting into the queue. False when the channel closed and
+/// nothing is left to send.
+fn fill_queue(rx: &Receiver<Outbound>, queue: &mut VecDeque<Outbound>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(outbound) => queue.push_back(outbound),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return !queue.is_empty(),
+        }
+    }
+}
+
+/// Answers every tap at once, before any text, without the one-a-second pace.
+fn answer_queued(api: &mut dyn BotApi, queue: &mut VecDeque<Outbound>) {
+    let mut remaining = VecDeque::with_capacity(queue.len());
+    for outbound in queue.drain(..) {
+        match outbound {
+            Outbound::Answer { callback_id, text } => {
+                let _ = api.answer_callback_query(&callback_id, text.as_deref());
             }
-        };
-        let (joined, next) = join_waiting_texts(rx, chat_id, first_text);
-        pending = next;
-        for part in split_outbound(&joined) {
-            wait_for_slot(&mut last_sent, clock);
-            let _ = api.send_message(chat_id, &part);
-            last_sent = Some(clock.now_ms());
+            other => remaining.push_back(other),
+        }
+    }
+    *queue = remaining;
+}
+
+fn send_round(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    queue: &mut VecDeque<Outbound>,
+    front: Outbound,
+) {
+    match front {
+        Outbound::Text { chat_id, text } => {
+            let joined = join_texts(queue, chat_id, text);
+            send_parts(api, clock, last_sent, chat_id, &joined, None);
+        }
+        Outbound::Choices {
+            chat_id,
+            text,
+            offer,
+            labels,
+        } => {
+            let keyboard = inline_keyboard(&offer, &labels);
+            send_parts(api, clock, last_sent, chat_id, &text, Some(&keyboard));
+        }
+        Outbound::Answer { callback_id, text } => {
+            let _ = api.answer_callback_query(&callback_id, text.as_deref());
+        }
+        Outbound::Commands { chat_id } => {
+            wait_for_slot(last_sent, clock);
+            let _ = api.set_my_commands(chat_id, PHONE_COMMANDS);
+            *last_sent = Some(clock.now_ms());
         }
     }
 }
 
 /// Joins the texts waiting for `chat_id`, stopping at anything else and
-/// handing it back for the next round.
-fn join_waiting_texts(
-    rx: &Receiver<Outbound>,
-    chat_id: i64,
-    first: String,
-) -> (String, Option<Outbound>) {
+/// leaving it for the next round.
+fn join_texts(queue: &mut VecDeque<Outbound>, chat_id: i64, first: String) -> String {
     let mut joined = first;
-    while let Ok(next) = rx.try_recv() {
+    while let Some(next) = queue.pop_front() {
         match next {
             Outbound::Text {
                 chat_id: next_chat,
@@ -355,10 +443,33 @@ fn join_waiting_texts(
                 }
                 joined.push_str(&text);
             }
-            other => return (joined, Some(other)),
+            other => {
+                queue.push_front(other);
+                break;
+            }
         }
     }
-    (joined, None)
+    joined
+}
+
+/// Splits a text into Telegram-sized messages, paced, with `markup` on the
+/// last part only.
+fn send_parts(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    chat_id: i64,
+    text: &str,
+    markup: Option<&Value>,
+) {
+    let parts = split_outbound(text);
+    let last = parts.len().saturating_sub(1);
+    for (index, part) in parts.iter().enumerate() {
+        wait_for_slot(last_sent, clock);
+        let markup = if index == last { markup } else { None };
+        let _ = api.send_message(chat_id, part, markup);
+        *last_sent = Some(clock.now_ms());
+    }
 }
 
 fn wait_for_slot(last_sent: &mut Option<u64>, clock: &dyn Clock) {
@@ -373,6 +484,7 @@ fn wait_for_slot(last_sent: &mut Option<u64>, clock: &dyn Clock) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::MAX_OUTBOUND_CHARS;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -399,6 +511,8 @@ mod tests {
         responses: VecDeque<Result<Vec<Value>, ApiError>>,
         calls: Vec<(Option<i64>, u64)>,
         sent: Vec<(i64, String)>,
+        markups: Vec<Option<Value>>,
+        answers: Vec<(String, Option<String>)>,
         commands: Vec<(i64, Vec<String>)>,
         fail_commands: bool,
         events: Vec<&'static str>,
@@ -413,6 +527,8 @@ mod tests {
                 responses: VecDeque::new(),
                 calls: Vec::new(),
                 sent: Vec::new(),
+                markups: Vec::new(),
+                answers: Vec::new(),
                 commands: Vec::new(),
                 fail_commands: false,
                 events: Vec::new(),
@@ -434,12 +550,30 @@ mod tests {
             self.responses.pop_front().unwrap_or(Ok(Vec::new()))
         }
 
-        fn send_message(&mut self, chat_id: i64, text: &str) -> Result<(), ApiError> {
+        fn send_message(
+            &mut self,
+            chat_id: i64,
+            text: &str,
+            reply_markup: Option<&Value>,
+        ) -> Result<(), ApiError> {
+            self.events.push("send");
             self.sent.push((chat_id, text.to_string()));
+            self.markups.push(reply_markup.cloned());
             self.sent_count.set(self.sent_count.get() + 1);
             if let (Some(next), Some(outbound)) = (self.next_on_send.pop_front(), &self.outbound) {
                 outbound.send(next).unwrap();
             }
+            Ok(())
+        }
+
+        fn answer_callback_query(
+            &mut self,
+            callback_id: &str,
+            text: Option<&str>,
+        ) -> Result<(), ApiError> {
+            self.events.push("answer");
+            self.answers
+                .push((callback_id.to_string(), text.map(str::to_string)));
             Ok(())
         }
 
@@ -730,6 +864,36 @@ mod tests {
     }
 
     #[test]
+    fn the_send_message_payload_carries_only_what_was_given() {
+        assert_eq!(
+            send_message_payload(7, "hi", None),
+            json!({ "chat_id": 7, "text": "hi" })
+        );
+
+        let keyboard = json!({ "inline_keyboard": [] });
+        assert_eq!(
+            send_message_payload(7, "hi", Some(&keyboard)),
+            json!({
+                "chat_id": 7,
+                "text": "hi",
+                "reply_markup": { "inline_keyboard": [] },
+            })
+        );
+    }
+
+    #[test]
+    fn the_answer_callback_payload_carries_only_what_was_given() {
+        assert_eq!(
+            answer_callback_payload("cb", None),
+            json!({ "callback_query_id": "cb" })
+        );
+        assert_eq!(
+            answer_callback_payload("cb", Some("toast")),
+            json!({ "callback_query_id": "cb", "text": "toast" })
+        );
+    }
+
+    #[test]
     fn states_and_errors_never_contain_the_token() {
         const TOKEN: &str = "987654:test-secret-token";
         let _bot = UreqBot::new(TOKEN);
@@ -805,5 +969,112 @@ mod tests {
 
         assert_eq!(api.sent.len(), 3);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000, 1_000]);
+    }
+
+    #[test]
+    fn an_answer_queued_after_texts_is_sent_first_and_without_a_sleep() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 1,
+            text: "one".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Text {
+            chat_id: 2,
+            text: "two".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Answer {
+            callback_id: "cb1".to_string(),
+            text: Some("that list is old".to_string()),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit);
+
+        assert_eq!(
+            api.answers,
+            vec![("cb1".to_string(), Some("that list is old".to_string()))]
+        );
+        assert_eq!(api.events, vec!["answer", "send", "send"]);
+        assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    #[test]
+    fn choices_between_texts_is_sent_alone_and_not_joined_across() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            text: "before".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Choices {
+            chat_id: 700,
+            text: "choose".to_string(),
+            offer: "abcd".to_string(),
+            labels: vec!["one".to_string(), "two".to_string()],
+        })
+        .unwrap();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            text: "after".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 3
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit);
+
+        assert_eq!(
+            api.sent,
+            vec![
+                (700, "before".to_string()),
+                (700, "choose".to_string()),
+                (700, "after".to_string()),
+            ]
+        );
+        let keyboard = inline_keyboard("abcd", &["one".to_string(), "two".to_string()]);
+        assert_eq!(api.markups, vec![None, Some(keyboard), None]);
+    }
+
+    #[test]
+    fn choices_put_the_keyboard_on_the_last_part_only() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        let labels = vec!["only".to_string()];
+        tx.send(Outbound::Choices {
+            chat_id: 700,
+            text: "x".repeat(MAX_OUTBOUND_CHARS + 10),
+            offer: "abcd".to_string(),
+            labels: labels.clone(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 1
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit);
+
+        assert_eq!(api.sent.len(), 2);
+        assert_eq!(api.markups.first(), Some(&None));
+        assert_eq!(
+            api.markups.last(),
+            Some(&Some(inline_keyboard("abcd", &labels)))
+        );
     }
 }

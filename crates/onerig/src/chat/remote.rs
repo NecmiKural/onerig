@@ -20,10 +20,18 @@ use crate::remote::pairing::{PairResult, Pairing};
 use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
 };
-use crate::remote::{self, Outbound, PHONE_COMMANDS, RemoteCommand, RemoteConfig, TelegramConfig};
+use crate::remote::{
+    self, Accepted, MAX_CHOICES, Offer, Outbound, PHONE_COMMANDS, RemoteCommand, RemoteConfig,
+    TelegramConfig,
+};
 
 /// What to do when the bot token is missing: onerig reads it only at start.
 const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it only at start, so quit and start onerig with your bot token in it (README: Remote control).";
+
+/// The toast for a tap whose list is no longer the current one.
+const OLD_TAP: &str = "that list is old; send the command again";
+/// The toast for a tap that arrives during a raw session.
+const PAUSED_TAP: &str = "remote control is paused";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RemoteStatus {
@@ -52,6 +60,8 @@ pub(super) struct RemoteControl {
     state_rx: Receiver<String>,
     out_tx: Sender<Outbound>,
     out_rx: Option<Receiver<Outbound>>,
+    /// The buttons last sent to the phone; a tap names it and a choice.
+    pub(super) offer: Option<Offer>,
     stop: Arc<AtomicBool>,
     _threads: Vec<JoinHandle<()>>,
     pub(super) web: Option<WebControl>,
@@ -182,6 +192,7 @@ impl Screen {
             state_rx,
             out_tx,
             out_rx: Some(out_rx),
+            offer: None,
             stop,
             _threads: Vec::new(),
             web: None,
@@ -363,7 +374,10 @@ impl Screen {
                         RemoteStatus::Unpaired
                     };
                 }
-                STATE_RETRYING => remote.status = RemoteStatus::Retrying,
+                STATE_RETRYING => {
+                    remote.status = RemoteStatus::Retrying;
+                    remote.offer = None;
+                }
                 other => {
                     remote.status = RemoteStatus::Stopped(other.to_string());
                     remote.stop.store(true, Ordering::Relaxed);
@@ -399,18 +413,65 @@ impl Screen {
             return;
         };
         match remote::accept(&update, &telegram, now_ms()) {
-            Ok(accepted) => {
+            Ok(Accepted::Message {
+                first_name, text, ..
+            }) => {
                 if let Some(remote) = &mut self.remote {
-                    remote.first_name = Some(accepted.first_name);
+                    remote.first_name = Some(first_name);
                 }
-                let command = remote::parse_command(&accepted.text, &telegram.lanes);
-                self.handle_remote_command(command, &accepted.text);
+                let command = remote::parse_command(&text, &telegram.lanes);
+                self.handle_remote_command(command, &text);
             }
+            Ok(Accepted::Tap {
+                callback_id, data, ..
+            }) => self.handle_remote_tap(callback_id, data),
             Err(_) => {
                 if let Some(remote) = &mut self.remote {
                     remote.ignored += 1;
                 }
             }
+        }
+    }
+
+    /// A tap on a button: answered at once, then its typed line runs exactly
+    /// as if it had been typed (design sections 4.2 and 4.3).
+    fn handle_remote_tap(&mut self, callback_id: String, data: String) {
+        if self.declining_remote {
+            self.queue_answer(callback_id, Some(PAUSED_TAP.to_string()));
+            return;
+        }
+        let Some(line) = self.take_offer_line(&data) else {
+            self.queue_answer(callback_id, Some(OLD_TAP.to_string()));
+            return;
+        };
+        self.queue_answer(callback_id, None);
+        let lanes = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.config.telegram.as_ref())
+            .map(|telegram| telegram.lanes.clone())
+            .unwrap_or_default();
+        let command = remote::parse_command(&line, &lanes);
+        self.handle_remote_command(command, &line);
+    }
+
+    /// The typed line of a tap on the current offer, clearing it when honoured.
+    fn take_offer_line(&mut self, data: &str) -> Option<String> {
+        let remote = self.remote.as_mut()?;
+        let line = remote.offer.as_ref()?.honour(data, now_ms())?;
+        remote.offer = None;
+        Some(line)
+    }
+
+    fn queue_answer(&self, callback_id: String, text: Option<String>) {
+        if let Some(remote) = &self.remote {
+            let _ = remote.out_tx.send(Outbound::Answer { callback_id, text });
+        }
+    }
+
+    pub(super) fn clear_remote_offer(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            remote.offer = None;
         }
     }
 
@@ -508,6 +569,10 @@ impl Screen {
             self.remote_submit(index, raw, &line);
             return;
         }
+        self.dispatch_remote_command(index, command, raw);
+    }
+
+    fn dispatch_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
         match command {
             RemoteCommand::Help => {
                 self.remote_record_and_answer(index, raw, &remote::help_text());
@@ -516,8 +581,8 @@ impl Screen {
                 let answer = self.remote_status_text();
                 self.remote_record_and_answer(index, raw, &answer);
             }
-            RemoteCommand::Tab(number) => self.handle_remote_tab(index, raw, number),
-            RemoteCommand::Go(id) => self.handle_remote_go(index, raw, &id),
+            RemoteCommand::Tab(number) => self.handle_remote_tab_command(index, raw, number),
+            RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
             RemoteCommand::Refused(reason) => {
                 self.remote_record_and_answer(index, raw, &reason);
             }
@@ -528,6 +593,20 @@ impl Screen {
             | RemoteCommand::Btw(_)
             | RemoteCommand::Lane { .. }
             | RemoteCommand::Planner(_) => {}
+        }
+    }
+
+    fn handle_remote_tab_command(&mut self, index: usize, raw: &str, number: Option<u32>) {
+        match number {
+            Some(number) => self.handle_remote_tab(index, raw, number),
+            None => self.remote_tab_offer(index, raw),
+        }
+    }
+
+    fn handle_remote_go_command(&mut self, index: usize, raw: &str, id: Option<String>) {
+        match id {
+            Some(id) => self.handle_remote_go(index, raw, &id),
+            None => self.remote_go_offer(index, raw),
         }
     }
 
@@ -556,6 +635,86 @@ impl Screen {
             return;
         }
         self.remote_submit(index, raw, "/go");
+    }
+
+    /// A bare `/go`: a button for the plan waiting in the target tab, or a
+    /// plain answer when there is none.
+    fn remote_go_offer(&mut self, index: usize, raw: &str) {
+        let number = index + 1;
+        let id = self.tabs[index].chat.waiting_plan_id.clone();
+        let waiting = self.tabs[index].chat.waiting_plan.is_some();
+        match id {
+            Some(id) if waiting => self.remote_offer(
+                index,
+                raw,
+                &format!("plan {id} is waiting in tab {number}"),
+                vec![(format!("approve plan {id}"), format!("/go {id}"))],
+            ),
+            _ => self.remote_record_and_answer(
+                index,
+                raw,
+                &format!("no plan is waiting in tab {number}"),
+            ),
+        }
+    }
+
+    /// A bare `/tab`: a button for each tab, the target marked.
+    fn remote_tab_offer(&mut self, index: usize, raw: &str) {
+        let target = self.remote_target;
+        let choices: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(position, tab)| {
+                let marker = if position == target { " *" } else { "" };
+                (
+                    format!("{}. {}{marker}", position + 1, tab.session_id()),
+                    format!("/tab {}", position + 1),
+                )
+            })
+            .collect();
+        self.remote_offer(
+            index,
+            raw,
+            "send the next messages to which tab? (* is the target now)",
+            choices,
+        );
+    }
+
+    /// Records the remote line, shows the text in the tab, makes the offer and
+    /// sends it: buttons on the phone, the numbered typed forms on the page.
+    fn remote_offer(
+        &mut self,
+        index: usize,
+        raw: &str,
+        text: &str,
+        choices: Vec<(String, String)>,
+    ) {
+        let (kept, rest) = choices.split_at(MAX_CHOICES.min(choices.len()));
+        let page = format!("{text}{}", choice_lines(&choices));
+        let text = format!("{text}{}", choice_lines(rest));
+        let lines: Vec<String> = kept.iter().map(|(_, line)| line.clone()).collect();
+        let labels: Vec<String> = kept.iter().map(|(label, _)| label.clone()).collect();
+        let offer = Offer::new(lines, now_ms());
+        let offer_id = offer.id.clone();
+        if let Some(remote) = &mut self.remote {
+            remote.offer = Some(offer);
+        }
+        self.tabs[index].append_remote_line(raw);
+        self.say_to(index, &text);
+        if let Some((chat_id, tx)) = self.remote.as_ref().and_then(RemoteControl::telegram_tap) {
+            let _ = tx.send(Outbound::Choices {
+                chat_id,
+                text: text.clone(),
+                offer: offer_id,
+                labels,
+            });
+        }
+        if let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state)
+            && let Ok(mut state) = state.lock()
+        {
+            state.push_outbound(&page);
+        }
     }
 
     fn remote_submit(&mut self, index: usize, raw: &str, line: &str) {
@@ -800,6 +959,7 @@ impl Screen {
             state_rx,
             out_tx,
             out_rx: None,
+            offer: None,
             stop: Arc::new(AtomicBool::new(false)),
             _threads: Vec::new(),
             web: None,
@@ -859,6 +1019,14 @@ impl Screen {
             self.remote_target -= 1;
         }
     }
+}
+
+/// One `\n<label>: <typed line>` line per choice, for the text and the page.
+fn choice_lines(choices: &[(String, String)]) -> String {
+    choices
+        .iter()
+        .map(|(label, line)| format!("\n{label}: {line}"))
+        .collect()
 }
 
 /// The line a submitted command would have typed, if it is one of them.
@@ -967,6 +1135,21 @@ mod tests {
         })
     }
 
+    fn update_tap(chat_id: i64, user_id: i64, kind: &str, data: &str) -> Value {
+        json!({
+            "update_id": 2,
+            "callback_query": {
+                "id": "cb1",
+                "from": { "id": user_id, "is_bot": false, "first_name": "Owner" },
+                "message": {
+                    "message_id": 1,
+                    "chat": { "id": chat_id, "type": kind }
+                },
+                "data": data
+            }
+        })
+    }
+
     fn state_record(event: StateEvent) -> LogRecord {
         LogRecord {
             ts: 0,
@@ -981,8 +1164,25 @@ mod tests {
         rx.try_iter()
             .filter_map(|outbound| match outbound {
                 Outbound::Text { text, .. } => Some(text),
-                Outbound::Commands { .. } => None,
+                Outbound::Choices { .. } | Outbound::Answer { .. } | Outbound::Commands { .. } => {
+                    None
+                }
             })
+            .collect()
+    }
+
+    fn outbound_all(rx: &Receiver<Outbound>) -> Vec<Outbound> {
+        rx.try_iter().collect()
+    }
+
+    fn offer_choices(queued: &[Outbound]) -> Vec<String> {
+        queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Choices { labels, .. } => Some(labels.clone()),
+                _ => None,
+            })
+            .flatten()
             .collect()
     }
 
@@ -1011,8 +1211,10 @@ mod tests {
         for command in [
             RemoteCommand::Help,
             RemoteCommand::Status,
-            RemoteCommand::Tab(2),
-            RemoteCommand::Go("abcd".to_string()),
+            RemoteCommand::Tab(Some(2)),
+            RemoteCommand::Tab(None),
+            RemoteCommand::Go(Some("abcd".to_string())),
+            RemoteCommand::Go(None),
             RemoteCommand::Pair("123456".to_string()),
             RemoteCommand::Refused("no".to_string()),
         ] {
@@ -1274,6 +1476,216 @@ mod tests {
         assert_eq!(screen.remote_target, 1);
         let sent = outbound_text(&out).join("\n");
         assert!(sent.contains("no tab 5"), "{sent}");
+    }
+
+    #[test]
+    fn a_bare_tab_offers_every_tab_to_the_phone_and_the_page() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        let state = screen.install_test_web(
+            crate::remote::WebConfig {
+                listen: "127.0.0.1:8765".to_string(),
+                host_names: Vec::new(),
+                lanes: Vec::new(),
+                allow_any_address: false,
+            },
+            &case.base.data_home,
+        );
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["1. s1 *", "2. s2"]);
+        let page = state.lock().unwrap().outbound_texts();
+        assert_eq!(
+            page,
+            [
+                "send the next messages to which tab? (* is the target now)\n1. s1 *: /tab 1\n2. s2: /tab 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn tapping_a_tab_choice_moves_the_target_and_answers_the_tap() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+
+        let data = format!("{} 2", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /tab 2"), "{lines}");
+        assert_eq!(screen.remote_target, 1);
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued.first().cloned(),
+            Some(Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: None,
+            })
+        );
+    }
+
+    #[test]
+    fn tapping_the_same_choice_again_is_answered_as_old() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let data = format!("{} 2", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued,
+            vec![Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: Some(OLD_TAP.to_string()),
+            }]
+        );
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert_eq!(lines.matches("you (remote): /tab 2").count(), 1, "{lines}");
+    }
+
+    #[test]
+    fn a_tap_after_retrying_or_a_new_tab_is_old() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+        screen.inject_remote_state(STATE_RETRYING);
+        screen.drain_all();
+
+        let data = format!("{} 1", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: Some(OLD_TAP.to_string()),
+            }),
+            "{queued:?}"
+        );
+        assert_eq!(screen.remote_target, 0);
+        assert!(
+            !screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("you (remote): /tab 1")
+        );
+
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+        screen.handle_action_on(0, CommandAction::NewTab).unwrap();
+
+        let data = format!("{} 1", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: Some(OLD_TAP.to_string()),
+            }),
+            "{queued:?}"
+        );
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn a_tap_during_a_raw_session_says_remote_control_is_paused() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+
+        let data = format!("{} 2", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.decline_queued_remote();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued,
+            vec![Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: Some(PAUSED_TAP.to_string()),
+            }]
+        );
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn a_bare_go_offers_the_waiting_plan_or_says_there_is_none() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/go"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("no plan is waiting in tab 1"), "{sent}");
+
+        screen.tabs[0].chat.waiting_plan = Some(proposal());
+        screen.tabs[0].chat.waiting_plan_id = Some("abcd".into());
+        screen.tabs[0].runner = None;
+        screen.inject_remote_update(update_text(700, 800, "private", "/go"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["approve plan abcd"]);
     }
 
     #[test]
