@@ -216,10 +216,12 @@ members = [{ upstream = "deepseek", model = "deepseek-chat" }]
 - Limits on the upstream (ureq 3): 10 s to connect, 90 s to the response
   headers, and an idle limit of 300 s between reads (`timeout_per_read`,
   which restarts on each read). No total limit on a body, so a long answer
-  is never cut. The whole time before the first event reaches the harness,
-  over every member tried, is at most 3 minutes; after that the request
-  ends as in 4.5, so a request the harness has given up on does not keep
-  trying member after member.
+  is never cut. Once 3 minutes have passed since the request came in
+  without a first event reaching the harness, no further member is tried,
+  so a request the harness has given up on does not keep trying member
+  after member; it ends as a request whose members all failed (4.4, 4.5).
+  A member already being tried is not cut at 3 minutes: its own limits
+  (90 s to the headers, the idle limit) end it (section 13, decision 5).
 - **Holding back until the first event.** For a streamed answer (a 2xx with
   `content-type: text/event-stream`), the gateway keeps the bytes until the
   first complete event that is not a ping (at most 64 KiB). Anthropic and
@@ -590,9 +592,10 @@ Each fake is scripted per request (status, headers, events, pauses, a cut).
 - 31b: the tests pass, and the owner sees a group's state in the panel and
   in `doctor` during a live run.
 
-## 13. Decisions (owner, 2026-12-02)
+## 13. Decisions (owner)
 
-The owner took the four recommendations of draft 1:
+On 2026-12-02 the owner took the four recommendations of draft 1 (1 to 4);
+decision 5 came later:
 
 1. **The token** is the automatic token file of section 5. magpie's way
    (any key accepted on loopback) would let every program and every user
@@ -606,6 +609,13 @@ The owner took the four recommendations of draft 1:
    need an OpenAI key, as DeepSeek has no Responses API.
 4. **The name** is `onerig-gateway` for the crate and the binary, and
    `onerig gateway` the way in from onerig.
+5. **The first-event cap** (2026-12-03, after review of the fail-over
+   code): the 3 minutes of 4.3 stop further members from being tried
+   and do not cut the member being tried. Cutting a silent stream would
+   need a reader thread that outlives the request and keeps the upstream
+   connection open until the idle limit, and the cap's purpose, not
+   trying member after member for a request the harness has given up
+   on, is met without it.
 
 ## 14. Later
 
