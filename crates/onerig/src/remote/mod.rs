@@ -375,6 +375,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         usage: "/btw <question>",
         description: "ask the planner a side question",
     },
+    PhoneCommand {
+        name: "profile",
+        usage: "/profile",
+        description: "list the profiles or switch to one",
+    },
 ];
 
 /// What an accepted message asks the screen to do.
@@ -388,6 +393,7 @@ pub(crate) enum RemoteCommand {
     Go(Option<String>),
     Stop,
     Btw(String),
+    Profile(Option<String>),
     Lane { lane: String, task: String },
     Planner(String),
     Pair(String),
@@ -421,9 +427,18 @@ fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
             RemoteCommand::Resume(Some(rest.to_string()))
         }
         "/btw" => RemoteCommand::Btw(rest.to_string()),
+        "/profile" => parse_profile(rest),
         "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
         _ => refused(),
     }
+}
+
+/// `/profile <name>`: one name with no whitespace, and never `save`.
+fn parse_profile(rest: &str) -> RemoteCommand {
+    if rest.contains(char::is_whitespace) || rest == "save" {
+        return refused();
+    }
+    RemoteCommand::Profile(Some(rest.to_string()))
 }
 
 fn parse_tab(rest: &str) -> RemoteCommand {
@@ -439,6 +454,7 @@ fn parse_bare(head: &str) -> RemoteCommand {
         "/go" => RemoteCommand::Go(None),
         "/resume" => RemoteCommand::Resume(None),
         "/btw" => usage_refusal(&head[1..]),
+        "/profile" => RemoteCommand::Profile(None),
         _ => plain_command(head).unwrap_or_else(refused),
     }
 }
@@ -1075,8 +1091,6 @@ mod tests {
             "/config history",
             "/config undo",
             "/config undo yes",
-            "/profile",
-            "/profile cheap",
             "/profile save best",
             "/memory",
             "/memory add a note",
@@ -1140,6 +1154,33 @@ mod tests {
         );
         assert_eq!(parse_command("/tab", &lanes), RemoteCommand::Tab(None));
         assert_eq!(parse_command("/go", &lanes), RemoteCommand::Go(None));
+    }
+
+    #[test]
+    fn profile_lists_bare_and_takes_one_name_but_never_save() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(
+            parse_command("/profile", &lanes),
+            RemoteCommand::Profile(None)
+        );
+        assert_eq!(
+            parse_command("/profile cheap", &lanes),
+            RemoteCommand::Profile(Some("cheap".to_string()))
+        );
+        for text in ["/profile save best", "/profile save", "/profile a b"] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+
+        let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
+        let btw = names.iter().position(|name| *name == "btw").unwrap();
+        assert_eq!(names[btw + 1], "profile");
+        assert_eq!(PHONE_COMMANDS[btw + 1].usage, "/profile");
+        assert_eq!(
+            PHONE_COMMANDS[btw + 1].description,
+            "list the profiles or switch to one"
+        );
     }
 
     #[test]

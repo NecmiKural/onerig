@@ -583,6 +583,7 @@ impl Screen {
             RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
             RemoteCommand::New => self.handle_remote_new(index, raw),
             RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
+            RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
             _ => {}
         }
     }
@@ -688,6 +689,64 @@ impl Screen {
             })
             .collect();
         self.remote_offer(index, raw, "open which session?", choices);
+    }
+
+    /// Why the phone may not change the configuration of tab `index` now, if
+    /// it may not.
+    fn remote_change_refusal(&self, index: usize) -> Option<String> {
+        if let Some(line) = self.busy_line(index) {
+            return Some(line);
+        }
+        if self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.chat.picker.is_some())
+        {
+            return Some("the model picker is open on the screen".to_string());
+        }
+        None
+    }
+
+    fn handle_remote_profile_command(&mut self, index: usize, raw: &str, name: Option<String>) {
+        match name {
+            Some(name) => self.handle_remote_profile(index, raw, &name),
+            None => self.remote_profile_offer(index, raw),
+        }
+    }
+
+    fn handle_remote_profile(&mut self, index: usize, raw: &str, name: &str) {
+        if let Some(line) = self.remote_change_refusal(index) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        self.remote_submit(index, raw, &format!("/profile {name}"));
+    }
+
+    /// A bare `/profile`: a button for each saved profile, the current one marked.
+    fn remote_profile_offer(&mut self, index: usize, raw: &str) {
+        let config = self.tabs[index].config.clone();
+        if config.profiles.is_empty() {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                "no saved profiles; save one on the screen with /profile save <name>",
+            );
+            return;
+        }
+        let choices: Vec<(String, String)> = config
+            .profiles
+            .iter()
+            .map(|(name, roles)| {
+                let marker = if *roles == config.roles { " *" } else { "" };
+                (format!("{name}{marker}"), format!("/profile {name}"))
+            })
+            .collect();
+        self.remote_offer(
+            index,
+            raw,
+            "switch to which profile? (* is the current one)",
+            choices,
+        );
     }
 
     /// Records the raw line on the old target tab and moves the phone to
@@ -1117,6 +1176,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Resume(_)
         | RemoteCommand::Tab(_)
         | RemoteCommand::Go(_)
+        | RemoteCommand::Profile(_)
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
     }
@@ -1214,6 +1274,15 @@ mod tests {
         Proposal {
             goal: "Add a file".into(),
             plan: Plan { tasks: Vec::new() },
+        }
+    }
+
+    /// A profile whose chains differ from the fixture's `[roles]`.
+    fn cheap_profile() -> onerig_core::config::Roles {
+        onerig_core::config::Roles {
+            planner: vec!["plan".into()],
+            reviewer: vec!["w1".into()],
+            worker: vec!["w1".into()],
         }
     }
 
@@ -1324,6 +1393,8 @@ mod tests {
             RemoteCommand::Tab(None),
             RemoteCommand::Go(Some("abcd".to_string())),
             RemoteCommand::Go(None),
+            RemoteCommand::Profile(None),
+            RemoteCommand::Profile(Some("cheap".to_string())),
             RemoteCommand::Pair("123456".to_string()),
             RemoteCommand::Refused("no".to_string()),
         ] {
@@ -1726,6 +1797,190 @@ mod tests {
 
         let sent = outbound_text(&out).join("\n");
         assert!(sent.contains("no earlier sessions"), "{sent}");
+    }
+
+    #[test]
+    fn a_bare_profile_with_no_saved_profiles_says_how_to_save_one() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/profile"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("no saved profiles; save one on the screen with /profile save <name>"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_bare_profile_offers_the_profiles_and_marks_the_current_one() {
+        let mut case = fixture(vec![]);
+        let best = case.base.config.roles.clone();
+        case.base.config.profiles.insert("best".into(), best);
+        case.base
+            .config
+            .profiles
+            .insert("cheap".into(), cheap_profile());
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/profile"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["best *", "cheap"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("switch to which profile? (* is the current one)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_remote_profile_switch_applies_the_profile_and_keeps_a_revision() {
+        let mut case = fixture(vec![]);
+        let cheap = cheap_profile();
+        case.base
+            .config
+            .profiles
+            .insert("cheap".into(), cheap.clone());
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        let path = screen.tabs[0].config_path.clone();
+        let data = screen.tabs[0].data_home.clone();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/profile cheap"));
+        screen.drain_all();
+
+        for tab in &screen.tabs {
+            assert_eq!(tab.config.roles, cheap);
+        }
+        assert_eq!(screen.base.config.roles, cheap);
+        let revisions = onerig_core::config_history::list(&data, &path).unwrap();
+        assert_eq!(revisions[0].summary, "profile cheap");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /profile cheap"), "{lines}");
+        assert!(outbound_text(&out).join("\n").contains("profile cheap"));
+    }
+
+    #[test]
+    fn tapping_the_cheap_profile_switch_answers_the_tap_first() {
+        let mut case = fixture(vec![]);
+        let cheap = cheap_profile();
+        case.base
+            .config
+            .profiles
+            .insert("cheap".into(), cheap.clone());
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/profile"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(update_tap(700, 800, "private", &format!("{} 1", offer.id)));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued.first().cloned(),
+            Some(Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: None,
+            })
+        );
+        for tab in &screen.tabs {
+            assert_eq!(tab.config.roles, cheap);
+        }
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /profile cheap"), "{lines}");
+    }
+
+    #[test]
+    fn a_profile_switch_is_refused_while_work_or_a_picker_holds_the_screen() {
+        let mut case = fixture(vec![]);
+        case.base
+            .config
+            .profiles
+            .insert("cheap".into(), cheap_profile());
+        let before = case.base.config.roles.clone();
+
+        let mut target_busy = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = target_busy.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        target_busy.active = 0;
+        target_busy.remote_target = 0;
+        target_busy.refresh_remote_taps();
+        target_busy.tabs[0].chat.main_busy = Some("plan".into());
+        target_busy.inject_remote_update(update_text(700, 800, "private", "/profile cheap"));
+        target_busy.drain_all();
+        assert_eq!(target_busy.tabs[0].config.roles, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: plan — wait or /stop it"), "{sent}");
+
+        let mut other_busy = Screen::new(case.base.clone(), open(&case, &["s3", "s4"]));
+        let out = other_busy.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        other_busy.active = 0;
+        other_busy.remote_target = 0;
+        other_busy.refresh_remote_taps();
+        other_busy.tabs[1].chat.main_busy = Some("run".into());
+        other_busy.inject_remote_update(update_text(700, 800, "private", "/profile cheap"));
+        other_busy.drain_all();
+        assert_eq!(other_busy.tabs[0].config.roles, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: tab 2 works"), "{sent}");
+
+        let mut picker_open = Screen::new(case.base.clone(), open(&case, &["s5"]));
+        let out = picker_open.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        picker_open.active = 0;
+        picker_open.remote_target = 0;
+        picker_open.refresh_remote_taps();
+        picker_open.tabs[0]
+            .chat
+            .open_picker(&picker_open.base.config);
+        picker_open.inject_remote_update(update_text(700, 800, "private", "/profile cheap"));
+        picker_open.drain_all();
+        assert_eq!(picker_open.tabs[0].config.roles, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("the model picker is open on the screen"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_missing_profile_passes_the_screens_refusal_to_the_phone() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        let before = screen.tabs[0].config.roles.clone();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/profile nope"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs[0].config.roles, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("cannot switch profile:"), "{sent}");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /profile nope"), "{lines}");
     }
 
     #[test]

@@ -701,7 +701,7 @@ impl Screen {
     }
 
     /// Every tab's work refuses a raw session; the message names whose.
-    fn busy_line(&self, index: usize) -> Option<String> {
+    pub(super) fn busy_line(&self, index: usize) -> Option<String> {
         if let Some(action) = self
             .tabs
             .get(index)
