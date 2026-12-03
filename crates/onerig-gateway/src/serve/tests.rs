@@ -1,9 +1,11 @@
 //! Unit tests of `serve`: the agent, the log word, the first-event hold
 //! and the stream endings (design section 4.3).
 
+use super::stream::*;
 use super::*;
 use crate::config::{Api, KeyHeader};
-use std::io::Cursor;
+use crate::sse;
+use std::io::{Cursor, Read};
 
 fn upstream(proxy: Proxy) -> Upstream {
     Upstream {

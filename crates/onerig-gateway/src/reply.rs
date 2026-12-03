@@ -29,7 +29,7 @@ pub fn error_body(shape: Shape, status: u16, message: &str) -> String {
             "error": { "type": kind, "message": message },
         }),
         Shape::OpenAi => json!({
-            "error": { "message": message, "type": kind, "code": null },
+            "error": { "message": message, "type": kind, "code": openai_code(status) },
         }),
     };
     body.to_string()
@@ -57,6 +57,15 @@ fn error_type(shape: Shape, status: u16) -> &'static str {
     }
 }
 
+/// The `code` of an OpenAI error body: a 429 is `rate_limit_exceeded`, every
+/// other status has none (design 4.5).
+fn openai_code(status: u16) -> serde_json::Value {
+    match status {
+        429 => json!("rate_limit_exceeded"),
+        _ => serde_json::Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +90,14 @@ mod tests {
         assert_eq!(body["error"]["type"], "authentication_error");
         assert_eq!(body["error"]["message"], "bad token");
         assert_eq!(body["error"]["code"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn an_openai_429_says_rate_limit_exceeded() {
+        let body = body(Shape::OpenAi, 429, "slow down");
+
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
     }
 
     #[test]
