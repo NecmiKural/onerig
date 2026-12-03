@@ -183,17 +183,25 @@ members = [{ upstream = "deepseek", model = "deepseek-chat" }]
   `metadata.user_id` (Claude Code 2.1 sends
   `user_<device>_account_<uuid>_session_<id>`); for `responses`, the body's
   `prompt_cache_key`, else the `session_id` header; otherwise, and for
-  `chat`, a SHA-256 of the system text and the first user message.
+  `chat`, a SHA-256 of the system text and the first user message (the
+  text of their text blocks, so a moving `cache_control` mark does not
+  change it).
 - A new conversation takes the first **ready** member of the group, in the
   listed order. It then stays on that member while the member answers, so
-  the vendor's prompt cache keeps paying off (magpie's reason). When its
-  member fails, the conversation moves to the next ready member and stays
-  there.
-- The map from conversation to member lives in memory: at most 10,000
-  entries, an entry unused for 24 hours is dropped. A restart forgets it,
+  the vendor's prompt cache keeps paying off (magpie's reason): its member
+  is tried first when it is ready. When its member fails or is not ready,
+  the request goes to the other ready members in the listed order (4.4),
+  and the member whose answer goes to the harness becomes the
+  conversation's member and stays so. A request that ends with the group
+  out, or with the last answer passed on because every member failed
+  starred, leaves the conversation's member as it was.
+- The map from conversation to member lives in memory, per group (Claude
+  Code sends one session to two groups, its main and its small model): at
+  most 10,000 entries, an entry unused for 24 hours is dropped, and when
+  it is full the entry unused the longest goes. A restart forgets it,
   which only costs one cache miss per conversation.
 - `count_tokens` goes to the conversation's member (or the first ready
-  one), and its answer never changes any state.
+  one), and its answer never changes any state or the map.
 
 ### 4.3 Passing a request on
 
