@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::body;
 use crate::config::{self, GatewayConfig, Group, Keys, Member, Proxy, Upstream};
+use crate::conversation;
 use crate::reply::{self, Refusal, refusal};
 use crate::route::{self, Endpoint, Shape};
 use crate::state;
@@ -80,6 +81,7 @@ struct Shared {
     agents: BTreeMap<String, ureq::Agent>,
     in_flight: AtomicUsize,
     states: Mutex<state::States>,
+    conversations: Mutex<conversation::Conversations>,
 }
 
 impl Shared {
@@ -89,6 +91,15 @@ impl Shared {
         self.states
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The conversation map; the lock is never held across a network call
+    /// (design sections 4.2 and 10).
+    fn conversations(&self) -> MutexGuard<'_, conversation::Conversations> {
+        match self.conversations.lock() {
+            Ok(conversations) => conversations,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 }
 
@@ -137,6 +148,7 @@ pub fn start(
         agents,
         in_flight: AtomicUsize::new(0),
         states: Mutex::new(state::States::default()),
+        conversations: Mutex::new(conversation::Conversations::default()),
     });
     let server = Arc::new(server);
     let accepting = Arc::clone(&server);
@@ -288,6 +300,8 @@ struct Inbound<'a> {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     model: std::ops::Range<usize>,
+    /// The conversation the request belongs to (design section 4.2).
+    conversation: String,
     group: &'a Group,
     _slot: InFlight<'a>,
 }
@@ -320,6 +334,10 @@ fn serve_request(
         let status = failover::group_answer(shared, &inbound, &keyed, now_ms(), request);
         return (status, group, "-".into(), Ending::GroupOut);
     }
+    let member = shared
+        .conversations()
+        .member(&group, &inbound.conversation, now_ms());
+    let ready = failover::in_conversation_order(ready, member.as_ref());
     if inbound.endpoint == Endpoint::CountTokens {
         return count_tokens(shared, inbound, &ready[0], request, group);
     }
@@ -384,6 +402,7 @@ fn accept<'a>(
     let (group_name, model) =
         body::find_model(&body).map_err(|error| (shape, refusal(400, error.to_string())))?;
     let group = route::find_group(&shared.config, endpoint, &group_name).map_err(|r| (shape, r))?;
+    let conversation = conversation::key(group.api, &headers, &body);
     Ok(Inbound {
         endpoint,
         shape,
@@ -391,6 +410,7 @@ fn accept<'a>(
         headers,
         body,
         model,
+        conversation,
         group,
         _slot: slot,
     })

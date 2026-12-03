@@ -67,6 +67,22 @@ pub(super) fn ready_candidates<'a>(
         .collect()
 }
 
+/// `ready` with the conversation's member first when it is among them; the
+/// others keep their listed order (design section 4.2).
+pub(super) fn in_conversation_order<'a>(
+    mut ready: Vec<Candidate<'a>>,
+    member: Option<&MemberId>,
+) -> Vec<Candidate<'a>> {
+    let Some(member) = member else {
+        return ready;
+    };
+    if let Some(index) = ready.iter().position(|candidate| &candidate.id == member) {
+        let candidate = ready.remove(index);
+        ready.insert(0, candidate);
+    }
+    ready
+}
+
 fn apply(shared: &Shared, candidate: &Candidate<'_>, verdict: &Verdict, now_ms: u64) {
     shared
         .states()
@@ -248,6 +264,14 @@ pub(super) fn run<'a>(
                 answer,
                 ending,
             } => {
+                // The member whose answer goes to the harness is the
+                // conversation's member from now on (design section 4.2).
+                shared.conversations().record(
+                    &inbound.group.name,
+                    &inbound.conversation,
+                    candidate.id.clone(),
+                    super::now_ms(),
+                );
                 // A relayed stream (no answer here) applied them when it started.
                 if let Some(answer) = answer {
                     apply_kept(shared, &kept, super::now_ms());
