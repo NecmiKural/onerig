@@ -1,11 +1,21 @@
 # Status: where the work stands
 
-Last updated 2026-12-02 (v0.2.7). Update this file in the same
+Last updated 2026-12-03 (v0.2.8). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
-- onerig 0.2.7 is on crates.io (`onerig`, `onerig-core`), adding the tab
+- onerig 0.2.8 is on crates.io (`onerig`, `onerig-core`), adding lanes
+  behind a model gateway on this computer for `claude`, `codex` and
+  `opencode` (steps 28 to 28d), remote control from a phone through a
+  Telegram bot or a local web page (26, 26b), several accounts of one
+  harness (13), token and cost totals with a cost brake, each lane's quota
+  and reset time, and `smart`/`pace` routing (14a to 14c), `/raw` and
+  `/raw --copass` (15, 15b), a plain-Markdown project memory (16), same-lane
+  session resume after a review (18), a generic `command` harness (21),
+  configuration revisions and profiles (22), `/update` on Windows (24b) and
+  `doctor` naming out-of-date harness CLIs (30).
+- onerig 0.2.7 added the tab
   bar and the mouse (step 27: click a tab, its `×` or `+ New`; the wheel
   scrolls; `/mouse` or `[ui] mouse = false` gives text selection back) and
   the continuation hand-over (step 29: after an attempt cut short, the next
