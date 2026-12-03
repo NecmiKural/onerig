@@ -1028,6 +1028,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "onerig-gateway"
+version = "0.2.8"
+dependencies = [
+ "clap",
+ "getrandom 0.3.4",
+ "onerig-core",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -643,16 +643,7 @@ fn config_path(given: Option<&Path>) -> anyhow::Result<PathBuf> {
 }
 
 fn default_config_path() -> anyhow::Result<PathBuf> {
-    let global = config::default_path(
-        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    );
-    #[cfg(windows)]
-    let global = global.or_else(|| {
-        std::env::var_os("APPDATA")
-            .map(|appdata| PathBuf::from(appdata).join("onerig").join("config.toml"))
-    });
-    global.context("set HOME or pass --config")
+    config::env_default_path().context("set HOME or pass --config")
 }
 
 /// Picks `--config`, else an approved project file, else the global file. The

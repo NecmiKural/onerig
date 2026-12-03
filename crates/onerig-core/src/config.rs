@@ -322,6 +322,21 @@ pub fn default_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option
     Some(base.join("onerig").join("config.toml"))
 }
 
+/// `$XDG_CONFIG_HOME/onerig/config.toml`, else `~/.config/onerig/config.toml`,
+/// else on Windows `%APPDATA%\onerig\config.toml`. The caller reads nothing.
+pub fn env_default_path() -> Option<PathBuf> {
+    let path = default_path(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    );
+    #[cfg(windows)]
+    let path = path.or_else(|| {
+        std::env::var_os("APPDATA")
+            .map(|appdata| PathBuf::from(appdata).join("onerig").join("config.toml"))
+    });
+    path
+}
+
 pub fn load(path: &Path, allow_fake: bool) -> Result<Config, ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ConfigError::Missing(path.to_path_buf()),

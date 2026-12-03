@@ -1,0 +1,23 @@
+[package]
+name = "onerig-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Optional companion of onerig: a gateway on this computer that moves one lane's requests between API keys."
+readme = "../../README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.3"
+onerig-core = { version = "0.2.8", path = "../onerig-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.2"
+
+[dev-dependencies]
+tempfile = "3"
