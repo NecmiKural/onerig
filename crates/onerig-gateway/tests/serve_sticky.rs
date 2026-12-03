@@ -11,7 +11,8 @@ use std::time::Duration;
 use onerig_gateway::config::{Api, KeyHeader};
 
 use common::{
-    Fake, Gateway, Reply, config as gateway_config, group, keys_for, post_text, upstream_named,
+    Command, Fake, Gateway, Reply, config as gateway_config, connect, controlled_stream, group,
+    keys_for, post_text, raw_post, read_body, read_event, upstream_named,
 };
 
 const MESSAGES_U1: &str = r#"{"model":"g","metadata":{"user_id":"u1"}}"#;
@@ -177,4 +178,42 @@ fn count_tokens_goes_to_the_conversation_member() {
     assert_eq!(body, b"b");
     assert_eq!(b.records().len(), 3);
     assert_eq!(a.records().len(), 1);
+}
+
+#[test]
+fn a_relayed_stream_becomes_the_conversation_member_when_it_starts() {
+    let (sender, stream_reply, _ended) = controlled_stream();
+    let a = per_call(vec![rate_limited("1"), Reply::plain(200, b"a".to_vec())]);
+    let b = per_call(vec![stream_reply, Reply::plain(200, b"b".to_vec())]);
+    let gateway = gateway(Api::Messages, KeyHeader::XApiKey, &[("a", &a), ("b", &b)]);
+    let start = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n".to_vec();
+    let stop = b"event: message_stop\ndata: {}\n\n".to_vec();
+    sender.send(Command::Data(start.clone())).unwrap();
+    let request = raw_post(
+        gateway.listen(),
+        "/v1/messages",
+        &gateway.token,
+        MESSAGES_U1.as_bytes(),
+    );
+    let (_socket, mut reader, status, _) = connect(gateway.listen(), &request);
+    assert_eq!(status, 200);
+    assert_eq!(read_event(&mut reader), start);
+
+    // a's cooling has ended while b still streams the conversation: its
+    // next request goes to b. A fake answers one call at a time, so that
+    // request waits at b until the stream ends.
+    std::thread::sleep(Duration::from_millis(1_100));
+    let (rest, (status, _, body)) = std::thread::scope(|scope| {
+        let second =
+            scope.spawn(|| post_text(&gateway, "/v1/messages", Some(&gateway.token), MESSAGES_U1));
+        std::thread::sleep(Duration::from_millis(300));
+        sender.send(Command::Data(stop.clone())).unwrap();
+        sender.send(Command::End).unwrap();
+        (read_body(&mut reader), second.join().unwrap())
+    });
+    assert_eq!(rest, stop);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"b");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 2);
 }
