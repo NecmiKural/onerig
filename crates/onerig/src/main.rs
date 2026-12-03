@@ -37,6 +37,12 @@ struct Cli {
     /// Open this session as a tab; repeatable and internal, used by `/update`.
     #[arg(long = "session", value_name = "ID", hide = true)]
     sessions: Vec<String>,
+    /// The version this onerig was restarted from after `/update`.
+    #[arg(long = "updated-from", value_name = "VERSION", hide = true)]
+    updated_from: Option<String>,
+    /// The `/update` install failed; the reopened screen reports it.
+    #[arg(long = "update-failed", hide = true)]
+    update_failed: bool,
     /// Configuration file; default $XDG_CONFIG_HOME/onerig/config.toml.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -148,6 +154,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         reopen: reopen_mode(&cli.sessions, cli.resume_session),
         config_arg: cli.config.clone(),
         exe,
+        update_result: cli
+            .updated_from
+            .as_deref()
+            .map(|old| update::result_line(old, env!("CARGO_PKG_VERSION"), cli.update_failed)),
     };
     let Some(command) = cli.command else {
         return run_chat(config, cfg_path, &cwd, data, stop, launch);
@@ -228,14 +238,28 @@ fn reopen_mode(sessions: &[String], resume: bool) -> Reopen {
     }
 }
 
-/// `--continue` and `--session` must stand alone, and `undo` is answered
+/// The first flag that must stand alone, in the order the messages use.
+fn standalone_flag(cli: &Cli) -> Option<&'static str> {
+    if cli.resume_session {
+        Some("--continue")
+    } else if !cli.sessions.is_empty() {
+        Some("--session")
+    } else if cli.updated_from.is_some() {
+        Some("--updated-from")
+    } else if cli.update_failed {
+        Some("--update-failed")
+    } else {
+        None
+    }
+}
+
+/// The standalone flags must not follow a subcommand, and `undo` is answered
 /// before any runner, configuration or terminal is needed.
 fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
-    if cli.resume_session && cli.command.is_some() {
-        bail!("--continue can only be used without a subcommand");
-    }
-    if !cli.sessions.is_empty() && cli.command.is_some() {
-        bail!("--session can only be used without a subcommand");
+    if cli.command.is_some()
+        && let Some(flag) = standalone_flag(cli)
+    {
+        bail!("{flag} can only be used without a subcommand");
     }
     if matches!(cli.command, Some(Command::Undo)) {
         let data = data_dir()?;
@@ -282,6 +306,8 @@ struct ChatLaunch {
     /// `--config` as given, passed on when `/update` restarts onerig.
     config_arg: Option<PathBuf>,
     exe: PathBuf,
+    /// The line an update's restart hands to the reopened screen.
+    update_result: Option<String>,
 }
 
 fn run_chat(
@@ -296,6 +322,7 @@ fn run_chat(
         reopen,
         config_arg,
         exe,
+        update_result,
     } = launch;
     let (main_repo, is_git) = chat::ensure_session_repo(cwd)?;
     let sessions = open_chat_session(&main_repo, &reopen)?;
@@ -313,6 +340,7 @@ fn run_chat(
         plain_folder: !is_git,
         sessions,
         resume,
+        update_result,
     })?;
     finish_chat(exit, &exe, &data_home, config_arg.as_deref())
 }
@@ -325,9 +353,10 @@ fn finish_chat(
 ) -> anyhow::Result<ExitCode> {
     match exit {
         chat::ChatExit::Quit => Ok(ExitCode::SUCCESS),
-        chat::ChatExit::Update { sessions } => {
-            update::install_and_restart(exe, data_home, &sessions, config_arg)
-        }
+        chat::ChatExit::Update {
+            sessions,
+            from_remote,
+        } => update::install_and_restart(exe, data_home, &sessions, config_arg, from_remote),
     }
 }
 
@@ -1090,10 +1119,51 @@ model = "deepseek-flash"
     }
 
     #[test]
-    fn a_session_flag_stands_alone() {
-        let cli = Cli::try_parse_from(["onerig", "--session", "a", "run", "x"]).unwrap();
+    fn every_standalone_flag_passes_without_a_subcommand() {
+        for args in [
+            vec!["onerig", "--continue"],
+            vec!["onerig", "--session", "a"],
+            vec!["onerig", "--updated-from", "0.2.8"],
+            vec!["onerig", "--update-failed"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert!(
+                answer_early(&cli).unwrap().is_none(),
+                "{args:?} was refused"
+            );
+        }
+    }
 
-        assert!(answer_early(&cli).is_err());
+    #[test]
+    fn every_standalone_flag_names_itself_when_a_subcommand_follows() {
+        for (args, flag) in [
+            (vec!["onerig", "--continue", "run", "x"], "--continue"),
+            (vec!["onerig", "--session", "a", "run", "x"], "--session"),
+            (
+                vec!["onerig", "--updated-from", "0.2.8", "run", "x"],
+                "--updated-from",
+            ),
+            (
+                vec!["onerig", "--update-failed", "run", "x"],
+                "--update-failed",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let message = answer_early(&cli).unwrap_err().to_string();
+            assert!(message.contains(flag), "{flag} missing from {message}");
+        }
+    }
+
+    #[test]
+    fn the_update_flags_are_hidden_and_parse() {
+        let cli =
+            Cli::try_parse_from(["onerig", "--updated-from", "0.2.8", "--update-failed"]).unwrap();
+
+        assert_eq!(cli.updated_from.as_deref(), Some("0.2.8"));
+        assert!(cli.update_failed);
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("--updated-from"));
+        assert!(!help.contains("--update-failed"));
     }
 
     #[test]
@@ -1142,6 +1212,7 @@ model = "deepseek-flash"
         let error = finish_chat(
             chat::ChatExit::Update {
                 sessions: vec!["s".into()],
+                from_remote: false,
             },
             &dir.path().join("onerig"),
             dir.path(),

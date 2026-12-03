@@ -100,6 +100,8 @@ pub(super) struct Screen {
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
     update_note: Option<String>,
+    /// The line an update's restart handed to this screen.
+    pub(super) update_result: Option<String>,
     pub(super) sessions: Option<SessionPicker>,
     pub(super) remote: Option<RemoteControl>,
     pub(super) remote_target: usize,
@@ -126,6 +128,7 @@ impl Screen {
             update_rx,
             update_tx,
             update_note: None,
+            update_result: None,
             sessions: None,
             remote: None,
             remote_target: active,
@@ -140,6 +143,7 @@ impl Screen {
     pub(super) fn run(mut self) -> anyhow::Result<ChatExit> {
         self.start_update_check();
         self.start_remote();
+        self.report_update_result();
         let result = self.with_terminal();
         result.map(|()| self.exit)
     }
@@ -901,8 +905,24 @@ impl Screen {
         let mut sessions: Vec<String> = self.tabs.iter().map(Tab::session_id).collect();
         let active_id = sessions.remove(self.active);
         sessions.push(active_id);
-        self.exit = ChatExit::Update { sessions };
+        self.exit = ChatExit::Update {
+            sessions,
+            from_remote: false,
+        };
         true
+    }
+
+    /// Tells the reopened screen how its update went, and shows the phone and
+    /// the web page where its messages land now.
+    pub(super) fn report_update_result(&mut self) {
+        let Some(result) = self.update_result.clone() else {
+            return;
+        };
+        self.say(&result);
+        self.tell_phone(&format!(
+            "{result}\nyour messages go to tab {}",
+            self.active + 1
+        ));
     }
 
     /// Quits everything: the shared quit flag first, then every tab's threads,
@@ -1025,6 +1045,7 @@ mod tests {
             plain_folder: false,
             sessions,
             resume,
+            update_result: None,
         }
     }
 
@@ -1123,7 +1144,8 @@ mod tests {
         assert_eq!(
             screen.exit,
             ChatExit::Update {
-                sessions: vec!["s2".into(), "s1".into()]
+                sessions: vec!["s2".into(), "s1".into()],
+                from_remote: false,
             }
         );
     }

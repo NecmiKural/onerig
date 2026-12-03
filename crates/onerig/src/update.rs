@@ -162,6 +162,8 @@ pub fn restart_command(
     sessions: &[String],
     config: Option<&Path>,
     token: Option<&str>,
+    old_version: &str,
+    failed: bool,
 ) -> Command {
     let mut command = Command::new(exe);
     for session in sessions {
@@ -169,6 +171,10 @@ pub fn restart_command(
     }
     if let Some(path) = config {
         command.arg("--config").arg(path);
+    }
+    command.args(["--updated-from", old_version]);
+    if failed {
+        command.arg("--update-failed");
     }
     if let Some(token) = token {
         // The token was removed from this process environment at start, so
@@ -181,6 +187,7 @@ pub fn restart_command(
 /// Windows keeps a running binary open, so cargo cannot replace it. Renaming
 /// it aside is allowed; a copy under the old path is what cargo overwrites.
 /// Returns the path it was renamed to.
+#[cfg(any(windows, test))]
 pub fn move_aside(exe: &Path, pid: u32) -> std::io::Result<PathBuf> {
     let name = exe.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -225,28 +232,46 @@ pub fn install_and_restart(
     data: &Path,
     sessions: &[String],
     config: Option<&Path>,
+    from_remote: bool,
 ) -> anyhow::Result<ExitCode> {
+    let failed = install(exe, data, from_remote, &mut std::io::stdin().lock())?;
+    restart(exe, sessions, config, failed)
+}
+
+/// Runs the install and says whether it failed; a failure waits for Enter
+/// unless a remote asked for the update.
+fn install(
+    exe: &Path,
+    data: &Path,
+    from_remote: bool,
+    input: &mut dyn std::io::BufRead,
+) -> anyhow::Result<bool> {
     let root = install_root(exe).map_err(anyhow::Error::msg)?;
     let cwd = data.join("onerig");
     std::fs::create_dir_all(&cwd)?;
     println!("{}", install_line(&root));
-    if cfg!(windows)
-        && let Err(error) = move_aside(exe, std::process::id())
-    {
-        wait_after_failure(&format!(
-            "cannot move the running onerig aside: {error}; onerig was not updated"
-        ));
-        return restart(exe, sessions, config);
+    let failure = move_aside_failure(exe).or_else(|| run_install(exe, &root, &cwd));
+    if let Some(message) = &failure {
+        report_install_failure(message, from_remote, input);
     }
-    run_install(exe, &root, &cwd);
-    restart(exe, sessions, config)
+    Ok(failure.is_some())
 }
 
-fn run_install(exe: &Path, root: &Path, cwd: &Path) {
-    let status = install_command(&cargo_path(exe), root, cwd).status();
-    if let Some(message) = failed_install(status) {
-        wait_after_failure(&message);
-    }
+#[cfg(windows)]
+fn move_aside_failure(exe: &Path) -> Option<String> {
+    move_aside(exe, std::process::id()).err().map(|error| {
+        format!("cannot move the running onerig aside: {error}; onerig was not updated")
+    })
+}
+
+#[cfg(not(windows))]
+fn move_aside_failure(_exe: &Path) -> Option<String> {
+    None
+}
+
+/// Runs cargo and hands back the line a failure prints, without waiting.
+fn run_install(exe: &Path, root: &Path, cwd: &Path) -> Option<String> {
+    failed_install(install_command(&cargo_path(exe), root, cwd).status())
 }
 
 /// The line a failed cargo install prints, or `None` when it succeeded.
@@ -258,38 +283,67 @@ fn failed_install(status: std::io::Result<ExitStatus>) -> Option<String> {
     }
 }
 
-/// Keeps a failed install's error readable until the owner presses Enter.
-fn wait_after_failure(message: &str) {
+/// Prints a failed install's line; at a terminal, keeps it readable until the
+/// owner presses Enter. A remote update reads nothing.
+fn report_install_failure(message: &str, from_remote: bool, input: &mut dyn std::io::BufRead) {
     println!("{message}");
-    println!("press Enter to reopen onerig");
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    if !from_remote {
+        println!("press Enter to reopen onerig");
+        let mut line = String::new();
+        let _ = input.read_line(&mut line);
+    }
 }
 
 #[cfg(unix)]
-fn restart(exe: &Path, sessions: &[String], config: Option<&Path>) -> anyhow::Result<ExitCode> {
+fn restart(
+    exe: &Path,
+    sessions: &[String],
+    config: Option<&Path>,
+    failed: bool,
+) -> anyhow::Result<ExitCode> {
     use std::os::unix::process::CommandExt;
     let error = restart_command(
         exe,
         sessions,
         config,
         crate::remote::telegram_token().as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        failed,
     )
     .exec();
     Err(anyhow::anyhow!("cannot restart onerig: {error}"))
 }
 
 #[cfg(not(unix))]
-fn restart(exe: &Path, sessions: &[String], config: Option<&Path>) -> anyhow::Result<ExitCode> {
+fn restart(
+    exe: &Path,
+    sessions: &[String],
+    config: Option<&Path>,
+    failed: bool,
+) -> anyhow::Result<ExitCode> {
     let status = restart_command(
         exe,
         sessions,
         config,
         crate::remote::telegram_token().as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        failed,
     )
     .status()?;
     let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
     Ok(ExitCode::from(code))
+}
+
+/// The line the reopened screen shows about the update it came back from.
+pub fn result_line(old: &str, current: &str, failed: bool) -> String {
+    if failed {
+        "onerig was not updated (cargo failed); run /update on the screen to read the error"
+            .to_string()
+    } else if old == current {
+        format!("onerig {current} is already the newest")
+    } else {
+        format!("updated onerig from {old} to {current}")
+    }
 }
 
 /// The background check; `on_newer` runs only for a newer release.
@@ -557,14 +611,38 @@ mod tests {
             &["a".into(), "b".into()],
             Some(Path::new("/c.toml")),
             None,
+            "0.2.8",
+            false,
         );
         assert_eq!(restart.get_program(), exe.as_os_str());
         assert_eq!(
             args(&restart),
-            vec!["--session", "a", "--session", "b", "--config", "/c.toml"]
+            vec![
+                "--session",
+                "a",
+                "--session",
+                "b",
+                "--config",
+                "/c.toml",
+                "--updated-from",
+                "0.2.8"
+            ]
+        );
+        assert!(!args(&restart).contains(&"--update-failed".to_string()));
+
+        let failed = restart_command(exe, &["a".into()], None, None, "0.2.8", true);
+        assert_eq!(
+            args(&failed),
+            vec![
+                "--session",
+                "a",
+                "--updated-from",
+                "0.2.8",
+                "--update-failed"
+            ]
         );
 
-        let plain = restart_command(exe, &["a".into()], None, None);
+        let plain = restart_command(exe, &["a".into()], None, None, "0.2.9", false);
         assert!(!args(&plain).contains(&"--config".to_string()));
         assert_eq!(plain.get_envs().count(), 0);
 
@@ -577,7 +655,7 @@ mod tests {
     #[test]
     fn the_restart_hands_the_telegram_token_to_the_new_onerig() {
         let exe = Path::new("/home/u/.cargo/bin/onerig");
-        let restart = restart_command(exe, &["a".into()], None, Some("t0k3n"));
+        let restart = restart_command(exe, &["a".into()], None, Some("t0k3n"), "0.2.8", false);
 
         assert_eq!(
             restart.get_envs().collect::<Vec<_>>(),
@@ -586,7 +664,30 @@ mod tests {
                 Some(OsStr::new("t0k3n"))
             )]
         );
-        assert_eq!(args(&restart), vec!["--session", "a"]);
+        assert_eq!(
+            args(&restart),
+            vec!["--session", "a", "--updated-from", "0.2.8"]
+        );
+    }
+
+    #[test]
+    fn the_result_line_names_what_the_update_did() {
+        assert_eq!(
+            result_line("0.2.8", "0.2.9", false),
+            "updated onerig from 0.2.8 to 0.2.9"
+        );
+        assert_eq!(
+            result_line("0.2.8", "0.2.8", false),
+            "onerig 0.2.8 is already the newest"
+        );
+        assert_eq!(
+            result_line("0.2.8", "0.2.9", true),
+            "onerig was not updated (cargo failed); run /update on the screen to read the error"
+        );
+        assert_eq!(
+            result_line("0.2.8", "0.2.8", true),
+            "onerig was not updated (cargo failed); run /update on the screen to read the error"
+        );
     }
 
     #[test]
@@ -616,8 +717,8 @@ mod tests {
     fn install_and_restart_refuses_a_binary_that_cargo_did_not_install() {
         let dir = tempfile::tempdir().unwrap();
 
-        let error =
-            install_and_restart(&dir.path().join("onerig"), dir.path(), &[], None).unwrap_err();
+        let error = install_and_restart(&dir.path().join("onerig"), dir.path(), &[], None, true)
+            .unwrap_err();
 
         assert!(
             error
@@ -635,6 +736,74 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    fn update_fixture(dir: &Path, cargo_exit: &str) -> PathBuf {
+        let root = dir.join("cargo");
+        let exe = install_fixture(
+            &root,
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        );
+        let _ = fake_cargo(&root.join("bin"), cargo_exit);
+        exe
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_waits_only_when_the_screen_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = update_fixture(dir.path(), "exit 1");
+
+        let mut remote_input = std::io::Cursor::new(b"x\n");
+        assert!(install(&exe, dir.path(), true, &mut remote_input).unwrap());
+        assert_eq!(remote_input.position(), 0);
+
+        let mut screen_input = std::io::Cursor::new(b"x\n");
+        assert!(install(&exe, dir.path(), false, &mut screen_input).unwrap());
+        assert_eq!(screen_input.position(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_good_install_returns_false_and_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = update_fixture(dir.path(), "exit 0");
+        let mut input = std::io::Cursor::new(b"x\n");
+
+        assert!(!install(&exe, dir.path(), false, &mut input).unwrap());
+        assert_eq!(input.position(), 0);
+    }
+
+    #[test]
+    fn install_refuses_a_binary_that_cargo_did_not_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = std::io::Cursor::new(b"x\n");
+
+        let error = install(&dir.path().join("onerig"), dir.path(), true, &mut input).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("not installed with cargo install")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_install_returns_the_failure_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let exe = dir.path().join("onerig");
+        fs::write(&exe, "").unwrap();
+
+        let _ = fake_cargo(dir.path(), "exit 0");
+        assert_eq!(run_install(&exe, &root, dir.path()), None);
+
+        let _ = fake_cargo(dir.path(), "exit 1");
+        let failure = run_install(&exe, &root, dir.path()).unwrap();
+        assert!(failure.contains("cargo failed"), "{failure}");
     }
 
     #[cfg(unix)]

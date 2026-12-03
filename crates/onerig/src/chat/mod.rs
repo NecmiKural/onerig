@@ -56,13 +56,19 @@ pub struct ChatContext {
     /// One session per tab, the last one active; never empty.
     pub sessions: Vec<SessionDir>,
     pub resume: bool,
+    /// The line `update::result_line` gave when an update restarted onerig.
+    pub update_result: Option<String>,
 }
 
 /// Why the screen closed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChatExit {
     Quit,
-    Update { sessions: Vec<String> },
+    Update {
+        sessions: Vec<String>,
+        /// The phone or web page asked, so no failure waits for Enter.
+        from_remote: bool,
+    },
 }
 
 enum BgEvent {
@@ -108,7 +114,9 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         plain_folder: ctx.plain_folder,
     };
     let tabs = open_tabs(&base, ctx.sessions, ctx.resume)?;
-    Ok(Screen::new(base, tabs))
+    let mut screen = Screen::new(base, tabs);
+    screen.update_result = ctx.update_result;
+    Ok(screen)
 }
 
 fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow::Result<Vec<Tab>> {
@@ -1548,7 +1556,8 @@ mod tests {
         assert_eq!(
             screen.exit,
             ChatExit::Update {
-                sessions: vec!["u1".into()]
+                sessions: vec!["u1".into()],
+                from_remote: false,
             }
         );
     }

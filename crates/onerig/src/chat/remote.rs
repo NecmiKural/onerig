@@ -901,7 +901,7 @@ impl Screen {
         self.tell_phone(&text);
     }
 
-    fn tell_phone(&self, text: &str) {
+    pub(super) fn tell_phone(&self, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -2887,6 +2887,31 @@ mod tests {
         assert!(lines.contains("remote: 1 messages ignored"), "{lines}");
         assert!(lines.contains("tabs:"), "{lines}");
         assert!(lines.contains("s1"), "{lines}");
+    }
+
+    #[test]
+    fn an_update_result_is_said_in_the_active_tab_and_sent_with_its_target() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.update_result = Some("updated onerig from 0.2.8 to 0.2.9".into());
+
+        screen.report_update_result();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("updated onerig from 0.2.8 to 0.2.9"),
+            "{lines}"
+        );
+        assert_eq!(
+            outbound_text(&out),
+            vec!["updated onerig from 0.2.8 to 0.2.9\nyour messages go to tab 1"]
+        );
+
+        screen.update_result = None;
+        screen.report_update_result();
+        assert!(outbound_text(&out).is_empty());
     }
 
     #[test]
