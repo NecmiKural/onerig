@@ -335,7 +335,10 @@ BotFather does the same). Each topic is then one session: start a topic, or
 write under "All Messages", which opens a topic of its own (onerig names that
 one "session N"), and a new tab opens on the screen and takes the message.
 Writing in the topic of a session that is closed opens it again; `/tab` is
-refused in a topic, since the topic is the tab. Which topic belongs to which
+refused in a topic, since the topic is the tab. Each tab answers in its own
+topic, so you can switch topics to talk to different tabs. When you delete a
+topic, its tab's next message comes outside topics with a note, and
+`/resume <id>` gives the session a new topic. Which topic belongs to which
 session is kept in `remote-topics.json` beside `remote.toml`; pairing again
 or `/remote unpair` forgets it. `/remote topics off` goes back to one chat.
 

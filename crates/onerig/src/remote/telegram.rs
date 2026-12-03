@@ -41,6 +41,8 @@ pub(crate) enum ApiError {
     Network,
     Http(u16),
     Timeout,
+    /// A send into a topic the owner deleted (design 11.5).
+    ThreadGone,
 }
 
 impl fmt::Display for ApiError {
@@ -49,6 +51,7 @@ impl fmt::Display for ApiError {
             Self::Network => formatter.write_str("network"),
             Self::Http(code) => write!(formatter, "HTTP {code}"),
             Self::Timeout => formatter.write_str("timeout"),
+            Self::ThreadGone => formatter.write_str("topic gone"),
         }
     }
 }
@@ -65,6 +68,7 @@ pub(crate) trait BotApi {
     fn send_message(
         &mut self,
         chat_id: i64,
+        thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
     ) -> Result<(), ApiError>;
@@ -88,16 +92,9 @@ pub(crate) struct UreqBot {
 
 impl UreqBot {
     pub(crate) fn new(token: impl Into<String>) -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build();
         Self {
             token: token.into(),
-            agent: ureq::Agent::new_with_config(config),
+            agent: ureq::Agent::new_with_config(agent_config()),
         }
     }
 
@@ -110,18 +107,56 @@ impl UreqBot {
             .header("content-type", "application/json")
             .send(body)
             .map_err(map_ureq_error)?;
+        let status = response.status().as_u16();
         let text = response
             .body_mut()
             .read_to_string()
             .map_err(|_| ApiError::Network)?;
-        let value: Value = serde_json::from_str(&text).map_err(|_| ApiError::Network)?;
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(value);
-        }
-        match value.get("error_code").and_then(Value::as_u64) {
-            Some(code) => Err(ApiError::Http(u16::try_from(code).unwrap_or(0))),
-            None => Err(ApiError::Network),
-        }
+        read_response(status, &text)
+    }
+}
+
+/// The HTTP settings: platform certificates, 30 seconds per call, and an
+/// error reply returned as a response so `read_response` sees its body.
+fn agent_config() -> ureq::config::Config {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+}
+
+/// A Bot API reply reduced to its result or an error kind (design 11.5).
+fn read_response(status: u16, body: &str) -> Result<Value, ApiError> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Err(non_json_error(status));
+    };
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(value);
+    }
+    let gone = value
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.ends_with("message thread not found"));
+    if gone {
+        return Err(ApiError::ThreadGone);
+    }
+    match value.get("error_code").and_then(Value::as_u64) {
+        Some(code) => Err(ApiError::Http(u16::try_from(code).unwrap_or(0))),
+        None => Err(ApiError::Network),
+    }
+}
+
+/// A reply body that is not JSON: success is a network failure, an error keeps
+/// its status.
+fn non_json_error(status: u16) -> ApiError {
+    if (200..300).contains(&status) {
+        ApiError::Network
+    } else {
+        ApiError::Http(status)
     }
 }
 
@@ -134,8 +169,16 @@ fn map_ureq_error(error: ureq::Error) -> ApiError {
 }
 
 /// The `sendMessage` body; `reply_markup` is left out when there is none.
-fn send_message_payload(chat_id: i64, text: &str, reply_markup: Option<&Value>) -> Value {
+fn send_message_payload(
+    chat_id: i64,
+    thread: Option<i64>,
+    text: &str,
+    reply_markup: Option<&Value>,
+) -> Value {
     let mut payload = json!({ "chat_id": chat_id, "text": text });
+    if let Some(thread) = thread {
+        payload["message_thread_id"] = json!(thread);
+    }
     if let Some(reply_markup) = reply_markup {
         payload["reply_markup"] = reply_markup.clone();
     }
@@ -203,12 +246,13 @@ impl BotApi for UreqBot {
     fn send_message(
         &mut self,
         chat_id: i64,
+        thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
     ) -> Result<(), ApiError> {
         self.call(
             "sendMessage",
-            &send_message_payload(chat_id, text, reply_markup),
+            &send_message_payload(chat_id, thread, text, reply_markup),
         )
         .map(|_| ())
     }
@@ -492,6 +536,14 @@ fn answer_queued(api: &mut dyn BotApi, queue: &mut VecDeque<Outbound>) {
     *queue = remaining;
 }
 
+/// Where one outbound text goes: the chat and, in topic mode, its topic
+/// (design 11.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dest {
+    chat_id: i64,
+    thread: Option<i64>,
+}
+
 fn send_round(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
@@ -501,18 +553,33 @@ fn send_round(
     on_event: &mut dyn FnMut(BotEvent),
 ) {
     match front {
-        Outbound::Text { chat_id, text } => {
-            let joined = join_texts(queue, chat_id, text);
-            send_parts(api, clock, last_sent, chat_id, &joined, None);
+        Outbound::Text {
+            chat_id,
+            thread,
+            text,
+        } => {
+            let dest = Dest { chat_id, thread };
+            let joined = join_texts(queue, dest, text);
+            send_parts(api, clock, last_sent, dest, &joined, None, on_event);
         }
         Outbound::Choices {
             chat_id,
+            thread,
             text,
             offer,
             labels,
         } => {
             let keyboard = inline_keyboard(&offer, &labels);
-            send_parts(api, clock, last_sent, chat_id, &text, Some(&keyboard));
+            let dest = Dest { chat_id, thread };
+            send_parts(
+                api,
+                clock,
+                last_sent,
+                dest,
+                &text,
+                Some(&keyboard),
+                on_event,
+            );
         }
         Outbound::Answer { callback_id, text } => {
             let _ = api.answer_callback_query(&callback_id, text.as_deref());
@@ -546,16 +613,17 @@ fn paced<T>(last_sent: &mut Option<u64>, clock: &dyn Clock, call: impl FnOnce() 
     result
 }
 
-/// Joins the texts waiting for `chat_id`, stopping at anything else and
-/// leaving it for the next round.
-fn join_texts(queue: &mut VecDeque<Outbound>, chat_id: i64, first: String) -> String {
+/// Joins the texts waiting for the same destination, stopping at anything else
+/// and leaving it for the next round.
+fn join_texts(queue: &mut VecDeque<Outbound>, dest: Dest, first: String) -> String {
     let mut joined = first;
     while let Some(next) = queue.pop_front() {
         match next {
             Outbound::Text {
-                chat_id: next_chat,
+                chat_id,
+                thread,
                 text,
-            } if next_chat == chat_id => {
+            } if chat_id == dest.chat_id && thread == dest.thread => {
                 if !joined.ends_with('\n') {
                     joined.push('\n');
                 }
@@ -571,23 +639,45 @@ fn join_texts(queue: &mut VecDeque<Outbound>, chat_id: i64, first: String) -> St
 }
 
 /// Splits a text into Telegram-sized messages, paced, with `markup` on the
-/// last part only.
+/// last part only. A part that fails inside a topic is sent again without it,
+/// and the rest of the text stays outside topics (design 11.5).
 fn send_parts(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
     last_sent: &mut Option<u64>,
-    chat_id: i64,
+    mut dest: Dest,
     text: &str,
     markup: Option<&Value>,
+    on_event: &mut dyn FnMut(BotEvent),
 ) {
     let parts = split_outbound(text);
     let last = parts.len().saturating_sub(1);
     for (index, part) in parts.iter().enumerate() {
-        wait_for_slot(last_sent, clock);
         let markup = if index == last { markup } else { None };
-        let _ = api.send_message(chat_id, part, markup);
-        *last_sent = Some(clock.now_ms());
+        if let Err(error) = send_part(api, clock, last_sent, dest, part, markup)
+            && let Some(thread) = dest.thread
+        {
+            if error == ApiError::ThreadGone {
+                on_event(BotEvent::ThreadGone { thread });
+            }
+            dest.thread = None;
+            let _ = send_part(api, clock, last_sent, dest, part, markup);
+        }
     }
+}
+
+/// One paced `sendMessage`; the failure is passed back for the retry.
+fn send_part(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    dest: Dest,
+    text: &str,
+    markup: Option<&Value>,
+) -> Result<(), ApiError> {
+    paced(last_sent, clock, || {
+        api.send_message(dest.chat_id, dest.thread, text, markup)
+    })
 }
 
 fn wait_for_slot(last_sent: &mut Option<u64>, clock: &dyn Clock) {
@@ -629,6 +719,9 @@ mod tests {
         responses: VecDeque<Result<Vec<Value>, ApiError>>,
         calls: Vec<(Option<i64>, u64)>,
         sent: Vec<(i64, String)>,
+        threads: Vec<Option<i64>>,
+        /// Sends into these threads fail with the given error (design 11.5).
+        fail_sends: Vec<(Option<i64>, ApiError)>,
         markups: Vec<Option<Value>>,
         answers: Vec<(String, Option<String>)>,
         commands: Vec<(i64, Vec<String>)>,
@@ -649,6 +742,8 @@ mod tests {
                 responses: VecDeque::new(),
                 calls: Vec::new(),
                 sent: Vec::new(),
+                threads: Vec::new(),
+                fail_sends: Vec::new(),
                 markups: Vec::new(),
                 answers: Vec::new(),
                 commands: Vec::new(),
@@ -679,13 +774,23 @@ mod tests {
         fn send_message(
             &mut self,
             chat_id: i64,
+            thread: Option<i64>,
             text: &str,
             reply_markup: Option<&Value>,
         ) -> Result<(), ApiError> {
             self.events.push("send");
             self.sent.push((chat_id, text.to_string()));
+            self.threads.push(thread);
             self.markups.push(reply_markup.cloned());
             self.sent_count.set(self.sent_count.get() + 1);
+            let failure = self
+                .fail_sends
+                .iter()
+                .find(|(failing, _)| *failing == thread)
+                .map(|(_, error)| *error);
+            if let Some(error) = failure {
+                return Err(error);
+            }
             if let (Some(next), Some(outbound)) = (self.next_on_send.pop_front(), &self.outbound) {
                 outbound.send(next).unwrap();
             }
@@ -1019,12 +1124,14 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 5,
+            thread: None,
             text: "before".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Commands { chat_id: 5 }).unwrap();
         tx.send(Outbound::Text {
             chat_id: 5,
+            thread: None,
             text: "after".to_string(),
         })
         .unwrap();
@@ -1047,21 +1154,247 @@ mod tests {
     }
 
     #[test]
-    fn the_send_message_payload_carries_only_what_was_given() {
+    fn the_send_message_payload_carries_the_thread_only_when_given() {
         assert_eq!(
-            send_message_payload(7, "hi", None),
+            send_message_payload(7, None, "hi", None),
             json!({ "chat_id": 7, "text": "hi" })
+        );
+        assert_eq!(
+            send_message_payload(7, Some(66), "hi", None),
+            json!({ "chat_id": 7, "message_thread_id": 66, "text": "hi" })
         );
 
         let keyboard = json!({ "inline_keyboard": [] });
         assert_eq!(
-            send_message_payload(7, "hi", Some(&keyboard)),
+            send_message_payload(7, None, "hi", Some(&keyboard)),
             json!({
                 "chat_id": 7,
                 "text": "hi",
                 "reply_markup": { "inline_keyboard": [] },
             })
         );
+    }
+
+    #[test]
+    fn an_error_reply_is_read_instead_of_failing_the_call() {
+        let config = agent_config();
+        assert!(!config.http_status_as_error());
+        assert_eq!(config.timeouts().global, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn read_response_maps_the_reply_kinds() {
+        assert_eq!(
+            read_response(200, r#"{"ok": true, "result": {"message_id": 1}}"#),
+            Ok(json!({ "ok": true, "result": { "message_id": 1 } }))
+        );
+        assert_eq!(
+            read_response(
+                400,
+                r#"{"ok": false, "description": "Bad Request: message thread not found"}"#,
+            ),
+            Err(ApiError::ThreadGone)
+        );
+        assert_eq!(
+            read_response(
+                400,
+                r#"{"ok": false, "description": "Bad Request: chat not found", "error_code": 400}"#,
+            ),
+            Err(ApiError::Http(400))
+        );
+        assert_eq!(
+            read_response(400, r#"{"ok": false, "error_code": 401}"#),
+            Err(ApiError::Http(401))
+        );
+        assert_eq!(
+            read_response(400, r#"{"ok": false}"#),
+            Err(ApiError::Network)
+        );
+        assert_eq!(read_response(502, "<html>"), Err(ApiError::Http(502)));
+        assert_eq!(read_response(200, "<html>"), Err(ApiError::Network));
+        assert_eq!(
+            read_response(400, r#"{"ok": false, "error_code": 70000}"#),
+            Err(ApiError::Http(0))
+        );
+    }
+
+    #[test]
+    fn texts_for_two_threads_are_not_joined() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for (thread, text) in [(5, "a"), (5, "b"), (6, "c")] {
+            tx.send(Outbound::Text {
+                chat_id: 700,
+                thread: Some(thread),
+                text: text.to_string(),
+            })
+            .unwrap();
+        }
+        let mut api = FakeApi::default();
+        let sent_count = Rc::clone(&api.sent_count);
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 2,
+            &mut |_| {},
+        );
+
+        assert_eq!(
+            api.sent,
+            vec![(700, "a\nb".to_string()), (700, "c".to_string())]
+        );
+        assert_eq!(api.threads, vec![Some(5), Some(6)]);
+    }
+
+    #[test]
+    fn a_failed_send_into_a_thread_is_retried_once_without_it() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: Some(9),
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        api.fail_sends.push((Some(9), ApiError::Http(400)));
+        let sent_count = Rc::clone(&api.sent_count);
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 2,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(
+            api.sent,
+            vec![(700, "hello".to_string()), (700, "hello".to_string())]
+        );
+        assert_eq!(api.threads, vec![Some(9), None]);
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    #[test]
+    fn only_a_gone_thread_is_reported() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: Some(9),
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        api.fail_sends.push((Some(9), ApiError::ThreadGone));
+        let sent_count = Rc::clone(&api.sent_count);
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 2,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.threads, vec![Some(9), None]);
+        assert_eq!(&*events.borrow(), &[BotEvent::ThreadGone { thread: 9 }]);
+
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        let long = "x".repeat(MAX_OUTBOUND_CHARS + 10);
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: Some(9),
+            text: long,
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        api.fail_sends.push((Some(9), ApiError::ThreadGone));
+        let sent_count = Rc::clone(&api.sent_count);
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 3,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.sent.len(), 3, "{:?}", api.sent);
+        assert_eq!(api.threads, vec![Some(9), None, None]);
+        assert_eq!(&*events.borrow(), &[BotEvent::ThreadGone { thread: 9 }]);
+    }
+
+    #[test]
+    fn a_failed_send_outside_topics_is_not_retried() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: None,
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        api.fail_sends.push((None, ApiError::Http(400)));
+        let sent_count = Rc::clone(&api.sent_count);
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 1,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.sent, vec![(700, "hello".to_string())]);
+        assert_eq!(api.threads, vec![None]);
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        assert!(clock.sleeps.borrow().is_empty());
+    }
+
+    #[test]
+    fn choices_with_a_thread_carry_it_to_the_send() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        let labels = vec!["only".to_string()];
+        tx.send(Outbound::Choices {
+            chat_id: 700,
+            thread: Some(66),
+            text: "choose".to_string(),
+            offer: "abcd".to_string(),
+            labels: labels.clone(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let sent_count = Rc::clone(&api.sent_count);
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 1,
+            &mut |_| {},
+        );
+
+        assert_eq!(api.sent, vec![(700, "choose".to_string())]);
+        assert_eq!(api.threads, vec![Some(66)]);
+        assert_eq!(api.markups, vec![Some(inline_keyboard("abcd", &labels))]);
     }
 
     #[test]
@@ -1111,11 +1444,13 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "first".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "second".to_string(),
         })
         .unwrap();
@@ -1140,6 +1475,7 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "one".to_string(),
         })
         .unwrap();
@@ -1148,10 +1484,12 @@ mod tests {
         api.outbound = Some(tx.clone());
         api.next_on_send.push_back(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "two".to_string(),
         });
         api.next_on_send.push_back(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "three".to_string(),
         });
 
@@ -1173,11 +1511,13 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 1,
+            thread: None,
             text: "one".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
             chat_id: 2,
+            thread: None,
             text: "two".to_string(),
         })
         .unwrap();
@@ -1199,6 +1539,7 @@ mod tests {
         for chat_id in 1..=5 {
             tx.send(Outbound::Text {
                 chat_id,
+                thread: None,
                 text: format!("text {chat_id}"),
             })
             .unwrap();
@@ -1218,11 +1559,13 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 1,
+            thread: None,
             text: "one".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
             chat_id: 2,
+            thread: None,
             text: "two".to_string(),
         })
         .unwrap();
@@ -1254,11 +1597,13 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "before".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Choices {
             chat_id: 700,
+            thread: None,
             text: "choose".to_string(),
             offer: "abcd".to_string(),
             labels: vec!["one".to_string(), "two".to_string()],
@@ -1266,6 +1611,7 @@ mod tests {
         .unwrap();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "after".to_string(),
         })
         .unwrap();
@@ -1297,6 +1643,7 @@ mod tests {
         let labels = vec!["only".to_string()];
         tx.send(Outbound::Choices {
             chat_id: 700,
+            thread: None,
             text: "x".repeat(MAX_OUTBOUND_CHARS + 10),
             offer: "abcd".to_string(),
             labels: labels.clone(),
@@ -1524,6 +1871,7 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
             chat_id: 700,
+            thread: None,
             text: "hello".to_string(),
         })
         .unwrap();

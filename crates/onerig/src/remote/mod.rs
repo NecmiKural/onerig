@@ -175,6 +175,11 @@ impl TopicMap {
             .map(|(thread, _)| *thread)
     }
 
+    /// Whether any topic belongs to `repo`.
+    pub(crate) fn has_repo(&self, repo: &Path) -> bool {
+        self.topics.values().any(|entry| entry.repo == repo)
+    }
+
     /// Maps `thread`; false, changing nothing, when the thread or the session
     /// already has a topic.
     pub(crate) fn insert(&mut self, thread: i64, entry: TopicEntry) -> bool {
@@ -360,6 +365,8 @@ pub(crate) enum BotEvent {
     },
     /// setMySettings came back; `ok` is false when the call failed.
     SettingsSaved { topics: bool, ok: bool },
+    /// A send into this topic said "message thread not found" (design 11.5).
+    ThreadGone { thread: i64 },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
@@ -985,11 +992,13 @@ pub(crate) fn inline_keyboard(offer_id: &str, labels: &[String]) -> Value {
 pub(crate) enum Outbound {
     Text {
         chat_id: i64,
+        thread: Option<i64>,
         text: String,
     },
     /// A text with one button per choice of an offer.
     Choices {
         chat_id: i64,
+        thread: Option<i64>,
         text: String,
         offer: String,
         labels: Vec<String>,
@@ -1000,13 +1009,9 @@ pub(crate) enum Outbound {
         text: Option<String>,
     },
     /// setMyCommands for a chat that has just paired (design section 3).
-    Commands {
-        chat_id: i64,
-    },
+    Commands { chat_id: i64 },
     /// setMySettings: topic mode on or off for the bot (design 11.1).
-    Settings {
-        topics: bool,
-    },
+    Settings { topics: bool },
     /// editForumTopic: a topic opened by a message outside topics is named
     /// "session N".
     RenameTopic {

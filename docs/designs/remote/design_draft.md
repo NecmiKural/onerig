@@ -154,6 +154,14 @@ Markdown parsing). The planner answers and proposals are taken from
 `Tab::append_record` (`TranscriptEntry`) and the run's milestones from
 `on_main_record` (`LogRecord`), not from rendered lines.
 
+With Telegram topics on (step 26d, design section 11.5 of
+`docs/designs/remote-commands/design_draft.md`), every tab that has a topic
+sends these into its own topic as well, and an answer goes into the topic
+the message came from. A send into a topic that fails is sent again outside
+topics; when the topic was deleted, it is forgotten and the note "the topic
+of tab N was deleted; /resume <id> gives it a new one" goes outside topics.
+The web page still follows only the target tab.
+
 ### 2.6 Status on the screen
 
 `View` gets the remote state, and the status bar shows `remote: telegram`

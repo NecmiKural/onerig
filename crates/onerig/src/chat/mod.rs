@@ -132,6 +132,8 @@ fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow:
 struct OutboundTap {
     telegram: Option<(i64, Sender<crate::remote::Outbound>)>,
     web: Option<Arc<Mutex<crate::remote::web::WebState>>>,
+    /// The Telegram topic of the tab, when it has one (design 11.5).
+    thread: Option<i64>,
 }
 
 impl OutboundTap {
@@ -142,6 +144,7 @@ impl OutboundTap {
         if let Some((chat_id, tx)) = &self.telegram {
             let _ = tx.send(crate::remote::Outbound::Text {
                 chat_id: *chat_id,
+                thread: self.thread,
                 text: text.to_string(),
             });
         }
@@ -154,6 +157,7 @@ impl OutboundTap {
             for part in crate::remote::split_outbound(text) {
                 let _ = tx.send(crate::remote::Outbound::Text {
                     chat_id: *chat_id,
+                    thread: self.thread,
                     text: part,
                 });
             }

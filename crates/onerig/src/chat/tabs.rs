@@ -105,6 +105,8 @@ pub(super) struct Screen {
     pub(super) sessions: Option<SessionPicker>,
     pub(super) remote: Option<RemoteControl>,
     pub(super) remote_target: usize,
+    /// The thread of the Telegram update being handled (design 11.3).
+    pub(super) remote_reply: Option<i64>,
     pub(super) raw_pending: Option<PendingRaw>,
     pub(super) memory_edit_pending: Option<PendingMemoryEdit>,
     pub(super) declining_remote: bool,
@@ -135,6 +137,7 @@ impl Screen {
             sessions: None,
             remote: None,
             remote_target: active,
+            remote_reply: None,
             raw_pending: None,
             memory_edit_pending: None,
             declining_remote: false,
@@ -563,6 +566,7 @@ impl Screen {
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
                 self.clear_remote_offer();
+                self.refresh_remote_taps();
                 Ok(self.tabs.len() - 1)
             }
             Err(err) => Err(format!("{error}: {err}")),
@@ -603,6 +607,7 @@ impl Screen {
             self.active = self.active.min(self.tabs.len() - 1);
         }
         self.remote_after_close(index, was_target);
+        self.refresh_remote_taps();
         CloseOutcome::Closed
     }
 
@@ -934,10 +939,14 @@ impl Screen {
             return;
         };
         self.say(&result);
-        self.tell_phone(&format!(
-            "{result}\nyour messages go to tab {}",
-            self.active + 1
-        ));
+        if self.topics_in_use() {
+            self.tell_phone(&result);
+        } else {
+            self.tell_phone(&format!(
+                "{result}\nyour messages go to tab {}",
+                self.active + 1
+            ));
+        }
     }
 
     /// Quits everything: the shared quit flag first, then every tab's threads,

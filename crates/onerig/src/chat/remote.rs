@@ -74,8 +74,9 @@ pub(super) struct RemoteControl {
     pub(super) topic_map: Result<TopicMap, String>,
     out_tx: Sender<Outbound>,
     out_rx: Option<Receiver<Outbound>>,
-    /// The buttons last sent to the phone; a tap names it and a choice.
-    pub(super) offer: Option<Offer>,
+    /// The buttons last sent to the phone, one per reply thread; a tap names
+    /// an offer and a choice (design 11.4).
+    pub(super) offers: std::collections::BTreeMap<Option<i64>, Offer>,
     stop: Arc<AtomicBool>,
     /// The sender, kept apart so `shutdown` can wait for what it queued.
     sender: Option<JoinHandle<()>>,
@@ -288,7 +289,7 @@ impl Screen {
             topic_map,
             out_tx,
             out_rx: Some(out_rx),
-            offer: None,
+            offers: std::collections::BTreeMap::new(),
             stop,
             sender: None,
             _threads: Vec::new(),
@@ -418,14 +419,25 @@ impl Screen {
     }
 
     pub(super) fn refresh_remote_taps(&mut self) {
-        let tap = self.remote.as_ref().and_then(|remote| {
-            let telegram = remote.telegram_tap();
-            let web = remote.web_state();
-            (telegram.is_some() || web.is_some()).then_some(OutboundTap { telegram, web })
-        });
+        let threads: Vec<Option<i64>> = (0..self.tabs.len())
+            .map(|index| self.tab_thread(index))
+            .collect();
+        let telegram = self.remote.as_ref().and_then(RemoteControl::telegram_tap);
+        let web = self.remote.as_ref().and_then(RemoteControl::web_state);
+        let target = self.remote_target;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            tab.outbound = if index == self.remote_target {
-                tap.clone()
+            tab.outbound = if index == target {
+                (telegram.is_some() || web.is_some()).then(|| OutboundTap {
+                    telegram: telegram.clone(),
+                    web: web.clone(),
+                    thread: threads[index],
+                })
+            } else if let Some(thread) = threads[index] {
+                telegram.clone().map(|telegram| OutboundTap {
+                    telegram: Some(telegram),
+                    web: None,
+                    thread: Some(thread),
+                })
             } else {
                 None
             };
@@ -472,24 +484,63 @@ impl Screen {
 
     fn on_bot_event(&mut self, event: BotEvent) {
         match event {
-            BotEvent::Me { topics, username } => {
-                if let Some(remote) = &mut self.remote {
-                    remote.topics = Some(topics);
-                    remote.username = username;
-                }
-            }
-            BotEvent::SettingsSaved { topics, ok } => {
-                if ok && let Some(remote) = &mut self.remote {
-                    remote.topics = Some(topics);
-                }
-                let line = match (ok, topics) {
-                    (true, true) => "remote topics on: each topic in the bot's chat is a session",
-                    (true, false) => "remote topics off",
-                    (false, _) => "the bot did not change its topic mode",
-                };
-                self.say(line);
-            }
+            BotEvent::Me { topics, username } => self.on_me(topics, username),
+            BotEvent::SettingsSaved { topics, ok } => self.on_settings_saved(topics, ok),
+            BotEvent::ThreadGone { thread } => self.on_thread_gone(thread),
         }
+    }
+
+    fn on_me(&mut self, topics: bool, username: Option<String>) {
+        if let Some(remote) = &mut self.remote {
+            remote.topics = Some(topics);
+            remote.username = username;
+        }
+        self.refresh_remote_taps();
+    }
+
+    fn on_settings_saved(&mut self, topics: bool, ok: bool) {
+        if ok && let Some(remote) = &mut self.remote {
+            remote.topics = Some(topics);
+        }
+        self.refresh_remote_taps();
+        let line = match (ok, topics) {
+            (true, true) => "remote topics on: each topic in the bot's chat is a session",
+            (true, false) => "remote topics off",
+            (false, _) => "the bot did not change its topic mode",
+        };
+        self.say(line);
+    }
+
+    /// The owner deleted a topic: unmap it and tell its tab and the chat
+    /// outside topics (design 11.5).
+    fn on_thread_gone(&mut self, thread: i64) {
+        let entry = match self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.topic_map.as_ref().ok())
+            .and_then(|map| map.get(thread))
+        {
+            Some(entry) => entry.clone(),
+            None => return,
+        };
+        let tab = (entry.repo == self.base.main_repo)
+            .then(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.session_id() == entry.session)
+            })
+            .flatten();
+        self.unmap_topic(thread);
+        let Some(index) = tab else {
+            return;
+        };
+        let note = format!(
+            "the topic of tab {} was deleted; /resume {} gives it a new one",
+            index + 1,
+            entry.session
+        );
+        self.say_to(index, &note);
+        self.tell_phone_outside(&note);
     }
 
     /// Answers everything the phone queued during a raw session instead of
@@ -517,7 +568,7 @@ impl Screen {
                 }
                 STATE_RETRYING => {
                     remote.status = RemoteStatus::Retrying;
-                    remote.offer = None;
+                    remote.offers.clear();
                 }
                 other => {
                     remote.status = RemoteStatus::Stopped(other.to_string());
@@ -604,7 +655,7 @@ impl Screen {
             self.queue_answer(callback_id, Some(PAUSED_TAP.to_string()));
             return;
         }
-        let Some(line) = self.take_offer_line(&data) else {
+        let Some(line) = self.take_offer_line(thread, &data) else {
             self.queue_answer(callback_id, Some(OLD_TAP.to_string()));
             return;
         };
@@ -619,11 +670,13 @@ impl Screen {
         self.handle_telegram(thread, command, &line);
     }
 
-    /// The typed line of a tap on the current offer, clearing it when honoured.
-    fn take_offer_line(&mut self, data: &str) -> Option<String> {
+    /// The typed line of a tap on the offer of its own thread, clearing only
+    /// that slot when honoured (design 11.4).
+    fn take_offer_line(&mut self, thread: Option<i64>, data: &str) -> Option<String> {
         let remote = self.remote.as_mut()?;
-        let line = remote.offer.as_ref()?.honour(data, now_ms())?;
-        remote.offer = None;
+        let offer = remote.offers.get(&thread)?;
+        let line = offer.honour(data, now_ms())?;
+        remote.offers.remove(&thread);
         Some(line)
     }
 
@@ -635,7 +688,7 @@ impl Screen {
 
     pub(super) fn clear_remote_offer(&mut self) {
         if let Some(remote) = &mut self.remote {
-            remote.offer = None;
+            remote.offers.remove(&None);
         }
     }
 
@@ -730,8 +783,22 @@ impl Screen {
         self.run_remote_command(index, command, raw);
     }
 
+    /// Runs `run` with `thread` as the reply thread, restoring the previous
+    /// one afterwards (design 11.3).
+    fn with_reply<T>(&mut self, thread: Option<i64>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.remote_reply;
+        self.remote_reply = thread;
+        let result = run(self);
+        self.remote_reply = previous;
+        result
+    }
+
     /// Routes one message by its topic (design section 11.3).
     fn handle_telegram(&mut self, thread: Option<i64>, command: RemoteCommand, raw: &str) {
+        self.with_reply(thread, |screen| screen.route_telegram(thread, command, raw));
+    }
+
+    fn route_telegram(&mut self, thread: Option<i64>, command: RemoteCommand, raw: &str) {
         if self.tabs.is_empty() {
             return;
         }
@@ -795,6 +862,20 @@ impl Screen {
         let map = self.topic_routing()?;
         let tab = self.tabs.get(index)?;
         map.thread_of(&self.base.main_repo, &tab.session_id())
+    }
+
+    /// Whether answers should stay out of "your messages go to tab N" lines
+    /// (design 11.5).
+    pub(super) fn topics_in_use(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| match remote.topics {
+                Some(on) => on,
+                None => remote
+                    .topic_map
+                    .as_ref()
+                    .is_ok_and(|map| map.has_repo(&self.base.main_repo)),
+            })
     }
 
     /// A message outside topics: still the target tab in 26c, unless that tab
@@ -873,6 +954,12 @@ impl Screen {
     }
 
     fn handle_topic_created(&mut self, thread: i64, implicit: bool) {
+        self.with_reply(Some(thread), |screen| {
+            screen.open_created_topic(thread, implicit)
+        });
+    }
+
+    fn open_created_topic(&mut self, thread: i64, implicit: bool) {
         if self.declining_remote || self.tabs.is_empty() {
             return;
         }
@@ -904,22 +991,25 @@ impl Screen {
         self.change_topic(|map| map.remove(thread));
     }
 
-    /// Changes the map and writes it when the change was real.
     /// Changes the map and writes it when the change was real; a map that
     /// could not be read is never written (design section 11.2).
     fn change_topic(&mut self, change: impl FnOnce(&mut TopicMap) -> bool) {
-        let Some(remote) = &mut self.remote else {
-            return;
+        let saved = {
+            let Some(remote) = &mut self.remote else {
+                return;
+            };
+            let Ok(map) = &mut remote.topic_map else {
+                return;
+            };
+            if !change(map) {
+                return;
+            }
+            remote::save_topics(&remote::topics_path(&remote.path), map)
         };
-        let Ok(map) = &mut remote.topic_map else {
-            return;
-        };
-        if !change(map) {
-            return;
-        }
-        if let Err(err) = remote::save_topics(&remote::topics_path(&remote.path), map) {
+        if let Err(err) = saved {
             self.say(&format!("cannot write remote-topics.json: {err}"));
         }
+        self.refresh_remote_taps();
     }
 
     fn topic_link(&self, thread: i64) -> Option<String> {
@@ -1254,14 +1344,16 @@ impl Screen {
         let labels: Vec<String> = kept.iter().map(|(label, _)| label.clone()).collect();
         let offer = Offer::new(lines, now_ms());
         let offer_id = offer.id.clone();
+        let thread = self.remote_reply;
         if let Some(remote) = &mut self.remote {
-            remote.offer = Some(offer);
+            remote.offers.insert(thread, offer);
         }
         self.tabs[index].append_remote_line(raw);
         self.say_to(index, &text);
         if let Some((chat_id, tx)) = self.remote.as_ref().and_then(RemoteControl::telegram_tap) {
             let _ = tx.send(Outbound::Choices {
                 chat_id,
+                thread,
                 text: text.clone(),
                 offer: offer_id,
                 labels,
@@ -1320,6 +1412,15 @@ impl Screen {
     }
 
     pub(super) fn tell_phone(&self, text: &str) {
+        self.tell_phone_in(self.remote_reply, text);
+    }
+
+    /// The phone line that always goes outside topics (design 11.5).
+    fn tell_phone_outside(&self, text: &str) {
+        self.tell_phone_in(None, text);
+    }
+
+    fn tell_phone_in(&self, thread: Option<i64>, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -1329,6 +1430,7 @@ impl Screen {
         if let Some((chat_id, tx)) = remote.telegram_tap() {
             let _ = tx.send(Outbound::Text {
                 chat_id,
+                thread,
                 text: text.to_string(),
             });
         }
@@ -1439,8 +1541,11 @@ impl Screen {
             self.say_to(index, "telegram control is not running");
             return;
         }
-        if !on && let Some(remote) = &mut self.remote {
-            remote.topics = Some(false);
+        if !on {
+            if let Some(remote) = &mut self.remote {
+                remote.topics = Some(false);
+            }
+            self.refresh_remote_taps();
         }
         if let Some(remote) = &self.remote {
             let _ = remote.out_tx.send(Outbound::Settings { topics: on });
@@ -1571,7 +1676,7 @@ impl Screen {
             topic_map,
             out_tx,
             out_rx: None,
-            offer: None,
+            offers: std::collections::BTreeMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
             sender: None,
             _threads: Vec::new(),
@@ -1904,6 +2009,18 @@ mod tests {
             .collect()
     }
 
+    /// The offer waiting in one reply thread's slot.
+    fn offer_in(screen: &Screen, thread: Option<i64>) -> Offer {
+        screen
+            .remote
+            .as_ref()
+            .unwrap()
+            .offers
+            .get(&thread)
+            .cloned()
+            .unwrap()
+    }
+
     /// The owner's text in a topic of the paired chat (design 11.3).
     fn update_in_topic(text: &str, thread: i64) -> Value {
         let mut update = update_text(700, 800, "private", text);
@@ -1947,6 +2064,26 @@ mod tests {
     }
 
     /// A paired screen that has already heard getMe (topic mode on).
+    /// A tap on a button in a topic of the paired chat (design 11.4).
+    fn tap_in_topic(thread: i64, data: &str) -> Value {
+        let mut update = update_tap(700, 800, "private", data);
+        if let Some(message) = update["callback_query"]["message"].as_object_mut() {
+            message.insert("message_thread_id".to_string(), json!(thread));
+            message.insert("is_topic_message".to_string(), json!(true));
+        }
+        update
+    }
+
+    fn text_threads(queued: &[Outbound]) -> Vec<(Option<i64>, String)> {
+        queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { thread, text, .. } => Some((*thread, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn topic_screen(
         case: &crate::chat::test_support::Fixture,
         ids: &[&str],
@@ -2368,7 +2505,7 @@ mod tests {
             ]
         );
 
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let data = format!("{} 2", offer.id);
         screen.inject_remote_update(update_tap(700, 800, "private", &data));
         screen.drain_all();
@@ -2527,7 +2664,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/profile"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
 
         screen.inject_remote_update(update_tap(700, 800, "private", &format!("{} 1", offer.id)));
@@ -2889,7 +3026,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/model worker opencode"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let labels = offer_choices(&outbound_all(&out));
         let picked = labels
             .iter()
@@ -3030,7 +3167,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
 
         let data = format!("{} 2", offer.id);
@@ -3061,7 +3198,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let data = format!("{} 2", offer.id);
         screen.inject_remote_update(update_tap(700, 800, "private", &data));
         screen.drain_all();
@@ -3093,7 +3230,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
         screen.inject_remote_state(STATE_RETRYING);
         screen.drain_all();
@@ -3127,7 +3264,7 @@ mod tests {
         screen.refresh_remote_taps();
         screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
         screen.handle_action_on(0, CommandAction::NewTab).unwrap();
 
@@ -3157,7 +3294,7 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
 
         let data = format!("{} 2", offer.id);
@@ -3689,7 +3826,7 @@ mod tests {
         screen.refresh_remote_taps();
         screen.inject_remote_update(update_text(700, 800, "private", "/update"));
         screen.drain_all();
-        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let offer = offer_in(&screen, None);
         let _ = out.try_iter().count();
 
         screen.inject_remote_update(update_tap(700, 800, "private", &format!("{} 1", offer.id)));
@@ -4388,5 +4525,374 @@ mod tests {
             Ok(TopicMap::default())
         );
         assert!(!remote::topics_path(&case.base.remote_path).exists());
+    }
+
+    #[test]
+    fn answers_go_into_the_incoming_thread() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+
+        screen.inject_remote_update(update_in_topic("/status", 66));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let in_topic = text_threads(&queued);
+        assert!(!in_topic.is_empty(), "{queued:?}");
+        assert!(
+            in_topic.iter().all(|(thread, _)| *thread == Some(66)),
+            "{in_topic:?}"
+        );
+        assert!(screen.remote_reply.is_none(), "{:?}", screen.remote_reply);
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(700, 800, "private", "/status"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let outside = text_threads(&queued);
+        assert!(!outside.is_empty(), "{queued:?}");
+        assert!(
+            outside.iter().all(|(thread, _)| thread.is_none()),
+            "{outside:?}"
+        );
+        assert!(screen.remote_reply.is_none(), "{:?}", screen.remote_reply);
+    }
+
+    #[test]
+    fn a_new_topic_is_answered_in_that_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(topic_created(90, false));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let answer = text_threads(&queued)
+            .into_iter()
+            .find(|(_, text)| text.contains("tab 2: new session"));
+        let (thread, text) = answer.expect("the new tab is announced");
+        assert_eq!(thread, Some(90), "{text}");
+    }
+
+    #[test]
+    fn two_threads_offers_are_independent() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.tabs[1].chat.waiting_plan = Some(proposal());
+        screen.tabs[1].chat.waiting_plan_id = Some("abcd".into());
+        screen.tabs[1].runner = None;
+
+        screen.inject_remote_update(update_in_topic("/go", 66));
+        screen.drain_all();
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let choices: Vec<(Option<i64>, String)> = queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Choices { thread, offer, .. } => Some((*thread, offer.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices.len(), 2, "{queued:?}");
+        assert!(choices.iter().any(|(thread, _)| *thread == Some(66)));
+        assert!(choices.iter().any(|(thread, _)| thread.is_none()));
+
+        let (topic_id, none_id) = (offer_in(&screen, Some(66)).id, offer_in(&screen, None).id);
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(tap_in_topic(66, &format!("{none_id} 2")));
+        screen.drain_all();
+
+        assert!(
+            screen.tabs[1].chat.waiting_plan.is_some(),
+            "another thread's tap must not run"
+        );
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: Some(OLD_TAP.to_string()),
+            }),
+            "{queued:?}"
+        );
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(tap_in_topic(66, &format!("{topic_id} 1")));
+        screen.drain_all();
+
+        assert!(screen.tabs[1].chat.waiting_plan.is_none());
+        let offers = &screen.remote.as_ref().unwrap().offers;
+        assert!(!offers.contains_key(&Some(66)));
+        assert!(offers.contains_key(&None));
+    }
+
+    #[test]
+    fn retrying_clears_every_offer_slot() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.tabs[1].chat.waiting_plan = Some(proposal());
+        screen.tabs[1].chat.waiting_plan_id = Some("abcd".into());
+        screen.tabs[1].runner = None;
+
+        screen.inject_remote_update(update_in_topic("/go", 66));
+        screen.drain_all();
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().offers.len(), 2);
+
+        screen.inject_remote_state(STATE_RETRYING);
+        screen.drain_all();
+
+        assert!(screen.remote.as_ref().unwrap().offers.is_empty());
+    }
+
+    #[test]
+    fn a_tab_opening_clears_only_the_none_slot() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.tabs[1].chat.waiting_plan = Some(proposal());
+        screen.tabs[1].chat.waiting_plan_id = Some("abcd".into());
+        screen.tabs[1].runner = None;
+
+        screen.inject_remote_update(update_in_topic("/go", 66));
+        screen.drain_all();
+        screen.inject_remote_update(update_text(700, 800, "private", "/tab"));
+        screen.drain_all();
+        assert!(screen.remote.as_ref().unwrap().offers.contains_key(&None));
+        assert!(
+            screen
+                .remote
+                .as_ref()
+                .unwrap()
+                .offers
+                .contains_key(&Some(66))
+        );
+
+        screen.handle_action_on(0, CommandAction::NewTab).unwrap();
+
+        let offers = &screen.remote.as_ref().unwrap().offers;
+        assert!(!offers.contains_key(&None));
+        assert!(offers.contains_key(&Some(66)));
+    }
+
+    #[test]
+    fn each_mapped_tab_sends_into_its_own_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2", "s3"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        map_topic_on(&mut screen, &case.base.main_repo, 67, "s3");
+        screen.install_test_web(
+            crate::remote::WebConfig {
+                listen: "127.0.0.1:8767".to_string(),
+                host_names: Vec::new(),
+                lanes: Vec::new(),
+                allow_any_address: false,
+            },
+            &case.base.data_home,
+        );
+
+        for (index, text) in [(0, "in s1"), (1, "in s2"), (2, "in s3")] {
+            screen.tabs[index].append_record(TranscriptEntry::Planner {
+                text: text.into(),
+                plan: None,
+                btw: false,
+            });
+        }
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            text_threads(&queued),
+            [
+                (None, "in s1".to_string()),
+                (Some(66), "in s2".to_string()),
+                (Some(67), "in s3".to_string()),
+            ]
+        );
+        assert!(
+            screen.tabs[0]
+                .outbound
+                .as_ref()
+                .is_some_and(|tap| tap.web.is_some()),
+            "the target keeps the web part"
+        );
+        for tab in &screen.tabs[1..] {
+            assert!(
+                tab.outbound.as_ref().is_some_and(|tap| tap.web.is_none()),
+                "a topic tab is Telegram only"
+            );
+        }
+    }
+
+    #[test]
+    fn topic_mode_off_sends_no_thread() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        assert_eq!(
+            screen.tabs[1].outbound.as_ref().and_then(|tap| tap.thread),
+            Some(66)
+        );
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Topics(false)))
+            .unwrap();
+        let _ = out.try_iter().count();
+
+        screen.tabs[1].append_record(TranscriptEntry::Planner {
+            text: "in s2".into(),
+            plan: None,
+            btw: false,
+        });
+        assert!(
+            outbound_all(&out).is_empty(),
+            "a non-target topic tab sends nothing with routing off"
+        );
+
+        screen.tabs[0].append_record(TranscriptEntry::Planner {
+            text: "in s1".into(),
+            plan: None,
+            btw: false,
+        });
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(None, "in s1".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_deleted_topic_is_unmapped_and_noted_outside_topics() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        save_map(&screen, &case);
+        screen.refresh_remote_taps();
+        assert!(topic_map(&screen).get(66).is_some());
+
+        screen.inject_bot_event(BotEvent::ThreadGone { thread: 66 });
+        screen.drain_all();
+
+        assert!(topic_map(&screen).get(66).is_none());
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        assert!(saved.get(66).is_none());
+        assert!(screen.tabs[1].outbound.is_none(), "no topic, no tap");
+        let note = "the topic of tab 2 was deleted; /resume s2 gives it a new one";
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains(note), "{lines}");
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Text {
+                chat_id: 700,
+                thread: None,
+                text: note.to_string(),
+            }),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn the_update_result_leaves_out_the_target_in_topic_mode() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        screen.update_result = Some("updated onerig from 0.2.8 to 0.2.9".into());
+
+        screen.report_update_result();
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(None, "updated onerig from 0.2.8 to 0.2.9".to_string())]
+        );
+
+        screen.remote.as_mut().unwrap().topics = Some(false);
+        screen.update_result = Some("updated onerig from 0.2.9 to 0.3.0".into());
+        screen.report_update_result();
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(
+                None,
+                "updated onerig from 0.2.9 to 0.3.0\nyour messages go to tab 1".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_closed_tab_and_a_new_tab_refresh_the_taps() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(
+            screen.tabs[1].outbound.as_ref().and_then(|tap| tap.thread),
+            Some(88)
+        );
+
+        assert_eq!(screen.close_tab(1), CloseOutcome::Closed);
+
+        assert!(
+            screen
+                .tabs
+                .iter()
+                .all(|tab| tab.outbound.as_ref().and_then(|tap| tap.thread) != Some(88)),
+            "the closed tab's thread leaves the taps"
+        );
+    }
+
+    #[test]
+    fn topics_in_use_follows_the_mode_and_the_map() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        assert!(screen.topics_in_use(), "the bot said topics are on");
+
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s1");
+        screen.remote.as_mut().unwrap().topics = Some(false);
+        assert!(!screen.topics_in_use(), "the mode says off");
+
+        screen.remote.as_mut().unwrap().topics = None;
+        assert!(
+            screen.topics_in_use(),
+            "an unknown mode with a topic of this folder"
+        );
+
+        let case = fixture(vec![]);
+        let (mut other, _out) = topic_screen(&case, &["s1"]);
+        other.remote.as_mut().unwrap().topics = None;
+        let elsewhere = case.base.main_repo.parent().unwrap().join("elsewhere");
+        map_topic_on(&mut other, &elsewhere, 66, "s1");
+        assert!(
+            !other.topics_in_use(),
+            "another folder's topic says nothing about this one"
+        );
+    }
+
+    #[test]
+    fn a_gone_thread_that_is_not_mapped_changes_nothing() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        save_map(&screen, &case);
+        let path = remote::topics_path(&case.base.remote_path);
+        let before = topic_map(&screen).clone();
+        let before_file = std::fs::read_to_string(&path).unwrap();
+
+        screen.inject_bot_event(BotEvent::ThreadGone { thread: 99 });
+        screen.drain_all();
+
+        assert_eq!(topic_map(&screen), &before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_file);
+        assert!(outbound_all(&out).is_empty());
+        assert!(
+            !screen.tabs[1].chat.lines.join("\n").contains("was deleted"),
+            "no note for a topic nobody mapped"
+        );
     }
 }
