@@ -280,7 +280,7 @@ impl Screen {
                 (true, false)
             }
             TabTarget::New => {
-                self.new_tab();
+                self.open_new_tab();
                 (true, false)
             }
             TabTarget::Close(index) => self.click_close(index),
@@ -351,7 +351,9 @@ impl Screen {
             }
             SessionPick::Open(id) => {
                 self.sessions = None;
-                self.open_session(&id);
+                if let Err(err) = self.open_session(&id) {
+                    self.say(&err);
+                }
                 false
             }
         }
@@ -453,31 +455,29 @@ impl Screen {
         match action {
             CommandAction::Quit => Some(true),
             CommandAction::CloseTab => Some(self.close_tab(index).quits()),
-            CommandAction::NewTab => {
-                self.new_tab();
-                Some(false)
-            }
-            CommandAction::NextTab => {
-                self.cycle_tab(1);
-                Some(false)
-            }
-            CommandAction::PrevTab => {
-                self.cycle_tab(-1);
-                Some(false)
-            }
-            CommandAction::SwitchTab(number) => {
-                self.switch_tab(*number);
-                Some(false)
-            }
-            CommandAction::OpenSessions => {
-                self.open_sessions();
-                Some(false)
-            }
-            CommandAction::Remote(remote) => {
-                self.handle_remote_action_on(index, *remote);
+            CommandAction::NewTab
+            | CommandAction::NextTab
+            | CommandAction::PrevTab
+            | CommandAction::SwitchTab(_)
+            | CommandAction::OpenSessions
+            | CommandAction::Remote(_) => {
+                self.tab_move_on(index, action);
                 Some(false)
             }
             _ => None,
+        }
+    }
+
+    /// The tab commands that move between or open tabs.
+    fn tab_move_on(&mut self, index: usize, action: &CommandAction) {
+        match action {
+            CommandAction::NewTab => self.open_new_tab(),
+            CommandAction::NextTab => self.cycle_tab(1),
+            CommandAction::PrevTab => self.cycle_tab(-1),
+            CommandAction::SwitchTab(number) => self.switch_tab(*number),
+            CommandAction::OpenSessions => self.open_sessions(),
+            CommandAction::Remote(remote) => self.handle_remote_action_on(index, *remote),
+            _ => {}
         }
     }
 
@@ -501,51 +501,53 @@ impl Screen {
         }
     }
 
-    fn new_tab(&mut self) {
+    /// Opens a tab and shows why when it cannot.
+    fn open_new_tab(&mut self) {
+        if let Err(err) = self.new_tab() {
+            self.say(&err);
+        }
+    }
+
+    pub(super) fn new_tab(&mut self) -> Result<usize, String> {
         let session =
             match SessionDir::create(&self.base.main_repo, &new_session_id(std::process::id())) {
                 Ok(session) => session,
-                Err(err) => {
-                    self.say(&format!("cannot open a new tab: {err}"));
-                    return;
-                }
+                Err(err) => return Err(format!("cannot open a new tab: {err}")),
             };
         let tab = Tab::new(&self.base, session, false);
-        self.push_tab(tab, "cannot open a new tab");
+        self.push_tab(tab, "cannot open a new tab")
     }
 
-    fn open_session(&mut self, id: &str) {
+    pub(super) fn open_session(&mut self, id: &str) -> Result<usize, String> {
         if let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == id) {
             self.active = index;
-            return;
+            return Ok(index);
         }
         let session = match SessionDir::open(&self.base.main_repo, id) {
             Ok(session) => session,
-            Err(err) => {
-                self.say(&format!("cannot open session {id}: {err}"));
-                return;
-            }
+            Err(err) => return Err(format!("cannot open session {id}: {err}")),
         };
         // One lock attempt, by the tab itself: locking, unlocking and locking
         // again races with children other threads fork, which inherit the
         // lock file for a moment.
         match Tab::new(&self.base, session, true) {
             Err(err) if matches!(err.downcast_ref(), Some(LockError::Held { .. })) => {
-                self.say(&format!("session {id} is open in another onerig"));
+                Err(format!("session {id} is open in another onerig"))
             }
             tab => self.push_tab(tab, &format!("cannot open session {id}")),
         }
     }
 
-    fn push_tab(&mut self, tab: anyhow::Result<Tab>, error: &str) {
+    fn push_tab(&mut self, tab: anyhow::Result<Tab>, error: &str) -> Result<usize, String> {
         match tab {
             Ok(mut tab) => {
                 tab.chat.update_note.clone_from(&self.update_note);
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
                 self.clear_remote_offer();
+                Ok(self.tabs.len() - 1)
             }
-            Err(err) => self.say(&format!("{error}: {err}")),
+            Err(err) => Err(format!("{error}: {err}")),
         }
     }
 

@@ -364,6 +364,37 @@ pub fn run_id(now_ms: u64, pid: u32) -> String {
     )
 }
 
+/// True for exactly the form `run_id` makes: `YYYYMMDD-HHMMSS-<4 lowercase hex>`.
+pub fn is_run_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20 || bytes[8] != b'-' || bytes[15] != b'-' {
+        return false;
+    }
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    digits(0..8)
+        && digits(9..15)
+        && bytes[16..20]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+/// The UTC milliseconds a `run_id` names (to the second); `None` for any other
+/// text or an impossible date or time.
+pub fn run_id_ms(id: &str) -> Option<u64> {
+    if !is_run_id(id) {
+        return None;
+    }
+    parse_utc_ms(&format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &id[0..4],
+        &id[4..6],
+        &id[6..8],
+        &id[9..11],
+        &id[11..13],
+        &id[13..15]
+    ))
+}
+
 /// `HH:MM:SS` in UTC.
 pub fn format_time(now_ms: u64) -> String {
     let seconds = (now_ms % MS_PER_DAY) / 1000;
@@ -1156,6 +1187,38 @@ mod tests {
             run_id(1_795_464_900_123, 100),
             run_id(1_795_464_900_123, 101)
         );
+    }
+
+    #[test]
+    fn is_run_id_accepts_only_the_form_run_id_makes() {
+        assert!(is_run_id(&run_id(1_795_464_900_000, 4242)));
+
+        for text in [
+            "../x",
+            "20261201-101500",
+            "20261201-101500-AB12",
+            "20261201-101500-ab123",
+            "20261201101500-ab12",
+            "20261201-101500-ab12-extra",
+            "20261201x101500-ab12",
+            "20261201-101500xab12",
+            "x0261201-101500-ab12",
+        ] {
+            assert!(!is_run_id(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn run_id_ms_names_the_second_the_id_was_made() {
+        let t = 1_795_464_901_123;
+        assert_eq!(run_id_ms(&run_id(t, 7)), Some(t - t % 1000));
+    }
+
+    #[test]
+    fn run_id_ms_refuses_impossible_dates_and_times() {
+        assert_eq!(run_id_ms("20261332-101500-ab12"), None);
+        assert_eq!(run_id_ms("20261201-246000-ab12"), None);
+        assert_eq!(run_id_ms("../x"), None);
     }
 
     #[test]

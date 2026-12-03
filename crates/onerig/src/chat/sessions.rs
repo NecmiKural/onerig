@@ -32,6 +32,18 @@ pub fn list_sessions(repo: &Path) -> Vec<SessionEntry> {
         .collect()
 }
 
+/// The `limit` newest sessions of the folder that have something to show,
+/// newest first. Folder names that are not session ids are skipped before any
+/// transcript is read, and reading stops once `limit` entries are found.
+pub fn list_recent_sessions(repo: &Path, limit: usize) -> Vec<SessionEntry> {
+    session_ids(repo)
+        .into_iter()
+        .filter(|id| onerig_core::store::is_run_id(id))
+        .filter_map(|id| entry(repo, id))
+        .take(limit)
+        .collect()
+}
+
 fn session_ids(repo: &Path) -> Vec<String> {
     let root = sessions_root(repo);
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -277,6 +289,25 @@ mod tests {
             };
             assert_eq!(label(&entry), format!("{id}  Add retries"));
         }
+    }
+
+    #[test]
+    fn recent_sessions_skip_other_ids_and_stop_after_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        session(repo, "s1", &[owner("not a session id", false)]);
+        session(repo, "20261201-101500-ab12", &[owner("the oldest", false)]);
+        session(repo, "20261201-101600-ab13", &[owner("the middle", false)]);
+        session(repo, "20261201-101700-ab14", &[]);
+        session(repo, "20261201-101800-ab15", &[owner("the newest", false)]);
+
+        let list = list_recent_sessions(repo, 2);
+
+        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["20261201-101800-ab15", "20261201-101600-ab13"]);
+        assert_eq!(list[0].title, "the newest");
+        assert_eq!(list[1].title, "the middle");
+        assert!(list.iter().all(|entry| entry.id != "s1"));
     }
 
     #[test]

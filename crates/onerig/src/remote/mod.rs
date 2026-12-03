@@ -346,6 +346,16 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "tabs, busy state, waiting plan, run phase",
     },
     PhoneCommand {
+        name: "new",
+        usage: "/new",
+        description: "open a new tab and send messages there",
+    },
+    PhoneCommand {
+        name: "resume",
+        usage: "/resume",
+        description: "open an earlier session in a tab",
+    },
+    PhoneCommand {
         name: "tab",
         usage: "/tab <n>",
         description: "send the next messages to tab n",
@@ -372,6 +382,8 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
 pub(crate) enum RemoteCommand {
     Help,
     Status,
+    New,
+    Resume(Option<String>),
     Tab(Option<u32>),
     Go(Option<String>),
     Stop,
@@ -405,6 +417,9 @@ fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
     match head {
         "/tab" => parse_tab(rest),
         "/go" if is_proposal_id(rest) => RemoteCommand::Go(Some(rest.to_string())),
+        "/resume" if onerig_core::store::is_run_id(rest) => {
+            RemoteCommand::Resume(Some(rest.to_string()))
+        }
         "/btw" => RemoteCommand::Btw(rest.to_string()),
         "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
         _ => refused(),
@@ -420,13 +435,22 @@ fn parse_tab(rest: &str) -> RemoteCommand {
 
 fn parse_bare(head: &str) -> RemoteCommand {
     match head {
-        "/status" => RemoteCommand::Status,
-        "/stop" => RemoteCommand::Stop,
-        "/help" => RemoteCommand::Help,
         "/tab" => RemoteCommand::Tab(None),
         "/go" => RemoteCommand::Go(None),
+        "/resume" => RemoteCommand::Resume(None),
         "/btw" => usage_refusal(&head[1..]),
-        _ => refused(),
+        _ => plain_command(head).unwrap_or_else(refused),
+    }
+}
+
+/// The bare commands that only name the same command with no argument.
+fn plain_command(head: &str) -> Option<RemoteCommand> {
+    match head {
+        "/status" => Some(RemoteCommand::Status),
+        "/new" => Some(RemoteCommand::New),
+        "/stop" => Some(RemoteCommand::Stop),
+        "/help" => Some(RemoteCommand::Help),
+        _ => None,
     }
 }
 
@@ -1116,6 +1140,49 @@ mod tests {
         );
         assert_eq!(parse_command("/tab", &lanes), RemoteCommand::Tab(None));
         assert_eq!(parse_command("/go", &lanes), RemoteCommand::Go(None));
+    }
+
+    #[test]
+    fn new_and_resume_parse_in_every_accepted_form_and_refuse_the_rest() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(parse_command("/new", &lanes), RemoteCommand::New);
+        assert_eq!(
+            parse_command("/resume", &lanes),
+            RemoteCommand::Resume(None)
+        );
+        assert_eq!(
+            parse_command("/resume 20261201-101500-ab12", &lanes),
+            RemoteCommand::Resume(Some("20261201-101500-ab12".to_string()))
+        );
+
+        for text in [
+            "/new x",
+            "/resume ../x",
+            "/resume a b",
+            "/resume 20261201-101500-AB12",
+        ] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_menu_lists_new_and_resume_right_after_status() {
+        let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
+        let status = names.iter().position(|name| *name == "status").unwrap();
+
+        assert_eq!(&names[status + 1..status + 3], ["new", "resume"]);
+        assert_eq!(PHONE_COMMANDS[status + 1].usage, "/new");
+        assert_eq!(
+            PHONE_COMMANDS[status + 1].description,
+            "open a new tab and send messages there"
+        );
+        assert_eq!(PHONE_COMMANDS[status + 2].usage, "/resume");
+        assert_eq!(
+            PHONE_COMMANDS[status + 2].description,
+            "open an earlier session in a tab"
+        );
     }
 
     #[test]

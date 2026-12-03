@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::remote_web::{WebControl, WebStatus};
 use super::render::RemoteBadge;
+use super::sessions::list_recent_sessions;
 use super::state::RemoteAction;
 use super::tabs::Screen;
 use super::{OutboundTap, Tab, now_ms};
@@ -573,26 +574,27 @@ impl Screen {
     }
 
     fn dispatch_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
+        if let Some(answer) = self.remote_answer(&command) {
+            self.remote_record_and_answer(index, raw, &answer);
+            return;
+        }
         match command {
-            RemoteCommand::Help => {
-                self.remote_record_and_answer(index, raw, &remote::help_text());
-            }
-            RemoteCommand::Status => {
-                let answer = self.remote_status_text();
-                self.remote_record_and_answer(index, raw, &answer);
-            }
             RemoteCommand::Tab(number) => self.handle_remote_tab_command(index, raw, number),
             RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
-            RemoteCommand::Refused(reason) => {
-                self.remote_record_and_answer(index, raw, &reason);
-            }
-            RemoteCommand::Pair(_) => {
-                self.remote_record_and_answer(index, raw, "not from remote control");
-            }
-            RemoteCommand::Stop
-            | RemoteCommand::Btw(_)
-            | RemoteCommand::Lane { .. }
-            | RemoteCommand::Planner(_) => {}
+            RemoteCommand::New => self.handle_remote_new(index, raw),
+            RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
+            _ => {}
+        }
+    }
+
+    /// The commands that only answer with a text of their own.
+    fn remote_answer(&self, command: &RemoteCommand) -> Option<String> {
+        match command {
+            RemoteCommand::Help => Some(remote::help_text()),
+            RemoteCommand::Status => Some(self.remote_status_text()),
+            RemoteCommand::Refused(reason) => Some(reason.clone()),
+            RemoteCommand::Pair(_) => Some("not from remote control".to_string()),
+            _ => None,
         }
     }
 
@@ -618,12 +620,85 @@ impl Screen {
             self.remote_record_and_answer(index, raw, &format!("no tab {number}"));
             return;
         };
+        self.remote_open_tab(index, raw, target, &format!("remote target: tab {number}"));
+    }
+
+    fn handle_remote_new(&mut self, index: usize, raw: &str) {
+        let active = self.active;
+        let opened = self.new_tab();
+        self.remote_opened(index, raw, active, opened, "new session");
+    }
+
+    fn handle_remote_resume_command(&mut self, index: usize, raw: &str, id: Option<String>) {
+        match id {
+            Some(id) => self.handle_remote_resume(index, raw, &id),
+            None => self.remote_resume_offer(index, raw),
+        }
+    }
+
+    fn handle_remote_resume(&mut self, index: usize, raw: &str, id: &str) {
+        let active = self.active;
+        let opened = self.open_session(id);
+        self.remote_opened(index, raw, active, opened, &format!("session {id}"));
+    }
+
+    /// Puts the screen's active tab back and moves the phone to the tab just
+    /// opened, or records the error in the old target tab.
+    fn remote_opened(
+        &mut self,
+        index: usize,
+        raw: &str,
+        active: usize,
+        opened: Result<usize, String>,
+        what: &str,
+    ) {
+        match opened {
+            Ok(new) => {
+                self.active = active;
+                let answer = format!("tab {}: {what}; your messages go there now", new + 1);
+                self.remote_open_tab(index, raw, new, &answer);
+            }
+            Err(err) => self.remote_record_and_answer(index, raw, &err),
+        }
+    }
+
+    /// A bare `/resume`: a button for each of the newest saved sessions.
+    fn remote_resume_offer(&mut self, index: usize, raw: &str) {
+        let sessions = list_recent_sessions(&self.base.main_repo, 10);
+        if sessions.is_empty() {
+            self.remote_record_and_answer(index, raw, "no earlier sessions");
+            return;
+        }
+        let choices: Vec<(String, String)> = sessions
+            .iter()
+            .map(|session| {
+                let time = onerig_core::store::run_id_ms(&session.id)
+                    .map(onerig_core::store::local_time_text)
+                    .unwrap_or_else(|| session.id.clone());
+                let open = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.session_id() == session.id)
+                    .map(|at| format!("(tab {}) ", at + 1))
+                    .unwrap_or_default();
+                (
+                    format!("{time} {open}{}", session.title),
+                    format!("/resume {}", session.id),
+                )
+            })
+            .collect();
+        self.remote_offer(index, raw, "open which session?", choices);
+    }
+
+    /// Records the raw line on the old target tab and moves the phone to
+    /// `new`, leaving the screen's active tab where it was.
+    fn remote_open_tab(&mut self, index: usize, raw: &str, new: usize, answer: &str) {
         self.tabs[index].append_remote_line(raw);
         let before = self.tabs[index].chat.push_count;
-        self.remote_target = target;
+        self.remote_target = new;
         self.refresh_remote_taps();
         self.sync_web_status();
-        self.say_to(index, &format!("remote target: tab {number}"));
+        self.say_to(index, answer);
         self.send_pushed(index, before);
     }
 
@@ -1038,6 +1113,8 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         RemoteCommand::Planner(text) => Some(text.clone()),
         RemoteCommand::Help
         | RemoteCommand::Status
+        | RemoteCommand::New
+        | RemoteCommand::Resume(_)
         | RemoteCommand::Tab(_)
         | RemoteCommand::Go(_)
         | RemoteCommand::Pair(_)
@@ -1089,7 +1166,7 @@ mod tests {
     use crate::chat::test_support::fixture;
     use onerig_core::plan::{Plan, VerdictKind};
     use onerig_core::runner::HarnessEvent;
-    use onerig_core::session::{SessionDir, TranscriptEntry};
+    use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord};
     use onerig_core::store::{LogEntry, LogRecord, PauseReason, StateEvent};
     use onerig_core::turn::Proposal;
     use serde_json::json;
@@ -1102,6 +1179,35 @@ mod tests {
                 Tab::new(&case.base, session, false).unwrap()
             })
             .collect()
+    }
+
+    /// One owner line in a session the fixture already made.
+    fn write_entry(case: &crate::chat::test_support::Fixture, id: &str, title: &str) {
+        let session = SessionDir::open(&case.base.main_repo, id).unwrap();
+        session
+            .append(&TranscriptRecord {
+                ts: 1,
+                entry: TranscriptEntry::Owner {
+                    text: title.to_string(),
+                    btw: false,
+                    remote: false,
+                },
+            })
+            .unwrap();
+    }
+
+    /// A session saved on disk with one owner line, for `/resume`.
+    fn saved_session(case: &crate::chat::test_support::Fixture, id: &str, title: &str) {
+        SessionDir::create(&case.base.main_repo, id).unwrap();
+        write_entry(case, id, title);
+    }
+
+    /// A tab for a session that exists or is made now.
+    fn tab_for(case: &crate::chat::test_support::Fixture, id: &str) -> Tab {
+        let session = SessionDir::create(&case.base.main_repo, id)
+            .or_else(|_| SessionDir::open(&case.base.main_repo, id))
+            .unwrap();
+        Tab::new(&case.base, session, false).unwrap()
     }
 
     fn proposal() -> Proposal {
@@ -1211,6 +1317,9 @@ mod tests {
         for command in [
             RemoteCommand::Help,
             RemoteCommand::Status,
+            RemoteCommand::New,
+            RemoteCommand::Resume(None),
+            RemoteCommand::Resume(Some("20261201-101500-ab12".to_string())),
             RemoteCommand::Tab(Some(2)),
             RemoteCommand::Tab(None),
             RemoteCommand::Go(Some("abcd".to_string())),
@@ -1476,6 +1585,147 @@ mod tests {
         assert_eq!(screen.remote_target, 1);
         let sent = outbound_text(&out).join("\n");
         assert!(sent.contains("no tab 5"), "{sent}");
+    }
+
+    #[test]
+    fn a_remote_new_opens_a_third_tab_and_moves_the_phone_there() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.remote_target, 2);
+        assert_eq!(screen.active, 0);
+        let old = screen.tabs[0].chat.lines.join("\n");
+        assert!(old.contains("you (remote): /new"), "{old}");
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("tab 3: new session; your messages go there now"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_remote_resume_of_a_missing_session_keeps_the_tabs_and_the_target() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/resume 20261201-101500-ab12",
+        ));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.remote_target, 0);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("cannot open session 20261201-101500-ab12"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_bare_resume_offers_the_saved_sessions_newest_first_and_marks_open_tabs() {
+        let case = fixture(vec![]);
+        saved_session(&case, "20261201-101500-ab12", "the older job");
+        let tabs = vec![tab_for(&case, "s1"), tab_for(&case, "20261201-101600-ab13")];
+        write_entry(&case, "20261201-101600-ab13", "the newer job");
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/resume"));
+        screen.drain_all();
+
+        let time = |id: &str| {
+            onerig_core::store::local_time_text(onerig_core::store::run_id_ms(id).unwrap())
+        };
+        let queued = outbound_all(&out);
+        assert_eq!(
+            offer_choices(&queued),
+            [
+                format!("{} (tab 2) the newer job", time("20261201-101600-ab13")),
+                format!("{} the older job", time("20261201-101500-ab12")),
+            ]
+        );
+
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let data = format!("{} 2", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.remote_target, 2);
+        assert_eq!(screen.active, 0);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("you (remote): /resume 20261201-101500-ab12"),
+            "{lines}"
+        );
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued.first().cloned(),
+            Some(Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: None,
+            })
+        );
+    }
+
+    #[test]
+    fn resuming_a_session_already_open_targets_its_tab_and_opens_nothing() {
+        let case = fixture(vec![]);
+        let tabs = vec![tab_for(&case, "s1"), tab_for(&case, "20261201-101600-ab13")];
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/resume 20261201-101600-ab13",
+        ));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.remote_target, 1);
+        assert_eq!(screen.active, 0);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("tab 2: session 20261201-101600-ab13; your messages go there now"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_bare_resume_with_no_saved_sessions_says_so() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/resume"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("no earlier sessions"), "{sent}");
     }
 
     #[test]
