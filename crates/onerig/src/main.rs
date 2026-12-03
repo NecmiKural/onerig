@@ -24,7 +24,7 @@ use onerig_core::halt::Halt;
 use onerig_core::run::{self, Exit, Finished};
 use onerig_core::session::SessionDir;
 use onerig_core::store::LogRecord;
-use onerig_core::worktree::{Git, data_home};
+use onerig_core::worktree::{Git, env_data_home};
 
 /// One rig for every agent harness: Claude Code plans and reviews, cheaper
 /// harnesses do the work.
@@ -626,14 +626,7 @@ fn watch_signals() -> anyhow::Result<Halt> {
 }
 
 fn data_dir() -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").ok();
-    let data = data_home(
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        home.as_deref(),
-    );
-    #[cfg(windows)]
-    let data = data.or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
-    data.context("set HOME or XDG_DATA_HOME so onerig knows where to put worktrees")
+    env_data_home().context("set HOME or XDG_DATA_HOME so onerig knows where to put worktrees")
 }
 
 fn project_root(cwd: &Path) -> PathBuf {

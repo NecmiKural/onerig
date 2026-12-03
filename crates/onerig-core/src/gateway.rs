@@ -1,0 +1,512 @@
+//! The files `onerig-gateway` and onerig share (design sections 5, 6 and 8):
+//! the endpoint record, the token, the status file and the lane's key.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The address the companion listens on unless its configuration says otherwise.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:4610";
+/// What a gateway lane sends when it is not ours or the token cannot be read.
+pub const FALLBACK_KEY: &str = "onerig";
+
+/// `<data home>/onerig/gateway`.
+pub fn dir(data_home: &Path) -> PathBuf {
+    data_home.join("onerig").join("gateway")
+}
+
+/// The token every request to our gateway carries.
+pub fn token_path(data_home: &Path) -> PathBuf {
+    dir(data_home).join("token")
+}
+
+/// The lasting record of where the gateway listens.
+pub fn endpoint_path(data_home: &Path) -> PathBuf {
+    dir(data_home).join("endpoint.json")
+}
+
+/// The state the companion reports while it runs.
+pub fn status_path(data_home: &Path) -> PathBuf {
+    dir(data_home).join("status.json")
+}
+
+/// One line per upstream attempt.
+pub fn log_path(data_home: &Path) -> PathBuf {
+    dir(data_home).join("log.jsonl")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRecord {
+    pub v: u32,
+    pub listen: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub v: u32,
+    pub pid: u32,
+    pub listen: String,
+    pub updated_at: u64,
+    pub groups: BTreeMap<String, GroupStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupStatus {
+    pub api: String,
+    pub members: Vec<MemberStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberStatus {
+    pub name: String,
+    pub vendor: String,
+    pub state: MemberState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberState {
+    Ready,
+    Cooling,
+    Spent,
+    Refused,
+}
+
+pub fn write_endpoint(data_home: &Path, listen: &str) -> std::io::Result<()> {
+    let record = EndpointRecord {
+        v: 1,
+        listen: listen.to_string(),
+    };
+    let text = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(dir(data_home))?;
+    crate::store::write_text_atomically_unique(&endpoint_path(data_home), &text)
+}
+
+pub fn read_endpoint(data_home: &Path) -> Option<EndpointRecord> {
+    let text = std::fs::read_to_string(endpoint_path(data_home)).ok()?;
+    let record: EndpointRecord = serde_json::from_str(&text).ok()?;
+    (record.v == 1).then_some(record)
+}
+
+pub fn write_status(data_home: &Path, status: &Status) -> std::io::Result<()> {
+    let text = serde_json::to_string(status).map_err(std::io::Error::other)?;
+    let dir = dir(data_home);
+    std::fs::create_dir_all(&dir)?;
+    let temporary = unique_temporary(&dir);
+    match write_then_rename(&temporary, &status_path(data_home), &text) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+pub fn read_status(data_home: &Path) -> Option<Status> {
+    let text = std::fs::read_to_string(status_path(data_home)).ok()?;
+    let status: Status = serde_json::from_str(&text).ok()?;
+    (status.v == 1).then_some(status)
+}
+
+pub fn is_ours(base_url: &str, endpoint: &EndpointRecord) -> bool {
+    let Some((record_family, record_port)) = listen_address(&endpoint.listen) else {
+        return false;
+    };
+    let Some((url_family, url_port, path)) = http_url(base_url) else {
+        return false;
+    };
+    url_family == record_family
+        && url_port == record_port
+        && matches!(path, "" | "/" | "/v1" | "/v1/")
+}
+
+pub fn key_for(base_url: &str, data_home: &Path) -> String {
+    let ours = read_endpoint(data_home).is_some_and(|record| is_ours(base_url, &record));
+    if !ours {
+        return FALLBACK_KEY.to_string();
+    }
+    std::fs::read_to_string(token_path(data_home))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .unwrap_or_else(|| FALLBACK_KEY.to_string())
+}
+
+/// The key a lane's gateway expects: ours gets its token, any other gateway
+/// the fallback.
+pub fn lane_key(lane: &crate::config::Lane, data_home: &Path) -> String {
+    lane.base_url
+        .as_deref()
+        .map_or_else(|| FALLBACK_KEY.to_string(), |url| key_for(url, data_home))
+}
+
+/// The address family of a loopback host, so a `127.0.0.1` record never
+/// matches a `[::1]` lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostFamily {
+    V4,
+    V6,
+}
+
+/// `<host>:<port>` of a listen address, or `None` for anything else.
+fn listen_address(listen: &str) -> Option<(HostFamily, &str)> {
+    if let Some(port) = listen.strip_prefix("[::1]:") {
+        Some((HostFamily::V6, port))
+    } else {
+        listen
+            .strip_prefix("127.0.0.1:")
+            .map(|port| (HostFamily::V4, port))
+    }
+}
+
+/// The host, port and path of an `http://` URL, or `None` for anything else.
+fn http_url(url: &str) -> Option<(HostFamily, &str, &str)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let (family, port) = http_authority(authority)?;
+    Some((family, port, path))
+}
+
+fn http_authority(authority: &str) -> Option<(HostFamily, &str)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host != "::1" {
+            return None;
+        }
+        return after.strip_prefix(':').map(|port| (HostFamily::V6, port));
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    match host {
+        "127.0.0.1" | "localhost" => Some((HostFamily::V4, port)),
+        _ => None,
+    }
+}
+
+fn unique_temporary(dir: &Path) -> PathBuf {
+    let mut bytes = [0u8; 8];
+    let suffix = match getrandom::fill(&mut bytes) {
+        Ok(()) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        Err(_) => format!("{:08x}", std::process::id()),
+    };
+    dir.join(format!("status.tmp-{}-{suffix}", std::process::id()))
+}
+
+fn write_then_rename(temporary: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    rename_with_retry(temporary, path, |from, to| std::fs::rename(from, to))
+}
+
+fn rename_with_retry(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut result = rename(from, to);
+    for _ in 1..3 {
+        if result.is_ok() {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        result = rename(from, to);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn record(listen: &str) -> EndpointRecord {
+        EndpointRecord {
+            v: 1,
+            listen: listen.to_string(),
+        }
+    }
+
+    fn lane(base_url: Option<&str>) -> crate::config::Lane {
+        crate::config::Lane {
+            harness: crate::config::HarnessKind::Claude,
+            bin: "claude".into(),
+            provider: None,
+            model: Some("group/opus".into()),
+            base_url: base_url.map(str::to_string),
+            account: None,
+            effort: crate::config::Effort::Low,
+            ultracode: false,
+            mode: crate::config::Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
+            price: None,
+        }
+    }
+
+    fn status() -> Status {
+        let members = vec![
+            MemberStatus {
+                name: "anthropic-work".into(),
+                vendor: "api.anthropic.com".into(),
+                state: MemberState::Ready,
+                until: None,
+                retry_at: None,
+                reason: None,
+            },
+            MemberStatus {
+                name: "anthropic-home".into(),
+                vendor: "api.anthropic.com".into(),
+                state: MemberState::Cooling,
+                until: Some(1_764_001_200_000),
+                retry_at: None,
+                reason: Some("429".into()),
+            },
+        ];
+        Status {
+            v: 1,
+            pid: 4242,
+            listen: DEFAULT_LISTEN.into(),
+            updated_at: 1_764_000_000_000,
+            groups: BTreeMap::from([(
+                "claude-api".to_string(),
+                GroupStatus {
+                    api: "messages".into(),
+                    members,
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn a_loopback_url_with_the_listen_port_and_a_known_path_is_ours() {
+        let v4 = record("127.0.0.1:4610");
+        let v6 = record("[::1]:4610");
+
+        assert!(is_ours("http://127.0.0.1:4610", &v4));
+        assert!(is_ours("http://localhost:4610/v1", &v4));
+        assert!(is_ours("http://127.0.0.1:4610/", &v4));
+        assert!(is_ours("http://[::1]:4610", &v6));
+    }
+
+    #[test]
+    fn anything_else_is_not_ours() {
+        let v4 = record("127.0.0.1:4610");
+        let v6 = record("[::1]:4610");
+
+        for url in [
+            "https://127.0.0.1:4610",
+            "http://127.0.0.1:3425",
+            "http://127.0.0.1",
+            "http://[::1]:4610",
+            "http://localhost:4610/v2",
+            "http://localhost:4610/v1/messages",
+            "http://user@127.0.0.1:4610",
+            "garbage",
+        ] {
+            assert!(!is_ours(url, &v4), "{url}");
+        }
+        assert!(!is_ours("http://localhost:4610", &v6));
+    }
+
+    #[test]
+    fn our_lane_gets_the_token_and_any_other_lane_the_fallback() {
+        let home = home();
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610"}"#,
+        );
+        write(&token_path(home.path()), "secret\n");
+
+        assert_eq!(key_for("http://127.0.0.1:4610/v1", home.path()), "secret");
+        assert_eq!(key_for("http://127.0.0.1:3425", home.path()), FALLBACK_KEY);
+    }
+
+    #[test]
+    fn a_lane_without_an_endpoint_record_gets_the_fallback() {
+        let home = home();
+        write(&token_path(home.path()), "secret");
+
+        assert_eq!(key_for("http://127.0.0.1:4610", home.path()), FALLBACK_KEY);
+    }
+
+    #[test]
+    fn an_empty_or_missing_token_gives_the_fallback() {
+        let home = home();
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610"}"#,
+        );
+
+        assert_eq!(key_for("http://127.0.0.1:4610", home.path()), FALLBACK_KEY);
+        write(&token_path(home.path()), "  \n");
+        assert_eq!(key_for("http://127.0.0.1:4610", home.path()), FALLBACK_KEY);
+    }
+
+    #[test]
+    fn the_token_is_still_sent_when_the_gateway_is_stopped() {
+        let home = home();
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610"}"#,
+        );
+        write(&token_path(home.path()), "secret");
+
+        assert!(!status_path(home.path()).exists());
+        assert_eq!(key_for("http://127.0.0.1:4610", home.path()), "secret");
+    }
+
+    #[test]
+    fn a_lane_without_a_gateway_gets_the_fallback_and_an_ours_lane_the_token() {
+        let home = home();
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610"}"#,
+        );
+        write(&token_path(home.path()), "secret");
+
+        assert_eq!(lane_key(&lane(None), home.path()), FALLBACK_KEY);
+        assert_eq!(
+            lane_key(&lane(Some("http://127.0.0.1:4610")), home.path()),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_record_round_trips_and_leaves_no_temporary() {
+        let home = home();
+
+        write_endpoint(home.path(), "127.0.0.1:4610").unwrap();
+
+        assert_eq!(read_endpoint(home.path()), Some(record("127.0.0.1:4610")));
+        let names: Vec<String> = std::fs::read_dir(dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["endpoint.json"]);
+    }
+
+    #[test]
+    fn a_rename_that_succeeds_at_once_is_called_once() {
+        let calls = std::cell::Cell::new(0);
+
+        let result = rename_with_retry(Path::new("from"), Path::new("to"), |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_missing_damaged_or_newer_endpoint_record_is_none() {
+        let home = home();
+
+        assert_eq!(read_endpoint(home.path()), None);
+        write(&endpoint_path(home.path()), "not json");
+        assert_eq!(read_endpoint(home.path()), None);
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":2,"listen":"127.0.0.1:4610"}"#,
+        );
+        assert_eq!(read_endpoint(home.path()), None);
+        write(
+            &endpoint_path(home.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610","extra":true}"#,
+        );
+        assert_eq!(read_endpoint(home.path()), Some(record("127.0.0.1:4610")));
+    }
+
+    #[test]
+    fn a_missing_damaged_or_newer_status_is_none() {
+        let home = home();
+
+        assert_eq!(read_status(home.path()), None);
+        write(&status_path(home.path()), "not json");
+        assert_eq!(read_status(home.path()), None);
+        write(
+            &status_path(home.path()),
+            r#"{"v":2,"pid":1,"listen":"127.0.0.1:4610","updated_at":0,"groups":{}}"#,
+        );
+        assert_eq!(read_status(home.path()), None);
+        let text = serde_json::to_string(&status()).unwrap();
+        write(
+            &status_path(home.path()),
+            &text.replacen('{', r#"{"extra":true,"#, 1),
+        );
+        assert_eq!(read_status(home.path()), Some(status()));
+    }
+
+    #[test]
+    fn a_status_round_trips_without_a_url_or_key_and_leaves_no_temporary() {
+        let home = home();
+
+        write_status(home.path(), &status()).unwrap();
+
+        assert_eq!(read_status(home.path()), Some(status()));
+        let text = std::fs::read_to_string(status_path(home.path())).unwrap();
+        assert!(!text.contains("\"url\""), "{text}");
+        assert!(!text.contains("\"key\""), "{text}");
+        let names: Vec<String> = std::fs::read_dir(dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["status.json"]);
+    }
+
+    #[test]
+    fn a_rename_that_fails_twice_still_succeeds_on_the_third_try() {
+        let calls = std::cell::Cell::new(0);
+
+        let result = rename_with_retry(Path::new("from"), Path::new("to"), |_, _| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(std::io::Error::other("busy"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_rename_that_always_fails_is_tried_three_times_and_returns_its_error() {
+        let calls = std::cell::Cell::new(0);
+
+        let result = rename_with_retry(Path::new("from"), Path::new("to"), |_, _| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::other("locked"))
+        });
+
+        assert_eq!(result.unwrap_err().to_string(), "locked");
+        assert_eq!(calls.get(), 3);
+    }
+}

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod config;
 pub mod config_history;
 pub mod fake;
+pub mod gateway;
 pub mod guard;
 pub mod halt;
 pub mod harness;

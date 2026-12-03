@@ -68,6 +68,19 @@ pub fn data_home(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<Path
     }
 }
 
+/// The data home onerig and onerig-gateway share: `XDG_DATA_HOME`, else
+/// `~/.local/share`, else on Windows `%LOCALAPPDATA%`.
+pub fn env_data_home() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok();
+    let data = data_home(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        home.as_deref(),
+    );
+    #[cfg(windows)]
+    let data = data.or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    data
+}
+
 /// `<data home>/onerig/worktrees/<repo directory name>/<run id>`.
 pub fn worktree_path(data_home: &Path, repo: &Path, run_id: &str) -> PathBuf {
     let base = data_home.join("onerig").join("worktrees");

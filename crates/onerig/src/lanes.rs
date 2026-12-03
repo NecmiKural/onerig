@@ -285,6 +285,16 @@ impl Runner for Lanes {
 mod tests {
     use super::*;
     use onerig_core::config::{self, CodexProvider, Effort, Mode};
+    use onerig_core::gateway;
+    use onerig_core::runner::Role;
+
+    fn claude_gateway_lane(base_url: &str) -> Lane {
+        let text = format!(
+            "[roles]\nplanner = [\"gw\"]\nreviewer = [\"gw\"]\nworker = [\"gw\"]\n\n\
+             [lanes.gw]\nharness = \"claude\"\nmodel = \"group/opus\"\nbase_url = \"{base_url}\"\n"
+        );
+        config::parse(&text, true).unwrap().lanes["gw"].clone()
+    }
 
     fn config_with(worker: &str, extra: &str, script: &Path) -> Config {
         let text = format!(
@@ -305,6 +315,44 @@ mod tests {
         )
         .unwrap();
         file
+    }
+
+    #[test]
+    fn a_lane_that_is_ours_sends_the_gateway_token_and_any_other_the_fallback() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(gateway::dir(data.path())).unwrap();
+        std::fs::write(
+            gateway::endpoint_path(data.path()),
+            r#"{"v":1,"listen":"127.0.0.1:4610"}"#,
+        )
+        .unwrap();
+        std::fs::write(gateway::token_path(data.path()), "abc").unwrap();
+        let job = Job {
+            role: Role::Worker,
+            prompt: String::new(),
+            cwd: PathBuf::from("/w"),
+            run_dir: PathBuf::from("/r"),
+            raw_log: PathBuf::from("/r/raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+        };
+
+        for (base_url, expected) in [
+            ("http://127.0.0.1:4610", "abc"),
+            ("http://127.0.0.1:3425", "onerig"),
+        ] {
+            let lane = claude_gateway_lane(base_url);
+            let adapter = adapter_for("gw", &lane, data.path()).unwrap();
+            let spawn = adapter.spawn(&job);
+            assert!(
+                spawn
+                    .env_set
+                    .contains(&("ANTHROPIC_AUTH_TOKEN".to_string(), expected.to_string())),
+                "{base_url}: {:?}",
+                spawn.env_set
+            );
+        }
     }
 
     #[test]

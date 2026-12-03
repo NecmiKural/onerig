@@ -107,6 +107,8 @@ pub struct Claude {
     effort: Effort,
     ultracode: bool,
     base_url: Option<String>,
+    /// The key sent to a gateway lane, ours or another one's.
+    gateway_key: String,
     /// The lane's own `CLAUDE_CONFIG_DIR` on an account lane.
     account_home: Option<PathBuf>,
 }
@@ -120,6 +122,7 @@ impl Claude {
             effort: lane.effort,
             ultracode: lane.ultracode,
             base_url: lane.base_url.clone(),
+            gateway_key: crate::gateway::lane_key(lane, data_home),
             account_home: lane.account.as_deref().map(|account| {
                 crate::config::account_home(data_home, HarnessKind::Claude, account)
             }),
@@ -144,10 +147,10 @@ impl Claude {
     /// The gateway's three variables, on a lane that sits behind one.
     fn add_gateway_env(&self, spawn: &mut Spawn) {
         if let Some(url) = &self.base_url {
-            // The gateway takes any key; onerig reads no secret.
+            // Ours gets the token; another gateway the fallback.
             spawn.env_set.extend([
                 ("ANTHROPIC_BASE_URL".to_string(), url.clone()),
-                ("ANTHROPIC_AUTH_TOKEN".to_string(), "onerig".to_string()),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), self.gateway_key.clone()),
                 (
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
                     self.model.clone(),
@@ -527,6 +530,10 @@ mod tests {
     }
 
     fn gateway() -> Claude {
+        gateway_in(Path::new("/data"))
+    }
+
+    fn gateway_in(data_home: &Path) -> Claude {
         Claude::new(
             &Lane {
                 harness: HarnessKind::Claude,
@@ -548,7 +555,7 @@ mod tests {
                 idle_timeout: None,
                 price: None,
             },
-            Path::new("/data"),
+            data_home,
         )
     }
 
@@ -610,6 +617,30 @@ mod tests {
                 .args
                 .windows(2)
                 .any(|w| w == ["--model", "group/opus-anywhere"])
+        );
+    }
+
+    #[test]
+    fn a_gateway_lane_with_a_token_sends_it_as_the_auth_token() {
+        let home = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(home.path(), "127.0.0.1:3425").unwrap();
+        std::fs::write(crate::gateway::token_path(home.path()), "t0k3n").unwrap();
+
+        let spawn = gateway_in(home.path()).spawn(&job(Role::Worker, None));
+
+        assert_eq!(
+            spawn.env_set,
+            [
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "http://127.0.0.1:3425".to_string()
+                ),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), "t0k3n".to_string()),
+                (
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
+                    "group/opus-anywhere".to_string()
+                ),
+            ]
         );
     }
 

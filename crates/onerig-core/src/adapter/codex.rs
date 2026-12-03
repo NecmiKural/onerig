@@ -24,9 +24,8 @@ use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, 
 /// DeepSeek documents its Codex integration for this version and later.
 const MIN_VERSION: (u64, u64) = (0, 164);
 const KEY_VARIABLE: &str = "DEEPSEEK_API_KEY";
-/// The fixed key of a gateway lane; onerig reads no secret.
+/// The variable a gateway lane's key is sent in; onerig reads no secret.
 const GATEWAY_KEY_VARIABLE: &str = "ONERIG_GATEWAY_KEY";
-const GATEWAY_KEY: &str = "onerig";
 
 const QUOTA_SIGNS: [&str; 9] = [
     "status 402",
@@ -54,6 +53,8 @@ pub struct Codex {
     model: String,
     /// The lane's gateway URL, ending in `/v1`; `None` on the other providers.
     base_url: Option<String>,
+    /// The key sent to a gateway lane, ours or another one's.
+    gateway_key: String,
     /// The lane's own `CODEX_HOME` (DeepSeek and gateway lanes); `~/.codex` is
     /// used for OpenAI.
     home: PathBuf,
@@ -69,6 +70,7 @@ impl Codex {
             provider: lane.provider.unwrap_or(CodexProvider::Deepseek),
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
+            gateway_key: crate::gateway::lane_key(lane, data_home),
             home: data_home.join("onerig").join("codex").join(name),
             account_home: lane
                 .account
@@ -83,7 +85,7 @@ impl Codex {
             CodexProvider::Deepseek => vec![home()],
             CodexProvider::Gateway => vec![
                 home(),
-                (GATEWAY_KEY_VARIABLE.to_string(), GATEWAY_KEY.to_string()),
+                (GATEWAY_KEY_VARIABLE.to_string(), self.gateway_key.clone()),
             ],
             CodexProvider::Openai => Vec::new(),
         };
@@ -484,6 +486,10 @@ mod tests {
     }
 
     fn codex_gateway() -> Codex {
+        codex_gateway_in(Path::new("/data"))
+    }
+
+    fn codex_gateway_in(data_home: &Path) -> Codex {
         let lane = Lane {
             harness: HarnessKind::Codex,
             bin: "codex".into(),
@@ -504,7 +510,7 @@ mod tests {
             idle_timeout: None,
             price: None,
         };
-        Codex::new("gateway", &lane, Path::new("/data"))
+        Codex::new("gateway", &lane, data_home)
     }
 
     fn codex_account(account: &str) -> Codex {
@@ -706,6 +712,24 @@ mod tests {
              base_url = \"http://127.0.0.1:3425/v1\"\n\
              wire_api = \"responses\"\n\
              env_key = \"ONERIG_GATEWAY_KEY\"\n"
+        );
+    }
+
+    #[test]
+    fn a_gateway_lane_with_a_token_sends_it_as_the_key() {
+        let home = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(home.path(), "127.0.0.1:3425").unwrap();
+        std::fs::write(crate::gateway::token_path(home.path()), "t0k3n").unwrap();
+        let gateway_home = home.path().join("onerig").join("codex").join("gateway");
+
+        let spawn = codex_gateway_in(home.path()).spawn(&job());
+
+        assert_eq!(
+            spawn.env_set,
+            [
+                ("CODEX_HOME".to_string(), gateway_home.display().to_string()),
+                ("ONERIG_GATEWAY_KEY".to_string(), "t0k3n".to_string()),
+            ]
         );
     }
 

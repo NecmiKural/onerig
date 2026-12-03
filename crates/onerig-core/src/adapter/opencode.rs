@@ -16,9 +16,6 @@ use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, 
 /// The provider name onerig adds to OpenCode's configuration for a gateway.
 const GATEWAY_PROVIDER: &str = "onerig-gateway";
 
-/// The fixed key of a gateway lane; onerig reads no secret.
-const GATEWAY_KEY: &str = "onerig";
-
 const QUOTA_SIGNS: [&str; 11] = [
     "429",
     "rate limit",
@@ -64,7 +61,7 @@ fn worker_permissions() -> Value {
 /// The `OPENCODE_CONFIG_CONTENT` of a gateway lane: onerig's own OpenAI-
 /// compatible provider, carrying the gateway's model, plus a worker's bash
 /// permissions. Built with `serde_json` so a model name cannot break it.
-fn gateway_config(base_url: &str, model: &str, worker: bool) -> Value {
+fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value {
     let mut config = json!({
         "enabled_providers": [GATEWAY_PROVIDER],
         "small_model": format!("{GATEWAY_PROVIDER}/{model}"),
@@ -74,7 +71,7 @@ fn gateway_config(base_url: &str, model: &str, worker: bool) -> Value {
                 "name": "onerig gateway",
                 "options": {
                     "baseURL": base_url,
-                    "apiKey": GATEWAY_KEY
+                    "apiKey": key
                 },
                 "models": { (model): {} }
             }
@@ -90,6 +87,8 @@ pub struct OpenCode {
     bin: String,
     model: String,
     base_url: Option<String>,
+    /// The key sent to a gateway lane, ours or another one's.
+    gateway_key: String,
     /// The lane's own `XDG_DATA_HOME` on an account lane.
     account_home: Option<PathBuf>,
 }
@@ -101,6 +100,7 @@ impl OpenCode {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
+            gateway_key: crate::gateway::lane_key(lane, data_home),
             account_home: lane.account.as_deref().map(|account| {
                 crate::config::account_home(data_home, HarnessKind::OpenCode, account)
             }),
@@ -138,7 +138,10 @@ impl OpenCode {
     /// only the worker's permissions otherwise.
     fn config_content(&self, role: Role) -> Option<String> {
         match &self.base_url {
-            Some(url) => Some(gateway_config(url, &self.model, role == Role::Worker).to_string()),
+            Some(url) => Some(
+                gateway_config(url, &self.model, &self.gateway_key, role == Role::Worker)
+                    .to_string(),
+            ),
             None if role == Role::Worker => Some(worker_permissions().to_string()),
             None => None,
         }
@@ -452,6 +455,10 @@ mod tests {
     }
 
     fn gateway_with(model: &str) -> OpenCode {
+        gateway_with_in(model, Path::new("/data"))
+    }
+
+    fn gateway_with_in(model: &str, data_home: &Path) -> OpenCode {
         OpenCode::new(
             &Lane {
                 harness: HarnessKind::OpenCode,
@@ -473,7 +480,7 @@ mod tests {
                 idle_timeout: None,
                 price: None,
             },
-            Path::new("/data"),
+            data_home,
         )
     }
 
@@ -731,6 +738,22 @@ mod tests {
         assert_eq!(
             config_of(&worker)["permission"],
             worker_permissions()["permission"]
+        );
+    }
+
+    #[test]
+    fn a_gateway_lane_with_a_token_configures_the_key() {
+        let home = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(home.path(), "127.0.0.1:3425").unwrap();
+        std::fs::write(crate::gateway::token_path(home.path()), "t0k3n").unwrap();
+
+        let spawn =
+            gateway_with_in("group/coder-anywhere", home.path()).spawn(&job(Role::Worker, None));
+
+        let config = config_of(&spawn);
+        assert_eq!(
+            config["provider"]["onerig-gateway"]["options"]["apiKey"],
+            "t0k3n"
         );
     }
 
