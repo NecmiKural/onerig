@@ -219,7 +219,9 @@ members = [{ upstream = "deepseek", model = "deepseek-chat" }]
   is never cut. Once 3 minutes have passed since the request came in
   without a first event reaching the harness, no further member is tried,
   so a request the harness has given up on does not keep trying member
-  after member; it ends as a request whose members all failed (4.4, 4.5).
+  after member. It then ends on the members tried so far: their last
+  answer is passed on when every one of them failed with a starred row
+  (4.4), else the group gets the answer of 4.5.
   A member already being tried is not cut at 3 minutes: its own limits
   (90 s to the headers, the idle limit) end it (section 13, decision 5).
 - **Holding back until the first event.** For a streamed answer (a 2xx with
