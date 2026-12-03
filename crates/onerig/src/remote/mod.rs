@@ -201,6 +201,16 @@ impl TopicMap {
     }
 }
 
+/// The name of a new topic for a session: its title cut to 128
+/// characters, or "session N" when it has none (design 11.4).
+pub(crate) fn topic_name(title: Option<&str>, number: usize) -> String {
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    match title {
+        Some(title) => title.chars().take(128).collect(),
+        None => format!("session {number}"),
+    }
+}
+
 /// One line of `remote-topics.json`, in the shape the file has.
 #[derive(Debug, Serialize, Deserialize)]
 struct TopicFile {
@@ -367,6 +377,10 @@ pub(crate) enum BotEvent {
     SettingsSaved { topics: bool, ok: bool },
     /// A send into this topic said "message thread not found" (design 11.5).
     ThreadGone { thread: i64 },
+    /// createForumTopic made a topic for the session (design 11.4).
+    TopicMade { session: String, thread: i64 },
+    /// createForumTopic failed for the session (design 11.4).
+    TopicFailed { session: String },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
@@ -1019,6 +1033,12 @@ pub(crate) enum Outbound {
         thread: i64,
         name: String,
     },
+    /// createForumTopic: a new tab asks for a topic of its own (design 11.4).
+    CreateTopic {
+        chat_id: i64,
+        name: String,
+        session: String,
+    },
 }
 
 /// An operating-system random number. Codes, proposal ids and session ids
@@ -1183,6 +1203,18 @@ mod tests {
             json!({ "repo": "/repos/two", "session": "20261201-101500-cd34" })
         );
         assert!(!dir.path().join("remote-topics.json.tmp").exists());
+    }
+
+    #[test]
+    fn topic_name_cuts_the_title_or_numbers_the_session() {
+        assert_eq!(topic_name(None, 4), "session 4");
+        assert_eq!(topic_name(Some("  "), 4), "session 4");
+        assert_eq!(topic_name(Some("  fix the parser "), 4), "fix the parser");
+
+        let long = "é".repeat(200);
+        let name = topic_name(Some(&long), 4);
+        assert_eq!(name.chars().count(), 128, "{name}");
+        assert_eq!(name, "é".repeat(128));
     }
 
     #[test]

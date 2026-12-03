@@ -338,9 +338,12 @@ Writing in the topic of a session that is closed opens it again; `/tab` is
 refused in a topic, since the topic is the tab. Each tab answers in its own
 topic, so you can switch topics to talk to different tabs. When you delete a
 topic, its tab's next message comes outside topics with a note, and
-`/resume <id>` gives the session a new topic. Which topic belongs to which
-session is kept in `remote-topics.json` beside `remote.toml`; pairing again
-or `/remote unpair` forgets it. `/remote topics off` goes back to one chat.
+`/resume <id>` gives the session a new topic. `/new` opens a tab with a topic
+of its own and answers with the topic's link; `/resume <id>` links the topic
+the session already has, or makes one named after the session. Which topic
+belongs to which session is kept in `remote-topics.json` beside
+`remote.toml`; pairing again or `/remote unpair` forgets it.
+`/remote topics off` goes back to one chat.
 
 ### Or a page on your own network (Tailscale)
 

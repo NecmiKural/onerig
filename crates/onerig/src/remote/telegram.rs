@@ -82,6 +82,8 @@ pub(crate) trait BotApi {
     fn get_me(&mut self) -> Result<BotEvent, ApiError>;
     fn set_my_settings(&mut self, topics: bool) -> Result<(), ApiError>;
     fn edit_forum_topic(&mut self, chat_id: i64, thread: i64, name: &str) -> Result<(), ApiError>;
+    /// createForumTopic, reduced to the new thread id (design 11.4).
+    fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError>;
 }
 
 /// The only code that knows the token.
@@ -222,6 +224,18 @@ fn edit_topic_payload(chat_id: i64, thread: i64, name: &str) -> Value {
     json!({ "chat_id": chat_id, "message_thread_id": thread, "name": name })
 }
 
+/// The `createForumTopic` body.
+fn create_topic_payload(chat_id: i64, name: &str) -> Value {
+    json!({ "chat_id": chat_id, "name": name })
+}
+
+/// The new topic's thread id out of a `createForumTopic` reply (design 11.4).
+fn forum_topic_thread(response: &Value) -> Result<i64, ApiError> {
+    response["result"]["message_thread_id"]
+        .as_i64()
+        .ok_or(ApiError::Network)
+}
+
 impl BotApi for UreqBot {
     fn get_updates(
         &mut self,
@@ -296,6 +310,11 @@ impl BotApi for UreqBot {
     fn edit_forum_topic(&mut self, chat_id: i64, thread: i64, name: &str) -> Result<(), ApiError> {
         self.call("editForumTopic", &edit_topic_payload(chat_id, thread, name))
             .map(|_| ())
+    }
+
+    fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError> {
+        self.call("createForumTopic", &create_topic_payload(chat_id, name))
+            .and_then(|response| forum_topic_thread(&response))
     }
 }
 
@@ -602,6 +621,29 @@ fn send_round(
                 api.edit_forum_topic(chat_id, thread, &name)
             });
         }
+        Outbound::CreateTopic {
+            chat_id,
+            name,
+            session,
+        } => {
+            on_event(create_topic(api, clock, last_sent, chat_id, &name, session));
+        }
+    }
+}
+
+/// Makes a topic at the sender's pace and reduces the result to an event
+/// (design 11.4).
+fn create_topic(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    chat_id: i64,
+    name: &str,
+    session: String,
+) -> BotEvent {
+    match paced(last_sent, clock, || api.create_forum_topic(chat_id, name)) {
+        Ok(thread) => BotEvent::TopicMade { session, thread },
+        Err(_) => BotEvent::TopicFailed { session },
     }
 }
 
@@ -730,6 +772,8 @@ mod tests {
         settings: Vec<bool>,
         fail_settings: bool,
         renamed: Vec<(i64, i64, String)>,
+        created: Vec<(i64, String)>,
+        topic_results: VecDeque<Result<i64, ApiError>>,
         events: Vec<&'static str>,
         sent_count: Rc<Cell<usize>>,
         next_on_send: VecDeque<Outbound>,
@@ -752,6 +796,8 @@ mod tests {
                 settings: Vec::new(),
                 fail_settings: false,
                 renamed: Vec::new(),
+                created: Vec::new(),
+                topic_results: VecDeque::new(),
                 events: Vec::new(),
                 sent_count: Rc::new(Cell::new(0)),
                 next_on_send: VecDeque::new(),
@@ -851,6 +897,14 @@ mod tests {
             self.events.push("rename");
             self.renamed.push((chat_id, thread, name.to_string()));
             Ok(())
+        }
+
+        fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError> {
+            self.events.push("topic");
+            self.created.push((chat_id, name.to_string()));
+            self.topic_results
+                .pop_front()
+                .unwrap_or(Err(ApiError::Network))
         }
     }
 
@@ -1812,6 +1866,25 @@ mod tests {
     }
 
     #[test]
+    fn the_create_topic_payload_and_its_thread() {
+        assert_eq!(
+            create_topic_payload(700, "session 3"),
+            json!({ "chat_id": 700, "name": "session 3" })
+        );
+        assert_eq!(
+            forum_topic_thread(&json!({
+                "ok": true,
+                "result": { "message_thread_id": 91, "name": "session 3" },
+            })),
+            Ok(91)
+        );
+        assert_eq!(
+            forum_topic_thread(&json!({ "ok": true, "result": {} })),
+            Err(ApiError::Network)
+        );
+    }
+
+    #[test]
     fn the_sender_saves_settings_and_reports_the_result() {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
@@ -1892,6 +1965,93 @@ mod tests {
 
         assert_eq!(api.events, vec!["send", "rename"]);
         assert_eq!(api.renamed, vec![(700, 77, "session 2".to_string())]);
+        assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    fn topic_outbound() -> Outbound {
+        Outbound::CreateTopic {
+            chat_id: 700,
+            name: "session 3".to_string(),
+            session: "s3".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_made_topic_is_reported_with_its_thread() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(topic_outbound()).unwrap();
+        let mut api = FakeApi::default();
+        api.topic_results.push_back(Ok(91));
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 1
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert_eq!(api.created, vec![(700, "session 3".to_string())]);
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::TopicMade {
+                session: "s3".to_string(),
+                thread: 91,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_failed_topic_is_reported() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(topic_outbound()).unwrap();
+        let mut api = FakeApi::default();
+        api.topic_results.push_back(Err(ApiError::Http(400)));
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 1
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::TopicFailed {
+                session: "s3".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn creating_a_topic_is_paced() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: None,
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        tx.send(topic_outbound()).unwrap();
+        let mut api = FakeApi::default();
+        api.topic_results.push_back(Ok(91));
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |_| {});
+
+        assert_eq!(api.events, vec!["send", "topic"]);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
     }
 }

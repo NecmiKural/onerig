@@ -422,7 +422,8 @@ mod tests {
                 | crate::remote::Outbound::Answer { .. }
                 | crate::remote::Outbound::Commands { .. }
                 | crate::remote::Outbound::Settings { .. }
-                | crate::remote::Outbound::RenameTopic { .. } => None,
+                | crate::remote::Outbound::RenameTopic { .. }
+                | crate::remote::Outbound::CreateTopic { .. } => None,
             })
             .collect();
         assert_eq!(sent, ["an answer"]);

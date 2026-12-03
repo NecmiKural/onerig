@@ -67,22 +67,24 @@ fn entry(repo: &Path, id: String) -> Option<SessionEntry> {
     Some(SessionEntry { id, title })
 }
 
-/// The first line of the first owner message that is not a `/btw`, or
-/// `new session` when there is none.
+/// The first line of the first owner message that is not a `/btw`, when there
+/// is one.
+pub(crate) fn owner_title(records: &[TranscriptRecord]) -> Option<String> {
+    records.iter().find_map(|record| match &record.entry {
+        TranscriptEntry::Owner {
+            text,
+            btw: false,
+            remote,
+        } if !(*remote && (text.starts_with('/') || text.starts_with('@'))) => {
+            Some(first_line(text))
+        }
+        _ => None,
+    })
+}
+
+/// The owner title, or `new session` when there is none.
 pub(crate) fn session_title(records: &[TranscriptRecord]) -> String {
-    records
-        .iter()
-        .find_map(|record| match &record.entry {
-            TranscriptEntry::Owner {
-                text,
-                btw: false,
-                remote,
-            } if !(*remote && (text.starts_with('/') || text.starts_with('@'))) => {
-                Some(first_line(text))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| "new session".to_string())
+    owner_title(records).unwrap_or_else(|| "new session".to_string())
 }
 
 fn first_line(text: &str) -> String {
@@ -387,5 +389,20 @@ mod tests {
             "fix login"
         );
         assert_eq!(session_title(&[remote("@w1 run it")]), "new session");
+
+        let owner = |text: &str| TranscriptRecord {
+            ts: 1,
+            entry: TranscriptEntry::Owner {
+                text: text.to_string(),
+                btw: false,
+                remote: false,
+            },
+        };
+        assert_eq!(owner_title(&[]), None);
+        assert_eq!(owner_title(&[remote("/status")]), None);
+        assert_eq!(
+            owner_title(&[owner("fix the parser\nmore")]),
+            Some("fix the parser".to_string())
+        );
     }
 }

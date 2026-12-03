@@ -576,6 +576,11 @@ impl Tab {
         crate::chat::sessions::session_title(&self.transcript)
     }
 
+    /// The first line of the first non-btw owner message, when there is one.
+    fn owner_title(&self) -> Option<String> {
+        crate::chat::sessions::owner_title(&self.transcript)
+    }
+
     fn start_planner_turn(&mut self, text: String, btw: bool, active: Option<ActiveRun>) {
         if !btw && self.runner.is_none() {
             return;

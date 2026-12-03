@@ -48,6 +48,16 @@ pub(super) enum RemoteStatus {
     Unpaired,
 }
 
+/// A tab that waits for its topic: the reply thread of the command that
+/// opened it, the session of the tab that handled the command, and the
+/// answer's subject (design 11.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingTopic {
+    reply: Option<i64>,
+    origin: String,
+    what: String,
+}
+
 /// The screen's side of remote control: the paired configuration, the two
 /// channels, and the pairing offers. The threads are kept only so they are
 /// not joined at shutdown; they stop on their shared flags by themselves.
@@ -77,6 +87,8 @@ pub(super) struct RemoteControl {
     /// The buttons last sent to the phone, one per reply thread; a tap names
     /// an offer and a choice (design 11.4).
     pub(super) offers: std::collections::BTreeMap<Option<i64>, Offer>,
+    /// The tabs waiting for their topic, by session id (design 11.4).
+    pub(super) pending_topics: std::collections::BTreeMap<String, PendingTopic>,
     stop: Arc<AtomicBool>,
     /// The sender, kept apart so `shutdown` can wait for what it queued.
     sender: Option<JoinHandle<()>>,
@@ -207,6 +219,21 @@ fn own_topic_line(number: usize, link: Option<String>) -> String {
     }
 }
 
+/// The answer for a tab that has just got a topic of its own (design 11.4).
+fn made_topic_line(number: usize, what: &str, link: Option<String>) -> String {
+    let mut line = format!("tab {number}: {what} in its own topic");
+    if let Some(link) = link {
+        line.push_str(": ");
+        line.push_str(&link);
+    }
+    line
+}
+
+/// The answer for a tab the bot could not give a topic (design 11.4).
+fn no_topic_line(number: usize, what: &str) -> String {
+    format!("tab {number}: {what}, without a topic; /tab {number} reaches it outside topics")
+}
+
 /// The last component of a folder's path, for a message naming a folder.
 fn folder_name(path: &Path) -> String {
     match path.file_name() {
@@ -290,6 +317,7 @@ impl Screen {
             out_tx,
             out_rx: Some(out_rx),
             offers: std::collections::BTreeMap::new(),
+            pending_topics: std::collections::BTreeMap::new(),
             stop,
             sender: None,
             _threads: Vec::new(),
@@ -487,6 +515,8 @@ impl Screen {
             BotEvent::Me { topics, username } => self.on_me(topics, username),
             BotEvent::SettingsSaved { topics, ok } => self.on_settings_saved(topics, ok),
             BotEvent::ThreadGone { thread } => self.on_thread_gone(thread),
+            BotEvent::TopicMade { session, thread } => self.on_topic_made(&session, thread),
+            BotEvent::TopicFailed { session } => self.on_topic_failed(&session),
         }
     }
 
@@ -541,6 +571,50 @@ impl Screen {
         );
         self.say_to(index, &note);
         self.tell_phone_outside(&note);
+    }
+
+    /// The bot made the pending session's topic: map it and answer (design
+    /// 11.4).
+    fn on_topic_made(&mut self, session: &str, thread: i64) {
+        let link = self.topic_link(thread);
+        let entry = TopicEntry {
+            repo: self.base.main_repo.clone(),
+            session: session.to_string(),
+        };
+        self.change_topic(|map| map.insert(thread, entry));
+        self.answer_pending(session, |number, what| {
+            made_topic_line(number, what, link.clone())
+        });
+    }
+
+    /// The bot could not make the pending session's topic: answer outside
+    /// topics (design 11.4).
+    fn on_topic_failed(&mut self, session: &str) {
+        self.answer_pending(session, no_topic_line);
+    }
+
+    /// Answers the tab waiting for `session`, on the tab that took the
+    /// command (or the new tab when that one is gone) and on the phone in the
+    /// command's reply thread (design 11.4).
+    fn answer_pending(&mut self, session: &str, line: impl FnOnce(usize, &str) -> String) {
+        let pending = self
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.pending_topics.remove(session));
+        let Some(pending) = pending else {
+            return;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == session) else {
+            return;
+        };
+        let text = line(index + 1, &pending.what);
+        let said_on = self
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id() == pending.origin)
+            .unwrap_or(index);
+        self.say_to(said_on, &text);
+        self.with_reply(pending.reply, |screen| screen.tell_phone(&text));
     }
 
     /// Answers everything the phone queued during a raw session instead of
@@ -1133,10 +1207,44 @@ impl Screen {
         match opened {
             Ok(new) => {
                 self.active = active;
-                let answer = format!("tab {}: {what}; your messages go there now", new + 1);
-                self.remote_open_tab(index, raw, new, &answer);
+                if self.topic_routing().is_some() {
+                    self.remote_opened_in_topics(index, raw, new, what);
+                } else {
+                    let answer = format!("tab {}: {what}; your messages go there now", new + 1);
+                    self.remote_open_tab(index, raw, new, &answer);
+                }
             }
             Err(err) => self.remote_record_and_answer(index, raw, &err),
+        }
+    }
+
+    /// A tab opened while topics are on: answer in its topic, or ask the bot
+    /// for one (design 11.4).
+    fn remote_opened_in_topics(&mut self, index: usize, raw: &str, new: usize, what: &str) {
+        if let Some(thread) = self.tab_thread(new) {
+            let line = made_topic_line(new + 1, what, self.topic_link(thread));
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        let Some(chat_id) = self.telegram_chat_id() else {
+            self.remote_record_and_answer(index, raw, &no_topic_line(new + 1, what));
+            return;
+        };
+        self.tabs[index].append_remote_line(raw);
+        let session = self.tabs[new].session_id();
+        let pending = PendingTopic {
+            reply: self.remote_reply,
+            origin: self.tabs[index].session_id(),
+            what: what.to_string(),
+        };
+        let name = remote::topic_name(self.tabs[new].owner_title().as_deref(), new + 1);
+        if let Some(remote) = &mut self.remote {
+            remote.pending_topics.insert(session.clone(), pending);
+            let _ = remote.out_tx.send(Outbound::CreateTopic {
+                chat_id,
+                name,
+                session,
+            });
         }
     }
 
@@ -1677,6 +1785,7 @@ impl Screen {
             out_tx,
             out_rx: None,
             offers: std::collections::BTreeMap::new(),
+            pending_topics: std::collections::BTreeMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
             sender: None,
             _threads: Vec::new(),
@@ -1989,7 +2098,8 @@ mod tests {
                 | Outbound::Answer { .. }
                 | Outbound::Commands { .. }
                 | Outbound::Settings { .. }
-                | Outbound::RenameTopic { .. } => None,
+                | Outbound::RenameTopic { .. }
+                | Outbound::CreateTopic { .. } => None,
             })
             .collect()
     }
@@ -2079,6 +2189,20 @@ mod tests {
             .iter()
             .filter_map(|outbound| match outbound {
                 Outbound::Text { thread, text, .. } => Some((*thread, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn created_topics(queued: &[Outbound]) -> Vec<(i64, String, String)> {
+        queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::CreateTopic {
+                    chat_id,
+                    name,
+                    session,
+                } => Some((*chat_id, name.clone(), session.clone())),
                 _ => None,
             })
             .collect()
@@ -4893,6 +5017,293 @@ mod tests {
         assert!(
             !screen.tabs[1].chat.lines.join("\n").contains("was deleted"),
             "no note for a topic nobody mapped"
+        );
+    }
+
+    #[test]
+    fn new_in_topic_mode_waits_for_the_topic_and_links_it() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.remote_target, 0, "the remote does not move");
+        let session = screen.tabs[1].session_id();
+        let queued = outbound_all(&out);
+        assert_eq!(
+            created_topics(&queued),
+            vec![(700, "session 2".to_string(), session.clone())]
+        );
+        assert!(
+            text_threads(&queued)
+                .iter()
+                .all(|(_, text)| !text.contains("tab 2")),
+            "the answer waits for the topic: {queued:?}"
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session: session.clone(),
+            thread: 91,
+        });
+        screen.drain_all();
+
+        assert_eq!(
+            topic_map(&screen).get(91).map(|entry| &entry.session),
+            Some(&session)
+        );
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        assert_eq!(
+            saved.get(91).map(|entry| &entry.session),
+            Some(&session),
+            "the topic reaches the file"
+        );
+        assert_eq!(
+            screen.tabs[1].outbound.as_ref().and_then(|tap| tap.thread),
+            Some(91)
+        );
+        let line = "tab 2: new session in its own topic: https://t.me/onerig_bot/91";
+        let queued = outbound_all(&out);
+        assert!(
+            text_threads(&queued).contains(&(None, line.to_string())),
+            "{queued:?}"
+        );
+        let first = screen.tabs[0].chat.lines.join("\n");
+        assert!(first.contains(line), "{first}");
+    }
+
+    /// `/new` sent in topic 66 of a paired screen: the new tab's session.
+    fn new_in_topic_66(
+        case: &crate::chat::test_support::Fixture,
+    ) -> (Screen, Receiver<Outbound>, String) {
+        let (mut screen, out) = topic_screen(case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.inject_remote_update(update_in_topic("/new", 66));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 3);
+        let session = screen.tabs[2].session_id();
+        (screen, out, session)
+    }
+
+    #[test]
+    fn new_in_a_topic_is_answered_in_that_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out, session) = new_in_topic_66(&case);
+
+        assert_eq!(
+            created_topics(&outbound_all(&out)),
+            vec![(700, "session 3".to_string(), session.clone())]
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session,
+            thread: 92,
+        });
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert!(
+            text_threads(&queued).contains(&(
+                Some(66),
+                "tab 3: new session in its own topic: https://t.me/onerig_bot/92".to_string()
+            )),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn the_answer_is_said_on_the_tab_that_took_the_command() {
+        let case = fixture(vec![]);
+        let (mut screen, _out, session) = new_in_topic_66(&case);
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session,
+            thread: 92,
+        });
+        screen.drain_all();
+
+        let line = "tab 3: new session in its own topic: https://t.me/onerig_bot/92";
+        let origin = screen.tabs[1].chat.lines.join("\n");
+        assert!(origin.contains(line), "{origin}");
+        let opened = screen.tabs[2].chat.lines.join("\n");
+        assert!(!opened.contains(line), "{opened}");
+    }
+
+    #[test]
+    fn a_topic_for_an_origin_that_closed_is_said_on_the_new_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, _out, session) = new_in_topic_66(&case);
+        assert_eq!(screen.close_tab(1), CloseOutcome::Closed);
+        assert_eq!(screen.tabs.len(), 2, "another tab is left");
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session,
+            thread: 92,
+        });
+        screen.drain_all();
+
+        let line = "tab 2: new session in its own topic: https://t.me/onerig_bot/92";
+        let new_tab = screen.tabs[1].chat.lines.join("\n");
+        assert!(new_tab.contains(line), "{new_tab}");
+    }
+
+    #[test]
+    fn a_failed_topic_leaves_the_tab_outside_topics() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+        let session = screen.tabs[1].session_id();
+        let before = topic_map(&screen).clone();
+        let _ = outbound_all(&out);
+
+        screen.inject_bot_event(BotEvent::TopicFailed { session });
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let line = "tab 2: new session, without a topic; /tab 2 reaches it outside topics";
+        assert!(
+            text_threads(&queued).contains(&(None, line.to_string())),
+            "{queued:?}"
+        );
+        assert_eq!(topic_map(&screen), &before, "the map is unchanged");
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn a_new_tab_without_a_paired_chat_stays_outside_topics() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        screen.remote.as_mut().unwrap().config.telegram = None;
+
+        let active = screen.active;
+        let opened = screen.new_tab();
+        screen.remote_opened(0, "/new", active, opened, "new session");
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("tab 2: new session, without a topic; /tab 2 reaches it outside topics"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn resume_links_the_topic_a_session_already_has() {
+        let session = "20261201-101500-ab12";
+        let case = fixture(vec![]);
+        saved_session(&case, session, "work");
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 67, session);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            &format!("/resume {session}"),
+        ));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].session_id(), session);
+        let queued = outbound_all(&out);
+        assert!(created_topics(&queued).is_empty(), "{queued:?}");
+        assert!(
+            text_threads(&queued).contains(&(
+                None,
+                format!("tab 2: session {session} in its own topic: https://t.me/onerig_bot/67")
+            )),
+            "{queued:?}"
+        );
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn resume_names_a_new_topic_after_the_session_title() {
+        let session = "20261201-101500-ab12";
+        let case = fixture(vec![]);
+        saved_session(&case, session, "fix the parser\nmore");
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            &format!("/resume {session}"),
+        ));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs[1].session_id(), session);
+        let queued = outbound_all(&out);
+        assert_eq!(
+            created_topics(&queued),
+            vec![(700, "fix the parser".to_string(), session.to_string())]
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session: session.to_string(),
+            thread: 91,
+        });
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert!(
+            text_threads(&queued).contains(&(
+                None,
+                format!("tab 2: session {session} in its own topic: https://t.me/onerig_bot/91")
+            )),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn new_with_topics_off_moves_the_target_as_before() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        screen.remote.as_mut().unwrap().topics = Some(false);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.remote_target, 1);
+        let queued = outbound_all(&out);
+        assert!(created_topics(&queued).is_empty(), "{queued:?}");
+        assert!(
+            text_threads(&queued).contains(&(
+                None,
+                "tab 2: new session; your messages go there now".to_string()
+            )),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn a_topic_made_after_its_tab_closed_is_mapped_without_an_answer() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+        let session = screen.tabs[1].session_id();
+        assert_eq!(screen.close_tab(1), CloseOutcome::Closed);
+        let _ = outbound_all(&out);
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session: session.clone(),
+            thread: 91,
+        });
+        screen.drain_all();
+
+        assert_eq!(
+            topic_map(&screen).get(91).map(|entry| &entry.session),
+            Some(&session)
+        );
+        assert!(
+            text_threads(&outbound_all(&out)).is_empty(),
+            "a closed tab is not answered"
         );
     }
 }
