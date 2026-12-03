@@ -27,6 +27,8 @@ const MAX_BACKOFF_MS: u64 = 60_000;
 const SEND_INTERVAL_MS: u64 = 1_000;
 /// How often an idle sender looks for new messages.
 const SENDER_IDLE_MS: u64 = 50;
+/// How long a quit lets the sender empty what is already queued.
+const SENDER_DRAIN_MS: u64 = 3_000;
 
 pub(crate) const STATE_POLLING: &str = "telegram";
 pub(crate) const STATE_RETRYING: &str = "retrying";
@@ -353,6 +355,7 @@ pub(crate) fn run_sender(
 
     loop {
         if quit() {
+            drain_queue(api, clock, &mut last_sent, &mut queue, rx);
             return;
         }
         if !fill_queue(rx, &mut queue) {
@@ -367,6 +370,26 @@ pub(crate) fn run_sender(
             continue;
         };
         send_round(api, clock, &mut last_sent, &mut queue, front);
+    }
+}
+
+/// Sends what is already queued on quit: answers first, then the texts, with
+/// the usual pacing, for at most `SENDER_DRAIN_MS` on the clock.
+fn drain_queue(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    queue: &mut VecDeque<Outbound>,
+    rx: &Receiver<Outbound>,
+) {
+    let start = clock.now_ms();
+    fill_queue(rx, queue);
+    answer_queued(api, queue);
+    while !queue.is_empty() && clock.now_ms().saturating_sub(start) < SENDER_DRAIN_MS {
+        let Some(front) = queue.pop_front() else {
+            return;
+        };
+        send_round(api, clock, last_sent, queue, front);
     }
 }
 
@@ -969,6 +992,51 @@ mod tests {
 
         assert_eq!(api.sent.len(), 3);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000, 1_000]);
+    }
+
+    #[test]
+    fn the_sender_drains_the_queue_when_quit_already_holds() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 1,
+            text: "one".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Text {
+            chat_id: 2,
+            text: "two".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+
+        run_sender(&mut api, &rx, &clock, &|| true);
+
+        assert_eq!(
+            api.sent,
+            vec![(1, "one".to_string()), (2, "two".to_string())]
+        );
+        assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    #[test]
+    fn the_quit_drain_stops_after_three_seconds() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for chat_id in 1..=5 {
+            tx.send(Outbound::Text {
+                chat_id,
+                text: format!("text {chat_id}"),
+            })
+            .unwrap();
+        }
+        let mut api = FakeApi::default();
+        let start = clock.now_ms();
+
+        run_sender(&mut api, &rx, &clock, &|| true);
+
+        assert_eq!(api.sent.len(), 4);
+        assert_eq!(clock.now_ms() - start, SENDER_DRAIN_MS);
     }
 
     #[test]

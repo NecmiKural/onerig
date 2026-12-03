@@ -1518,7 +1518,7 @@ mod tests {
         let h = make_harness(vec![], false, "u1");
         let mut screen = Screen::new(h.base, vec![h.tab]);
 
-        assert!(!screen.request_update());
+        assert!(!screen.request_update(0, false));
         assert!(
             screen.tabs[0]
                 .chat
@@ -1529,7 +1529,7 @@ mod tests {
         );
 
         screen.tabs[0].chat.side_busy = true;
-        assert!(!screen.request_update());
+        assert!(!screen.request_update(0, false));
         assert!(
             screen.tabs[0]
                 .chat
@@ -1552,7 +1552,7 @@ mod tests {
         .unwrap();
         screen.base.exe = exe;
 
-        assert!(screen.request_update());
+        assert!(screen.request_update(0, false));
         assert_eq!(
             screen.exit,
             ChatExit::Update {

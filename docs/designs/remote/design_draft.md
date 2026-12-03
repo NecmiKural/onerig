@@ -119,6 +119,7 @@ Commands, an allowlist:
 | `/btw <question>` | the target tab's `/btw` |
 | `@<lane> <task>` | the target tab's `@<lane>`, only for a lane listed in `remote.toml` `lanes`; otherwise "@<lane> is not open to remote control" |
 | plain text (not starting with `/` or `@`) | a message to the planner in the target tab |
+| `/help`, `/new`, `/resume`, `/model`, `/profile`, `/update`, and taps on their buttons | see `docs/designs/remote-commands/design_draft.md` |
 | anything else | "not from remote control" |
 
 Accepted lines go to the target tab through

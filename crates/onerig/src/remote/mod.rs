@@ -386,6 +386,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         usage: "/profile",
         description: "list the profiles or switch to one",
     },
+    PhoneCommand {
+        name: "update",
+        usage: "/update",
+        description: "check for a newer onerig and install it",
+    },
 ];
 
 /// The phone's provider tokens (design 4.1); `AgyDirect` has none on purpose.
@@ -429,6 +434,9 @@ pub(crate) enum RemoteCommand {
         model: Option<String>,
     },
     Profile(Option<String>),
+    Update {
+        now: bool,
+    },
     Lane {
         lane: String,
         task: String,
@@ -478,7 +486,17 @@ fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
     match head {
         "/profile" => Some(parse_profile(rest)),
         "/model" => Some(parse_model(rest)),
+        "/update" => Some(parse_update(rest)),
         _ => None,
+    }
+}
+
+/// `/update` asks; `/update now` is the typed form of its one button.
+fn parse_update(rest: &str) -> RemoteCommand {
+    match rest {
+        "" => RemoteCommand::Update { now: false },
+        "now" => RemoteCommand::Update { now: true },
+        _ => refused(),
     }
 }
 
@@ -1288,6 +1306,33 @@ mod tests {
             PHONE_COMMANDS[btw + 2].description,
             "list the profiles or switch to one"
         );
+    }
+
+    #[test]
+    fn update_parses_bare_and_now_and_refuses_the_rest() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(
+            parse_command("/update", &lanes),
+            RemoteCommand::Update { now: false }
+        );
+        assert_eq!(
+            parse_command("/update now", &lanes),
+            RemoteCommand::Update { now: true }
+        );
+        for text in ["/update later", "/update now please", "/update 1"] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+
+        assert_eq!(PHONE_COMMANDS.len(), 11);
+        assert_eq!(PHONE_COMMANDS[10].name, "update");
+        assert_eq!(PHONE_COMMANDS[10].usage, "/update");
+        assert_eq!(
+            PHONE_COMMANDS[10].description,
+            "check for a newer onerig and install it"
+        );
+        assert!(help_text().contains("/update  check for a newer onerig and install it"));
     }
 
     #[test]

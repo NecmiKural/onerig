@@ -271,7 +271,7 @@ While the chat screen runs, you can follow and steer it from Telegram:
 
 1. Create a bot with BotFather (`/newbot`) and start onerig with its token in
    `ONERIG_TELEGRAM_TOKEN`. onerig reads the token once, removes it from its
-   own environment so no harness or check can see it, and never writes it
+   own environment so no harness or check can inherit it, and never writes it
    anywhere.
 
    Because it is read only at start, a running onerig must be restarted to
@@ -315,8 +315,12 @@ While the chat screen runs, you can follow and steer it from Telegram:
    it.
 3. From the phone: plain text goes to the planner; `/go <id>` approves the
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
-   and `/tab <n>` work as on the screen. `@<lane> <task>` works only for lanes
-   you list in `remote.toml` under `[telegram] lanes`.
+   and `/tab <n>` work as on the screen. `/help` lists the commands, `/new`
+   and `/resume` open a tab, `/model` and `/profile` change the configuration
+   (`/config undo` on the screen reverts it), and `/update` asks first, then
+   installs and restarts. Choices come as buttons in the bot's chat.
+   `@<lane> <task>` works only for lanes you list in `remote.toml` under
+   `[telegram] lanes`.
 
 Only your private chat is answered; everything else is ignored and counted
 (`/remote` shows it). The phone gets the planner's answers, whole proposals

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -33,6 +34,10 @@ const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it o
 const OLD_TAP: &str = "that list is old; send the command again";
 /// The toast for a tap that arrives during a raw session.
 const PAUSED_TAP: &str = "remote control is paused";
+/// How long `shutdown` lets the sender empty the queue after an update, and
+/// how often it looks.
+const SENDER_WAIT: Duration = Duration::from_millis(3_000);
+const SENDER_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RemoteStatus {
@@ -64,6 +69,8 @@ pub(super) struct RemoteControl {
     /// The buttons last sent to the phone; a tap names it and a choice.
     pub(super) offer: Option<Offer>,
     stop: Arc<AtomicBool>,
+    /// The sender, kept apart so `shutdown` can wait for what it queued.
+    sender: Option<JoinHandle<()>>,
     _threads: Vec<JoinHandle<()>>,
     pub(super) web: Option<WebControl>,
     telegram_started: bool,
@@ -122,6 +129,18 @@ impl RemoteControl {
             RemoteStatus::Off => "off".to_string(),
             RemoteStatus::Unpaired if self.config.telegram.is_some() => "not paired".to_string(),
             RemoteStatus::Unpaired => "not configured".to_string(),
+        }
+    }
+
+    /// Waits for the sender to send what it queued on quit, for at most three
+    /// seconds; a thread still running is left alone, never joined.
+    pub(super) fn wait_for_sender(&mut self) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        let deadline = Instant::now() + SENDER_WAIT;
+        while !sender.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(SENDER_POLL);
         }
     }
 }
@@ -195,6 +214,7 @@ impl Screen {
             out_rx: Some(out_rx),
             offer: None,
             stop,
+            sender: None,
             _threads: Vec::new(),
             web: None,
             telegram_started: false,
@@ -261,7 +281,7 @@ impl Screen {
             run_sender(&mut api, &out_rx, &RealClock, &quit);
         });
         remote._threads.push(poller);
-        remote._threads.push(sender);
+        remote.sender = Some(sender);
         remote.telegram_started = true;
     }
 
@@ -583,12 +603,23 @@ impl Screen {
             RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
             RemoteCommand::New => self.handle_remote_new(index, raw),
             RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
+            command @ (RemoteCommand::Profile(_)
+            | RemoteCommand::Model { .. }
+            | RemoteCommand::Update { .. }) => self.dispatch_change_command(index, raw, command),
+            _ => {}
+        }
+    }
+
+    /// The commands that change something and share the same refusals.
+    fn dispatch_change_command(&mut self, index: usize, raw: &str, command: RemoteCommand) {
+        match command {
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
             RemoteCommand::Model {
                 role,
                 provider,
                 model,
             } => self.handle_remote_model(index, raw, role, provider, model),
+            RemoteCommand::Update { now } => self.handle_remote_update_command(index, raw, now),
             _ => {}
         }
     }
@@ -752,6 +783,42 @@ impl Screen {
             "switch to which profile? (* is the current one)",
             choices,
         );
+    }
+
+    /// `/update`: answers what the update check knows, with one button.
+    fn remote_update_offer(&mut self, index: usize, raw: &str) {
+        let current = env!("CARGO_PKG_VERSION");
+        let text = match &self.update_note {
+            Some(latest) if crate::update::is_newer(current, latest) => {
+                format!("onerig {current}; {latest} is out")
+            }
+            _ => format!("onerig {current}; no newer version known"),
+        };
+        self.remote_offer(
+            index,
+            raw,
+            &text,
+            vec![("update now".to_string(), "/update now".to_string())],
+        );
+    }
+
+    fn handle_remote_update_command(&mut self, index: usize, raw: &str, now: bool) {
+        if !now {
+            self.remote_update_offer(index, raw);
+            return;
+        }
+        if let Some(line) = self.remote_change_refusal(index) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        self.tabs[index].append_remote_line(raw);
+        let before = self.tabs[index].chat.push_count;
+        if self.request_update(index, true) {
+            self.tell_phone(&updating_line());
+            self.quit_pending = true;
+        } else {
+            self.send_pushed(index, before);
+        }
     }
 
     /// Records the raw line on the old target tab and moves the phone to
@@ -1100,6 +1167,7 @@ impl Screen {
             out_rx: None,
             offer: None,
             stop: Arc::new(AtomicBool::new(false)),
+            sender: None,
             _threads: Vec::new(),
             web: None,
             telegram_started: false,
@@ -1168,6 +1236,15 @@ fn choice_lines(choices: &[(String, String)]) -> String {
         .collect()
 }
 
+/// The line the phone gets when an update closes the screen, shared by the
+/// phone's `/update now` and the screen's own `/update`.
+pub(super) fn updating_line() -> String {
+    format!(
+        "updating onerig {}; back in about a minute",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// The line a submitted command would have typed, if it is one of them.
 fn submitted_line(command: &RemoteCommand) -> Option<String> {
     match command {
@@ -1183,6 +1260,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Go(_)
         | RemoteCommand::Model { .. }
         | RemoteCommand::Profile(_)
+        | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
     }
@@ -1235,6 +1313,8 @@ mod tests {
     use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord};
     use onerig_core::store::{LogEntry, LogRecord, PauseReason, StateEvent};
     use onerig_core::turn::Proposal;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::time::{Duration, Instant};
 
@@ -1437,6 +1517,8 @@ mod tests {
             RemoteCommand::Go(None),
             RemoteCommand::Profile(None),
             RemoteCommand::Profile(Some("cheap".to_string())),
+            RemoteCommand::Update { now: false },
+            RemoteCommand::Update { now: true },
             RemoteCommand::Pair("123456".to_string()),
             RemoteCommand::Refused("no".to_string()),
         ] {
@@ -2976,6 +3058,280 @@ mod tests {
                 .join("\n")
                 .contains("remote: telegram")
         );
+    }
+
+    /// The binary under a cargo install root: `install_root` succeeds and
+    /// nothing runs cargo.
+    fn cargo_installed(case: &mut crate::chat::test_support::Fixture) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("onerig");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            root.path().join(".crates2.json"),
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+        case.base.exe = exe;
+        root
+    }
+
+    fn updating_text() -> String {
+        format!(
+            "updating onerig {}; back in about a minute",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    #[test]
+    fn a_bare_update_offers_one_button_and_says_what_is_known() {
+        let mut case = fixture(vec![]);
+        let _root = cargo_installed(&mut case);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/update"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|outbound| matches!(outbound, Outbound::Choices { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(offer_choices(&queued), ["update now"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains(&format!(
+                "onerig {}; no newer version known",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+
+        screen.update_note = Some("9.9.9".to_string());
+        screen.inject_remote_update(update_text(700, 800, "private", "/update"));
+        screen.drain_all();
+
+        let text = outbound_all(&out)
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains(&format!(
+                "onerig {}; 9.9.9 is out",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn update_now_closes_the_screen_and_tells_the_phone_first() {
+        let mut case = fixture(vec![]);
+        let _root = cargo_installed(&mut case);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 1;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/update now"));
+        screen.drain_all();
+
+        assert!(screen.quit_pending);
+        assert_eq!(
+            screen.exit,
+            crate::chat::ChatExit::Update {
+                sessions: vec!["s2".into(), "s1".into()],
+                from_remote: true,
+            }
+        );
+        assert_eq!(outbound_text(&out).join("\n"), updating_text());
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        assert!(!screen.apply_frame(&mut terminal, None).unwrap());
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /update now"), "{lines}");
+    }
+
+    #[test]
+    fn tapping_the_update_button_answers_first_and_runs_update_now() {
+        let mut case = fixture(vec![]);
+        let _root = cargo_installed(&mut case);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        screen.inject_remote_update(update_text(700, 800, "private", "/update"));
+        screen.drain_all();
+        let offer = screen.remote.as_ref().unwrap().offer.clone().unwrap();
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(update_tap(700, 800, "private", &format!("{} 1", offer.id)));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued.first().cloned(),
+            Some(Outbound::Answer {
+                callback_id: "cb1".to_string(),
+                text: None,
+            })
+        );
+        assert!(screen.quit_pending);
+        assert!(matches!(
+            screen.exit,
+            crate::chat::ChatExit::Update {
+                from_remote: true,
+                ..
+            }
+        ));
+        let texts: Vec<String> = queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.join("\n"), updating_text());
+    }
+
+    #[test]
+    fn update_now_is_refused_while_work_or_a_picker_holds_the_screen() {
+        let mut case = fixture(vec![]);
+        let _root = cargo_installed(&mut case);
+
+        let mut target_busy = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let out = target_busy.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        target_busy.active = 0;
+        target_busy.remote_target = 0;
+        target_busy.refresh_remote_taps();
+        target_busy.tabs[0].chat.main_busy = Some("plan".into());
+        target_busy.inject_remote_update(update_text(700, 800, "private", "/update now"));
+        target_busy.drain_all();
+        assert!(!target_busy.quit_pending);
+        assert_eq!(target_busy.exit, crate::chat::ChatExit::Quit);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: plan — wait or /stop it"), "{sent}");
+
+        let mut other_busy = Screen::new(case.base.clone(), open(&case, &["s3", "s4"]));
+        let out = other_busy.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        other_busy.active = 0;
+        other_busy.remote_target = 0;
+        other_busy.refresh_remote_taps();
+        other_busy.tabs[1].chat.main_busy = Some("run".into());
+        other_busy.inject_remote_update(update_text(700, 800, "private", "/update now"));
+        other_busy.drain_all();
+        assert!(!other_busy.quit_pending);
+        assert_eq!(other_busy.exit, crate::chat::ChatExit::Quit);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("busy: tab 2 works"), "{sent}");
+
+        let mut picker_open = Screen::new(case.base.clone(), open(&case, &["s5"]));
+        let out = picker_open.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        picker_open.active = 0;
+        picker_open.remote_target = 0;
+        picker_open.refresh_remote_taps();
+        picker_open.tabs[0]
+            .chat
+            .open_picker(&picker_open.base.config);
+        picker_open.inject_remote_update(update_text(700, 800, "private", "/update now"));
+        picker_open.drain_all();
+        assert!(!picker_open.quit_pending);
+        assert_eq!(picker_open.exit, crate::chat::ChatExit::Quit);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("the model picker is open on the screen"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn update_now_without_a_cargo_install_tells_the_phone_the_screens_refusal() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/update now"));
+        screen.drain_all();
+
+        assert!(!screen.quit_pending);
+        assert_eq!(screen.exit, crate::chat::ChatExit::Quit);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("not installed with cargo install"),
+            "{lines}"
+        );
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("not installed with cargo install"), "{sent}");
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_sender_only_when_an_update_closes_the_screen() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.exit = crate::chat::ChatExit::Update {
+            sessions: vec!["s1".into()],
+            from_remote: true,
+        };
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = tx.send(());
+        });
+        screen.remote.as_mut().unwrap().sender = Some(handle);
+
+        let start = Instant::now();
+        screen.shutdown();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "shutdown returned before the sender ended: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "shutdown waited too long: {elapsed:?}"
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            done.store(true, Ordering::Relaxed);
+        });
+        screen.remote.as_mut().unwrap().sender = Some(handle);
+
+        let start = Instant::now();
+        screen.shutdown();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "a normal quit waited for the sender: {elapsed:?}"
+        );
+        assert!(!finished.load(Ordering::Relaxed));
     }
 
     #[test]

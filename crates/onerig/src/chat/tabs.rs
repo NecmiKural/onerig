@@ -15,7 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyEvent};
 
-use super::remote::RemoteControl;
+use super::remote::{RemoteControl, updating_line};
 use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
 use super::state::CommandAction;
@@ -99,7 +99,7 @@ pub(super) struct Screen {
     update_thread: Option<JoinHandle<()>>,
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
-    update_note: Option<String>,
+    pub(super) update_note: Option<String>,
     /// The line an update's restart handed to this screen.
     pub(super) update_result: Option<String>,
     pub(super) sessions: Option<SessionPicker>,
@@ -108,6 +108,9 @@ pub(super) struct Screen {
     pub(super) raw_pending: Option<PendingRaw>,
     pub(super) memory_edit_pending: Option<PendingMemoryEdit>,
     pub(super) declining_remote: bool,
+    /// The screen is leaving for an update the phone asked for; the loop ends
+    /// after the answer has been queued.
+    pub(super) quit_pending: bool,
 }
 
 impl Screen {
@@ -135,6 +138,7 @@ impl Screen {
             raw_pending: None,
             memory_edit_pending: None,
             declining_remote: false,
+            quit_pending: false,
         }
     }
 
@@ -250,7 +254,7 @@ impl Screen {
         if (drained || changed) && !quit {
             self.draw(terminal);
         }
-        Ok(!quit && !self.quit_requested())
+        Ok(!quit && !self.quit_requested() && !self.quit_pending)
     }
 
     /// Handles one terminal event. Returns (redraw, quit).
@@ -380,7 +384,7 @@ impl Screen {
             return Ok(false);
         }
         match action {
-            CommandAction::Update => Ok(self.request_update()),
+            CommandAction::Update => Ok(self.update_from_screen(index)),
             CommandAction::SaveConfig(config, summary) => {
                 self.save_config_on(index, config, &summary);
                 Ok(false)
@@ -432,6 +436,16 @@ impl Screen {
             }
             other => self.tabs[index].handle_action(other),
         }
+    }
+
+    /// The screen's own `/update` makes the phone hear an updating message
+    /// before the screen closes.
+    fn update_from_screen(&mut self, index: usize) -> bool {
+        let quitting = self.request_update(index, false);
+        if quitting {
+            self.tell_phone(&updating_line());
+        }
+        quitting
     }
 
     /// A configuration this tab wrote is adopted without a second save; every
@@ -891,23 +905,24 @@ impl Screen {
     }
 
     /// `/update` asks for an install and a restart; true means the screen
-    /// quits. The restart reopens every tab, the active one last.
-    pub(super) fn request_update(&mut self) -> bool {
-        let active = &mut self.tabs[self.active];
-        if active.chat.side_busy {
-            active.chat.push_system("busy: btw — wait for its answer");
+    /// quits. The restart reopens every tab with the target's session last, so
+    /// after a restart the phone's target is the active tab.
+    pub(super) fn request_update(&mut self, index: usize, from_remote: bool) -> bool {
+        let tab = &mut self.tabs[index];
+        if tab.chat.side_busy {
+            tab.chat.push_system("busy: btw — wait for its answer");
             return false;
         }
         if let Err(message) = update::install_root(&self.base.exe) {
-            active.chat.push_system(&message);
+            self.tabs[index].chat.push_system(&message);
             return false;
         }
         let mut sessions: Vec<String> = self.tabs.iter().map(Tab::session_id).collect();
-        let active_id = sessions.remove(self.active);
-        sessions.push(active_id);
+        let target_id = sessions.remove(index);
+        sessions.push(target_id);
         self.exit = ChatExit::Update {
             sessions,
-            from_remote: false,
+            from_remote,
         };
         true
     }
@@ -930,6 +945,11 @@ impl Screen {
     pub(super) fn shutdown(&mut self) {
         self.base.stop.quit_flag().store(true, Ordering::Relaxed);
         self.stop_remote();
+        if matches!(self.exit, ChatExit::Update { .. })
+            && let Some(remote) = &mut self.remote
+        {
+            remote.wait_for_sender();
+        }
         for tab in &mut self.tabs {
             tab.close();
         }
@@ -1139,7 +1159,7 @@ mod tests {
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
         screen.active = 0;
 
-        assert!(screen.request_update());
+        assert!(screen.request_update(0, false));
 
         assert_eq!(
             screen.exit,
@@ -1147,6 +1167,59 @@ mod tests {
                 sessions: vec!["s2".into(), "s1".into()],
                 from_remote: false,
             }
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_screens_own_update_tells_a_paired_phone_before_it_closes() {
+        let mut case = fixture(vec![]);
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("onerig");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            root.path().join(".crates2.json"),
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+        case.base.exe = exe;
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(
+            crate::remote::RemoteConfig {
+                telegram: Some(crate::remote::TelegramConfig {
+                    chat_id: 700,
+                    user_id: 800,
+                    lanes: Vec::new(),
+                }),
+                web: None,
+            },
+            case.base.remote_path.clone(),
+        );
+
+        screen.handle_action(CommandAction::Update).unwrap();
+
+        assert_eq!(
+            screen.exit,
+            ChatExit::Update {
+                sessions: vec!["s1".into()],
+                from_remote: false,
+            }
+        );
+        let sent: Vec<String> = out
+            .try_iter()
+            .filter_map(|outbound| match outbound {
+                crate::remote::Outbound::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sent.join("\n").contains(&format!(
+                "updating onerig {}; back in about a minute",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{sent:?}"
         );
     }
 
@@ -1682,7 +1755,7 @@ mod tests {
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
 
         screen.tabs[0].chat.side_busy = true;
-        assert!(!screen.request_update());
+        assert!(!screen.request_update(0, false));
         assert_eq!(screen.exit, ChatExit::Quit);
         assert!(
             screen.tabs[0]
@@ -1694,7 +1767,7 @@ mod tests {
         );
 
         screen.tabs[0].chat.side_busy = false;
-        assert!(!screen.request_update());
+        assert!(!screen.request_update(0, false));
         assert_eq!(screen.exit, ChatExit::Quit);
         assert!(
             screen.tabs[0]
