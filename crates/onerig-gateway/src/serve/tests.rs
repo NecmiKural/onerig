@@ -1,11 +1,13 @@
-//! Unit tests of `serve`: the agent, the log word, the first-event hold
-//! and the stream endings (design section 4.3).
+//! Unit tests of `serve`: the agent, the log word, the first-event hold,
+//! the stream endings and the time cap on trying members (design section
+//! 4.3).
 
 use super::stream::*;
 use super::*;
 use crate::config::{Api, KeyHeader};
 use crate::sse;
 use std::io::{Cursor, Read};
+use std::time::{Duration, Instant};
 
 fn upstream(proxy: Proxy) -> Upstream {
     Upstream {
@@ -71,6 +73,15 @@ fn a_chunk_is_its_length_in_hex_then_the_bytes() {
     write_chunk(&mut out, b"hello").unwrap();
 
     assert_eq!(out, b"5\r\nhello\r\n");
+}
+
+#[test]
+fn an_empty_chunk_writes_nothing() {
+    let mut out = Vec::new();
+
+    write_chunk(&mut out, b"").unwrap();
+
+    assert!(out.is_empty());
 }
 
 #[test]
@@ -214,36 +225,22 @@ fn a_first_error_event_names_the_error() {
 }
 
 #[test]
-fn a_normal_first_event_is_no_error_and_no_end_override() {
+fn a_normal_first_event_is_no_error() {
     let held = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n";
 
     assert_eq!(held_error(Api::Messages, held), None);
-    assert_eq!(
-        stream_end(None, StreamEnd::EndedEarly),
-        StreamEnd::EndedEarly
-    );
-}
-
-#[test]
-fn a_first_error_outranks_what_the_stream_did_after() {
-    let end = stream_end(Some("overloaded_error".to_string()), StreamEnd::HarnessGone);
-
-    assert_eq!(
-        end,
-        StreamEnd::FirstEventError("overloaded_error".to_string())
-    );
 }
 
 #[test]
 fn the_log_word_says_how_each_answer_ended() {
-    assert_eq!(end_word(None), "passed on");
-    assert_eq!(end_word(Some(&StreamEnd::Streamed)), "streamed");
-    assert_eq!(end_word(Some(&StreamEnd::EndedEarly)), "ended early");
-    assert_eq!(end_word(Some(&StreamEnd::NoFirstEvent)), "no first event");
-    assert_eq!(end_word(Some(&StreamEnd::HarnessGone)), "harness gone");
+    assert_eq!(end_word(&StreamEnd::Streamed), "streamed");
+    assert_eq!(end_word(&StreamEnd::EndedEarly), "ended early");
+    assert_eq!(end_word(&StreamEnd::HarnessGone), "harness gone");
+    assert_eq!(failover::word(&failover::Ending::PassedOn), "passed on");
+    assert_eq!(failover::word(&failover::Ending::GroupOut), "group out");
     assert_eq!(
-        end_word(Some(&StreamEnd::FirstEventError("api_error".into()))),
-        "first event error api_error"
+        failover::word(&failover::Ending::Stream(StreamEnd::EndedEarly)),
+        "ended early"
     );
 }
 
@@ -271,6 +268,19 @@ impl Read for Scripted {
             Some(Err(kind)) => Err(std::io::Error::new(kind, "scripted read error")),
             None => Ok(0),
         }
+    }
+}
+
+/// A `Write` whose every write and flush fails as a broken pipe.
+struct Broken;
+
+impl std::io::Write for Broken {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone"))
     }
 }
 
@@ -370,4 +380,59 @@ fn hold_first_skips_a_ping_and_keeps_every_byte() {
     let mut reader = Cursor::new(bytes.clone());
 
     assert_eq!(hold_first(&mut reader), Held::Event(bytes));
+}
+
+#[test]
+fn copy_rest_that_ends_early_is_ended_early_even_when_the_harness_is_gone() {
+    let mut reader = Scripted::new(vec![]);
+    let mut writer = Broken;
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    assert_eq!(end, StreamEnd::EndedEarly);
+}
+
+#[test]
+fn copy_rest_keeps_an_error_it_read_when_the_harness_is_gone() {
+    let error =
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
+            .to_vec();
+    let mut reader = Scripted::new(vec![Ok(error)]);
+    let mut writer = Broken;
+    let mut tracker = sse::Tracker::new(Api::Messages);
+
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+
+    assert_eq!(end, StreamEnd::HarnessGone);
+    assert_eq!(tracker.error(), Some("overloaded_error"));
+}
+
+#[test]
+fn the_first_member_is_tried_even_after_the_deadline() {
+    let deadline = Instant::now();
+
+    assert!(!failover::expired(
+        0,
+        deadline,
+        deadline + Duration::from_secs(1)
+    ));
+}
+
+#[test]
+fn a_later_member_is_not_tried_once_the_deadline_is_reached() {
+    let deadline = Instant::now();
+
+    assert!(failover::expired(1, deadline, deadline));
+}
+
+#[test]
+fn a_later_member_is_tried_before_the_deadline() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+
+    assert!(!failover::expired(
+        1,
+        deadline,
+        deadline - Duration::from_millis(1)
+    ));
 }

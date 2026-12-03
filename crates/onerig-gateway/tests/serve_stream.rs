@@ -5,8 +5,7 @@ mod common;
 
 use std::io::Write;
 use std::net::Shutdown;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use onerig_gateway::config::{Api, KeyHeader};
@@ -15,8 +14,8 @@ use onerig_gateway::sse;
 
 use common::{
     Command, Fake, Gateway, Reply, config as gateway_config, connect, controlled_stream, group,
-    header, keys_for, post_text, raw_post, read_body, read_chunk, read_event, read_head,
-    upstream_named,
+    header, keys_for, post_text, produce_ticks, raw_post, read_body, read_chunk, read_event,
+    read_response, upstream_named, wait_until_ended,
 };
 
 fn path(api: Api) -> &'static str {
@@ -142,16 +141,13 @@ fn cut_case(api: Api) {
     sender.send(Command::End).unwrap();
     assert_eq!(read_body(&mut reader), sse::ending(api, "a"), "{api:?}");
 
-    // The cut ended the stream cleanly: the connection stays for a second
-    // request, answered on the same raw connection.
-    let second = final_event(api);
-    sender.send(Command::Data(second.clone())).unwrap();
-    sender.send(Command::End).unwrap();
+    // The connection stays for a second request, answered on the same raw
+    // connection: the cut cooled the only member, so it gets the group-out
+    // answer without another upstream call.
     socket.write_all(&stream).unwrap();
-    let (status, _) = read_head(&mut reader);
-    assert_eq!(status, 200, "{api:?}");
-    assert_eq!(read_event(&mut reader), second, "{api:?}");
-    assert_eq!(read_body(&mut reader), b"", "{api:?}");
+    let second = read_response(&mut reader);
+    assert_eq!(second.status, 429, "{api:?}");
+    assert!(!second.body.is_empty(), "{api:?}");
     drop(socket);
 }
 
@@ -186,25 +182,10 @@ fn an_idle_upstream_gets_the_messages_ending_within_two_seconds() {
 
 #[test]
 fn a_harness_that_leaves_stops_the_upstream() {
-    let (sender, reply, pulled) = controlled_stream();
+    let (sender, reply, ended) = controlled_stream();
     let (_fake, gateway) = started(Api::Messages, reply, Limits::default());
     let stream = request(&gateway, Api::Messages);
-    let stop = Arc::new(AtomicBool::new(false));
-    let producing = {
-        let sender = sender.clone();
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                if sender
-                    .send(Command::Data(b"data: tick\n\n".to_vec()))
-                    .is_err()
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        })
-    };
+    let (stop, producing) = produce_ticks(sender.clone());
 
     let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
 
@@ -213,20 +194,7 @@ fn a_harness_that_leaves_stops_the_upstream() {
     socket.shutdown(Shutdown::Both).unwrap();
     drop(reader);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut last = pulled.load(Ordering::SeqCst);
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let now = pulled.load(Ordering::SeqCst);
-        if now == last {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the fake kept producing after the harness left"
-        );
-        last = now;
-    }
+    wait_until_ended(&ended);
     stop.store(true, Ordering::SeqCst);
     drop(sender);
     let _ = producing.join();
@@ -257,7 +225,7 @@ fn an_event_stream_with_no_body_is_502() {
 }
 
 #[test]
-fn a_first_error_event_is_passed_on_like_a_normal_stream() {
+fn a_first_error_event_with_no_other_member_is_passed_on_as_it_is() {
     let (sender, reply, _pulled) = controlled_stream();
     let (_fake, gateway) = started(Api::Messages, reply, Limits::default());
     let stream = request(&gateway, Api::Messages);
@@ -268,9 +236,9 @@ fn a_first_error_event_is_passed_on_like_a_normal_stream() {
 
     assert_eq!(status, 200);
     assert_eq!(read_event(&mut reader), error);
-    // No final event follows, so the normal ending is written after it; the
-    // fail-over that replaces this in the next slice is not here yet.
+    // Every member failed with a starred row, so the held answer is passed
+    // on as it is and the upstream reader is dropped.
+    assert_eq!(read_body(&mut reader), b"");
     sender.send(Command::End).unwrap();
-    assert_eq!(read_body(&mut reader), sse::ending(Api::Messages, "a"));
     drop(socket);
 }
