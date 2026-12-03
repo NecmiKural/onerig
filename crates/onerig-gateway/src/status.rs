@@ -72,59 +72,58 @@ pub fn snapshot(
     }
 }
 
+/// The header of the table, and the order of each row's cells.
+const COLUMNS: [&str; 6] = ["group", "api", "member", "vendor", "state", "until"];
+
 /// The table `status` prints: one line for the gateway, a header, and one
 /// row per member. Columns are as wide as their widest cell and separated by
 /// two spaces.
 pub fn table(status: &Status) -> String {
-    let mut rows = vec![vec![
-        "group".to_string(),
-        "api".to_string(),
-        "member".to_string(),
-        "vendor".to_string(),
-        "state".to_string(),
-        "until".to_string(),
-    ]];
+    let mut rows: Vec<[String; 6]> = Vec::new();
+    let mut widths = COLUMNS.map(str::len);
     for (group, report) in &status.groups {
         for member in &report.members {
-            rows.push(vec![
+            let row = [
                 group.clone(),
                 report.api.clone(),
                 member.name.clone(),
                 member.vendor.clone(),
                 state_word(member.state).to_string(),
                 until_word(member),
-            ]);
+            ];
+            for (width, cell) in widths.iter_mut().zip(&row) {
+                *width = (*width).max(cell.len());
+            }
+            rows.push(row);
         }
     }
-    let mut widths = vec![0; rows[0].len()];
-    for row in &rows {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.len());
-        }
-    }
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(format!(
+    let header = COLUMNS.map(str::to_string);
+    let mut lines = vec![format!(
         "onerig-gateway on http://{} (pid {}), updated {} UTC",
         status.listen,
         status.pid,
         state::clock(status.updated_at / 1000)
-    ));
-    for row in &rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                if index + 1 == row.len() {
-                    cell.clone()
-                } else {
-                    format!("{:<width$}", cell, width = widths[index])
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
-        lines.push(line);
-    }
+    )];
+    lines.push(render(&header, &widths));
+    lines.extend(rows.iter().map(|row| render(row, &widths)));
     lines.join("\n")
+}
+
+/// One table line: cells padded to `widths`, two spaces apart, the last cell
+/// not padded (so no line ends in spaces).
+fn render(cells: &[String; 6], widths: &[usize; 6]) -> String {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            if index + 1 == cells.len() {
+                cell.clone()
+            } else {
+                format!("{:<width$}", cell, width = widths[index])
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 /// Reads the status file for `status`: the table when it is fresh, else the
@@ -146,15 +145,32 @@ pub fn report(data_home: &Path, now_ms: u64) -> (u8, String) {
 /// The `status` subcommand: prints the table on stdout, or on stderr with a
 /// code when the gateway is not running or the data home is unknown.
 pub fn command() -> u8 {
-    let Some(data_home) = onerig_core::worktree::env_data_home() else {
-        eprintln!("set HOME or XDG_DATA_HOME");
+    show(
+        onerig_core::worktree::env_data_home().as_deref(),
+        crate::serve::now_ms(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+/// Writes the text `report` gives to `out` for 0 and to `err` otherwise, or
+/// the missing-data-home message to `err` for 2. Write errors are ignored,
+/// as a terminal that has gone away has nothing left to do with them.
+fn show(
+    data_home: Option<&Path>,
+    now_ms: u64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> u8 {
+    let Some(data_home) = data_home else {
+        let _ = writeln!(err, "set HOME or XDG_DATA_HOME");
         return 2;
     };
-    let (code, text) = report(&data_home, crate::serve::now_ms());
+    let (code, text) = report(data_home, now_ms);
     if code == 0 {
-        println!("{text}");
+        let _ = writeln!(out, "{text}");
     } else {
-        eprintln!("{text}");
+        let _ = writeln!(err, "{text}");
     }
     code
 }
@@ -284,5 +300,47 @@ g      messages  d       fake    refused  restart";
             report(home.path(), status.updated_at + 29_999),
             (0, table(&status))
         );
+    }
+
+    #[test]
+    fn show_without_a_data_home_says_to_set_one() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert_eq!(show(None, 0, &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        assert_eq!(err, b"set HOME or XDG_DATA_HOME\n");
+    }
+
+    #[test]
+    fn show_with_a_fresh_file_writes_the_table_to_stdout() {
+        let home = home();
+        let status = status();
+        onerig_core::gateway::write_status(home.path(), &status).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert_eq!(
+            show(
+                Some(home.path()),
+                status.updated_at + 29_999,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert_eq!(out, format!("{}\n", table(&status)).into_bytes());
+    }
+
+    #[test]
+    fn show_with_no_file_writes_the_not_running_message_to_stderr() {
+        let home = home();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert_eq!(show(Some(home.path()), 0, &mut out, &mut err), 1);
+        assert!(out.is_empty());
+        assert_eq!(err, format!("{}\n", report(home.path(), 0).1).into_bytes());
     }
 }
