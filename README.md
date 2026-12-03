@@ -273,6 +273,42 @@ While the chat screen runs, you can follow and steer it from Telegram:
    `ONERIG_TELEGRAM_TOKEN`. onerig reads the token once, removes it from its
    own environment so no harness or check can see it, and never writes it
    anywhere.
+
+   Because it is read only at start, a running onerig must be restarted to
+   pick it up. To keep the token out of your shell history, store it once in
+   the macOS Keychain and start onerig through a small function in
+   `~/.zshrc`:
+
+   ```bash
+   security add-generic-password -a "$USER" -s onerig-telegram -w
+   onerig-remote() { ONERIG_TELEGRAM_TOKEN="$(security find-generic-password -s onerig-telegram -w)" onerig "$@"; }
+   ```
+
+   Then start it with `onerig-remote` instead of `onerig`. On Linux,
+   `secret-tool store --label=onerig-telegram service onerig-telegram` stores
+   it and `secret-tool lookup service onerig-telegram` reads it back.
+
+   On Windows, store it once with PowerShell's SecretManagement module.
+   `Set-Secret` asks for the token; the vault asks for a password of its own
+   when you create it and again whenever it has locked itself (after 15
+   minutes by default):
+
+   ```powershell
+   Install-Module Microsoft.PowerShell.SecretManagement, Microsoft.PowerShell.SecretStore -Scope CurrentUser
+   Register-SecretVault -Name onerig -ModuleName Microsoft.PowerShell.SecretStore -DefaultVault
+   Set-Secret -Name onerig-telegram
+   ```
+
+   Then add this function to your PowerShell profile (`notepad $PROFILE`).
+   PowerShell keeps `$env:` values for the rest of the session, so the
+   function removes the token again when onerig exits:
+
+   ```powershell
+   function onerig-remote {
+       $env:ONERIG_TELEGRAM_TOKEN = Get-Secret -Name onerig-telegram -AsPlainText
+       try { onerig @args } finally { Remove-Item Env:ONERIG_TELEGRAM_TOKEN -ErrorAction SilentlyContinue }
+   }
+   ```
 2. Type `/remote pair` in a tab, then send `/pair <code>` to your bot from a
    private chat within five minutes. Your chat is saved in `remote.toml`
    beside the global configuration; a project's own configuration cannot set

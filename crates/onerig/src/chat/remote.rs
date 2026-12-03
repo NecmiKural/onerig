@@ -22,6 +22,9 @@ use crate::remote::telegram::{
 };
 use crate::remote::{self, Outbound, RemoteCommand, RemoteConfig, TelegramConfig};
 
+/// What to do when the bot token is missing: onerig reads it only at start.
+const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it only at start, so quit and start onerig with your bot token in it (README: Remote control).";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RemoteStatus {
     Telegram,
@@ -135,11 +138,11 @@ impl Screen {
         let telegram_token = if telegram { token } else { None };
         if telegram && telegram_token.is_none() {
             let message = if web {
-                "telegram control is off: ONERIG_TELEGRAM_TOKEN is not set"
+                format!("telegram control is off: {TOKEN_MISSING}")
             } else {
-                "remote control is off: ONERIG_TELEGRAM_TOKEN is not set"
+                format!("remote control is off: {TOKEN_MISSING}")
             };
-            self.say(message);
+            self.say(&message);
             if !web {
                 return;
             }
@@ -161,7 +164,7 @@ impl Screen {
             if token.is_some() {
                 RemoteStatus::Telegram
             } else {
-                RemoteStatus::Stopped("ONERIG_TELEGRAM_TOKEN is not set".to_string())
+                RemoteStatus::Stopped(TOKEN_MISSING.to_string())
             }
         } else {
             RemoteStatus::Unpaired
@@ -270,7 +273,7 @@ impl Screen {
                 match remote::telegram_token() {
                     Some(token) => self.spawn_telegram_threads(token),
                     None if self.remote.as_ref().is_some_and(RemoteControl::web_live) => {
-                        self.say_to(index, "telegram is not configured");
+                        self.say_to(index, &format!("telegram control is off: {TOKEN_MISSING}"));
                         return false;
                     }
                     None => {}
@@ -286,10 +289,7 @@ impl Screen {
             }
         };
         let Some(token) = remote::telegram_token() else {
-            self.say_to(
-                index,
-                "remote control is off: ONERIG_TELEGRAM_TOKEN is not set",
-            );
+            self.say_to(index, &format!("remote control is off: {TOKEN_MISSING}"));
             return false;
         };
         self.install_remote(config, Some(token));
@@ -650,13 +650,13 @@ impl Screen {
                     .as_ref()
                     .is_some_and(|config| config.telegram.is_some());
                 let state = if configured && telegram && remote::telegram_token().is_none() {
-                    "remote control is off: ONERIG_TELEGRAM_TOKEN is not set"
+                    format!("remote control is off: {TOKEN_MISSING}")
                 } else if configured {
-                    "remote control is off"
+                    "remote control is off".to_string()
                 } else {
-                    "remote control is not configured"
+                    "remote control is not configured".to_string()
                 };
-                vec![state.to_string()]
+                vec![state]
             }
         }
     }
@@ -1236,13 +1236,122 @@ mod tests {
         screen.start_remote_with_token(None);
 
         assert!(screen.remote.is_none());
+        let lines = screen.tabs[0].chat.lines.join("\n");
         assert!(
-            screen.tabs[0]
+            lines.contains("ONERIG_TELEGRAM_TOKEN is not set"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("quit and start onerig with your bot token"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn remote_status_without_a_remote_file_says_not_configured() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let before = screen.tabs[0].chat.lines.len();
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+
+        let header = screen.remote_status_header();
+        assert_eq!(
+            header.first().map(String::as_str),
+            Some("remote control is not configured")
+        );
+        assert_eq!(
+            screen.tabs[0].chat.lines[before],
+            "onerig  remote control is not configured"
+        );
+        assert!(
+            !screen.tabs[0]
                 .chat
                 .lines
                 .join("\n")
-                .contains("ONERIG_TELEGRAM_TOKEN is not set")
+                .contains("ONERIG_TELEGRAM_TOKEN")
         );
+    }
+
+    #[test]
+    fn remote_status_with_only_a_web_page_says_off_without_the_token() {
+        let case = fixture(vec![]);
+        std::fs::write(&case.base.remote_path, "[web]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let before = screen.tabs[0].chat.lines.len();
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+
+        let header = screen.remote_status_header();
+        assert_eq!(
+            header.first().map(String::as_str),
+            Some("remote control is off")
+        );
+        assert_eq!(
+            screen.tabs[0].chat.lines[before],
+            "onerig  remote control is off"
+        );
+        assert!(
+            !header
+                .iter()
+                .any(|line| line.contains("ONERIG_TELEGRAM_TOKEN")),
+            "{header:?}"
+        );
+    }
+
+    #[test]
+    fn remote_status_with_a_paired_telegram_and_no_token_says_how_to_fix_it() {
+        let case = fixture(vec![]);
+        crate::remote::save(&case.base.remote_path, &paired_remote()).unwrap();
+        let screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        let header = screen.remote_status_header();
+
+        let status = header.first().map(String::as_str).unwrap();
+        assert_eq!(status, format!("remote control is off: {TOKEN_MISSING}"));
+        assert!(status.contains("quit and start onerig"), "{status}");
+    }
+
+    #[test]
+    fn pairing_without_a_token_says_how_to_fix_it() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Pair))
+            .unwrap();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains(
+                "remote control is off: ONERIG_TELEGRAM_TOKEN is not set; onerig reads it only at start"
+            ),
+            "{lines}"
+        );
+        assert!(lines.contains("quit and start onerig"), "{lines}");
+    }
+
+    #[test]
+    fn pairing_with_only_a_web_page_says_the_telegram_token_is_missing() {
+        let case = fixture(vec![]);
+        std::fs::write(&case.base.remote_path, "[web]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.start_remote();
+        assert!(screen.remote.as_ref().is_some_and(RemoteControl::web_live));
+
+        screen
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Pair))
+            .unwrap();
+
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("telegram control is off:"), "{lines}");
+        assert!(lines.contains("quit and start onerig"), "{lines}");
+        screen.stop_remote();
+        std::thread::sleep(Duration::from_millis(300));
     }
 
     #[test]
