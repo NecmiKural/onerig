@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::Outbound;
-use super::{PHONE_COMMANDS, PhoneCommand, inline_keyboard, split_outbound};
+use super::{BotEvent, PHONE_COMMANDS, PhoneCommand, inline_keyboard, split_outbound};
 
 /// Long-poll seconds Telegram should hold a request open.
 const POLL_TIMEOUT_SECS: u64 = 10;
@@ -74,6 +74,10 @@ pub(crate) trait BotApi {
         text: Option<&str>,
     ) -> Result<(), ApiError>;
     fn set_my_commands(&mut self, chat_id: i64, commands: &[PhoneCommand]) -> Result<(), ApiError>;
+    /// getMe, reduced to a `BotEvent::Me`.
+    fn get_me(&mut self) -> Result<BotEvent, ApiError>;
+    fn set_my_settings(&mut self, topics: bool) -> Result<(), ApiError>;
+    fn edit_forum_topic(&mut self, chat_id: i64, thread: i64, name: &str) -> Result<(), ApiError>;
 }
 
 /// The only code that knows the token.
@@ -147,6 +151,34 @@ fn answer_callback_payload(callback_id: &str, text: Option<&str>) -> Value {
     payload
 }
 
+/// getMe reduced to what the screen needs (design section 11.1).
+fn me_event(response: &Value) -> BotEvent {
+    let result = &response["result"];
+    BotEvent::Me {
+        topics: result["has_topics_enabled"].as_bool().unwrap_or(false),
+        username: result["username"].as_str().map(str::to_string),
+    }
+}
+
+/// The `setMySettings` body: every topic field on, or only topic mode off.
+fn settings_payload(topics: bool) -> Value {
+    if topics {
+        json!({
+            "has_topics_enabled": true,
+            "allows_users_to_create_topics": true,
+            "has_topic_sidebar": true,
+            "callback_query_mode": "default",
+        })
+    } else {
+        json!({ "has_topics_enabled": false })
+    }
+}
+
+/// The `editForumTopic` body.
+fn edit_topic_payload(chat_id: i64, thread: i64, name: &str) -> Value {
+    json!({ "chat_id": chat_id, "message_thread_id": thread, "name": name })
+}
+
 impl BotApi for UreqBot {
     fn get_updates(
         &mut self,
@@ -207,6 +239,20 @@ impl BotApi for UreqBot {
         )?;
         Ok(())
     }
+
+    fn get_me(&mut self) -> Result<BotEvent, ApiError> {
+        self.call("getMe", &json!({})).map(|value| me_event(&value))
+    }
+
+    fn set_my_settings(&mut self, topics: bool) -> Result<(), ApiError> {
+        self.call("setMySettings", &settings_payload(topics))
+            .map(|_| ())
+    }
+
+    fn edit_forum_topic(&mut self, chat_id: i64, thread: i64, name: &str) -> Result<(), ApiError> {
+        self.call("editForumTopic", &edit_topic_payload(chat_id, thread, name))
+            .map(|_| ())
+    }
 }
 
 /// Time and sleep, injectable so the thread tests run instantly.
@@ -240,6 +286,7 @@ pub(crate) fn run_poller(
     quit: &dyn Fn() -> bool,
     on_update: &mut dyn FnMut(Value),
     on_state: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(BotEvent),
 ) {
     if quit() {
         return;
@@ -248,6 +295,7 @@ pub(crate) fn run_poller(
     let started = clock.now_ms();
     let mut offset: Option<i64> = Some(-1);
     let mut skipping = true;
+    let mut me_answered = false;
     let mut backoff = FIRST_BACKOFF_MS;
     let mut state = "";
 
@@ -255,11 +303,10 @@ pub(crate) fn run_poller(
         if quit() {
             return;
         }
-        let result = if skipping {
-            api.get_updates(Some(-1), 0)
-        } else {
-            api.get_updates(offset, POLL_TIMEOUT_SECS)
-        };
+        if !me_answered {
+            me_answered = ask_me(api, on_event);
+        }
+        let result = poll_once(api, skipping, offset);
         match result {
             Ok(updates) => {
                 backoff = FIRST_BACKOFF_MS;
@@ -284,6 +331,30 @@ pub(crate) fn run_poller(
 fn set_menu(api: &mut dyn BotApi, menu: Option<(i64, &[PhoneCommand])>) {
     if let Some((chat_id, commands)) = menu {
         let _ = api.set_my_commands(chat_id, commands);
+    }
+}
+
+/// One poll: the first turn skips the updates left from before this run.
+fn poll_once(
+    api: &mut dyn BotApi,
+    skipping: bool,
+    offset: Option<i64>,
+) -> Result<Vec<Value>, ApiError> {
+    if skipping {
+        api.get_updates(Some(-1), 0)
+    } else {
+        api.get_updates(offset, POLL_TIMEOUT_SECS)
+    }
+}
+
+/// Asks getMe and passes its event on; false while the call has not answered.
+fn ask_me(api: &mut dyn BotApi, on_event: &mut dyn FnMut(BotEvent)) -> bool {
+    match api.get_me() {
+        Ok(event) => {
+            on_event(event);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -349,13 +420,14 @@ pub(crate) fn run_sender(
     rx: &Receiver<Outbound>,
     clock: &dyn Clock,
     quit: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(BotEvent),
 ) {
     let mut last_sent = None;
     let mut queue: VecDeque<Outbound> = VecDeque::new();
 
     loop {
         if quit() {
-            drain_queue(api, clock, &mut last_sent, &mut queue, rx);
+            drain_queue(api, clock, &mut last_sent, &mut queue, rx, on_event);
             return;
         }
         if !fill_queue(rx, &mut queue) {
@@ -369,7 +441,7 @@ pub(crate) fn run_sender(
         let Some(front) = queue.pop_front() else {
             continue;
         };
-        send_round(api, clock, &mut last_sent, &mut queue, front);
+        send_round(api, clock, &mut last_sent, &mut queue, front, on_event);
     }
 }
 
@@ -381,6 +453,7 @@ fn drain_queue(
     last_sent: &mut Option<u64>,
     queue: &mut VecDeque<Outbound>,
     rx: &Receiver<Outbound>,
+    on_event: &mut dyn FnMut(BotEvent),
 ) {
     let start = clock.now_ms();
     fill_queue(rx, queue);
@@ -389,7 +462,7 @@ fn drain_queue(
         let Some(front) = queue.pop_front() else {
             return;
         };
-        send_round(api, clock, last_sent, queue, front);
+        send_round(api, clock, last_sent, queue, front, on_event);
     }
 }
 
@@ -425,6 +498,7 @@ fn send_round(
     last_sent: &mut Option<u64>,
     queue: &mut VecDeque<Outbound>,
     front: Outbound,
+    on_event: &mut dyn FnMut(BotEvent),
 ) {
     match front {
         Outbound::Text { chat_id, text } => {
@@ -444,11 +518,32 @@ fn send_round(
             let _ = api.answer_callback_query(&callback_id, text.as_deref());
         }
         Outbound::Commands { chat_id } => {
-            wait_for_slot(last_sent, clock);
-            let _ = api.set_my_commands(chat_id, PHONE_COMMANDS);
-            *last_sent = Some(clock.now_ms());
+            let _ = paced(last_sent, clock, || {
+                api.set_my_commands(chat_id, PHONE_COMMANDS)
+            });
+        }
+        Outbound::Settings { topics } => {
+            let ok = paced(last_sent, clock, || api.set_my_settings(topics)).is_ok();
+            on_event(BotEvent::SettingsSaved { topics, ok });
+        }
+        Outbound::RenameTopic {
+            chat_id,
+            thread,
+            name,
+        } => {
+            let _ = paced(last_sent, clock, || {
+                api.edit_forum_topic(chat_id, thread, &name)
+            });
         }
     }
+}
+
+/// Waits for the pacing slot, makes the call, then stamps its time.
+fn paced<T>(last_sent: &mut Option<u64>, clock: &dyn Clock, call: impl FnOnce() -> T) -> T {
+    wait_for_slot(last_sent, clock);
+    let result = call();
+    *last_sent = Some(clock.now_ms());
+    result
 }
 
 /// Joins the texts waiting for `chat_id`, stopping at anything else and
@@ -538,6 +633,10 @@ mod tests {
         answers: Vec<(String, Option<String>)>,
         commands: Vec<(i64, Vec<String>)>,
         fail_commands: bool,
+        me: VecDeque<Result<BotEvent, ApiError>>,
+        settings: Vec<bool>,
+        fail_settings: bool,
+        renamed: Vec<(i64, i64, String)>,
         events: Vec<&'static str>,
         sent_count: Rc<Cell<usize>>,
         next_on_send: VecDeque<Outbound>,
@@ -554,6 +653,10 @@ mod tests {
                 answers: Vec::new(),
                 commands: Vec::new(),
                 fail_commands: false,
+                me: VecDeque::new(),
+                settings: Vec::new(),
+                fail_settings: false,
+                renamed: Vec::new(),
                 events: Vec::new(),
                 sent_count: Rc::new(Cell::new(0)),
                 next_on_send: VecDeque::new(),
@@ -616,6 +719,34 @@ mod tests {
             self.commands.push((chat_id, names));
             Ok(())
         }
+
+        fn get_me(&mut self) -> Result<BotEvent, ApiError> {
+            self.events.push("me");
+            self.me.pop_front().unwrap_or(Ok(BotEvent::Me {
+                topics: false,
+                username: None,
+            }))
+        }
+
+        fn set_my_settings(&mut self, topics: bool) -> Result<(), ApiError> {
+            self.events.push("settings");
+            if self.fail_settings {
+                return Err(ApiError::Network);
+            }
+            self.settings.push(topics);
+            Ok(())
+        }
+
+        fn edit_forum_topic(
+            &mut self,
+            chat_id: i64,
+            thread: i64,
+            name: &str,
+        ) -> Result<(), ApiError> {
+            self.events.push("rename");
+            self.renamed.push((chat_id, thread, name.to_string()));
+            Ok(())
+        }
     }
 
     fn phone_names() -> Vec<String> {
@@ -649,6 +780,7 @@ mod tests {
             &quit,
             &mut |update| got.borrow_mut().push(update),
             &mut |state| states.borrow_mut().push(state.to_string()),
+            &mut |_| {},
         );
 
         assert_eq!(api.calls, vec![(Some(-1), 0), (Some(7), 10), (Some(9), 10)]);
@@ -672,6 +804,7 @@ mod tests {
             &|| false,
             &mut |_| {},
             &mut |state| states.borrow_mut().push(state.to_string()),
+            &mut |_| {},
         );
 
         assert_eq!(api.calls.len(), 2);
@@ -697,6 +830,7 @@ mod tests {
             &|| false,
             &mut |_| {},
             &mut |state| states.borrow_mut().push(state.to_string()),
+            &mut |_| {},
         );
 
         assert_eq!(clock.now_ms(), CONFLICT_WINDOW_MS);
@@ -730,6 +864,7 @@ mod tests {
             &quit,
             &mut |update| got.borrow_mut().push(update),
             &mut |state| states.borrow_mut().push(state.to_string()),
+            &mut |_| {},
         );
 
         assert_eq!(&*clock.sleeps.borrow(), &[2_000, 4_000]);
@@ -767,6 +902,7 @@ mod tests {
             &|| true,
             &mut |_| {},
             &mut |_| {},
+            &mut |_| {},
         );
 
         assert!(api.calls.is_empty());
@@ -791,6 +927,7 @@ mod tests {
             &quit,
             &mut |_| {},
             &mut |_| {},
+            &mut |_| {},
         );
 
         assert_eq!(api.commands, vec![(700, phone_names())]);
@@ -808,7 +945,15 @@ mod tests {
             rounds.get() > 2
         };
 
-        run_poller(&mut api, &clock, None, &quit, &mut |_| {}, &mut |_| {});
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &quit,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+        );
 
         assert!(api.commands.is_empty());
         assert!(api.calls.len() == 1);
@@ -826,7 +971,15 @@ mod tests {
             rounds.get() > 3
         };
 
-        run_poller(&mut api, &clock, None, &quit, &mut |_| {}, &mut |_| {});
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &quit,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+        );
 
         assert_eq!(api.calls[1].0, Some(0));
     }
@@ -854,6 +1007,7 @@ mod tests {
             &quit,
             &mut |update| got.borrow_mut().push(update),
             &mut |_| {},
+            &mut |_| {},
         );
 
         assert_eq!(got.borrow().len(), 1);
@@ -877,7 +1031,13 @@ mod tests {
         let mut api = FakeApi::default();
         let sent_count = Rc::clone(&api.sent_count);
 
-        run_sender(&mut api, &rx, &clock, &|| sent_count.get() >= 2);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 2,
+            &mut |_| {},
+        );
 
         assert_eq!(
             api.sent,
@@ -933,6 +1093,7 @@ mod tests {
             &|| false,
             &mut |_| {},
             &mut |state| states.borrow_mut().push(state.to_string()),
+            &mut |_| {},
         );
 
         for state in states.borrow().iter() {
@@ -961,7 +1122,13 @@ mod tests {
         let mut api = FakeApi::default();
         let sent_count = Rc::clone(&api.sent_count);
 
-        run_sender(&mut api, &rx, &clock, &|| sent_count.get() >= 1);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 1,
+            &mut |_| {},
+        );
 
         assert_eq!(api.sent, vec![(700, "first\nsecond".to_string())]);
         assert!(clock.sleeps.borrow().is_empty());
@@ -988,7 +1155,13 @@ mod tests {
             text: "three".to_string(),
         });
 
-        run_sender(&mut api, &rx, &clock, &|| sent_count.get() >= 3);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 3,
+            &mut |_| {},
+        );
 
         assert_eq!(api.sent.len(), 3);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000, 1_000]);
@@ -1010,7 +1183,7 @@ mod tests {
         .unwrap();
         let mut api = FakeApi::default();
 
-        run_sender(&mut api, &rx, &clock, &|| true);
+        run_sender(&mut api, &rx, &clock, &|| true, &mut |_| {});
 
         assert_eq!(
             api.sent,
@@ -1033,7 +1206,7 @@ mod tests {
         let mut api = FakeApi::default();
         let start = clock.now_ms();
 
-        run_sender(&mut api, &rx, &clock, &|| true);
+        run_sender(&mut api, &rx, &clock, &|| true, &mut |_| {});
 
         assert_eq!(api.sent.len(), 4);
         assert_eq!(clock.now_ms() - start, SENDER_DRAIN_MS);
@@ -1065,7 +1238,7 @@ mod tests {
             rounds.get() > 2
         };
 
-        run_sender(&mut api, &rx, &clock, &quit);
+        run_sender(&mut api, &rx, &clock, &quit, &mut |_| {});
 
         assert_eq!(
             api.answers,
@@ -1103,7 +1276,7 @@ mod tests {
             rounds.get() > 3
         };
 
-        run_sender(&mut api, &rx, &clock, &quit);
+        run_sender(&mut api, &rx, &clock, &quit, &mut |_| {});
 
         assert_eq!(
             api.sent,
@@ -1136,7 +1309,7 @@ mod tests {
             rounds.get() > 1
         };
 
-        run_sender(&mut api, &rx, &clock, &quit);
+        run_sender(&mut api, &rx, &clock, &quit, &mut |_| {});
 
         assert_eq!(api.sent.len(), 2);
         assert_eq!(api.markups.first(), Some(&None));
@@ -1144,5 +1317,233 @@ mod tests {
             api.markups.last(),
             Some(&Some(inline_keyboard("abcd", &labels)))
         );
+    }
+
+    #[test]
+    fn get_me_is_asked_before_the_skip_pass_and_its_event_passed_on() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.me.push_back(Ok(BotEvent::Me {
+            topics: true,
+            username: Some("onerig_bot".to_string()),
+        }));
+        api.responses.push_back(Ok(Vec::new()));
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &quit,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.events.first(), Some(&"me"));
+        assert_eq!(api.events.get(1), Some(&"updates"));
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::Me {
+                topics: true,
+                username: Some("onerig_bot".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_failed_get_me_is_retried_on_the_next_turn_until_it_answers() {
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.me.push_back(Err(ApiError::Network));
+        api.me.push_back(Err(ApiError::Network));
+        api.me.push_back(Ok(BotEvent::Me {
+            topics: true,
+            username: Some("onerig_bot".to_string()),
+        }));
+        for _ in 0..8 {
+            api.responses.push_back(Ok(Vec::new()));
+        }
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 9
+        };
+
+        run_poller(
+            &mut api,
+            &clock,
+            None,
+            &quit,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(
+            api.events.iter().filter(|event| **event == "me").count(),
+            3,
+            "{:?}",
+            api.events
+        );
+        assert_eq!(
+            api.events
+                .iter()
+                .filter(|event| **event == "updates")
+                .count(),
+            8
+        );
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::Me {
+                topics: true,
+                username: Some("onerig_bot".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_settings_payload_turns_every_topic_field_on_or_only_topics_off() {
+        assert_eq!(
+            settings_payload(true),
+            json!({
+                "has_topics_enabled": true,
+                "allows_users_to_create_topics": true,
+                "has_topic_sidebar": true,
+                "callback_query_mode": "default",
+            })
+        );
+        assert_eq!(
+            settings_payload(false),
+            json!({ "has_topics_enabled": false })
+        );
+    }
+
+    #[test]
+    fn me_event_reads_topics_and_username() {
+        assert_eq!(
+            me_event(&json!({
+                "ok": true,
+                "result": { "has_topics_enabled": true, "username": "onerig_bot" },
+            })),
+            BotEvent::Me {
+                topics: true,
+                username: Some("onerig_bot".to_string()),
+            }
+        );
+        assert_eq!(
+            me_event(&json!({ "ok": true, "result": {} })),
+            BotEvent::Me {
+                topics: false,
+                username: None,
+            }
+        );
+        assert_eq!(
+            me_event(&json!({
+                "ok": true,
+                "result": { "has_topics_enabled": "yes", "username": 7 },
+            })),
+            BotEvent::Me {
+                topics: false,
+                username: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_edit_topic_payload_names_chat_thread_and_name() {
+        assert_eq!(
+            edit_topic_payload(700, 77, "session 2"),
+            json!({ "chat_id": 700, "message_thread_id": 77, "name": "session 2" })
+        );
+    }
+
+    #[test]
+    fn the_sender_saves_settings_and_reports_the_result() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Settings { topics: true }).unwrap();
+        let mut api = FakeApi::default();
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 1
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert_eq!(api.settings, vec![true]);
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::SettingsSaved {
+                topics: true,
+                ok: true,
+            }]
+        );
+
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Settings { topics: true }).unwrap();
+        let mut api = FakeApi {
+            fail_settings: true,
+            ..FakeApi::default()
+        };
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 1
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert!(api.settings.is_empty());
+        assert_eq!(
+            &*events.borrow(),
+            &[BotEvent::SettingsSaved {
+                topics: true,
+                ok: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn the_sender_renames_a_topic_paced_like_any_message() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::RenameTopic {
+            chat_id: 700,
+            thread: 77,
+            name: "session 2".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 2
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |_| {});
+
+        assert_eq!(api.events, vec!["send", "rename"]);
+        assert_eq!(api.renamed, vec![(700, 77, "session 2".to_string())]);
+        assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
     }
 }

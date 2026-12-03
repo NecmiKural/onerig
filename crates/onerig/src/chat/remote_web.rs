@@ -420,7 +420,9 @@ mod tests {
                 crate::remote::Outbound::Text { text, .. } => Some(text),
                 crate::remote::Outbound::Choices { .. }
                 | crate::remote::Outbound::Answer { .. }
-                | crate::remote::Outbound::Commands { .. } => None,
+                | crate::remote::Outbound::Commands { .. }
+                | crate::remote::Outbound::Settings { .. }
+                | crate::remote::Outbound::RenameTopic { .. } => None,
             })
             .collect();
         assert_eq!(sent, ["an answer"]);

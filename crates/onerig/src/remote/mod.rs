@@ -58,6 +58,11 @@ pub(crate) fn remote_path(global_config: &Path) -> PathBuf {
         .join("remote.toml")
 }
 
+/// `remote-topics.json` beside `remote.toml`.
+pub(crate) fn topics_path(remote_path: &Path) -> PathBuf {
+    remote_path.with_file_name("remote-topics.json")
+}
+
 /// `remote.toml`: the paired Telegram chat, the local web page, and the lanes
 /// either channel may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +140,168 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// One topic of the paired chat: the session it belongs to and the repo that
+/// session runs in (design section 11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicEntry {
+    pub(crate) repo: PathBuf,
+    pub(crate) session: String,
+}
+
+/// The topics of the paired chat, by thread id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TopicMap {
+    pub(crate) chat_id: i64,
+    topics: std::collections::BTreeMap<i64, TopicEntry>,
+}
+
+impl TopicMap {
+    pub(crate) fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            topics: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, thread: i64) -> Option<&TopicEntry> {
+        self.topics.get(&thread)
+    }
+
+    /// The thread of `session` of `repo`, when it has a topic.
+    pub(crate) fn thread_of(&self, repo: &Path, session: &str) -> Option<i64> {
+        self.topics
+            .iter()
+            .find(|(_, entry)| entry.repo == repo && entry.session == session)
+            .map(|(thread, _)| *thread)
+    }
+
+    /// Maps `thread`; false, changing nothing, when the thread or the session
+    /// already has a topic.
+    pub(crate) fn insert(&mut self, thread: i64, entry: TopicEntry) -> bool {
+        if self.topics.contains_key(&thread) || self.has_session(&entry.session) {
+            return false;
+        }
+        self.topics.insert(thread, entry);
+        true
+    }
+
+    /// Whether any topic already belongs to `session`.
+    fn has_session(&self, session: &str) -> bool {
+        self.topics.values().any(|entry| entry.session == session)
+    }
+
+    /// Unmaps `thread`; false when it was not mapped.
+    pub(crate) fn remove(&mut self, thread: i64) -> bool {
+        self.topics.remove(&thread).is_some()
+    }
+}
+
+/// One line of `remote-topics.json`, in the shape the file has.
+#[derive(Debug, Serialize, Deserialize)]
+struct TopicFile {
+    v: u32,
+    chat_id: i64,
+    topics: std::collections::BTreeMap<String, TopicFileEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TopicFileEntry {
+    repo: PathBuf,
+    session: String,
+}
+
+/// Reads the map for the paired chat. A missing file, or a file for another
+/// chat, is an empty map; a file that does not parse (or whose "v" is not 1)
+/// is an error naming the file, and the file is left alone.
+pub(crate) fn load_topics(path: &Path, chat_id: i64) -> Result<TopicMap, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TopicMap::new(chat_id));
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let file: TopicFile = serde_json::from_str(&text)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if file.v != 1 {
+        return Err(format!(
+            "cannot read {}: version {}",
+            path.display(),
+            file.v
+        ));
+    }
+    if file.chat_id != chat_id {
+        return Ok(TopicMap::new(chat_id));
+    }
+    let mut map = TopicMap::new(chat_id);
+    for (key, entry) in file.topics {
+        if let Some((thread, entry)) = topic_entry(&key, entry) {
+            map.insert(thread, entry);
+        }
+    }
+    Ok(map)
+}
+
+/// One entry of the file, when its key is a thread id and its session a run id.
+fn topic_entry(key: &str, entry: TopicFileEntry) -> Option<(i64, TopicEntry)> {
+    let thread = key.parse::<i64>().ok()?;
+    if !onerig_core::store::is_run_id(&entry.session) {
+        return None;
+    }
+    Some((
+        thread,
+        TopicEntry {
+            repo: entry.repo,
+            session: entry.session,
+        },
+    ))
+}
+
+/// Writes the map to `<path>.tmp` with `write_private` (0600), then renames it
+/// over `path`.
+pub(crate) fn save_topics(path: &Path, map: &TopicMap) -> std::io::Result<()> {
+    let file = TopicFile {
+        v: 1,
+        chat_id: map.chat_id,
+        topics: map
+            .topics
+            .iter()
+            .map(|(thread, entry)| {
+                (
+                    thread.to_string(),
+                    TopicFileEntry {
+                        repo: entry.repo.clone(),
+                        session: entry.session.clone(),
+                    },
+                )
+            })
+            .collect(),
+    };
+    let text = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = temp_path(path);
+    write_private(&temp, &text)?;
+    std::fs::rename(temp, path)
+}
+
+/// `<path>.tmp`, beside the file it replaces.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    PathBuf::from(temp)
+}
+
+/// Removes the map file; a missing file is fine.
+pub(crate) fn clear_topics(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Why an update was not accepted. The screen only counts these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
@@ -149,6 +316,8 @@ pub(crate) enum Dropped {
     NoText,
     Malformed,
     BadData,
+    /// The bot's own `forum_topic_created`; the screen does not count it.
+    OwnTopic,
 }
 
 /// An accepted update: the owner's text in the paired private chat, or a tap
@@ -161,6 +330,7 @@ pub(crate) enum Accepted {
         user_id: i64,
         first_name: String,
         text: String,
+        thread: Option<i64>,
     },
     Tap {
         update_id: i64,
@@ -168,7 +338,28 @@ pub(crate) enum Accepted {
         user_id: i64,
         callback_id: String,
         data: String,
+        thread: Option<i64>,
     },
+    /// The owner made a topic (a `forum_topic_created` service message).
+    TopicCreated {
+        update_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        thread: i64,
+        implicit: bool,
+    },
+}
+
+/// A result from one of the bot threads (design section 11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BotEvent {
+    /// getMe: whether topics are on, and the bot username for topic links.
+    Me {
+        topics: bool,
+        username: Option<String>,
+    },
+    /// setMySettings came back; `ok` is false when the call failed.
+    SettingsSaved { topics: bool, ok: bool },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
@@ -202,6 +393,9 @@ fn accept_message(
         .and_then(Value::as_object)
         .ok_or(Dropped::NoMessage)?;
     let chat_id = private_chat(message, config)?;
+    if message.contains_key("forum_topic_created") {
+        return accept_topic_created(update_id, chat_id, message, config, now);
+    }
     let (user_id, from) = paired_sender(message, config)?;
     check_not_forwarded(message)?;
     check_fresh(message, now)?;
@@ -220,6 +414,7 @@ fn accept_message(
         user_id,
         first_name,
         text: text.to_string(),
+        thread: topic_thread(message),
     })
 }
 
@@ -254,6 +449,50 @@ fn accept_tap(
         user_id,
         callback_id: callback_id.to_string(),
         data: data.to_string(),
+        thread: topic_thread(message),
+    })
+}
+
+/// The thread of a message that is in a topic, and `None` for every other
+/// message (design section 11.3).
+fn topic_thread(message: &serde_json::Map<String, Value>) -> Option<i64> {
+    if message.get("is_topic_message").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    message.get("message_thread_id").and_then(Value::as_i64)
+}
+
+/// A `forum_topic_created` service message: the owner made a topic. The same
+/// checks as a message, plus the bot's own topics, which are not counted.
+fn accept_topic_created(
+    update_id: i64,
+    chat_id: i64,
+    message: &serde_json::Map<String, Value>,
+    config: &TelegramConfig,
+    now: u64,
+) -> std::result::Result<Accepted, Dropped> {
+    let from = message.get("from").ok_or(Dropped::Malformed)?;
+    if from.get("is_bot").and_then(Value::as_bool) == Some(true) {
+        return Err(Dropped::OwnTopic);
+    }
+    let user_id = check_sender(from, config)?;
+    check_not_forwarded(message)?;
+    check_fresh(message, now)?;
+    let thread = message
+        .get("message_thread_id")
+        .and_then(Value::as_i64)
+        .ok_or(Dropped::Malformed)?;
+    let implicit = message
+        .get("forum_topic_created")
+        .and_then(|created| created.get("is_name_implicit"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    Ok(Accepted::TopicCreated {
+        update_id,
+        chat_id,
+        user_id,
+        thread,
+        implicit,
     })
 }
 
@@ -764,6 +1003,17 @@ pub(crate) enum Outbound {
     Commands {
         chat_id: i64,
     },
+    /// setMySettings: topic mode on or off for the bot (design 11.1).
+    Settings {
+        topics: bool,
+    },
+    /// editForumTopic: a topic opened by a message outside topics is named
+    /// "session N".
+    RenameTopic {
+        chat_id: i64,
+        thread: i64,
+        name: String,
+    },
 }
 
 /// An operating-system random number. Codes, proposal ids and session ids
@@ -880,6 +1130,166 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = load(&dir.path().join("remote.toml")).unwrap();
         assert_eq!(config, RemoteConfig::default());
+    }
+
+    fn entry(repo: &str, session: &str) -> TopicEntry {
+        TopicEntry {
+            repo: PathBuf::from(repo),
+            session: session.to_string(),
+        }
+    }
+
+    #[test]
+    fn topics_path_is_beside_the_remote_configuration() {
+        assert_eq!(
+            topics_path(Path::new("/home/me/.config/onerig/remote.toml")),
+            Path::new("/home/me/.config/onerig/remote-topics.json")
+        );
+    }
+
+    #[test]
+    fn the_topic_map_round_trips_privately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-topics.json");
+        let mut map = TopicMap::new(700);
+        assert!(map.insert(5, entry("/repos/one", "20261201-101500-ab12")));
+        assert!(map.insert(9, entry("/repos/two", "20261201-101500-cd34")));
+
+        save_topics(&path, &map).unwrap();
+
+        assert_eq!(load_topics(&path, 700).unwrap(), map);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["v"], json!(1));
+        assert_eq!(value["chat_id"], json!(700));
+        let topics = value["topics"].as_object().unwrap();
+        assert_eq!(
+            topics["5"],
+            json!({ "repo": "/repos/one", "session": "20261201-101500-ab12" })
+        );
+        assert_eq!(
+            topics["9"],
+            json!({ "repo": "/repos/two", "session": "20261201-101500-cd34" })
+        );
+        assert!(!dir.path().join("remote-topics.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_missing_topic_file_is_an_empty_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = load_topics(&dir.path().join("remote-topics.json"), 700).unwrap();
+        assert_eq!(map, TopicMap::new(700));
+        assert!(map.get(5).is_none());
+    }
+
+    #[test]
+    fn a_topic_file_for_another_chat_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-topics.json");
+        std::fs::write(
+            &path,
+            r#"{"v": 1, "chat_id": 701, "topics": {"5": {"repo": "/repos/one", "session": "20261201-101500-ab12"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(load_topics(&path, 700).unwrap(), TopicMap::new(700));
+    }
+
+    #[test]
+    fn a_corrupt_topic_file_is_an_error_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-topics.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        let error = load_topics(&path, 700).unwrap_err();
+        assert!(error.contains("remote-topics.json"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+
+        std::fs::write(&path, r#"{"v": 2, "chat_id": 700, "topics": {}}"#).unwrap();
+        assert!(load_topics(&path, 700).is_err());
+    }
+
+    #[test]
+    fn bad_topic_entries_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-topics.json");
+        std::fs::write(
+            &path,
+            r#"{"v": 1, "chat_id": 700, "topics": {
+                "abc": {"repo": "/repos/one", "session": "20261201-101500-ee56"},
+                "5": {"repo": "/repos/one", "session": "../escape"},
+                "9": {"repo": "/repos/one", "session": "20261201-101500-ab12"},
+                "12": {"repo": "/repos/one", "session": "20261201-101500-ab12"}
+            }}"#,
+        )
+        .unwrap();
+
+        let map = load_topics(&path, 700).unwrap();
+
+        assert!(
+            map.thread_of(Path::new("/repos/one"), "20261201-101500-ee56")
+                .is_none(),
+            "a key that is not a thread id is dropped"
+        );
+        assert_eq!(
+            map.get(5),
+            None,
+            "a session that is not a run id is dropped"
+        );
+        assert_eq!(
+            map.topics.len(),
+            1,
+            "the second entry for a session is dropped"
+        );
+        let kept = map
+            .thread_of(Path::new("/repos/one"), "20261201-101500-ab12")
+            .unwrap();
+        assert!(kept == 9 || kept == 12, "{kept}");
+    }
+
+    #[test]
+    fn a_second_mapping_of_a_thread_or_a_session_is_refused() {
+        let mut map = TopicMap::new(700);
+        let first = entry("/repos/one", "20261201-101500-ab12");
+
+        assert!(map.insert(5, first.clone()));
+        assert!(!map.insert(5, entry("/repos/one", "20261201-101500-cd34")));
+        assert_eq!(map.get(5), Some(&first));
+        assert!(!map.insert(9, entry("/repos/two", "20261201-101500-ab12")));
+        assert!(map.get(9).is_none());
+
+        assert_eq!(
+            map.thread_of(Path::new("/repos/one"), "20261201-101500-ab12"),
+            Some(5)
+        );
+        assert_eq!(
+            map.thread_of(Path::new("/repos/two"), "20261201-101500-ab12"),
+            None
+        );
+
+        assert!(map.remove(5));
+        assert!(!map.remove(5));
+        assert!(map.get(5).is_none());
+    }
+
+    #[test]
+    fn clearing_the_topics_removes_the_file_and_a_missing_file_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-topics.json");
+        let mut map = TopicMap::new(700);
+        assert!(map.insert(5, entry("/repos/one", "20261201-101500-ab12")));
+        save_topics(&path, &map).unwrap();
+        assert!(path.exists());
+
+        clear_topics(&path).unwrap();
+        assert!(!path.exists());
+        clear_topics(&path).unwrap();
     }
 
     #[test]
@@ -1023,6 +1433,7 @@ mod tests {
                 user_id: 800,
                 first_name: "Owner".to_string(),
                 text: "/status".to_string(),
+                thread: None,
             }
         );
     }
@@ -1038,6 +1449,7 @@ mod tests {
                 user_id: 800,
                 callback_id: "cb1".to_string(),
                 data: "abcd 1".to_string(),
+                thread: None,
             }
         );
     }
@@ -1143,6 +1555,147 @@ mod tests {
         assert_eq!(
             accept(&no_id, &config, now_ms()).unwrap_err(),
             Dropped::Malformed
+        );
+    }
+
+    #[test]
+    fn the_thread_is_taken_only_from_a_topic_message() {
+        let mut topic = update();
+        topic["message"]["message_thread_id"] = json!(55);
+        topic["message"]["is_topic_message"] = json!(true);
+        match accept(&topic, &telegram(), now_ms()).unwrap() {
+            Accepted::Message { thread, .. } => assert_eq!(thread, Some(55)),
+            other => panic!("expected a message, got {other:?}"),
+        }
+
+        let mut unflagged = update();
+        unflagged["message"]["message_thread_id"] = json!(55);
+        match accept(&unflagged, &telegram(), now_ms()).unwrap() {
+            Accepted::Message { thread, .. } => assert_eq!(thread, None),
+            other => panic!("expected a message, got {other:?}"),
+        }
+
+        let mut not_a_topic = update();
+        not_a_topic["message"]["message_thread_id"] = json!(55);
+        not_a_topic["message"]["is_topic_message"] = json!(false);
+        match accept(&not_a_topic, &telegram(), now_ms()).unwrap() {
+            Accepted::Message { thread, .. } => assert_eq!(thread, None),
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tap_takes_the_thread_of_its_message() {
+        let mut topic = tap();
+        topic["callback_query"]["message"]["message_thread_id"] = json!(55);
+        topic["callback_query"]["message"]["is_topic_message"] = json!(true);
+        match accept(&topic, &telegram(), now_ms()).unwrap() {
+            Accepted::Tap { thread, .. } => assert_eq!(thread, Some(55)),
+            other => panic!("expected a tap, got {other:?}"),
+        }
+
+        let mut unflagged = tap();
+        unflagged["callback_query"]["message"]["message_thread_id"] = json!(55);
+        match accept(&unflagged, &telegram(), now_ms()).unwrap() {
+            Accepted::Tap { thread, .. } => assert_eq!(thread, None),
+            other => panic!("expected a tap, got {other:?}"),
+        }
+
+        let mut not_a_topic = tap();
+        not_a_topic["callback_query"]["message"]["message_thread_id"] = json!(55);
+        not_a_topic["callback_query"]["message"]["is_topic_message"] = json!(false);
+        match accept(&not_a_topic, &telegram(), now_ms()).unwrap() {
+            Accepted::Tap { thread, .. } => assert_eq!(thread, None),
+            other => panic!("expected a tap, got {other:?}"),
+        }
+    }
+
+    fn topic_created(implicit: Option<bool>) -> Value {
+        let mut created = json!({
+            "name": "x",
+            "icon_color": 1,
+        });
+        if let Some(implicit) = implicit {
+            created["is_name_implicit"] = json!(implicit);
+        }
+        json!({
+            "update_id": 42,
+            "message": {
+                "message_id": 9,
+                "date": 1_700_000_000,
+                "chat": { "id": 700, "type": "private" },
+                "from": { "id": 800, "is_bot": false, "first_name": "Owner" },
+                "message_thread_id": 77,
+                "is_topic_message": true,
+                "forum_topic_created": created
+            }
+        })
+    }
+
+    #[test]
+    fn a_topic_made_by_the_owner_is_accepted() {
+        assert_eq!(
+            accept(&topic_created(Some(true)), &telegram(), now_ms()).unwrap(),
+            Accepted::TopicCreated {
+                update_id: 42,
+                chat_id: 700,
+                user_id: 800,
+                thread: 77,
+                implicit: true,
+            }
+        );
+        for implicit in [Some(false), None] {
+            match accept(&topic_created(implicit), &telegram(), now_ms()).unwrap() {
+                Accepted::TopicCreated { implicit, .. } => assert!(!implicit),
+                other => panic!("expected a topic, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_topic_made_by_the_bot_is_dropped_uncounted() {
+        let mut own = topic_created(Some(true));
+        own["message"]["from"] = json!({ "id": 999, "is_bot": true });
+
+        assert_eq!(
+            accept(&own, &telegram(), now_ms()).unwrap_err(),
+            Dropped::OwnTopic
+        );
+    }
+
+    #[test]
+    fn a_topic_made_by_another_user_or_too_old_is_dropped() {
+        let config = telegram();
+
+        let mut other_user = topic_created(Some(true));
+        other_user["message"]["from"]["id"] = json!(801);
+        assert_eq!(
+            accept(&other_user, &config, now_ms()).unwrap_err(),
+            Dropped::WrongUser
+        );
+
+        let mut stale = topic_created(Some(true));
+        stale["message"]["date"] = json!(1_699_999_900);
+        assert_eq!(
+            accept(&stale, &config, now_ms()).unwrap_err(),
+            Dropped::Stale
+        );
+
+        let mut no_thread = topic_created(Some(true));
+        no_thread["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message_thread_id");
+        assert_eq!(
+            accept(&no_thread, &config, now_ms()).unwrap_err(),
+            Dropped::Malformed
+        );
+
+        let mut forwarded = topic_created(Some(true));
+        forwarded["message"]["forward_origin"] = json!({ "type": "user" });
+        assert_eq!(
+            accept(&forwarded, &config, now_ms()).unwrap_err(),
+            Dropped::Forwarded
         );
     }
 

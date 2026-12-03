@@ -328,6 +328,17 @@ and a run's milestones, never diffs, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
 
+### One topic, one session
+
+`/remote topics on` turns on topics in the bot's chat (Threaded Mode in
+BotFather does the same). Each topic is then one session: start a topic, or
+write under "All Messages", which opens a topic of its own (onerig names that
+one "session N"), and a new tab opens on the screen and takes the message.
+Writing in the topic of a session that is closed opens it again; `/tab` is
+refused in a topic, since the topic is the tab. Which topic belongs to which
+session is kept in `remote-topics.json` beside `remote.toml`; pairing again
+or `/remote unpair` forgets it. `/remote topics off` goes back to one chat.
+
 ### Or a page on your own network (Tailscale)
 
 Without Telegram, the chat screen can serve a small page that your phone

@@ -3,7 +3,7 @@
 //! and the outbound taps. Everything here is an `impl Screen` block so
 //! `tabs.rs` stays the tab bar and the event loop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,8 +23,8 @@ use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
 };
 use crate::remote::{
-    self, Accepted, MAX_CHOICES, Offer, Outbound, PHONE_COMMANDS, RemoteCommand, RemoteConfig,
-    TelegramConfig,
+    self, Accepted, BotEvent, Dropped, MAX_CHOICES, Offer, Outbound, PHONE_COMMANDS, RemoteCommand,
+    RemoteConfig, TelegramConfig, TopicEntry, TopicMap,
 };
 
 /// What to do when the bot token is missing: onerig reads it only at start.
@@ -64,6 +64,14 @@ pub(super) struct RemoteControl {
     #[allow(dead_code)] // tests inject states through it
     state_tx: Sender<String>,
     state_rx: Receiver<String>,
+    /// Results from the bot threads (getMe, setMySettings, design 11.1).
+    event_tx: Sender<BotEvent>,
+    event_rx: Receiver<BotEvent>,
+    /// Topic mode as the bot last said; `None` until getMe answers.
+    pub(super) topics: Option<bool>,
+    pub(super) username: Option<String>,
+    /// The topic map, or why it could not be read; routing is off on `Err`.
+    pub(super) topic_map: Result<TopicMap, String>,
     out_tx: Sender<Outbound>,
     out_rx: Option<Receiver<Outbound>>,
     /// The buttons last sent to the phone; a tap names it and a choice.
@@ -153,6 +161,59 @@ fn poll_until(done: impl Fn() -> bool, polls: u32, pause: Duration) {
     }
 }
 
+/// The topic map beside `remote.toml`, for the paired chat; an empty map when
+/// there is no Telegram pairing to key it by (design section 11.2).
+fn load_topic_map(path: &Path, config: &RemoteConfig) -> Result<TopicMap, String> {
+    match &config.telegram {
+        Some(telegram) => remote::load_topics(&remote::topics_path(path), telegram.chat_id),
+        None => Ok(TopicMap::default()),
+    }
+}
+
+/// Where one Telegram message belongs (design section 11.3).
+enum TopicRoute {
+    /// Topic routing is off: 26c's target tab.
+    Target,
+    /// Outside topics, as in 26c.
+    Outside,
+    /// A tab of this folder has the topic's session.
+    Tab(usize),
+    /// The topic's session is in this folder but no tab holds it.
+    Closed(i64, String),
+    /// The topic is a session of another folder.
+    OtherFolder(PathBuf),
+    /// No entry for the thread.
+    NotMapped(i64),
+}
+
+/// The commands answered in a tab, and not run when the target has a topic.
+fn runs_in_tab(command: &RemoteCommand) -> bool {
+    matches!(
+        command,
+        RemoteCommand::Planner(_)
+            | RemoteCommand::Lane { .. }
+            | RemoteCommand::Btw(_)
+            | RemoteCommand::Go(_)
+            | RemoteCommand::Stop
+    )
+}
+
+/// The refusal for a command that would run in a tab that has its own topic.
+fn own_topic_line(number: usize, link: Option<String>) -> String {
+    match link {
+        Some(link) => format!("tab {number} has its own topic: {link}"),
+        None => format!("tab {number} has its own topic; write in it"),
+    }
+}
+
+/// The last component of a folder's path, for a message naming a folder.
+fn folder_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    }
+}
+
 impl Screen {
     /// Starts Telegram control after the screen is built, never from `new`,
     /// so tests never touch the network.
@@ -195,7 +256,9 @@ impl Screen {
     fn install_remote(&mut self, config: RemoteConfig, token: Option<String>) {
         let (update_tx, update_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
+        let topic_map = load_topic_map(&self.base.remote_path, &config);
         let stop = Arc::new(AtomicBool::new(false));
         let web_config = config.web.clone();
         let status = if config.telegram.is_some() {
@@ -218,6 +281,11 @@ impl Screen {
             update_rx,
             state_tx,
             state_rx,
+            event_tx,
+            event_rx,
+            topics: None,
+            username: None,
+            topic_map,
             out_tx,
             out_rx: Some(out_rx),
             offer: None,
@@ -253,6 +321,7 @@ impl Screen {
         };
         let update_tx = remote.update_tx.clone();
         let state_tx = remote.state_tx.clone();
+        let event_tx = remote.event_tx.clone();
         let stop = remote.stop.clone();
         let menu = remote
             .config
@@ -262,6 +331,7 @@ impl Screen {
         let poller_stop = stop.clone();
         let poller_update = update_tx.clone();
         let poller_state = state_tx.clone();
+        let poller_event = event_tx.clone();
         let poller_token = token.clone();
         let poller = std::thread::spawn(move || {
             let mut api = UreqBot::new(poller_token);
@@ -279,6 +349,9 @@ impl Screen {
                 &mut |state| {
                     let _ = poller_state.send(state.to_string());
                 },
+                &mut |event| {
+                    let _ = poller_event.send(event);
+                },
             );
         });
         let halt = self.base.stop.clone();
@@ -286,7 +359,9 @@ impl Screen {
             let mut api = UreqBot::new(token);
             let quit =
                 move || stop.load(Ordering::Relaxed) || halt.quit_flag().load(Ordering::Relaxed);
-            run_sender(&mut api, &out_rx, &RealClock, &quit);
+            run_sender(&mut api, &out_rx, &RealClock, &quit, &mut |event| {
+                let _ = event_tx.send(event);
+            });
         });
         remote._threads.push(poller);
         remote.sender = Some(sender);
@@ -358,7 +433,7 @@ impl Screen {
     }
 
     pub(super) fn drain_remote(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.drain_bot_events();
         while let Some(update) = self
             .remote
             .as_ref()
@@ -378,6 +453,43 @@ impl Screen {
         changed |= self.drain_web();
         self.sync_web_status();
         changed
+    }
+
+    /// Drains the results from the bot threads before the updates, so the
+    /// first update after start already sees topic mode (design 11.1).
+    fn drain_bot_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.event_rx.try_recv().ok())
+        {
+            changed = true;
+            self.on_bot_event(event);
+        }
+        changed
+    }
+
+    fn on_bot_event(&mut self, event: BotEvent) {
+        match event {
+            BotEvent::Me { topics, username } => {
+                if let Some(remote) = &mut self.remote {
+                    remote.topics = Some(topics);
+                    remote.username = username;
+                }
+            }
+            BotEvent::SettingsSaved { topics, ok } => {
+                if ok && let Some(remote) = &mut self.remote {
+                    remote.topics = Some(topics);
+                }
+                let line = match (ok, topics) {
+                    (true, true) => "remote topics on: each topic in the bot's chat is a session",
+                    (true, false) => "remote topics off",
+                    (false, _) => "the bot did not change its topic mode",
+                };
+                self.say(line);
+            }
+        }
     }
 
     /// Answers everything the phone queued during a raw session instead of
@@ -442,29 +554,52 @@ impl Screen {
             return;
         };
         match remote::accept(&update, &telegram, now_ms()) {
-            Ok(Accepted::Message {
-                first_name, text, ..
-            }) => {
+            Ok(accepted) => self.on_accepted(accepted, &telegram.lanes),
+            Err(dropped) => self.count_dropped(dropped),
+        }
+    }
+
+    /// The bot's own topic is not a message to count (design 11.3).
+    fn count_dropped(&mut self, dropped: Dropped) {
+        if matches!(dropped, Dropped::OwnTopic) {
+            return;
+        }
+        if let Some(remote) = &mut self.remote {
+            remote.ignored += 1;
+        }
+    }
+
+    fn on_accepted(&mut self, accepted: Accepted, lanes: &[String]) {
+        match accepted {
+            Accepted::Message {
+                first_name,
+                text,
+                thread,
+                ..
+            } => {
                 if let Some(remote) = &mut self.remote {
                     remote.first_name = Some(first_name);
                 }
-                let command = remote::parse_command(&text, &telegram.lanes);
-                self.handle_remote_command(command, &text);
+                let command = remote::parse_command(&text, lanes);
+                self.handle_telegram(thread, command, &text);
             }
-            Ok(Accepted::Tap {
-                callback_id, data, ..
-            }) => self.handle_remote_tap(callback_id, data),
-            Err(_) => {
-                if let Some(remote) = &mut self.remote {
-                    remote.ignored += 1;
-                }
+            Accepted::Tap {
+                callback_id,
+                data,
+                thread,
+                ..
+            } => self.handle_remote_tap(thread, callback_id, data),
+            Accepted::TopicCreated {
+                thread, implicit, ..
+            } => {
+                self.handle_topic_created(thread, implicit);
             }
         }
     }
 
     /// A tap on a button: answered at once, then its typed line runs exactly
     /// as if it had been typed (design sections 4.2 and 4.3).
-    fn handle_remote_tap(&mut self, callback_id: String, data: String) {
+    fn handle_remote_tap(&mut self, thread: Option<i64>, callback_id: String, data: String) {
         if self.declining_remote {
             self.queue_answer(callback_id, Some(PAUSED_TAP.to_string()));
             return;
@@ -481,7 +616,7 @@ impl Screen {
             .map(|telegram| telegram.lanes.clone())
             .unwrap_or_default();
         let command = remote::parse_command(&line, &lanes);
-        self.handle_remote_command(command, &line);
+        self.handle_telegram(thread, command, &line);
     }
 
     /// The typed line of a tap on the current offer, clearing it when honoured.
@@ -566,6 +701,8 @@ impl Screen {
             remote.first_name = Some(first_name.clone());
             remote.pairing = None;
             remote.status = RemoteStatus::Telegram;
+            remote.topic_map = Ok(TopicMap::new(chat_id));
+            let _ = remote::clear_topics(&remote::topics_path(&remote.path));
             saved = Some(remote::save(&remote.path, &remote.config));
         }
         self.refresh_remote_taps();
@@ -591,6 +728,212 @@ impl Screen {
             return;
         }
         self.run_remote_command(index, command, raw);
+    }
+
+    /// Routes one message by its topic (design section 11.3).
+    fn handle_telegram(&mut self, thread: Option<i64>, command: RemoteCommand, raw: &str) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.declining_remote {
+            self.handle_remote_command(command, raw);
+            return;
+        }
+        match self.topic_route(thread) {
+            TopicRoute::Target => self.handle_remote_command(command, raw),
+            TopicRoute::Outside => self.handle_outside_topics(command, raw),
+            TopicRoute::Tab(index) => self.handle_in_topic(index, command, raw),
+            TopicRoute::Closed(thread, session) => {
+                self.open_topic_session(thread, &session, command, raw);
+            }
+            TopicRoute::OtherFolder(repo) => self.answer_other_folder(&repo),
+            TopicRoute::NotMapped(thread) => self.handle_unmapped_topic(thread, command, raw),
+        }
+    }
+
+    /// A topic nobody mapped: open a tab for it and handle the message there.
+    fn handle_unmapped_topic(&mut self, thread: i64, command: RemoteCommand, raw: &str) {
+        if let Some(index) = self.open_topic_tab(thread, true) {
+            self.handle_in_topic(index, command, raw);
+        }
+    }
+
+    /// The map, only while both the bot and the file say topics are on.
+    fn topic_routing(&self) -> Option<&TopicMap> {
+        let remote = self.remote.as_ref()?;
+        if remote.topics != Some(true) {
+            return None;
+        }
+        remote.topic_map.as_ref().ok()
+    }
+
+    fn topic_route(&self, thread: Option<i64>) -> TopicRoute {
+        let Some(map) = self.topic_routing() else {
+            return TopicRoute::Target;
+        };
+        let Some(thread) = thread else {
+            return TopicRoute::Outside;
+        };
+        let Some(entry) = map.get(thread) else {
+            return TopicRoute::NotMapped(thread);
+        };
+        if entry.repo != self.base.main_repo {
+            return TopicRoute::OtherFolder(entry.repo.clone());
+        }
+        match self
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id() == entry.session)
+        {
+            Some(index) => TopicRoute::Tab(index),
+            None => TopicRoute::Closed(thread, entry.session.clone()),
+        }
+    }
+
+    /// The topic of the tab at `index`, when it has one.
+    fn tab_thread(&self, index: usize) -> Option<i64> {
+        let map = self.topic_routing()?;
+        let tab = self.tabs.get(index)?;
+        map.thread_of(&self.base.main_repo, &tab.session_id())
+    }
+
+    /// A message outside topics: still the target tab in 26c, unless that tab
+    /// has a topic of its own (design section 11.3).
+    fn handle_outside_topics(&mut self, command: RemoteCommand, raw: &str) {
+        self.ensure_remote_target();
+        let target = self.remote_target;
+        if let Some(thread) = self.tab_thread(target)
+            && runs_in_tab(&command)
+        {
+            let line = own_topic_line(target + 1, self.topic_link(thread));
+            self.remote_record_and_answer(target, raw, &line);
+            return;
+        }
+        self.run_remote_command(target, command, raw);
+    }
+
+    fn handle_in_topic(&mut self, index: usize, command: RemoteCommand, raw: &str) {
+        if matches!(command, RemoteCommand::Tab(_)) {
+            self.remote_record_and_answer(index, raw, "in a topic, the topic is the tab");
+            return;
+        }
+        self.run_remote_command(index, command, raw);
+    }
+
+    /// A topic of a session no tab holds: open it there, then handle the
+    /// message in that tab (design section 11.3).
+    fn open_topic_session(
+        &mut self,
+        thread: i64,
+        session: &str,
+        command: RemoteCommand,
+        raw: &str,
+    ) {
+        let active = self.active;
+        let opened = self.open_session(session);
+        self.active = active;
+        match opened {
+            Ok(index) => self.handle_in_topic(index, command, raw),
+            Err(err) => {
+                if onerig_core::session::SessionDir::open(&self.base.main_repo, session).is_err() {
+                    self.unmap_topic(thread);
+                }
+                self.tell_phone(&err);
+            }
+        }
+    }
+
+    /// A topic nobody mapped, made in Telegram or while onerig was closed.
+    fn open_topic_tab(&mut self, thread: i64, rename: bool) -> Option<usize> {
+        let active = self.active;
+        let opened = self.new_tab();
+        self.active = active;
+        let index = match opened {
+            Ok(index) => index,
+            Err(err) => {
+                self.tell_phone(&err);
+                return None;
+            }
+        };
+        self.map_topic(thread, index);
+        if rename
+            && let Some(chat_id) = self.telegram_chat_id()
+            && let Some(remote) = &self.remote
+        {
+            let _ = remote.out_tx.send(Outbound::RenameTopic {
+                chat_id,
+                thread,
+                name: format!("session {}", index + 1),
+            });
+        }
+        let line = format!("tab {}: new session", index + 1);
+        self.say_to(index, &line);
+        self.tell_phone(&line);
+        Some(index)
+    }
+
+    fn handle_topic_created(&mut self, thread: i64, implicit: bool) {
+        if self.declining_remote || self.tabs.is_empty() {
+            return;
+        }
+        let Some(map) = self.topic_routing() else {
+            return;
+        };
+        if map.get(thread).is_some() {
+            return;
+        }
+        self.open_topic_tab(thread, implicit);
+    }
+
+    fn telegram_chat_id(&self) -> Option<i64> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.config.telegram.as_ref())
+            .map(|telegram| telegram.chat_id)
+    }
+
+    fn map_topic(&mut self, thread: i64, index: usize) {
+        let entry = TopicEntry {
+            repo: self.base.main_repo.clone(),
+            session: self.tabs[index].session_id(),
+        };
+        self.change_topic(|map| map.insert(thread, entry));
+    }
+
+    fn unmap_topic(&mut self, thread: i64) {
+        self.change_topic(|map| map.remove(thread));
+    }
+
+    /// Changes the map and writes it when the change was real.
+    /// Changes the map and writes it when the change was real; a map that
+    /// could not be read is never written (design section 11.2).
+    fn change_topic(&mut self, change: impl FnOnce(&mut TopicMap) -> bool) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        let Ok(map) = &mut remote.topic_map else {
+            return;
+        };
+        if !change(map) {
+            return;
+        }
+        if let Err(err) = remote::save_topics(&remote::topics_path(&remote.path), map) {
+            self.say(&format!("cannot write remote-topics.json: {err}"));
+        }
+    }
+
+    fn topic_link(&self, thread: i64) -> Option<String> {
+        let username = self.remote.as_ref()?.username.as_ref()?;
+        Some(format!("https://t.me/{username}/{thread}"))
+    }
+
+    fn answer_other_folder(&mut self, repo: &Path) {
+        let line = format!(
+            "this topic is a session in {}; onerig runs in {}",
+            folder_name(repo),
+            folder_name(&self.base.main_repo)
+        );
+        self.tell_phone(&line);
     }
 
     fn run_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
@@ -998,6 +1341,7 @@ impl Screen {
 
     fn remote_status_text(&self) -> String {
         let mut lines = self.remote_status_header();
+        lines.extend(self.topic_status_lines());
         lines.push("tabs:".to_string());
         for (index, tab) in self.tabs.iter().enumerate() {
             let marker = if index == self.remote_target {
@@ -1013,6 +1357,25 @@ impl Screen {
             ));
         }
         lines.join("\n")
+    }
+
+    /// The topic mode and a broken map, right after the status header.
+    fn topic_status_lines(&self) -> Vec<String> {
+        let Some(remote) = &self.remote else {
+            return Vec::new();
+        };
+        if remote.config.telegram.is_none() {
+            return Vec::new();
+        }
+        let mut lines = vec![match remote.topics {
+            Some(true) => "topics: on".to_string(),
+            Some(false) => "topics: off".to_string(),
+            None => "topics: unknown: getMe has not answered yet".to_string(),
+        }];
+        if let Err(reason) = &remote.topic_map {
+            lines.push(format!("topic routing is off: {reason}"));
+        }
+        lines
     }
 
     fn remote_status_header(&self) -> Vec<String> {
@@ -1061,7 +1424,33 @@ impl Screen {
             RemoteAction::PairWeb => self.remote_pair_web(index),
             RemoteAction::Unpair => self.remote_unpair(index),
             RemoteAction::UnpairWeb => self.remote_unpair_web(index),
+            RemoteAction::Topics(on) => self.remote_topics(index, on),
         }
+    }
+
+    /// `/remote topics on|off`: the screen never calls the API, so the sender
+    /// asks the bot and `SettingsSaved` reports back (design 11.1).
+    fn remote_topics(&mut self, index: usize, on: bool) {
+        let live = self
+            .remote
+            .as_ref()
+            .is_some_and(RemoteControl::telegram_live);
+        if !live {
+            self.say_to(index, "telegram control is not running");
+            return;
+        }
+        if !on && let Some(remote) = &mut self.remote {
+            remote.topics = Some(false);
+        }
+        if let Some(remote) = &self.remote {
+            let _ = remote.out_tx.send(Outbound::Settings { topics: on });
+        }
+        let line = if on {
+            "remote topics: asking the bot to turn them on"
+        } else {
+            "remote topics off; asking the bot to turn them off"
+        };
+        self.say_to(index, line);
     }
 
     fn remote_off(&mut self, index: usize) {
@@ -1115,10 +1504,12 @@ impl Screen {
             remote.config = config;
             remote.first_name = None;
             remote.pairing = None;
+            remote.topic_map = Ok(TopicMap::default());
             if !stopped {
                 remote.status = RemoteStatus::Unpaired;
             }
         }
+        let _ = remote::clear_topics(&remote::topics_path(&self.base.remote_path));
         self.refresh_remote_taps();
         match saved {
             Err(err) => self.say_to(index, &format!("cannot write remote.toml: {err}")),
@@ -1154,7 +1545,9 @@ impl Screen {
     ) -> Receiver<Outbound> {
         let (update_tx, update_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
+        let topic_map = load_topic_map(&path, &config);
         let status = if config.telegram.is_some() {
             RemoteStatus::Telegram
         } else {
@@ -1171,6 +1564,11 @@ impl Screen {
             update_rx,
             state_tx,
             state_rx,
+            event_tx,
+            event_rx,
+            topics: None,
+            username: None,
+            topic_map,
             out_tx,
             out_rx: None,
             offer: None,
@@ -1186,17 +1584,29 @@ impl Screen {
     }
 
     #[cfg(test)]
-    pub(super) fn inject_remote_update(&self, update: Value) {
-        if let Some(remote) = &self.remote {
-            let _ = remote.update_tx.send(update);
+    fn inject<T>(&self, sender: Option<&Sender<T>>, value: T) {
+        if let Some(sender) = sender {
+            let _ = sender.send(value);
         }
     }
 
     #[cfg(test)]
+    pub(super) fn inject_remote_update(&self, update: Value) {
+        let sender = self.remote.as_ref().map(|remote| &remote.update_tx);
+        self.inject(sender, update);
+    }
+
+    #[cfg(test)]
     pub(super) fn inject_remote_state(&self, state: &str) {
-        if let Some(remote) = &self.remote {
-            let _ = remote.state_tx.send(state.to_string());
-        }
+        self.inject(
+            self.remote.as_ref().map(|remote| &remote.state_tx),
+            state.to_string(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_bot_event(&self, event: BotEvent) {
+        self.inject(self.remote.as_ref().map(|remote| &remote.event_tx), event);
     }
 
     #[cfg(test)]
@@ -1324,6 +1734,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     fn open(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Vec<Tab> {
@@ -1469,9 +1880,11 @@ mod tests {
         rx.try_iter()
             .filter_map(|outbound| match outbound {
                 Outbound::Text { text, .. } => Some(text),
-                Outbound::Choices { .. } | Outbound::Answer { .. } | Outbound::Commands { .. } => {
-                    None
-                }
+                Outbound::Choices { .. }
+                | Outbound::Answer { .. }
+                | Outbound::Commands { .. }
+                | Outbound::Settings { .. }
+                | Outbound::RenameTopic { .. } => None,
             })
             .collect()
     }
@@ -1489,6 +1902,94 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    /// The owner's text in a topic of the paired chat (design 11.3).
+    fn update_in_topic(text: &str, thread: i64) -> Value {
+        let mut update = update_text(700, 800, "private", text);
+        if let Some(message) = update["message"].as_object_mut() {
+            message.insert("message_thread_id".to_string(), json!(thread));
+            message.insert("is_topic_message".to_string(), json!(true));
+        }
+        update
+    }
+
+    /// A `forum_topic_created` service message from the owner.
+    fn topic_created(thread: i64, implicit: bool) -> Value {
+        json!({
+            "update_id": 3,
+            "message": {
+                "message_id": 2,
+                "message_thread_id": thread,
+                "is_topic_message": true,
+                "date": now_ms() / 1000,
+                "chat": { "id": 700, "type": "private" },
+                "from": { "id": 800, "is_bot": false, "first_name": "Owner" },
+                "forum_topic_created": {
+                    "name": "a topic",
+                    "icon_color": 0,
+                    "is_name_implicit": implicit
+                }
+            }
+        })
+    }
+
+    /// The bot's own `forum_topic_created`, which the screen does not count.
+    fn bot_topic_created(thread: i64) -> Value {
+        let mut update = topic_created(thread, false);
+        if let Some(message) = update["message"].as_object_mut() {
+            message.insert(
+                "from".to_string(),
+                json!({ "id": 900, "is_bot": true, "first_name": "onerig_bot" }),
+            );
+        }
+        update
+    }
+
+    /// A paired screen that has already heard getMe (topic mode on).
+    fn topic_screen(
+        case: &crate::chat::test_support::Fixture,
+        ids: &[&str],
+    ) -> (Screen, Receiver<Outbound>) {
+        let (mut screen, out) = model_screen(case, ids);
+        screen.inject_bot_event(BotEvent::Me {
+            topics: true,
+            username: Some("onerig_bot".into()),
+        });
+        screen.drain_all();
+        (screen, out)
+    }
+
+    fn topic_map(screen: &Screen) -> &TopicMap {
+        screen.remote.as_ref().unwrap().topic_map.as_ref().unwrap()
+    }
+
+    /// Maps `thread` to `session` of `repo` in an installed screen's map.
+    fn map_topic_on(screen: &mut Screen, repo: &Path, thread: i64, session: &str) {
+        screen
+            .remote
+            .as_mut()
+            .unwrap()
+            .topic_map
+            .as_mut()
+            .unwrap()
+            .insert(
+                thread,
+                TopicEntry {
+                    repo: repo.to_path_buf(),
+                    session: session.to_string(),
+                },
+            );
+    }
+
+    /// Writes the screen's map beside `remote.toml`.
+    fn save_map(screen: &Screen, case: &crate::chat::test_support::Fixture) {
+        let path = remote::topics_path(&case.base.remote_path);
+        remote::save_topics(&path, topic_map(screen)).unwrap();
+    }
+
+    fn phone(out: &Receiver<Outbound>) -> String {
+        outbound_text(out).join("\n")
     }
 
     #[test]
@@ -3390,5 +3891,502 @@ mod tests {
         let handle = screen.remote.as_mut().unwrap()._threads.pop().unwrap();
         handle.join().unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn me_is_drained_before_an_update_that_came_with_it() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/status", 55));
+        screen.inject_bot_event(BotEvent::Me {
+            topics: true,
+            username: Some("onerig_bot".into()),
+        });
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2, "the update saw topic mode on");
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+    }
+
+    #[test]
+    fn a_bot_event_alone_is_a_change_to_draw() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = model_screen(&case, &["s1"]);
+        assert!(!screen.drain_remote());
+
+        screen.inject_bot_event(BotEvent::Me {
+            topics: false,
+            username: None,
+        });
+
+        assert!(screen.drain_remote());
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(false));
+        assert!(!screen.drain_remote());
+    }
+
+    #[test]
+    fn settings_saved_switches_the_mode() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(true));
+
+        screen.inject_bot_event(BotEvent::SettingsSaved {
+            topics: false,
+            ok: false,
+        });
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(true));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("the bot did not change its topic mode")
+        );
+
+        screen.inject_bot_event(BotEvent::SettingsSaved {
+            topics: false,
+            ok: true,
+        });
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(false));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("remote topics off")
+        );
+
+        screen.inject_bot_event(BotEvent::SettingsSaved {
+            topics: true,
+            ok: true,
+        });
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(true));
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("remote topics on: each topic in the bot's chat is a session")
+        );
+    }
+
+    #[test]
+    fn remote_topics_on_and_off_queue_the_settings() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen
+            .handle_action(CommandAction::Remote(RemoteAction::Topics(true)))
+            .unwrap();
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Settings { topics: true }),
+            "{queued:?}"
+        );
+        assert_eq!(
+            screen.remote.as_ref().unwrap().topics,
+            Some(true),
+            "on leaves the mode as the bot last said"
+        );
+
+        screen
+            .handle_action(CommandAction::Remote(RemoteAction::Topics(false)))
+            .unwrap();
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::Settings { topics: false }),
+            "{queued:?}"
+        );
+        assert_eq!(screen.remote.as_ref().unwrap().topics, Some(false));
+
+        let case = fixture(vec![]);
+        let mut bare = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        bare.handle_action(CommandAction::Remote(RemoteAction::Topics(true)))
+            .unwrap();
+        let lines = bare.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("telegram control is not running"), "{lines}");
+
+        let case = fixture(vec![]);
+        let (mut stopped, _out) = topic_screen(&case, &["s1"]);
+        stopped.remote.as_mut().unwrap().status = RemoteStatus::Off;
+        stopped
+            .handle_action(CommandAction::Remote(RemoteAction::Topics(true)))
+            .unwrap();
+        let lines = stopped.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("telegram control is not running"), "{lines}");
+    }
+
+    #[test]
+    fn remote_status_shows_the_topic_mode_and_a_broken_map() {
+        let case = fixture(vec![]);
+        let (mut unknown, _out) = model_screen(&case, &["s1"]);
+        unknown
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = unknown.tabs[0].chat.lines.join("\n");
+        assert!(
+            lines.contains("topics: unknown: getMe has not answered yet"),
+            "{lines}"
+        );
+
+        let case = fixture(vec![]);
+        let (mut on, _out) = topic_screen(&case, &["s1"]);
+        on.handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = on.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("topics: on"), "{lines}");
+
+        let case = fixture(vec![]);
+        let path = remote::topics_path(&case.base.remote_path);
+        std::fs::write(&path, "not json").unwrap();
+        let (mut broken, _out) = topic_screen(&case, &["s1"]);
+        broken
+            .handle_action_on(0, CommandAction::Remote(RemoteAction::Status))
+            .unwrap();
+        let lines = broken.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("topic routing is off:"), "{lines}");
+
+        broken.inject_remote_update(update_in_topic("/status", 55));
+        broken.drain_all();
+        assert_eq!(broken.tabs.len(), 1, "routing is off on a corrupt map");
+        let lines = broken.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+    }
+
+    #[test]
+    fn a_message_outside_topics_goes_to_the_target_when_it_has_no_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        screen.tabs[0].runner = None;
+
+        screen.inject_remote_update(update_text(700, 800, "private", "please work"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): please work"), "{lines}");
+        let other = screen.tabs[1].chat.lines.join("\n");
+        assert!(!other.contains("please work"), "{other}");
+    }
+
+    #[test]
+    fn plain_text_outside_topics_is_refused_when_the_target_has_a_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        screen.tabs[0].runner = None;
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s1");
+
+        for text in ["hello", "/stop", "/btw x", "/go abcd"] {
+            screen.inject_remote_update(update_text(700, 800, "private", text));
+            screen.drain_all();
+            let lines = screen.tabs[0].chat.lines.join("\n");
+            assert!(
+                lines.contains("tab 1 has its own topic: https://t.me/onerig_bot/55"),
+                "{text}: {lines}"
+            );
+        }
+        assert!(screen.tabs[0].chat.main_busy.is_none());
+        assert_eq!(screen.tabs.len(), 2);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/status"));
+        screen.drain_all();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("remote: telegram"), "{lines}");
+    }
+
+    #[test]
+    fn a_topic_mapped_to_an_open_tab_is_handled_by_that_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+
+        screen.inject_remote_update(update_in_topic("/stop", 66));
+        screen.drain_all();
+
+        let second = screen.tabs[1].chat.lines.join("\n");
+        assert!(second.contains("you (remote): /stop"), "{second}");
+        let first = screen.tabs[0].chat.lines.join("\n");
+        assert!(!first.contains("you (remote): /stop"), "{first}");
+        assert_eq!(screen.remote_target, 0);
+        assert_eq!(screen.active, 0);
+    }
+
+    #[test]
+    fn tab_is_refused_in_a_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+
+        screen.inject_remote_update(update_in_topic("/tab 2", 66));
+        screen.drain_all();
+
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(
+            lines.contains("in a topic, the topic is the tab"),
+            "{lines}"
+        );
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn the_busy_refusal_applies_to_the_topics_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        screen.inject_remote_update(update_in_topic("/profile x", 66));
+        screen.drain_all();
+
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("busy: run"), "{lines}");
+    }
+
+    #[test]
+    fn a_topic_of_a_closed_session_opens_it_in_a_tab() {
+        let case = fixture(vec![]);
+        let session = "20261201-101500-ab12";
+        saved_session(&case, session, "work");
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 77, session);
+
+        screen.inject_remote_update(update_in_topic("/status", 77));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn a_held_session_keeps_its_topic_and_a_gone_one_loses_it() {
+        let case = fixture(vec![]);
+        let held = "20261201-101500-ab12";
+        let gone = "20261201-101500-cdef";
+        saved_session(&case, held, "held");
+        let mut map = TopicMap::new(700);
+        map.insert(
+            77,
+            TopicEntry {
+                repo: case.base.main_repo.clone(),
+                session: held.into(),
+            },
+        );
+        map.insert(
+            78,
+            TopicEntry {
+                repo: case.base.main_repo.clone(),
+                session: gone.into(),
+            },
+        );
+        remote::save_topics(&remote::topics_path(&case.base.remote_path), &map).unwrap();
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        let held_dir = SessionDir::open(&case.base.main_repo, held).unwrap();
+        let _lock = held_dir.lock().unwrap();
+
+        screen.inject_remote_update(update_in_topic("/status", 77));
+        screen.drain_all();
+        let sent = phone(&out);
+        assert!(sent.contains("is open in another onerig"), "{sent}");
+        assert!(topic_map(&screen).get(77).is_some(), "the mapping stays");
+
+        screen.inject_remote_update(update_in_topic("/status", 78));
+        screen.drain_all();
+        assert!(
+            topic_map(&screen).get(78).is_none(),
+            "a gone session is unmapped"
+        );
+        let text = std::fs::read_to_string(remote::topics_path(&case.base.remote_path)).unwrap();
+        assert!(!text.contains(gone), "{text}");
+    }
+
+    #[test]
+    fn a_topic_of_another_folder_is_answered_with_both_folders() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        let other = case.base.main_repo.parent().unwrap().join("elsewhere");
+        map_topic_on(&mut screen, &other, 79, "s1");
+
+        screen.inject_remote_update(update_in_topic("/status", 79));
+        screen.drain_all();
+
+        let sent = phone(&out);
+        assert!(
+            sent.contains("this topic is a session in elsewhere; onerig runs in repo"),
+            "{sent}"
+        );
+        assert_eq!(screen.tabs.len(), 1);
+    }
+
+    #[test]
+    fn an_unmapped_topic_opens_a_new_tab_maps_it_and_renames_it() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+
+        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        let lines = screen.tabs[2].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::RenameTopic {
+                chat_id: 700,
+                thread: 88,
+                name: "session 3".into(),
+            }),
+            "{queued:?}"
+        );
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Text { text, .. } if text.contains("tab 3: new session")
+            )),
+            "{queued:?}"
+        );
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        assert_eq!(
+            saved.get(88).map(|entry| entry.session.clone()),
+            Some(screen.tabs[2].session_id())
+        );
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn a_new_tab_that_fails_maps_nothing() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        let blocked = case.base.main_repo.parent().unwrap().join("blocked");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        screen.base.main_repo = blocked.join("repo");
+
+        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 1);
+        let sent = phone(&out);
+        assert!(sent.contains("cannot open a new tab"), "{sent}");
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        assert!(saved.get(88).is_none(), "nothing is mapped");
+    }
+
+    #[test]
+    fn a_topic_created_by_the_owner_opens_a_tab_and_an_implicit_name_is_renamed() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(topic_created(90, false));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        let queued = outbound_all(&out);
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Text { text, .. } if text.contains("tab 2: new session")
+            )),
+            "{queued:?}"
+        );
+        assert!(
+            !queued
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::RenameTopic { .. })),
+            "an explicit name is not renamed: {queued:?}"
+        );
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        assert_eq!(
+            saved.get(90).map(|entry| entry.session.clone()),
+            Some(screen.tabs[1].session_id())
+        );
+
+        screen.inject_remote_update(topic_created(90, false));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2, "a mapped topic opens nothing");
+
+        let case = fixture(vec![]);
+        let (mut implicit, out) = topic_screen(&case, &["s1"]);
+        implicit.inject_remote_update(topic_created(91, true));
+        implicit.drain_all();
+        assert_eq!(implicit.tabs.len(), 2);
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::RenameTopic {
+                chat_id: 700,
+                thread: 91,
+                name: "session 2".into(),
+            }),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn the_bots_own_topic_is_not_counted() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(bot_topic_created(92));
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().ignored, 0);
+        assert_eq!(screen.tabs.len(), 1);
+
+        screen.inject_remote_update(update_text(700, 999, "private", "hello"));
+        screen.drain_all();
+        assert_eq!(screen.remote.as_ref().unwrap().ignored, 1);
+    }
+
+    #[test]
+    fn during_a_raw_session_no_topic_opens_a_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/status", 93));
+        screen.inject_remote_update(topic_created(94, false));
+        screen.decline_queued_remote();
+
+        assert_eq!(screen.tabs.len(), 1);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert_eq!(
+            lines
+                .matches("not run: onerig was in a raw session")
+                .count(),
+            1,
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn pairing_and_unpairing_clear_the_topic_map() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s1");
+        save_map(&screen, &case);
+
+        screen.finish_pairing(700, 800, "Owner".into());
+
+        assert_eq!(
+            screen.remote.as_ref().unwrap().topic_map,
+            Ok(TopicMap::new(700))
+        );
+        assert!(!remote::topics_path(&case.base.remote_path).exists());
+
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s1");
+        save_map(&screen, &case);
+        screen.remote_unpair(0);
+
+        assert_eq!(
+            screen.remote.as_ref().unwrap().topic_map,
+            Ok(TopicMap::default())
+        );
+        assert!(!remote::topics_path(&case.base.remote_path).exists());
     }
 }

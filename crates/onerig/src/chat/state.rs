@@ -15,6 +15,13 @@ use crate::remote::proposal_id;
 
 const MAX_CHAT_LINES: usize = 2_000;
 
+/// The `/remote` usage line, shared by its parser error and `/help`.
+macro_rules! remote_usage {
+    () => {
+        "/remote [off|pair [web]|unpair [web]|topics on|off]"
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommand {
     pub name: &'static str,
@@ -104,7 +111,7 @@ const SLASH_COMMANDS: [SlashCommand; 16] = [
     },
     SlashCommand {
         name: "/remote",
-        usage: "/remote [off|pair [web]|unpair [web]]",
+        usage: remote_usage!(),
         description: "remote control: status, off, pair or unpair",
         takes_arg: false,
     },
@@ -152,6 +159,7 @@ pub enum RemoteAction {
     PairWeb,
     Unpair,
     UnpairWeb,
+    Topics(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -979,7 +987,16 @@ fn mouse_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     }
 }
 
-/// `/remote` and its six forms; it works while a tab is busy, like `/new`.
+/// `/remote topics on|off`; any other argument is a usage error.
+fn remote_topics_command(rest: &str) -> Result<CommandAction, &'static str> {
+    match rest {
+        "topics on" => Ok(CommandAction::Remote(RemoteAction::Topics(true))),
+        "topics off" => Ok(CommandAction::Remote(RemoteAction::Topics(false))),
+        _ => Err(concat!("usage: ", remote_usage!())),
+    }
+}
+
+/// `/remote` and its forms; it works while a tab is busy, like `/new`.
 fn remote_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     match rest {
         None => Ok(CommandAction::Remote(RemoteAction::Status)),
@@ -988,7 +1005,7 @@ fn remote_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
         Some("pair web") => Ok(CommandAction::Remote(RemoteAction::PairWeb)),
         Some("unpair") => Ok(CommandAction::Remote(RemoteAction::Unpair)),
         Some("unpair web") => Ok(CommandAction::Remote(RemoteAction::UnpairWeb)),
-        Some(_) => Err("usage: /remote [off|pair [web]|unpair [web]]"),
+        Some(other) => remote_topics_command(other),
     }
 }
 
@@ -1549,6 +1566,8 @@ mod tests {
             ("/remote pair web", RemoteAction::PairWeb),
             ("/remote unpair", RemoteAction::Unpair),
             ("/remote unpair web", RemoteAction::UnpairWeb),
+            ("/remote topics on", RemoteAction::Topics(true)),
+            ("/remote topics off", RemoteAction::Topics(false)),
         ] {
             assert_eq!(chat.submit_text(line, &cfg), CommandAction::Remote(action));
             assert_eq!(chat.input, "/draft");
@@ -1557,6 +1576,16 @@ mod tests {
         assert_eq!(chat.submit_text("/remote nope", &cfg), CommandAction::None);
         assert!(chat.lines.last().unwrap().contains("usage: /remote"));
         assert_eq!(chat.input, "/draft");
+
+        for bad in ["/remote topics", "/remote topics maybe"] {
+            assert_eq!(chat.submit_text(bad, &cfg), CommandAction::None);
+            let usage = chat.lines.last().unwrap();
+            assert!(
+                usage.contains("usage: /remote [off|pair [web]|unpair [web]|topics on|off]"),
+                "{usage}"
+            );
+            assert_eq!(chat.input, "/draft");
+        }
 
         chat.main_busy = Some("run".into());
         assert_eq!(
