@@ -1,4 +1,4 @@
-# Design: phone commands with a menu (26c) and topics (26d), draft 2
+# Design: phone commands with a menu (26c) and topics (26d), draft 3
 
 Brief: `concepts_brief.md` beside this file. Builds on steps 26 and 26b,
 `docs/designs/remote/design_draft.md`; "R2.4" and the like point there. Its
@@ -6,7 +6,9 @@ rules stay: only the paired private chat is answered, the phone gets an
 allowlist, no port is opened, text out is plain.
 
 Draft 2 follows two independent reviews of draft 1 (architecture and
-security; implementation readiness). Section 13 lists what changed.
+security; implementation readiness). Draft 3 follows a readiness review of
+section 11 and its fit with sections 4 and 6. Section 13 lists what
+changed.
 
 ## 1. What changes for the owner
 
@@ -50,6 +52,11 @@ pub(crate) const PHONE_COMMANDS: [PhoneCommand; 11] = [ ... ];
 | model | `/model` | show or change each role's lane and model |
 | profile | `/profile` | list the profiles or switch to one |
 | update | `/update` | check for a newer onerig and install it |
+
+`PHONE_COMMANDS` is a slice, and a row goes in with the slice that makes
+its command work (12), so the menu and `/help` never offer a command that
+is refused. Until slice 3 gives them buttons, a bare `/go` and `/tab`
+answer with their usage, as a bare `/btw` does.
 
 A test checks every name against `^[a-z0-9_]{1,32}$` and every description
 for length and ASCII (hermes found that BotFather refuses Unicode dashes).
@@ -105,8 +112,8 @@ the phone never accepts Antigravity's vendor terms. `parse_command` returns
 
 A message with buttons is an **offer**: a four-letter id from `getrandom`
 (`proposal_id`, `remote/mod.rs:330`), the time it was made, and its choices
-as typed lines. `RemoteControl` keeps one offer, the latest (per topic in
-26d, 11.4). A button's `callback_data` is `"<offer id> <n>"`, `n` counted
+as typed lines. `RemoteControl` keeps one offer, the latest (one per
+thread in 26d, 11.4). A button's `callback_data` is `"<offer id> <n>"`, `n` counted
 from 1 (Telegram allows 64 bytes; a model name alone can be longer, so the
 line itself is not sent).
 
@@ -119,7 +126,7 @@ under 10 minutes old and `n` is in range. The offer is cleared when:
   not run late; R2.4's 60-second rule, which a tap cannot carry since it
   has no date of its own);
 - a tab opens or closes (`push_tab`, `close_tab`), since `/tab n` buttons
-  would point elsewhere;
+  would point elsewhere (in 26d only the slot outside topics, 11.4);
 - a newer offer replaces it, from the phone or the web.
 
 A tap that is not honoured is answered with the toast "that list is old;
@@ -235,8 +242,9 @@ onerig-core turns a session id into milliseconds for `local_time_text`
 `/resume <id>` accepts only `^\d{8}-\d{6}-[0-9a-f]{4}$`, the form
 `store::run_id` makes (`store.rs:357`), before any path is built
 (`SessionDir::open` joins the id unchecked). Then `open_session(id)` as in
-6.2: it activates an open tab or opens the session in a new one, and
-refuses a session another onerig holds.
+6.2: it returns the index of the tab that has the session open, or opens
+it in a new one, and refuses a session another onerig holds; the remote
+path targets that tab and puts `active` back.
 
 ### 6.4 `/model`
 
@@ -490,127 +498,263 @@ New tests:
 
 The owner's follow-up (brief item 10): in the private chat with the bot,
 each Telegram topic is one onerig session, so switching topics switches
-sessions. Built after 26c, on its offers and commands. Telegram facts used
-(Bot API 9.3, 9.4, 10.5): `Message.message_thread_id` and
-`is_topic_message` in private chats with topic mode on; `sendMessage` with
-`message_thread_id`; `createForumTopic(chat_id, name)` in a private chat,
-returning a `ForumTopic` with its `message_thread_id`; the service message
-`forum_topic_created { name, is_name_implicit }`; `getMe` returning
-`has_topics_enabled`; `setMySettings { has_topics_enabled,
-allows_users_to_create_topics, has_topic_sidebar }`; a topic link
-`https://t.me/<bot username>/<message_thread_id>` that opens only for that
-user. There is no service message for a deleted topic.
+sessions. Built after 26c, on its offers and commands.
 
-### 11.1 Turning it on
+Telegram facts used, checked against the Bot API page:
 
-- `/remote topics on` on the screen (the owner is there) has the sender
-  call `setMySettings` with all three set to `true`; `/remote topics off`
-  sets `has_topics_enabled` to `false`. Turning it on in BotFather works
-  too.
-- The poller calls `getMe` at start, next to `setMyCommands`. Topic mode is
-  on exactly when `has_topics_enabled` is `true`; `getMe` also gives the
-  bot's username for topic links. When `getMe` fails, topic mode stays off
-  and `/remote` says why. Everything in 1-10 works the same without it.
+- `Message.message_thread_id` with `is_topic_message: true` for a message
+  in a topic of a private chat with the bot (9.3); `sendMessage` takes
+  `message_thread_id` only in "private chats of bots with forum topic mode
+  enabled".
+- `createForumTopic(chat_id, name)` works in a private chat (9.4); the name
+  is 1-128 characters; it returns a `ForumTopic` with its
+  `message_thread_id`. `editForumTopic` works there too.
+- The service message `forum_topic_created { name, icon_color,
+  is_name_implicit }`. There is no service message for a deleted topic, and
+  no call that lists a chat's topics.
+- `getMe` returns `has_topics_enabled` and `allows_users_to_create_topics`;
+  `setMySettings { has_topics_enabled, allows_users_to_create_topics,
+  has_topic_sidebar, callback_query_mode }` changes only the fields given
+  (10.5).
+- A topic link `https://t.me/<bot username>/<message_thread_id>` (10.4).
+
+Two behaviours are **assumptions** the page does not state, probed with the
+real bot before slice 7 is built (11.9, step 0):
+
+- **A1.** With topic mode on, the owner can still write in the chat outside
+  topics, and a send without `message_thread_id` lands there.
+- **A2.** A send into a topic the owner deleted fails with HTTP 400 and the
+  description "message thread not found".
+
+If A1 is false (a message outside topics arrives in a new, implicitly named
+topic), the "not mapped" row of 11.3 covers it, the chat outside topics
+never occurs, and the bot renames such a topic "session N" with
+`editForumTopic` once it is mapped. If A2 is false, the deleted-topic
+fallback of 11.5 uses whatever the probe shows and nothing else unmaps a
+topic.
+
+### 11.1 Turning it on, and results from the bot
+
+- `/remote topics on` on the screen (the owner is there) queues
+  `Outbound::Settings { topics: true }`; the sender calls `setMySettings`
+  with `has_topics_enabled`, `allows_users_to_create_topics` and
+  `has_topic_sidebar` all `true` and `callback_query_mode: "default"`
+  (so taps keep their `message`, which 4.3 needs). `/remote topics off`
+  sends `has_topics_enabled: false`. Turning it on in BotFather works too.
+- Only the poller and sender threads hold a `UreqBot`, and a call can take
+  up to 30 s, so the screen never calls the API. Results come back on a
+  new channel on `RemoteControl`, beside `update_rx` and `state_rx`:
+
+  ```rust
+  pub(crate) enum BotEvent {
+      Me { topics: bool, username: Option<String> },
+      SettingsSaved { topics: bool, ok: bool },
+      TopicMade { session: String, thread: i64 },
+      TopicFailed { session: String },
+      ThreadGone { thread: i64, text: String },
+  }
+  ```
+
+- The poller calls `getMe` before its skip pass and sends `Me`; when the
+  call fails it tries again on each later turn of its loop (so at the
+  loop's backoff) until one succeeds. Topic mode is on exactly when the
+  latest `Me` or successful `SettingsSaved` says so; `username` gives the
+  topic links (none without a username: the answers then name the topic
+  instead of linking it).
+- `drain_remote` (`chat/remote.rs:314-335`) drains `BotEvent` before
+  `update_rx`, so the first update after start already sees topic mode and
+  a topic the bot just made is mapped before the owner's first message in
+  it is handled.
+- `/remote` reports the mode: on, off, or "unknown: getMe has not answered
+  yet".
 
 ### 11.2 The topic map
 
 `remote-topics.json` beside `remote.toml` (global, never read from a
-project, written only by onerig, atomically, 0600):
+project, written only by onerig):
 
 ```json
-{"v": 1, "topics": {"<thread id>": {"repo": "<main repo path>", "session": "<session id>"}}}
+{"v": 1, "chat_id": 700, "topics": {"<thread id>": {"repo": "<main repo path>", "session": "<session id>"}}}
 ```
 
-A session has at most one topic; a topic one session. The map is global
-because one bot serves whichever folder onerig runs in, and its topics stay
-in the chat.
+- A session has at most one topic, a topic one session. The map is global
+  because one bot serves whichever folder onerig runs in, and its topics
+  stay in the chat. "This folder" means equal to `base.main_repo`.
+- It lives in memory as `RemoteControl.topics`, loaded in `install_remote`.
+- A file whose `chat_id` is not the paired chat is ignored and replaced on
+  the first new mapping; `/remote unpair` and `finish_pairing` clear the
+  map.
+- Each session id is checked on load against the pattern of 6.3; an entry
+  that fails is dropped.
+- A file that does not parse turns topic routing off, is left untouched,
+  and `/remote` says why. It is never treated as empty and overwritten.
+- Writes go to a temporary file with `write_private` (0600), then a rename,
+  as `WebState::save` does (`remote/web.rs:708-721`).
+- When a thread is already mapped, a second mapping for it is refused, so
+  a race between the bot making a topic and the owner opening it keeps the
+  first.
 
 ### 11.3 Inbound in topic mode
 
-`Accepted::Message` and `Accepted::Tap` carry `thread: Option<i64>`
-(`message_thread_id`, from the tap's `message` for a tap); every check of
-R2.4 and 4.3 is unchanged. Then, by the message's topic:
+`Accepted::Message` and `Accepted::Tap` carry `thread: Option<i64>`:
+`message_thread_id` when `is_topic_message` is `true`, otherwise `None`
+(for a tap, read from its `message`). Every check of R2.4 and 4.3 is
+unchanged. An answer always goes into the incoming message's thread,
+whatever the mode flag says. Then, by the message's topic:
 
 | Topic | What happens |
 |---|---|
-| none (the chat outside topics) | as in 26c: the target tab, `/tab`, `/new`, `/resume` |
-| mapped to a session of this folder, open in a tab | that tab handles the message, whatever the phone's target is |
+| none, target tab without a topic | as in 26c: the target tab, `/tab`, `/new`, `/resume` |
+| none, target tab with a topic | commands work as in 26c; plain text, `@lane`, `/btw`, `/go` and `/stop` are not run and are answered "tab N has its own topic: <link>" |
+| mapped to a session of this folder, open in a tab | that tab handles the message |
 | mapped to a session of this folder, not open | the session opens in a tab (`open_session`), then handles it |
-| mapped to another folder | answered in the topic: "this topic is a session in <folder name>; onerig runs in <this folder>" |
+| mapped to another folder | answered "this topic is a session in <folder name>; onerig runs in <this folder>" |
 | not mapped (made in Telegram, or while onerig was closed) | a new tab and session (`new_tab`), mapped to the topic, then the message goes there |
 
-A third variant, `Accepted::TopicCreated { thread, name }`, is a
-`forum_topic_created` service message from the owner (it has no `text`;
-same chat and user checks): it opens the new tab at once and answers in the
-topic "tab 3: new session". One the bot created comes from the bot and is
-dropped, since the bot mapped it when it made it.
+A tab is talked to in exactly one place: its topic when it has one, the
+chat outside topics when it has not.
+
+Failures:
+
+- `open_session` fails (another onerig holds the session, or its folder is
+  gone): the topic is answered "cannot open session <id>: <error>". The
+  mapping is kept when another onerig holds it and removed when the folder
+  is gone.
+- `new_tab` fails: the error is answered in the topic and nothing is
+  mapped.
+- While onerig is in a raw session (`declining_remote`), no tab opens: the
+  "not run" answer goes into the incoming thread and is recorded on the
+  target tab, as today; a `TopicCreated` is ignored, and the topic is
+  mapped by its first message later.
+
+`Accepted::TopicCreated { thread }` is a `forum_topic_created` service
+message from the owner. It has no `text`; every other R2.4 check applies,
+the 60-second date check included. It opens the new tab at once and
+answers in the topic "tab 3: new session". One the bot made comes from the
+bot: it is dropped without counting toward "messages ignored", since the
+bot mapped the topic when `TopicMade` came back.
 
 `/tab` in a topic answers "in a topic, the topic is the tab". `/status`,
 `/help`, `/model`, `/profile` and `/update` work in any topic, about the
-tab that topic belongs to where a tab matters. The busy refusals of 6.4
-apply to that tab.
+tab that topic belongs to where a tab matters; the busy refusals of 6.4
+apply to that tab (`busy_line` also covers other tabs' work).
 
 ### 11.4 Commands in topic mode
 
-- `/new` (anywhere): a new tab and session, then `createForumTopic` named
-  "session <tab number>"; the topic is mapped and the answer carries its
-  link. When `createForumTopic` fails, the tab stays without a topic and
-  the answer says so.
-- `/resume <id>`: the session opens in a tab; if it has a topic, the answer
-  links it; if not, one is made, named after the session's title (cut to
-  128 characters), and mapped.
-- A button tapped in a topic is handled in that topic's tab. Each topic
-  keeps its own latest offer, with the clearing rules of 4.2, so a list in
-  one topic does not make another topic's list old.
+One rule for every remote path that opens a tab: it returns the tab's
+index, puts `active` back (R2.4: the remote does not move the screen), and
+moves `remote_target` only when topic mode is off.
+
+- `/new` (anywhere): a new tab and session, then
+  `Outbound::CreateTopic { chat_id, name: "session <tab number>", session }`.
+  The answer waits for the result: on `TopicMade` the topic is mapped and
+  the incoming thread is answered "tab 3: new session in its own topic:
+  <link>"; on `TopicFailed` the tab stays without a topic and the answer
+  is "tab 3: new session, without a topic; /tab 3 reaches it outside
+  topics".
+- `/resume <id>`: the session opens in a tab; when it has a topic the
+  answer links it; when not, `CreateTopic` names it after the session's
+  title, cut to 128 characters, or "session N" when the title is empty.
+- Offers (4.2) are kept one per thread, keyed by `Option<i64>`; the web
+  page uses the `None` slot. `retrying` clears every slot. An honoured tap
+  and a newer offer clear only their own slot. A tab opening or closing
+  clears only the `None` slot, the only place `/tab` buttons appear, since
+  `/tab` is refused in a topic. A tap is handled by its thread's tab.
 
 ### 11.5 Outbound in topic mode
 
 R2.5 sends the phone only the target tab's planner answers, proposals and
-milestones. In topic mode every tab mapped to a topic sends them, each into
-its own topic: `OutboundTap` gains `thread: Option<i64>`,
-`refresh_remote_taps` gives each mapped tab a tap with its thread and the
-unmapped target tab a tap without one, and `Outbound::Text` and `Choices`
-gain `thread: Option<i64>`, passed to `sendMessage` as
-`message_thread_id`. The sender merges consecutive texts only when they go
-to the same thread.
+milestones. In topic mode every tab with a topic sends them into its own
+topic:
 
-A send into a topic the owner deleted fails with HTTP 400. The sender then
-reports the thread as gone; the screen removes it from the map and sends
-the same text to the chat outside topics, once, with "the topic of tab 3
-was deleted; /new or /resume gives it a new one".
+- `OutboundTap` gains `thread: Option<i64>`. `refresh_remote_taps` gives
+  each mapped tab a Telegram-only tap with its thread, and the target tab a
+  tap without a thread, plus the web part (the web page still follows only
+  the target, `chat/mod.rs:191`). It runs again after `push_tab`,
+  `close_tab` and every change of the map.
+- `Outbound::Text` and `Choices` gain `thread: Option<i64>`. The sender
+  passes it as `message_thread_id`:
+  `send_message(chat_id, thread: Option<i64>, text, reply_markup: Option<&Value>)`.
+  It merges consecutive texts only when they go to the same thread.
+- With topic mode off, no thread is ever sent.
+
+A send into a thread that fails is retried once without the thread, so the
+text reaches the chat outside topics (this also covers topic mode turned
+off in BotFather mid-session). `UreqBot::call` maps only the description
+"message thread not found" to a new `ApiError::ThreadGone`, so no API text
+leaves the module; for that error alone the sender also sends
+`BotEvent::ThreadGone`, and the screen removes the thread from the map and
+adds "the topic of tab 3 was deleted; /resume <session id> gives it a new
+one". Any other error never unmaps a topic.
+
+`/remote topics off` sets the mode off and refreshes the taps before any
+further send, so nothing is sent with a thread after it.
+
+The `/update` result line (6.6) goes outside topics; with topic mode on it
+leaves out "your messages go to tab 1".
 
 ### 11.6 Safety
 
 Topics are part of the same private chat, so R2.4's checks are unchanged:
-the paired chat, the owner as sender, no bots, no forwards. The map holds
-thread ids, folder paths and session ids only, and is never read from a
-project. The topic link opens only for the paired user (Telegram's rule).
+the paired chat, the owner as sender, no bots, no forwards. The map holds a
+chat id, thread ids, folder paths and session ids only, is never read from
+a project, and is checked on load. The topic link opens only for the
+paired user (Telegram's rule).
 
 ### 11.7 Code
 
 - `remote/mod.rs`: `thread` on `Accepted` and `Outbound`; the
-  `TopicCreated` variant; the topic map type with its read and atomic
-  write.
-- `remote/telegram.rs`: `get_me`, `set_my_settings`,
-  `create_forum_topic` on `BotApi` (the fake gets them too);
-  `message_thread_id` in `sendMessage`; the gone-thread report.
-- `chat/remote.rs`: routing by topic (11.3), the per-topic offers, the
-  per-tab taps, `/remote topics on|off`.
+  `TopicCreated` variant; `Outbound::CreateTopic` and `Settings`;
+  `BotEvent`; a `Dropped` variant for the bot's own topic (not counted);
+  the topic map type with its checked load and atomic write.
+- `remote/telegram.rs`: `get_me`, `set_my_settings`, `create_forum_topic`
+  on `BotApi` (the fake gets them too); the thread in `sendMessage`;
+  `ApiError::ThreadGone`; the retry without a thread; the poller's `getMe`
+  and the sender's `BotEvent`s.
+- `chat/remote.rs`: the `BotEvent` channel drained first; routing by topic
+  (11.3); the per-thread offers; `handle_remote_command`, `tell_phone` and
+  `remote_offer` gain the reply thread; `/remote topics on|off`.
+- `chat/mod.rs`: `OutboundTap.thread`, `send` and `send_parts`.
+- `chat/state.rs`: the `RemoteAction` variants for `/remote topics on|off`,
+  the usage text (`state.rs:107`) and the parser (`state.rs:985-990`).
+- `chat/tabs.rs`: the open rule of 11.4; taps refreshed after `push_tab`
+  and `close_tab`.
+- `chat/remote_web.rs`: the web part stays on the target.
+- `README.md` and R2.5 of `docs/designs/remote/design_draft.md`.
 
 ### 11.8 Tests
 
-- `accept` passes the thread id; a `forum_topic_created` from the owner is
-  accepted, one from the bot or another user dropped.
-- Routing: each row of 11.3 with a fake bot and a temp map.
-- `/new` maps a created topic and links it; a failed `createForumTopic`
-  leaves the tab without one.
+- `accept`: the thread is taken only with `is_topic_message`; a
+  `forum_topic_created` from the owner is accepted, one from the bot
+  dropped uncounted, one from another user dropped, one older than 60 s
+  dropped.
+- The map: round trip, 0600, a corrupt file left alone with topics off,
+  another `chat_id` ignored, a bad session id dropped, cleared on unpair
+  and pairing, a second mapping of a thread refused.
+- Bot events: `Me` drained before an update that came with it;
+  `/remote topics on|off` parsed and the `setMySettings` payload (with
+  `callback_query_mode`); `SettingsSaved` switches the mode; a failed
+  `getMe` retried on the next turn.
+- Routing: each row of 11.3 with a fake bot and a temp map; plain text
+  outside topics refused when the target has a topic; `/tab` refused in a
+  topic; the busy refusal on the topic's tab; `open_session` failing for a
+  held session and for a gone one; `new_tab` failing.
+- `/new` answered on `TopicMade` with the link and on `TopicFailed`
+  without; `remote_target` and `active` unchanged in topic mode; the
+  `/resume` topic name cut to 128 characters, "session N" for an empty
+  title.
+- Offers: two threads' offers independent; `retrying` clears both; a tab
+  opening clears only the `None` slot.
 - Outbound: two mapped tabs send into their own threads; texts for two
-  threads are not merged; a 400 for a thread unmaps it and falls back once.
-- `getMe` with `has_topics_enabled: false` or an error keeps 26c's
-  behaviour.
+  threads not merged; topic mode off sends no thread; a failed threaded
+  send retried once without the thread; only "message thread not found"
+  unmaps; the web tap stays on the target.
 
 ### 11.9 The owner's live check
 
+0. Before slice 7: the probe of A1 and A2 with the real bot (turn topics
+   on in BotFather, write outside topics, delete a topic and send into
+   it), so 11.3 and 11.5 are built on what Telegram does.
 1. `/remote topics on` on the screen; the bot's chat shows topics.
 2. Create a topic in Telegram and write in it: a new tab opens on the
    screen and answers there.
@@ -640,9 +784,39 @@ Each slice is tested, gated and committed on its own.
 6. **`/update`:** asking first, `quit_pending`, `request_update(index,
    from_remote)`, the sender drain and wait, `wait_on_failure`, the hidden
    arguments and `result_line`.
-7. **Topics (26d):** 11.1-11.5.
+7. **Topics (26d)**, after the probe of 11.9 step 0, in three parts:
+   - 7a: the map, `BotEvent`, `getMe`, `/remote topics on|off`, inbound
+     routing (11.1-11.3);
+   - 7b: the reply thread, per-thread offers, the per-tab taps, the
+     retry without a thread and `ThreadGone` (11.3 answers, 11.4 offers,
+     11.5);
+   - 7c: topics for `/new` and `/resume` (11.4).
 
-## 13. Changes from draft 1
+## 13. Changes
+
+### From draft 2
+
+- 11.1: results from the bot come back on a `BotEvent` channel drained
+  before updates (the screen never calls the API); `getMe` retried until it
+  answers; `callback_query_mode: "default"` set with the topic settings.
+- 11.2: the map names its chat, is cleared on pairing and unpairing,
+  checks session ids, leaves a corrupt file alone, refuses a second mapping
+  of a thread, and is written through a temporary file.
+- 11.3: the thread only with `is_topic_message`; answers go into the
+  incoming thread; a tab is talked to only in its topic; failures to open
+  answered; the bot's own topic message not counted.
+- 11.4: one rule for opening tabs (`active` restored, the target moves only
+  with topics off); `/new` answers when the topic is made; offers one per
+  thread with their own clearing rules.
+- 11.5: the web page stays on the target; a failed threaded send is retried
+  without the thread; only "message thread not found" unmaps a topic.
+- 11 preamble and 11.9: A1 and A2 marked as assumptions and probed first;
+  the topic link is Bot API 10.4.
+- 2 and 12: the table grows with each slice; bare `/go` and `/tab` give
+  their usage until slice 3; slice 7 split in three.
+- 6.3: `open_session` returns the tab instead of activating it.
+
+### From draft 1
 
 - 6.6: `/update` asks before installing (`/update now`); the remote path
   returns the quit result and closes the screen through `quit_pending`
