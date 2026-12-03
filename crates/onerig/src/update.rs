@@ -157,13 +157,23 @@ pub fn install_line(root: &Path) -> String {
     )
 }
 
-pub fn restart_command(exe: &Path, sessions: &[String], config: Option<&Path>) -> Command {
+pub fn restart_command(
+    exe: &Path,
+    sessions: &[String],
+    config: Option<&Path>,
+    token: Option<&str>,
+) -> Command {
     let mut command = Command::new(exe);
     for session in sessions {
         command.args(["--session", session]);
     }
     if let Some(path) = config {
         command.arg("--config").arg(path);
+    }
+    if let Some(token) = token {
+        // The token was removed from this process environment at start, so
+        // the restarted onerig would otherwise start without it.
+        command.env(crate::remote::TOKEN_VARIABLE, token);
     }
     command
 }
@@ -259,13 +269,25 @@ fn wait_after_failure(message: &str) {
 #[cfg(unix)]
 fn restart(exe: &Path, sessions: &[String], config: Option<&Path>) -> anyhow::Result<ExitCode> {
     use std::os::unix::process::CommandExt;
-    let error = restart_command(exe, sessions, config).exec();
+    let error = restart_command(
+        exe,
+        sessions,
+        config,
+        crate::remote::telegram_token().as_deref(),
+    )
+    .exec();
     Err(anyhow::anyhow!("cannot restart onerig: {error}"))
 }
 
 #[cfg(not(unix))]
 fn restart(exe: &Path, sessions: &[String], config: Option<&Path>) -> anyhow::Result<ExitCode> {
-    let status = restart_command(exe, sessions, config).status()?;
+    let status = restart_command(
+        exe,
+        sessions,
+        config,
+        crate::remote::telegram_token().as_deref(),
+    )
+    .status()?;
     let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
     Ok(ExitCode::from(code))
 }
@@ -530,20 +552,41 @@ mod tests {
         assert_eq!(command.get_current_dir(), Some(cwd));
 
         let exe = Path::new("/home/u/.cargo/bin/onerig");
-        let restart = restart_command(exe, &["a".into(), "b".into()], Some(Path::new("/c.toml")));
+        let restart = restart_command(
+            exe,
+            &["a".into(), "b".into()],
+            Some(Path::new("/c.toml")),
+            None,
+        );
         assert_eq!(restart.get_program(), exe.as_os_str());
         assert_eq!(
             args(&restart),
             vec!["--session", "a", "--session", "b", "--config", "/c.toml"]
         );
 
-        let plain = restart_command(exe, &["a".into()], None);
+        let plain = restart_command(exe, &["a".into()], None, None);
         assert!(!args(&plain).contains(&"--config".to_string()));
+        assert_eq!(plain.get_envs().count(), 0);
 
         assert_eq!(
             install_line(root),
             "updating onerig: cargo install onerig --locked --root /home/u/.cargo"
         );
+    }
+
+    #[test]
+    fn the_restart_hands_the_telegram_token_to_the_new_onerig() {
+        let exe = Path::new("/home/u/.cargo/bin/onerig");
+        let restart = restart_command(exe, &["a".into()], None, Some("t0k3n"));
+
+        assert_eq!(
+            restart.get_envs().collect::<Vec<_>>(),
+            vec![(
+                OsStr::new("ONERIG_TELEGRAM_TOKEN"),
+                Some(OsStr::new("t0k3n"))
+            )]
+        );
+        assert_eq!(args(&restart), vec!["--session", "a"]);
     }
 
     #[test]

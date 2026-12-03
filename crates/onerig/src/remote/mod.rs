@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The environment variable that carries the bot token.
-const TOKEN_VARIABLE: &str = "ONERIG_TELEGRAM_TOKEN";
+pub(crate) const TOKEN_VARIABLE: &str = "ONERIG_TELEGRAM_TOKEN";
 
 /// How many characters one outbound message may carry. Telegram allows 4096;
 /// the lower limit leaves room for the lines a message is joined with.
