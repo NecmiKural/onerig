@@ -109,6 +109,17 @@ fn apply_finish(shared: &Shared, candidate: &Candidate<'_>, finish: &[Verdict], 
     }
 }
 
+/// Records `candidate` as the conversation's member (design section 4.2):
+/// the member whose answer goes to the harness, from the moment it starts.
+fn remember(shared: &Shared, inbound: &Inbound<'_>, candidate: &Candidate<'_>) {
+    shared.conversations().record(
+        &inbound.group.name,
+        &inbound.conversation,
+        candidate.id.clone(),
+        super::now_ms(),
+    );
+}
+
 /// What a request did, for the log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Ending {
@@ -264,17 +275,11 @@ pub(super) fn run<'a>(
                 answer,
                 ending,
             } => {
-                // The member whose answer goes to the harness is the
-                // conversation's member from now on (design section 4.2).
-                shared.conversations().record(
-                    &inbound.group.name,
-                    &inbound.conversation,
-                    candidate.id.clone(),
-                    super::now_ms(),
-                );
-                // A relayed stream (no answer here) applied them when it started.
+                // A relayed stream (no answer here) applied the kept
+                // verdicts and recorded its member when it started.
                 if let Some(answer) = answer {
                     apply_kept(shared, &kept, super::now_ms());
+                    remember(shared, inbound, candidate);
                     let request = request.take().expect("no stream took the request");
                     write_answer(request, inbound.shape, answer);
                 }
@@ -351,7 +356,18 @@ fn attempt(
             Err(unread) => unread_answer(unread),
         };
     }
-    streamed(shared, candidate, response, status, headers, request, kept)
+    streamed(
+        shared,
+        candidate,
+        response,
+        status,
+        headers,
+        request,
+        || {
+            apply_kept(shared, kept, super::now_ms());
+            remember(shared, inbound, candidate);
+        },
+    )
 }
 
 /// A non-2xx answer: failed over when its verdict says so, else passed on.
@@ -397,9 +413,10 @@ fn unread_answer(unread: Unread) -> Attempt {
 }
 
 /// A 2xx event stream: hold its first event, fail over on an error there,
-/// and otherwise relay it. A relay is this member answering, so the starred
-/// verdicts `kept` from the members before it are applied before it starts:
-/// other requests skip those members while the stream runs.
+/// and otherwise relay it. A relay is this member answering, so when it
+/// starts the starred verdicts of the members before it are applied (other
+/// requests skip those members while the stream runs) and it becomes the
+/// conversation's member.
 fn streamed(
     shared: &Shared,
     candidate: &Candidate<'_>,
@@ -407,7 +424,7 @@ fn streamed(
     status: u16,
     headers: Vec<(String, String)>,
     request: &mut Option<tiny_http::Request>,
-    kept: &[(&Candidate<'_>, Verdict)],
+    starting: impl FnOnce(),
 ) -> Attempt {
     let api = candidate.upstream.api;
     let upstream = candidate.upstream.name.clone();
@@ -442,7 +459,7 @@ fn streamed(
         },
         Held::Full(held) => held,
     };
-    apply_kept(shared, kept, super::now_ms());
+    starting();
     relay_stream(
         shared,
         candidate,

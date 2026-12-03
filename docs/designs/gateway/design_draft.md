@@ -192,9 +192,12 @@ members = [{ upstream = "deepseek", model = "deepseek-chat" }]
   is tried first when it is ready. When its member fails or is not ready,
   the request goes to the other ready members in the listed order (4.4),
   and the member whose answer goes to the harness becomes the
-  conversation's member and stays so. A request that ends with the group
-  out, or with the last answer passed on because every member failed
-  starred, leaves the conversation's member as it was.
+  conversation's member and stays so. It becomes so when that answer
+  starts: for a stream, when its relay starts, so a request of the same
+  conversation made while the stream runs follows it. A request that
+  ends with the group out, or with the last answer passed on because
+  every member failed starred, leaves the conversation's member as it
+  was.
 - The map from conversation to member lives in memory, per group (Claude
   Code sends one session to two groups, its main and its small model): at
   most 10,000 entries, an entry unused for 24 hours is dropped, and when
