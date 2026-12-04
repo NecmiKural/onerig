@@ -183,6 +183,76 @@ fn launch_on_a_taken_port_is_one() {
     assert!(message.starts_with("cannot listen on"), "{message}");
 }
 
+fn empty_config() -> GatewayConfig {
+    GatewayConfig {
+        listen: "127.0.0.1:0".into(),
+        upstreams: BTreeMap::new(),
+        groups: BTreeMap::new(),
+    }
+}
+
+fn no_keys() -> Keys {
+    Keys {
+        by_env: BTreeMap::new(),
+        disabled: Vec::new(),
+    }
+}
+
+#[test]
+fn a_start_whose_status_thread_cannot_start_leaves_no_status_file() {
+    let home = tempfile::tempdir().unwrap();
+
+    let error = start_spawning(
+        empty_config(),
+        no_keys(),
+        home.path(),
+        Limits::default(),
+        |name, work| {
+            if name == "onerig-gateway-status" {
+                Err(std::io::Error::other("no thread"))
+            } else {
+                spawn_named(name, work)
+            }
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(error.to_string(), "no thread");
+    assert!(!onerig_core::gateway::status_path(home.path()).exists());
+}
+
+#[test]
+fn a_start_whose_accept_thread_cannot_start_stops_the_status_thread() {
+    let home = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        status_every: Duration::from_millis(10),
+        ..Limits::default()
+    };
+
+    let error = start_spawning(
+        empty_config(),
+        no_keys(),
+        home.path(),
+        limits,
+        |name, work| {
+            if name == "onerig-gateway-accept" {
+                Err(std::io::Error::other("no thread"))
+            } else {
+                spawn_named(name, work)
+            }
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(error.to_string(), "no thread");
+    let status = onerig_core::gateway::status_path(home.path());
+    assert!(!status.exists());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!status.exists());
+}
+
 #[test]
 fn finish_prints_an_error_and_gives_its_code_without_waiting() {
     let code = finish(Err((2, "x".to_string())), |_| {
@@ -271,6 +341,23 @@ impl Read for Scripted {
     }
 }
 
+/// Copies `steps` through `copy_rest`, giving the end and the bytes written.
+fn copied(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> (StreamEnd, Vec<u8>) {
+    let mut reader = Scripted::new(steps);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    (end, writer)
+}
+
+/// `copied` on a stream that sends `event` and then fails to read.
+fn copied_then_reset(event: &[u8]) -> (StreamEnd, Vec<u8>) {
+    copied(vec![
+        Ok(event.to_vec()),
+        Err(std::io::ErrorKind::ConnectionReset),
+    ])
+}
+
 /// A `Write` whose every write and flush fails as a broken pipe.
 struct Broken;
 
@@ -298,30 +385,26 @@ fn chunked_event(event: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn copy_rest_after_a_final_event_and_a_read_error_is_streamed() {
-    let event = b"event: message_stop\ndata: {}\n\n".to_vec();
-    let mut reader = Scripted::new(vec![
-        Ok(event.clone()),
-        Err(std::io::ErrorKind::ConnectionReset),
-    ]);
-    let mut writer = Vec::new();
-    let mut tracker = sse::Tracker::new(Api::Messages);
+fn copy_rest_after_a_read_error_is_streamed_only_after_the_last_event() {
+    let last = b"event: message_stop\ndata: {}\n\n".to_vec();
+    let ordinary = b"event: message_start\ndata: {}\n\n".to_vec();
 
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
-
-    assert_eq!(end, StreamEnd::Streamed);
-    assert_eq!(writer, chunk(&event));
+    assert_eq!(
+        copied_then_reset(&last),
+        (StreamEnd::Streamed, chunk(&last))
+    );
+    assert_eq!(
+        copied_then_reset(&ordinary),
+        (StreamEnd::EndedEarly, chunked_event(&ordinary))
+    );
 }
 
 #[test]
 fn copy_rest_with_a_one_byte_first_read_is_streamed() {
     let first = b"e".to_vec();
     let rest = b"vent: message_stop\ndata: {}\n\n".to_vec();
-    let mut reader = Scripted::new(vec![Ok(first.clone()), Ok(rest.clone())]);
-    let mut writer = Vec::new();
-    let mut tracker = sse::Tracker::new(Api::Messages);
 
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    let (end, writer) = copied(vec![Ok(first.clone()), Ok(rest.clone())]);
 
     let mut expected = chunk(&first);
     expected.extend_from_slice(&chunk(&rest));
@@ -330,29 +413,10 @@ fn copy_rest_with_a_one_byte_first_read_is_streamed() {
 }
 
 #[test]
-fn copy_rest_after_an_ordinary_event_and_a_read_error_ends_early() {
-    let event = b"event: message_start\ndata: {}\n\n".to_vec();
-    let mut reader = Scripted::new(vec![
-        Ok(event.clone()),
-        Err(std::io::ErrorKind::ConnectionReset),
-    ]);
-    let mut writer = Vec::new();
-    let mut tracker = sse::Tracker::new(Api::Messages);
-
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
-
-    assert_eq!(end, StreamEnd::EndedEarly);
-    assert_eq!(writer, chunked_event(&event));
-}
-
-#[test]
 fn copy_rest_after_an_ordinary_event_and_a_body_end_ends_early() {
     let event = b"event: message_start\ndata: {}\n\n".to_vec();
-    let mut reader = Scripted::new(vec![Ok(event.clone())]);
-    let mut writer = Vec::new();
-    let mut tracker = sse::Tracker::new(Api::Messages);
 
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    let (end, writer) = copied(vec![Ok(event.clone())]);
 
     assert_eq!(end, StreamEnd::EndedEarly);
     assert_eq!(writer, chunked_event(&event));

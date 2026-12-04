@@ -143,6 +143,18 @@ impl Drop for InFlight<'_> {
     }
 }
 
+/// How one thread is started. Tests pass their own so they can make a named
+/// thread fail to start; the server itself uses `spawn_named`.
+type Spawn = fn(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>;
+
+/// Starts one named thread: the name shows up in a panic message, and the
+/// handle lets the server wait for the thread when it stops.
+fn spawn_named(name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(work)
+}
+
 /// Makes the token, one agent per upstream, binds the listen address and
 /// starts accepting requests.
 pub fn start(
@@ -150,6 +162,19 @@ pub fn start(
     keys: Keys,
     data_home: &Path,
     limits: Limits,
+) -> std::io::Result<Running> {
+    start_spawning(config, keys, data_home, limits, spawn_named)
+}
+
+/// `start`, but with the way threads are started passed in. A start that
+/// fails after the status file is written stops the running value first, so
+/// it leaves no status file behind (design section 6).
+fn start_spawning(
+    config: GatewayConfig,
+    keys: Keys,
+    data_home: &Path,
+    limits: Limits,
+    spawn: Spawn,
 ) -> std::io::Result<Running> {
     let token = crate::token::ensure_token(data_home)?;
     let mut agents = BTreeMap::new();
@@ -184,31 +209,54 @@ pub fn start(
         data_home: data_home.to_path_buf(),
         ticks,
     });
-    write_status_file(&shared);
-    let status_thread = std::thread::Builder::new()
-        .name("onerig-gateway-status".into())
-        .spawn({
-            let shared = Arc::clone(&shared);
-            move || status_loop(shared, tick_receiver)
-        })?;
     let server = Arc::new(server);
-    let accepting = Arc::clone(&server);
-    let thread = std::thread::Builder::new()
-        .name("onerig-gateway-accept".into())
-        .spawn(move || {
-            while let Ok(request) = accepting.recv() {
-                let shared = Arc::clone(&shared);
-                std::thread::spawn(move || handle(shared, request));
-            }
-        })?;
-    Ok(Running {
+    let mut running = Running {
         listen,
         server,
-        thread: Some(thread),
-        status_thread: Some(status_thread),
+        thread: None,
+        status_thread: None,
         ticks: running_ticks,
         data_home: data_home.to_path_buf(),
-    })
+    };
+    write_status_file(&shared);
+    if let Err(error) = start_threads(&mut running, shared, tick_receiver, spawn) {
+        running.stop();
+        return Err(error);
+    }
+    Ok(running)
+}
+
+/// Starts the status thread and then the accept thread, keeping both handles
+/// in `running`. A thread that cannot start leaves the status file behind
+/// until the caller stops `running`, which removes it (design section 6).
+fn start_threads(
+    running: &mut Running,
+    shared: Arc<Shared>,
+    tick_receiver: Receiver<Tick>,
+    spawn: Spawn,
+) -> std::io::Result<()> {
+    let status_shared = Arc::clone(&shared);
+    let status_thread = spawn(
+        "onerig-gateway-status",
+        Box::new(move || status_loop(status_shared, tick_receiver)),
+    )?;
+    running.status_thread = Some(status_thread);
+    let accepting = Arc::clone(&running.server);
+    let thread = spawn(
+        "onerig-gateway-accept",
+        Box::new(move || accept_loop(&accepting, shared)),
+    )?;
+    running.thread = Some(thread);
+    Ok(())
+}
+
+/// Takes requests from the server until it is unblocked, handling each one
+/// on its own thread so a slow upstream does not hold the others back.
+fn accept_loop(server: &tiny_http::Server, shared: Arc<Shared>) {
+    while let Ok(request) = server.recv() {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || handle(shared, request));
+    }
 }
 
 /// Rewrites the status file when a state changes or `status_every` passes,
