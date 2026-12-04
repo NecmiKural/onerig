@@ -1,10 +1,19 @@
 # Status: where the work stands
 
-Last updated 2026-12-03 (v0.2.8). Update this file in the same
+Last updated 2026-12-05 (v0.2.9). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.9 is on crates.io (`onerig`, `onerig-core`, and the new
+  `onerig-gateway`), adding the optional gateway companion (31a, 31b: a
+  loopback gateway that passes the three model APIs through, tries a group's
+  members before the first event, keeps a conversation on its member, writes
+  the status file and attempt log, and reports `status`; onerig's selection,
+  panel and `doctor` read its groups, and `onerig gateway` runs it) and
+  phone commands with a menu and one Telegram topic per session (26c, 26d:
+  `/help`, `/new`, `/resume`, `/model`, `/profile` and `/update` with
+  choices as buttons, and each tab answering in its own topic).
 - onerig 0.2.8 is on crates.io (`onerig`, `onerig-core`), adding lanes
   behind a model gateway on this computer for `claude`, `codex` and
   `opencode` (steps 28 to 28d), remote control from a phone through a
@@ -146,7 +155,8 @@ on port 4141, then delete the clone).
 - Throwaway work (toy repositories, mutation copies) goes under `target/`,
   which git ignores.
 - Publishing: bump `version` in the root `Cargo.toml` and the `onerig-core`
-  dependency version in `crates/onerig/Cargo.toml`, commit, then
+  dependency version in `crates/onerig/Cargo.toml` and
+  `crates/onerig-gateway/Cargo.toml`, commit, then
   `cargo publish --workspace` (the owner's crates.io login is on the
   machine). If a dry run compiles against a stale `onerig-core`, run
   `cargo clean -p onerig-core` and retry.
