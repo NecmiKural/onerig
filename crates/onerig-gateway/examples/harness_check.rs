@@ -1563,17 +1563,23 @@ mod tests {
 
         let text = summary(&args, Api::Chat, "9.9.9", &result, &[], Path::new("/data"));
 
+        // Joined, not written out, so the separators match on Windows too.
+        let log = Path::new("/data")
+            .join("onerig")
+            .join("gateway")
+            .join("log.jsonl");
+        let output = Path::new("/tmp/check").join("harness.log");
         for line in [
-            "harness: opencode 9.9.9",
-            "case: cut",
-            "api: chat",
-            "job: 2.0 s",
-            "outcome: Done",
-            "upstream requests: 0",
-            "gateway log: /data/onerig/gateway/log.jsonl",
-            "harness output: /tmp/check/harness.log",
+            "harness: opencode 9.9.9".to_string(),
+            "case: cut".to_string(),
+            "api: chat".to_string(),
+            "job: 2.0 s".to_string(),
+            "outcome: Done".to_string(),
+            "upstream requests: 0".to_string(),
+            format!("gateway log: {}", log.display()),
+            format!("harness output: {}", output.display()),
         ] {
-            assert!(text.contains(line), "missing {line:?} in {text:?}");
+            assert!(text.contains(&line), "missing {line:?} in {text:?}");
         }
     }
 
