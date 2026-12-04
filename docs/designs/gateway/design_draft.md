@@ -260,7 +260,9 @@ members = [{ upstream = "deepseek", model = "deepseek-chat" }]
   own shape, then the terminator:
   - Messages: `event: error` with
     `{"type":"error","error":{"type":"overloaded_error","message":"onerig-gateway: the stream from <member> ended early"}}`.
-    Claude Code retries an `overloaded_error`.
+    Claude Code 2.1.336 retries the request at once without streaming
+    (harness check, section 12), and the gateway sends that retry to the
+    next ready member.
   - Responses: `event: response.failed` with a `response` whose `status`
     is `failed` and whose `error` says the same.
   - Chat: `data: {"error":{"message":"…","type":"server_error"}}`.
@@ -326,10 +328,13 @@ limit. So:
   about three minutes on retries.
 - The 401 always carries `x-should-retry: false`.
 
-Codex and OpenCode were not checked; the harness check of section 12 shows
-how they treat these answers, since OpenCode may retry with no limit, which
-would turn a group-out 429 into an onerig idle `Timeout` instead of
-`Quota`. If so, 31a adds what that check finds to the answers.
+The harness check of section 12 confirmed this for Claude Code 2.1.336 and
+OpenCode 2.4.1, so the answers stay as they are. With `x-should-retry:
+false` both fail at once and onerig records `Quota`. With a `retry-after`
+within 60 s both wait that long, retry ten times and then fail with
+`Quota` (Claude Code after 275 s, OpenCode after 205 s). Both print a line
+before each wait, so onerig's idle limit does not fire: OpenCode does not
+retry without limit. Codex is still to be checked on the owner's computer.
 
 ## 5. The token and the endpoint record
 
@@ -649,6 +654,29 @@ Each fake is scripted per request (status, headers, events, pauses, a cut).
     It records what each harness prints, how long it retries and how
     onerig classifies the failure, and adds those as fixtures. Claude Code
     can be checked in the cloud; the others need the owner's computer.
+
+    **Done for Claude Code and OpenCode** (2026-12-04, in the cloud, where
+    OpenCode is installed too); Codex is left for the owner's computer:
+    `cargo run -p onerig-gateway --example harness_check -- --harness codex
+    --case <case>`, for each case. The example starts the fake upstream
+    (two members) and the gateway, runs one worker job through onerig's own
+    adapter, and writes the harness output, the upstream requests and a
+    summary under `target/harness-check/<harness>-<case>/`. A fourth case,
+    `out-soon`, checks the short wait of 4.5. The fixtures are under
+    `crates/onerig-core/tests/fixtures/` (`gateway-*.jsonl`, with their
+    README), and onerig-core's tests pin how each is classified:
+
+    | Case | Claude Code 2.1.336 | OpenCode 2.4.1 |
+    |------|---------------------|----------------|
+    | every member out (`x-should-retry: false`) | fails at once, `Quota` | fails at once, `Quota` |
+    | out, renewing within 60 s (`retry-after`) | 10 retries, `Quota` after 275 s | 10 retries, `Quota` after 205 s |
+    | stream cut after its first events | retried at once without streaming, answered by the other member: `Done` | stream retried; the cut members cool and the group-out 429 follows: `Quota` after 116 s |
+    | 200 whose first event is an error | streamed twice, then non-streamed with 7 retries of the 529: `Unknown` after 79 s | 10 retries: `Unknown` after 91 s |
+
+    Found and fixed: a Chat first event of OpenAI's type `server_error` was
+    relayed instead of failing over (4.4). An overloaded group ends as
+    `Unknown`, as the codex adapter already decides for a 503: onerig
+    retries the lane once, then moves on.
   - **The owner's live run**, with the go-ahead for that run: one task on a
     `claude` lane on the `deepseek-claude` group (DeepSeek's
     Anthropic-compatible endpoint) and one on an `opencode` lane on the
