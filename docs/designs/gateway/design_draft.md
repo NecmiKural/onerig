@@ -434,6 +434,10 @@ write comes within 10 s anyway.
   endpoint record and the status file once per decision
   (`gateway::View`), and `quota::current_for_lane` gives a lane on our
   gateway its group's report, never its pool's report from `quota.json`.
+  A lane is on our gateway when its harness sends our token (`claude`,
+  `codex`, `opencode`) and its `base_url` is the gateway; a `pi` lane at the
+  same address sends none, is refused by the gateway, and keeps its pool's
+  report.
 
   Rate-limit headers (requests and tokens per minute) are not quota and
   are not reported; `smart` and `pace` would otherwise always prefer a

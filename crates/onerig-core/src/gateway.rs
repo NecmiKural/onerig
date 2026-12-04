@@ -143,8 +143,12 @@ impl View {
         }
     }
 
-    /// Whether the lane's `base_url` is this gateway.
+    /// Whether the lane uses this gateway: its harness sends our token and
+    /// its `base_url` is this gateway.
     pub fn is_ours(&self, lane: &crate::config::Lane) -> bool {
+        if !sends_token(lane.harness) {
+            return false;
+        }
         let Some(base_url) = lane.base_url.as_deref() else {
             return false;
         };
@@ -244,6 +248,17 @@ impl View {
         }
         lines
     }
+}
+
+/// The harnesses whose adapters send our token (`lane_key`). A `pi` lane at
+/// the same address sends none, so the gateway refuses it and its group says
+/// nothing about it.
+fn sends_token(harness: crate::config::HarnessKind) -> bool {
+    use crate::config::HarnessKind;
+    matches!(
+        harness,
+        HarnessKind::Claude | HarnessKind::Codex | HarnessKind::OpenCode
+    )
 }
 
 /// A member is ready at `now_ms` when it is Ready, or Cooling with an `until`
@@ -862,6 +877,40 @@ mod tests {
 
         assert_eq!(view.group(&no_url), None);
         assert_eq!(view.group(&lane), fresh.groups.get("claude-api"));
+    }
+
+    #[test]
+    fn only_a_harness_that_sends_our_token_uses_our_gateway() {
+        let view = View {
+            endpoint: Some(record(DEFAULT_LISTEN)),
+            status: None,
+        };
+        let ours = lane(Some("http://127.0.0.1:4610"));
+
+        for harness in [
+            crate::config::HarnessKind::Claude,
+            crate::config::HarnessKind::Codex,
+            crate::config::HarnessKind::OpenCode,
+        ] {
+            let lane = crate::config::Lane {
+                harness,
+                ..ours.clone()
+            };
+            assert!(view.is_ours(&lane), "{harness:?}");
+        }
+        for harness in [
+            crate::config::HarnessKind::Pi,
+            crate::config::HarnessKind::Agy,
+            crate::config::HarnessKind::Command,
+            crate::config::HarnessKind::Fake,
+        ] {
+            let lane = crate::config::Lane {
+                harness,
+                ..ours.clone()
+            };
+            assert!(!view.is_ours(&lane), "{harness:?}");
+            assert_eq!(view.panel_text(&lane, 0), None, "{harness:?}");
+        }
     }
 
     fn gateway_lane(model: Option<&str>) -> crate::config::Lane {
