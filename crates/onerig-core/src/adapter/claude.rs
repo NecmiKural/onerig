@@ -502,6 +502,13 @@ mod tests {
 
     const PLAN: &str = include_str!("../../tests/fixtures/claude/plan.jsonl");
     const REVIEW: &str = include_str!("../../tests/fixtures/claude/review.jsonl");
+    const GATEWAY_GROUP_OUT: &str =
+        include_str!("../../tests/fixtures/claude/gateway-group-out.jsonl");
+    const GATEWAY_OUT_SOON: &str =
+        include_str!("../../tests/fixtures/claude/gateway-out-soon.jsonl");
+    const GATEWAY_CUT: &str = include_str!("../../tests/fixtures/claude/gateway-cut.jsonl");
+    const GATEWAY_FIRST_ERROR: &str =
+        include_str!("../../tests/fixtures/claude/gateway-first-error.jsonl");
 
     fn claude() -> Claude {
         Claude::new(
@@ -769,6 +776,13 @@ mod tests {
             exit_code: Some(0),
             stdout: lines.lines().map(str::to_string).collect(),
             stderr_tail: String::new(),
+        }
+    }
+
+    fn output_with_exit(lines: &str, exit_code: i32) -> Output {
+        Output {
+            exit_code: Some(exit_code),
+            ..output(lines)
         }
     }
 
@@ -1105,6 +1119,54 @@ mod tests {
                 structured: None
             }
         );
+    }
+
+    #[test]
+    fn the_harness_check_runs_through_the_gateway_are_classified_as_recorded() {
+        // The fixtures come from crates/onerig-gateway/examples/harness_check.rs.
+        let adapter = gateway();
+        // `None` is the cut run, which finishes with a plain answer.
+        let cases = [
+            (
+                "gateway-group-out",
+                GATEWAY_GROUP_OUT,
+                1,
+                Some(FailureKind::Quota),
+            ),
+            (
+                "gateway-out-soon",
+                GATEWAY_OUT_SOON,
+                1,
+                Some(FailureKind::Quota),
+            ),
+            ("gateway-cut", GATEWAY_CUT, 0, None),
+            (
+                "gateway-first-error",
+                GATEWAY_FIRST_ERROR,
+                1,
+                Some(FailureKind::Unknown),
+            ),
+        ];
+        for (name, lines, exit_code, kind) in cases {
+            let outcome = adapter.outcome(
+                &job(Role::Worker, None),
+                &output_with_exit(lines, exit_code),
+            );
+            match kind {
+                Some(kind) => assert!(
+                    matches!(outcome, Outcome::Failed { kind: actual, .. } if actual == kind),
+                    "{name}: {outcome:?}"
+                ),
+                None => assert_eq!(
+                    outcome,
+                    Outcome::Done {
+                        text: "ok".into(),
+                        structured: None
+                    },
+                    "{name}"
+                ),
+            }
+        }
     }
 
     #[test]

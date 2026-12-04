@@ -427,6 +427,13 @@ mod tests {
 
     const TASK: &str = include_str!("../../tests/fixtures/opencode/task.jsonl");
     const ERROR: &str = include_str!("../../tests/fixtures/opencode/error.jsonl");
+    const GATEWAY_GROUP_OUT: &str =
+        include_str!("../../tests/fixtures/opencode/gateway-group-out.jsonl");
+    const GATEWAY_OUT_SOON: &str =
+        include_str!("../../tests/fixtures/opencode/gateway-out-soon.jsonl");
+    const GATEWAY_CUT: &str = include_str!("../../tests/fixtures/opencode/gateway-cut.jsonl");
+    const GATEWAY_FIRST_ERROR: &str =
+        include_str!("../../tests/fixtures/opencode/gateway-first-error.jsonl");
 
     fn opencode_with(model: &str) -> OpenCode {
         OpenCode::new(
@@ -852,6 +859,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_harness_check_runs_through_the_gateway_are_classified_as_recorded() {
+        // The fixtures come from crates/onerig-gateway/examples/harness_check.rs.
+        let adapter = gateway();
+        let cases = [
+            (
+                "gateway-group-out",
+                GATEWAY_GROUP_OUT,
+                1,
+                FailureKind::Quota,
+            ),
+            ("gateway-out-soon", GATEWAY_OUT_SOON, 1, FailureKind::Quota),
+            ("gateway-cut", GATEWAY_CUT, 1, FailureKind::Quota),
+            (
+                "gateway-first-error",
+                GATEWAY_FIRST_ERROR,
+                1,
+                FailureKind::Unknown,
+            ),
+        ];
+        for (name, lines, exit_code, kind) in cases {
+            let outcome = adapter.outcome(&job(Role::Worker, None), &out(lines, Some(exit_code)));
+            assert!(
+                matches!(outcome, Outcome::Failed { kind: actual, .. } if actual == kind),
+                "{name}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

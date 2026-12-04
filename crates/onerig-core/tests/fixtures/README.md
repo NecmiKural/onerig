@@ -57,3 +57,42 @@ Notes for the adapters:
   `rawStopReason: "tool_calls"`, the last turn with `"stop"`/`"stop"`, and
   every `message_end` carries `thinkingLevel` (`"off"`) and zero usage,
   because the lane's `compat` sets `supportsUsageInStreaming` false.
+
+## Through the gateway (the harness check)
+
+Captured on 2026-12-04 with the gateway's harness check (design
+`docs/designs/gateway/design_draft.md` section 12), which runs one worker job
+the way onerig runs it, through `onerig-gateway`, to a scripted fake
+upstream with two members and no real key:
+
+```bash
+cargo run -p onerig-gateway --example harness_check -- --harness <claude|opencode> --case <case>
+```
+
+Each run had a clean environment (only `PATH`, a fresh `HOME`, and
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Only the harness's stdout is
+kept; the worktree is `/work` and Claude's `init` lists of commands, skills,
+agents and plugins are emptied.
+
+| File | Case | What happened | onerig |
+|------|------|---------------|--------|
+| `claude/gateway-group-out.jsonl` | `out`: every member answers 429 with `retry-after: 3600`, so the gateway answers the group-out 429 with `x-should-retry: false` | Claude Code 2.1.336 fails at once (0.5 s), exit 1 | `Quota` |
+| `claude/gateway-out-soon.jsonl` | `out-soon`: the same with `retry-after: 20`, so the group-out 429 carries `retry-after` | ten `api_retry` lines, 22 to 37 s apart, then failure after 275 s, exit 1 | `Quota` |
+| `claude/gateway-cut.jsonl` | `cut`: a streamed answer ends after its first events; a non-streamed one is answered whole | the gateway ends the stream with `overloaded_error`; Claude Code retries at once without streaming, the gateway sends that to the other member, and the job ends with "ok", exit 0 | `Done` |
+| `claude/gateway-first-error.jsonl` | `first-error`: a streamed answer starts with `overloaded_error`; a non-streamed one gets 529 | two streamed retries, then one non-streamed request and seven retries of it with growing waits (`api_retry`), failure after 79 s, exit 1 | `Unknown` |
+| `opencode/gateway-group-out.jsonl` | `out` | OpenCode 2.4.1 fails at once (2.6 s), exit 1 | `Quota` |
+| `opencode/gateway-out-soon.jsonl` | `out-soon` | ten `retry` events 20 s apart, then failure after 205 s, exit 1 | `Quota` |
+| `opencode/gateway-cut.jsonl` | `cut` | OpenCode retries the stream; each cut cools a member for 30 s, so the next retry often meets the group-out 429; ten `retry` events, failure after 116 s, exit 1 | `Quota` |
+| `opencode/gateway-first-error.jsonl` | `first-error` (a Chat `data:` error of type `server_error`) | the gateway tries both members and passes the last answer on; ten `retry` events with growing waits, failure after 91 s, exit 1 | `Unknown` |
+
+Notes for the adapters:
+
+- Both harnesses print a line before every wait (`system`/`api_retry` from
+  Claude Code, `retry` from OpenCode), so a wait of up to 60 s never trips
+  onerig's idle limit.
+- OpenCode sends a second request in parallel (most likely its session
+  title, which goes to the small model), so its runs show two
+  conversations in the gateway's log.
+- An overloaded upstream ends as `Unknown` on purpose: the gateway treats
+  it as a starred row (the request may be at fault), and onerig retries the
+  lane once before it moves on.
