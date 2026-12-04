@@ -4,14 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use onerig_core::gateway::{GroupStatus, MemberState, MemberStatus, Status};
+use onerig_core::gateway::{GroupStatus, MemberState, MemberStatus, Status, read_fresh_status};
 
 use crate::config::{GatewayConfig, Keys};
 use crate::state::{self, MemberId, States};
-
-/// A status file not updated for this long means the gateway is not running
-/// (design section 6).
-const FRESH_MS: u64 = 30_000;
 
 /// What the running gateway reports: every group and member in listed order,
 /// with each member's state at `now_ms`.
@@ -130,9 +126,9 @@ fn render(cells: &[String; 6], widths: &[usize; 6]) -> String {
 /// word that the gateway is not running, with the exit code to give.
 pub fn report(data_home: &Path, now_ms: u64) -> (u8, String) {
     let path = onerig_core::gateway::status_path(data_home);
-    match onerig_core::gateway::read_status(data_home) {
-        Some(status) if status.updated_at.saturating_add(FRESH_MS) > now_ms => (0, table(&status)),
-        _ => (
+    match read_fresh_status(data_home, now_ms) {
+        Some(status) => (0, table(&status)),
+        None => (
             1,
             format!(
                 "onerig-gateway is not running (no fresh status file at {})",

@@ -62,6 +62,7 @@ impl Machine<'_> {
 
     fn select(&mut self) -> Selected {
         let now = self.now();
+        let gateway = crate::gateway::View::read(&self.data_home, now);
         let store = crate::quota::QuotaStore::read(&self.data_home);
         // An owner's task pinned to a lane never falls back to another one.
         let pinned = self.task().and_then(|task| task.lane.clone());
@@ -79,7 +80,7 @@ impl Machine<'_> {
                 };
                 let (quota, seen_at) = match live {
                     Some(report) => (Some(report), None),
-                    None => match store.current_seen(&crate::quota::pool_key(lane), now) {
+                    None => match crate::quota::current_for_lane(lane, &store, &gateway, now) {
                         Some((report, seen_at)) => (Some(report), Some(seen_at)),
                         None => (None, None),
                     },

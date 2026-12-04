@@ -116,6 +116,80 @@ pub fn read_status(data_home: &Path) -> Option<Status> {
     (status.v == 1).then_some(status)
 }
 
+/// A status file not updated for this long means the gateway is not running
+/// (design section 6).
+pub const FRESH_MS: u64 = 30_000;
+
+/// Reads the status file, kept only while it is fresh enough to trust.
+pub fn read_fresh_status(data_home: &Path, now_ms: u64) -> Option<Status> {
+    let status = read_status(data_home)?;
+    (status.updated_at.saturating_add(FRESH_MS) > now_ms).then_some(status)
+}
+
+/// What onerig reads of its gateway once per decision: where it listens and,
+/// while it runs, what it reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct View {
+    pub endpoint: Option<EndpointRecord>,
+    pub status: Option<Status>,
+}
+
+impl View {
+    /// Reads the endpoint record and the fresh status file.
+    pub fn read(data_home: &Path, now_ms: u64) -> View {
+        View {
+            endpoint: read_endpoint(data_home),
+            status: read_fresh_status(data_home, now_ms),
+        }
+    }
+
+    /// Whether the lane's `base_url` is this gateway.
+    pub fn is_ours(&self, lane: &crate::config::Lane) -> bool {
+        let Some(base_url) = lane.base_url.as_deref() else {
+            return false;
+        };
+        let Some(record) = &self.endpoint else {
+            return false;
+        };
+        is_ours(base_url, record)
+    }
+
+    /// The lane's group in the fresh status, found by the lane model, or
+    /// `None` when the lane is not ours, has no model, or the group is absent.
+    pub fn group(&self, lane: &crate::config::Lane) -> Option<&GroupStatus> {
+        if !self.is_ours(lane) {
+            return None;
+        }
+        let model = lane.model.as_deref()?;
+        self.status.as_ref()?.groups.get(model)
+    }
+}
+
+/// A member is ready at `now_ms` when it is Ready, or Cooling with an `until`
+/// that is `<= now_ms`: the gateway tries it again then.
+fn is_ready(member: &MemberStatus, now_ms: u64) -> bool {
+    match member.state {
+        MemberState::Ready => true,
+        MemberState::Cooling => member.until.is_some_and(|until| until <= now_ms),
+        MemberState::Spent | MemberState::Refused => false,
+    }
+}
+
+/// The group report of design section 6: all of the quota while any member is
+/// ready, none of it until the soonest cooling member is tried again.
+pub fn group_report(group: &GroupStatus, now_ms: u64) -> crate::runner::QuotaReport {
+    let ready = group.members.iter().any(|member| is_ready(member, now_ms));
+    // Only a cooling member has an `until`; a spent key's `retry_at` is when
+    // it is tried again, not a renewal, so it is no reset.
+    let soonest = group.members.iter().filter_map(|member| member.until).min();
+    crate::runner::QuotaReport {
+        remaining_fraction: if ready { 1.0 } else { 0.0 },
+        reset_at: if ready { None } else { soonest },
+        window: None,
+        overage: false,
+    }
+}
+
 pub fn is_ours(base_url: &str, endpoint: &EndpointRecord) -> bool {
     let Some((record_family, record_port)) = listen_address(&endpoint.listen) else {
         return false;
@@ -508,5 +582,177 @@ mod tests {
 
         assert_eq!(result.unwrap_err().to_string(), "locked");
         assert_eq!(calls.get(), 3);
+    }
+
+    fn member(
+        name: &str,
+        state: MemberState,
+        until: Option<u64>,
+        retry_at: Option<u64>,
+    ) -> MemberStatus {
+        MemberStatus {
+            name: name.into(),
+            vendor: "api.anthropic.com".into(),
+            state,
+            until,
+            retry_at,
+            reason: None,
+        }
+    }
+
+    fn group(members: Vec<MemberStatus>) -> GroupStatus {
+        GroupStatus {
+            api: "messages".into(),
+            members,
+        }
+    }
+
+    #[test]
+    fn a_group_with_a_ready_member_reports_all_of_its_quota_and_no_reset() {
+        let now = 10_000;
+        let group = group(vec![
+            member("ready", MemberState::Ready, None, None),
+            member("cooling", MemberState::Cooling, Some(now + 5_000), None),
+        ]);
+
+        let report = group_report(&group, now);
+
+        assert_eq!(report.remaining_fraction, 1.0);
+        assert_eq!(report.reset_at, None);
+        assert_eq!(report.window, None);
+        assert!(!report.overage);
+    }
+
+    #[test]
+    fn a_cooling_member_whose_until_has_come_counts_as_ready() {
+        let now = 10_000;
+        let group = group(vec![member(
+            "cooling",
+            MemberState::Cooling,
+            Some(now),
+            None,
+        )]);
+
+        let report = group_report(&group, now);
+
+        assert_eq!(report.remaining_fraction, 1.0);
+        assert_eq!(report.reset_at, None);
+    }
+
+    #[test]
+    fn a_group_with_no_ready_member_reports_none_left_until_its_soonest_cooling_member() {
+        let now = 10_000;
+        let group = group(vec![
+            member(
+                "cooling-soon",
+                MemberState::Cooling,
+                Some(now + 20_000),
+                None,
+            ),
+            member(
+                "cooling-late",
+                MemberState::Cooling,
+                Some(now + 30_000),
+                None,
+            ),
+            member("spent", MemberState::Spent, None, Some(now + 15_000)),
+        ]);
+
+        let report = group_report(&group, now);
+
+        assert_eq!(report.remaining_fraction, 0.0);
+        assert_eq!(report.reset_at, Some(now + 20_000));
+        assert_eq!(report.window, None);
+        assert!(!report.overage);
+    }
+
+    #[test]
+    fn only_spent_and_refused_members_give_no_quota_and_no_reset() {
+        let now = 10_000;
+        let group = group(vec![
+            member("spent", MemberState::Spent, None, Some(now + 1_000)),
+            member("refused", MemberState::Refused, None, None),
+        ]);
+
+        let report = group_report(&group, now);
+
+        assert_eq!(report.remaining_fraction, 0.0);
+        assert_eq!(report.reset_at, None);
+    }
+
+    #[test]
+    fn a_member_cooling_until_a_restart_gives_no_quota_and_no_reset() {
+        let now = 10_000;
+        let group = group(vec![member("cooling", MemberState::Cooling, None, None)]);
+
+        let report = group_report(&group, now);
+
+        assert_eq!(report.remaining_fraction, 0.0);
+        assert_eq!(report.reset_at, None);
+    }
+
+    #[test]
+    fn read_fresh_status_drops_a_file_exactly_fresh_ms_old_and_keeps_a_younger_one() {
+        let home = home();
+        let status = status();
+        write_status(home.path(), &status).unwrap();
+        let updated_at = status.updated_at;
+
+        assert_eq!(read_fresh_status(home.path(), updated_at + FRESH_MS), None);
+        assert_eq!(
+            read_fresh_status(home.path(), updated_at + FRESH_MS - 1),
+            Some(status)
+        );
+    }
+
+    #[test]
+    fn view_group_gives_the_group_only_for_our_fresh_lane_with_its_model() {
+        let home = home();
+        write_endpoint(home.path(), DEFAULT_LISTEN).unwrap();
+        let mut fresh = status();
+        fresh.updated_at = 1_000_000;
+        write_status(home.path(), &fresh).unwrap();
+        let ours = "http://127.0.0.1:4610";
+        let mut lane = lane(Some(ours));
+        lane.model = Some("claude-api".into());
+        let view = View::read(home.path(), 1_010_000);
+
+        assert_eq!(view.group(&lane), fresh.groups.get("claude-api"));
+
+        let mut other_port = lane.clone();
+        other_port.base_url = Some("http://127.0.0.1:3425".into());
+        assert_eq!(view.group(&other_port), None);
+
+        let mut no_model = lane.clone();
+        no_model.model = None;
+        assert_eq!(view.group(&no_model), None);
+
+        let mut missing_group = lane.clone();
+        missing_group.model = Some("other".into());
+        assert_eq!(view.group(&missing_group), None);
+
+        let stale = View::read(home.path(), 1_000_000 + FRESH_MS);
+        assert_eq!(stale.group(&lane), None);
+    }
+
+    #[test]
+    fn a_lane_without_a_base_url_or_a_gateway_without_an_endpoint_record_is_not_ours() {
+        let home = home();
+        let mut fresh = status();
+        fresh.updated_at = 1_000_000;
+        write_status(home.path(), &fresh).unwrap();
+        let mut lane = lane(Some("http://127.0.0.1:4610"));
+        lane.model = Some("claude-api".into());
+        let no_record = View::read(home.path(), 1_010_000);
+
+        assert_eq!(no_record.group(&lane), None);
+
+        write_endpoint(home.path(), DEFAULT_LISTEN).unwrap();
+        let mut no_url = lane.clone();
+        no_url.base_url = None;
+        let view = View::read(home.path(), 1_010_000);
+
+        assert_eq!(view.group(&no_url), None);
+        assert_eq!(view.group(&lane), fresh.groups.get("claude-api"));
     }
 }
