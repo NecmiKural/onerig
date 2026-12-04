@@ -3,6 +3,7 @@
 
 mod chat;
 mod doctor;
+mod gateway_cmd;
 mod harness_update;
 mod lanes;
 mod plain;
@@ -83,6 +84,13 @@ enum Command {
         #[arg(long)]
         copass: bool,
     },
+    /// Run onerig-gateway with these arguments (serve, check, status).
+    #[command(disable_help_flag = true)]
+    Gateway {
+        /// The arguments handed to onerig-gateway unchanged.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -96,6 +104,12 @@ fn main() -> ExitCode {
     // Read and remove the Telegram bot token before any thread or child
     // process starts, so no harness or check can inherit it.
     let _ = remote::capture_token();
+    // The companion gets its arguments exactly as typed, so it is answered
+    // before clap reads anything, including onerig's own flags.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(rest) = gateway_arguments(&args) {
+        return gateway_cmd::command(rest);
+    }
     if let Some(code) = guard_shim() {
         std::process::exit(code);
     }
@@ -106,6 +120,12 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The arguments after `gateway`, when the command line starts with it, so
+/// they reach `onerig-gateway` unchanged and onerig loads no configuration.
+fn gateway_arguments(args: &[String]) -> Option<&[String]> {
+    (args.first().map(String::as_str) == Some("gateway")).then(|| &args[1..])
 }
 
 /// The hidden `__guard` subcommand the PATH scripts call. It runs before
@@ -266,6 +286,9 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
         let cwd = std::env::current_dir().context("cannot read the current directory")?;
         return Ok(Some(run_undo(&cwd, &data)));
     }
+    if let Some(Command::Gateway { args }) = &cli.command {
+        return Ok(Some(gateway_cmd::command(args)));
+    }
     Ok(None)
 }
 
@@ -286,8 +309,8 @@ fn dispatch_command(
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
         Command::Doctor => true,
-        Command::Login { .. } | Command::Undo | Command::Raw { .. } => {
-            unreachable!("login, undo and raw are answered before a run starts")
+        Command::Login { .. } | Command::Undo | Command::Raw { .. } | Command::Gateway { .. } => {
+            unreachable!("login, undo, raw and gateway are answered before a run starts")
         }
     };
     let session = Session {
@@ -575,10 +598,13 @@ fn dispatch<'a>(
             ..
         } => run::start_profile(config, cwd, goal, name, env),
         Command::Run { goal, .. } => run::start(config, cwd, goal, env),
-        Command::Doctor => unreachable!("doctor is answered before a run starts"),
-        Command::Login { .. } => unreachable!("login is answered before a run starts"),
-        Command::Undo => unreachable!("undo is answered before a run starts"),
-        Command::Raw { .. } => unreachable!("raw is answered before a run starts"),
+        Command::Doctor
+        | Command::Login { .. }
+        | Command::Undo
+        | Command::Raw { .. }
+        | Command::Gateway { .. } => {
+            unreachable!("doctor, login, undo, raw and gateway are answered before a run starts")
+        }
     }
 }
 
@@ -1336,6 +1362,32 @@ model = "deepseek-flash"
             passed.contains("Continue the work in this repository."),
             "{passed}"
         );
+    }
+
+    #[test]
+    fn gateway_forwards_every_argument_before_clap_sees_it() {
+        for (argv, expected) in [
+            (
+                vec!["gateway", "serve", "--config", "g.toml"],
+                vec!["serve", "--config", "g.toml"],
+            ),
+            (
+                vec!["gateway", "--config", "g.toml", "check"],
+                vec!["--config", "g.toml", "check"],
+            ),
+            (vec!["gateway", "--help"], vec!["--help"]),
+            (vec!["gateway"], Vec::new()),
+        ] {
+            let args: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+            assert_eq!(gateway_arguments(&args).unwrap(), expected, "{argv:?}");
+        }
+        let other = vec!["run".to_string(), "the goal".to_string()];
+        assert!(gateway_arguments(&other).is_none());
+    }
+
+    #[test]
+    fn gateway_shows_in_the_help() {
+        assert!(Cli::command().render_help().to_string().contains("gateway"));
     }
 
     fn profile_config() -> Config {

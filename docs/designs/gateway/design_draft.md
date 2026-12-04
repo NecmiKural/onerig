@@ -505,6 +505,14 @@ stream, when the stream ends:
   from `PATH`, attached, and passes its exit code back; when it is missing
   it says `cargo install onerig-gateway`.
 
+  As built: onerig answers `gateway` before its own argument parsing, so
+  `onerig gateway serve --config g.toml` and `onerig gateway --help` reach
+  the companion unchanged (onerig's own `--config` would otherwise take
+  them), but only after the Telegram bot token has left the environment,
+  so the companion never inherits it. Ctrl-C reaches the companion while
+  onerig waits; a missing companion exits 127, and an exit code outside 0
+  to 255 (a Windows status) exits 1.
+
 ## 8. onerig's side
 
 31a, in `onerig-core`:

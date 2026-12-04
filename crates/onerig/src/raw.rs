@@ -689,7 +689,7 @@ fn shadow_names(shadow: &Shadow, from: &str, to: &str) -> Vec<String> {
 /// SIGINT/SIGQUIT do nothing while the harness runs, so Ctrl-C reaches it and
 /// onerig keeps waiting. A real handler, not `SIG_IGN`: the child resets
 /// handled signals on exec but inherits an ignored one.
-struct SignalHold {
+pub(crate) struct SignalHold {
     #[cfg(unix)]
     old: Vec<(libc::c_int, libc::sigaction)>,
     #[cfg(windows)]
@@ -706,7 +706,7 @@ unsafe extern "system" fn keep_waiting(_: u32) -> i32 {
 
 impl SignalHold {
     #[cfg(unix)]
-    fn install() -> SignalHold {
+    pub(crate) fn install() -> SignalHold {
         let mut old = Vec::new();
         for signal in [libc::SIGINT, libc::SIGQUIT] {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -726,7 +726,7 @@ impl SignalHold {
     }
 
     #[cfg(windows)]
-    fn install() -> SignalHold {
+    pub(crate) fn install() -> SignalHold {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
         // SAFETY: the handler has the required signature and stays alive.
         let installed = unsafe { SetConsoleCtrlHandler(Some(keep_waiting), 1) } != 0;
@@ -734,7 +734,7 @@ impl SignalHold {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn install() -> SignalHold {
+    pub(crate) fn install() -> SignalHold {
         SignalHold {}
     }
 }
@@ -773,6 +773,11 @@ impl Drop for SignalHold {
 /// `PATH` cannot race another.
 #[cfg(all(test, unix))]
 pub(crate) static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Tests that change the process-wide signal disposition hold this, so they
+/// never run at once.
+#[cfg(all(test, unix))]
+pub(crate) static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Replaces `PATH` for as long as it lives; the holder must keep `PATH_LOCK`.
 #[cfg(all(test, unix))]
@@ -868,10 +873,6 @@ mod tests {
     fn config(text: &str) -> Config {
         config::parse(text, true).unwrap()
     }
-
-    /// The signal tests change a process-wide disposition.
-    #[cfg(unix)]
-    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const LANES: &str = r#"
 [roles]
