@@ -405,7 +405,9 @@ write comes within 10 s anyway.
   overlap. A failed write is printed on stderr; the next one comes within
   10 s. `serve` stops cleanly on Ctrl-C or SIGTERM (and SIGHUP on Unix):
   it stops taking requests, deletes the file and exits 0; requests still
-  running are cut.
+  running are cut. A start that fails after the first write (a thread
+  that cannot be made) stops what it started and deletes the file too, so
+  `status` never shows a gateway that did not start.
 - The format lives in `onerig-core` (`gateway.rs`), so the companion writes
   and onerig reads one type; fields are only added within `"v": 1`.
 - A file not updated for 30 s means the gateway is not running.
