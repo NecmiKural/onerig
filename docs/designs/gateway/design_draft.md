@@ -287,7 +287,7 @@ is neither spent nor refused and it is not cooling.
 | 429 whose body says the balance or quota is spent (`insufficient_quota`), or 402, or a 400, 403 or 422 whose body says so (`credit balance`, `insufficient balance`, `usage limit`, `billing`, `budget`, `quota`) | key spent; tried again after 30 min | next member |
 | any other 429, or a first event of type `rate_limit_error` | member cooling until `retry-after`, else the reset header of the spent limit (Anthropic `anthropic-ratelimit-*-reset`, OpenAI `x-ratelimit-reset-*`), else 60 s | next member |
 | 401 | key refused until restart | next member |
-| 529, 500, 502, 503, 504, a first event of type `overloaded_error` or `api_error`, `response.failed`, a connect error, or the time limits of 4.3 | member cooling 30 s (*) | next member |
+| 529, 500, 502, 503, 504, a first event of type `overloaded_error`, `api_error` or `server_error` (OpenAI's type for a server failure, which the gateway's own Chat ending uses too), `response.failed`, a connect error, or the time limits of 4.3 | member cooling 30 s (*) | next member |
 | any other 403 | member cooling 5 min (*) | next member |
 | 404 whose body names the model | member cooling until restart (*) | next member |
 | any other 4xx | ready | the answer goes to the harness unchanged (the request is at fault, and another member would refuse it too) |
@@ -605,7 +605,8 @@ Each fake is scripted per request (status, headers, events, pauses, a cut).
   answers the same request; two upstreams with one `key_env` share a spent
   key; a request every member fails with a starred row cools no member and
   passes the last answer on; `count_tokens` changes no state; the time
-  before the first event is capped across members.
+  before the first event is capped across members; a Chat first event of
+  type `server_error` moves the request on.
 - Stickiness: two requests of one conversation (by `metadata.user_id`, by
   `prompt_cache_key`, by the hash) reach the same member; after it fails,
   the conversation stays on the new member.
