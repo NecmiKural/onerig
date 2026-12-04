@@ -331,11 +331,21 @@ fn attempt(
     request: &mut Option<tiny_http::Request>,
     kept: &[(&Candidate<'_>, Verdict)],
 ) -> Attempt {
-    let now_ms = super::now_ms();
+    let at = super::now_ms();
+    let started = Instant::now();
     let upstream = &candidate.upstream;
     let response = match send(shared, inbound, &candidate.member, upstream, candidate.key) {
         Ok(response) => response,
         Err(refusal) => {
+            super::log_attempt(
+                shared,
+                inbound,
+                &upstream.name,
+                at,
+                None,
+                None,
+                "next member",
+            );
             return Attempt::Failed {
                 verdict: verdict::of_transport_error(),
                 answer: Answer::Refusal(refusal),
@@ -343,6 +353,32 @@ fn attempt(
         }
     };
     let status = response.status().as_u16();
+    let ms = started.elapsed().as_millis() as u64;
+    let attempt = answer_for(shared, inbound, candidate, response, at, request, kept);
+    super::log_attempt(
+        shared,
+        inbound,
+        &upstream.name,
+        at,
+        Some(status),
+        Some(ms),
+        outcome(&attempt),
+    );
+    attempt
+}
+
+/// What a member's response means for the request, once its headers are in.
+fn answer_for(
+    shared: &Shared,
+    inbound: &Inbound<'_>,
+    candidate: &Candidate<'_>,
+    response: ureq::http::Response<ureq::Body>,
+    now_ms: u64,
+    request: &mut Option<tiny_http::Request>,
+    kept: &[(&Candidate<'_>, Verdict)],
+) -> Attempt {
+    let status = response.status().as_u16();
+    let upstream = &candidate.upstream;
     let headers = passed_response_headers(response.headers());
     if !(200..=299).contains(&status) {
         return match read_answer(response, upstream, shared.limits.max_body) {
@@ -376,6 +412,14 @@ fn attempt(
             remember(shared, inbound, candidate);
         },
     )
+}
+
+/// The log word for what one attempt did.
+fn outcome(attempt: &Attempt) -> &'static str {
+    match attempt {
+        Attempt::Failed { .. } => "next member",
+        Attempt::Done { ending, .. } => word(ending),
+    }
 }
 
 /// A non-2xx answer: failed over when its verdict says so, else passed on.
