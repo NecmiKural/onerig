@@ -428,6 +428,13 @@ write comes within 10 s anyway.
     blocked until a newer report has room (a restart after the owner fixes
     the keys gives one).
 
+  A member the file still shows as cooling, whose `until` has passed, counts
+  as ready: the gateway tries it again then, and the next write says so
+  within 10 s. A spent key's `retry_at` is never a reset. onerig reads the
+  endpoint record and the status file once per decision
+  (`gateway::View`), and `quota::current_for_lane` gives a lane on our
+  gateway its group's report, never its pool's report from `quota.json`.
+
   Rate-limit headers (requests and tokens per minute) are not quota and
   are not reported; `smart` and `pace` would otherwise always prefer a
   gateway lane.

@@ -771,6 +771,141 @@ fn exhausting_a_gateway_lane_marks_every_lane_on_the_same_gateway() {
     }
 }
 
+/// Makes w1 a lane on our gateway, whose group is named by its model `g`.
+fn make_w1_a_lane_on_our_gateway(f: &mut Fixture) {
+    crate::gateway::write_endpoint(&f.data, "127.0.0.1:4610").unwrap();
+    let lane = f.config.lanes.get_mut("w1").unwrap();
+    lane.base_url = Some("http://127.0.0.1:4610".into());
+    lane.model = Some("g".into());
+}
+
+fn gateway_member(
+    state: crate::gateway::MemberState,
+    until: Option<u64>,
+) -> crate::gateway::MemberStatus {
+    crate::gateway::MemberStatus {
+        name: "m".into(),
+        vendor: "api.anthropic.com".into(),
+        state,
+        until,
+        retry_at: None,
+        reason: None,
+    }
+}
+
+/// Writes our gateway's status file with group `g` and the given members.
+fn write_gateway_status(f: &Fixture, members: Vec<crate::gateway::MemberStatus>, updated_at: u64) {
+    let status = crate::gateway::Status {
+        v: 1,
+        pid: 7,
+        listen: "127.0.0.1:4610".into(),
+        updated_at,
+        groups: std::collections::BTreeMap::from([(
+            "g".to_string(),
+            crate::gateway::GroupStatus {
+                api: "messages".into(),
+                members,
+            },
+        )]),
+    };
+    crate::gateway::write_status(&f.data, &status).unwrap();
+}
+
+#[test]
+fn a_gateway_group_with_no_ready_member_passes_the_lane_over_until_its_soonest_member_is_ready() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w2", "a.txt"), approve()],
+    );
+    make_w1_a_lane_on_our_gateway(&mut f);
+    write_gateway_status(
+        &f,
+        vec![
+            gateway_member(crate::gateway::MemberState::Cooling, Some(NOW + 600_000)),
+            gateway_member(crate::gateway::MemberState::Cooling, Some(NOW + 300_000)),
+        ],
+        NOW,
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        finished.state.lanes["w1"],
+        LaneMark {
+            exhausted: true,
+            exhausted_until: Some(NOW + 300_000),
+            marked_at: Some(NOW),
+        }
+    );
+}
+
+#[test]
+fn a_ready_gateway_group_reported_after_a_quota_mark_lets_the_lane_run_again() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w1", "a.txt"), approve()],
+    );
+    make_w1_a_lane_on_our_gateway(&mut f);
+    write_gateway_status(
+        &f,
+        vec![gateway_member(crate::gateway::MemberState::Ready, None)],
+        NOW + 1,
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(f.worker_jobs()[1]["lane"], "w1");
+}
+
+#[test]
+fn a_lane_on_our_gateway_gets_no_report_from_a_stale_status_nor_from_its_pool() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    make_w1_a_lane_on_our_gateway(&mut f);
+    stored_report(&f, 0.0, Some(NOW + 3_600_000), NOW);
+    write_gateway_status(
+        &f,
+        vec![gateway_member(
+            crate::gateway::MemberState::Cooling,
+            Some(NOW + 600_000),
+        )],
+        NOW - 30_000,
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!finished.state.lanes.contains_key("w1"));
+}
+
+#[test]
+fn a_lane_on_our_gateway_ignores_the_stored_report_of_its_pool() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    make_w1_a_lane_on_our_gateway(&mut f);
+    stored_report(&f, 0.0, Some(NOW + 3_600_000), NOW);
+    write_gateway_status(
+        &f,
+        vec![gateway_member(crate::gateway::MemberState::Ready, None)],
+        NOW,
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!finished.state.lanes.contains_key("w1"));
+}
+
 /// Adds a `quota` map to a fixture script, as the fake runner answers
 /// `quota()` calls.
 fn script_quota(f: &Fixture, quota: Value) {

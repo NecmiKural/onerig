@@ -146,6 +146,27 @@ fn is_expired(window: &StoredWindow, now_ms: u64) -> bool {
     window.reset_at.is_some_and(|reset| reset <= now_ms)
 }
 
+/// A lane report for selection, the panel and doctor (step 31b): a lane on our
+/// gateway takes its group report while the gateway runs and none otherwise,
+/// with the status file `updated_at` as when it was seen; any other lane its
+/// pool's stored report.
+pub fn current_for_lane(
+    lane: &Lane,
+    store: &QuotaStore,
+    gateway: &crate::gateway::View,
+    now_ms: u64,
+) -> Option<(QuotaReport, u64)> {
+    if gateway.is_ours(lane) {
+        let status = gateway.status.as_ref()?;
+        let group = gateway.group(lane)?;
+        return Some((
+            crate::gateway::group_report(group, now_ms),
+            status.updated_at,
+        ));
+    }
+    store.current_seen(&pool_key(lane), now_ms)
+}
+
 /// `<data home>/onerig/quota.json`.
 pub fn path(data_home: &Path) -> PathBuf {
     data_home.join("onerig").join("quota.json")
@@ -582,5 +603,122 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(entries, ["quota.json"]);
+    }
+
+    fn gateway_lane(base_url: &str, model: &str) -> Lane {
+        let mut lane = lane(HarnessKind::Claude);
+        lane.base_url = Some(base_url.into());
+        lane.model = Some(model.into());
+        lane
+    }
+
+    fn gateway_status(updated_at: u64) -> crate::gateway::Status {
+        crate::gateway::Status {
+            v: 1,
+            pid: 4242,
+            listen: "127.0.0.1:4610".into(),
+            updated_at,
+            groups: std::collections::BTreeMap::from([(
+                "g".to_string(),
+                crate::gateway::GroupStatus {
+                    api: "messages".into(),
+                    members: vec![crate::gateway::MemberStatus {
+                        name: "m".into(),
+                        vendor: "api.anthropic.com".into(),
+                        state: crate::gateway::MemberState::Ready,
+                        until: None,
+                        retry_at: None,
+                        reason: None,
+                    }],
+                },
+            )]),
+        }
+    }
+
+    fn gateway_view(data_home: &Path, now_ms: u64) -> crate::gateway::View {
+        crate::gateway::View::read(data_home, now_ms)
+    }
+
+    #[test]
+    fn an_ours_lane_takes_the_group_report_with_the_status_time_over_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(dir.path(), "127.0.0.1:4610").unwrap();
+        crate::gateway::write_status(dir.path(), &gateway_status(5_000)).unwrap();
+        let lane = gateway_lane("http://127.0.0.1:4610", "g");
+        let mut store = QuotaStore::default();
+        store.record(
+            &pool_key(&lane),
+            &[window(QuotaWindow::SevenDay, 0.1, Some(9_000))],
+            false,
+            1,
+        );
+
+        let report = current_for_lane(&lane, &store, &gateway_view(dir.path(), 5_000), 5_000);
+
+        assert_eq!(
+            report,
+            Some((
+                QuotaReport {
+                    remaining_fraction: 1.0,
+                    reset_at: None,
+                    window: None,
+                    overage: false,
+                },
+                5_000,
+            ))
+        );
+    }
+
+    #[test]
+    fn an_ours_lane_with_a_stale_or_missing_status_file_gives_no_report() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(dir.path(), "127.0.0.1:4610").unwrap();
+        crate::gateway::write_status(dir.path(), &gateway_status(5_000)).unwrap();
+        let lane = gateway_lane("http://127.0.0.1:4610", "g");
+        let mut store = QuotaStore::default();
+        store.record(
+            &pool_key(&lane),
+            &[window(QuotaWindow::SevenDay, 0.1, Some(9_000))],
+            false,
+            1,
+        );
+
+        let stale = gateway_view(dir.path(), 5_000 + crate::gateway::FRESH_MS);
+        assert_eq!(current_for_lane(&lane, &store, &stale, 5_000), None);
+
+        let empty = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(empty.path(), "127.0.0.1:4610").unwrap();
+        let missing = gateway_view(empty.path(), 5_000);
+        assert_eq!(current_for_lane(&lane, &store, &missing, 5_000), None);
+    }
+
+    #[test]
+    fn a_lane_on_another_gateway_gives_the_store_report() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::gateway::write_endpoint(dir.path(), "127.0.0.1:4610").unwrap();
+        crate::gateway::write_status(dir.path(), &gateway_status(5_000)).unwrap();
+        let lane = gateway_lane("http://127.0.0.1:3425", "g");
+        let mut store = QuotaStore::default();
+        store.record(
+            &pool_key(&lane),
+            &[window(QuotaWindow::SevenDay, 0.4, Some(9_000))],
+            false,
+            2_000,
+        );
+
+        let report = current_for_lane(&lane, &store, &gateway_view(dir.path(), 5_000), 5_000);
+
+        assert_eq!(
+            report,
+            Some((
+                QuotaReport {
+                    remaining_fraction: 0.4,
+                    reset_at: Some(9_000),
+                    window: Some(QuotaWindow::SevenDay),
+                    overage: false,
+                },
+                2_000,
+            ))
+        );
     }
 }
