@@ -339,11 +339,7 @@ pub fn quota_cells(percent: u32) -> (String, Color) {
 }
 
 pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
-    let dot = if lane.quota.is_some() {
-        Color::Green
-    } else {
-        lane_dot_color(&lane.status)
-    };
+    let dot = lane_dot(lane);
     let mut spans = vec![
         Span::styled("●", Style::new().fg(dot)),
         Span::raw(" "),
@@ -366,6 +362,27 @@ pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
         None => spans.extend(state_spans(&lane.status, width.saturating_sub(20))),
     }
     Line::from(spans)
+}
+
+/// A gateway row is green only while one of its members is ready.
+fn lane_dot(lane: &PanelLane) -> Color {
+    let Some(quota) = lane.quota.as_deref() else {
+        return lane_dot_color(&lane.status);
+    };
+    if !quota.starts_with("gateway ") {
+        return Color::Green;
+    }
+    match gateway_ready(quota) {
+        Some(ready) if ready > 0 => Color::Green,
+        _ => Color::Red,
+    }
+}
+
+/// The ready count of `gateway <ready>/<members>`, or `None` for other text.
+fn gateway_ready(quota: &str) -> Option<u32> {
+    let (ready, members) = quota.strip_prefix("gateway ")?.split_once('/')?;
+    members.parse::<u32>().ok()?;
+    ready.parse().ok()
 }
 
 fn lane_dot_color(status: &str) -> Color {
@@ -637,5 +654,32 @@ mod tests {
         let row = lane_row(&lane, Color::Cyan, 60);
         assert!(text(&row).ends_with("14% of 7-day left, resets Tue 13:00"));
         assert_eq!(row.spans[0].style.fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn a_gateway_row_is_green_only_with_a_ready_member() {
+        let mut lane = PanelLane {
+            name: "gateway".into(),
+            harness: "claude",
+            status: "ok".into(),
+            quota: Some("gateway 1/2".into()),
+        };
+
+        assert_eq!(
+            lane_row(&lane, Color::Cyan, 60).spans[0].style.fg,
+            Some(Color::Green)
+        );
+
+        lane.quota = Some("gateway 0/2".into());
+        assert_eq!(
+            lane_row(&lane, Color::Cyan, 60).spans[0].style.fg,
+            Some(Color::Red)
+        );
+
+        lane.quota = Some("gateway not running".into());
+        assert_eq!(
+            lane_row(&lane, Color::Cyan, 60).spans[0].style.fg,
+            Some(Color::Red)
+        );
     }
 }

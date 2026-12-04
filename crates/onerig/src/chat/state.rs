@@ -305,18 +305,20 @@ impl Chat {
         }
     }
 
-    /// Reads each lane's pool report from the store for the panel. A stored
-    /// report older than a window's reset is not shown.
+    /// Reads each lane's report for the panel: a lane on our gateway its
+    /// group's, any other lane its pool's. A stored report older than a
+    /// window's reset is not shown.
     pub fn refresh_quota(&mut self, config: &Config, data_home: &std::path::Path, now_ms: u64) {
         let store = onerig_core::quota::QuotaStore::read(data_home);
+        let gateway = onerig_core::gateway::View::read(data_home, now_ms);
         for row in &mut self.lanes {
             let Some(lane) = config.lanes.get(&row.name) else {
                 continue;
             };
-            let key = onerig_core::quota::pool_key(lane);
-            row.quota = store
-                .current(&key, now_ms)
-                .map(|report| onerig_core::quota::panel_text(&report));
+            row.quota = gateway.panel_text(lane, now_ms).or_else(|| {
+                onerig_core::quota::current_for_lane(lane, &store, &gateway, now_ms)
+                    .map(|(report, _)| onerig_core::quota::panel_text(&report))
+            });
         }
     }
 
@@ -1060,6 +1062,71 @@ mod tests {
             row.quota.as_deref(),
             Some(onerig_core::quota::panel_text(&report).as_str())
         );
+    }
+
+    fn ours_status(now: u64) -> onerig_core::gateway::Status {
+        onerig_core::gateway::Status {
+            v: 1,
+            pid: 4242,
+            listen: "127.0.0.1:4610".into(),
+            updated_at: now,
+            groups: std::collections::BTreeMap::from([(
+                "g".to_string(),
+                onerig_core::gateway::GroupStatus {
+                    api: "messages".into(),
+                    members: vec![
+                        onerig_core::gateway::MemberStatus {
+                            name: "ready".into(),
+                            vendor: "api.anthropic.com".into(),
+                            state: onerig_core::gateway::MemberState::Ready,
+                            until: None,
+                            retry_at: None,
+                            reason: None,
+                        },
+                        onerig_core::gateway::MemberStatus {
+                            name: "cooling".into(),
+                            vendor: "api.anthropic.com".into(),
+                            state: onerig_core::gateway::MemberState::Cooling,
+                            until: Some(now + 5_000),
+                            retry_at: None,
+                            reason: None,
+                        },
+                    ],
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn refresh_quota_shows_an_ours_lane_by_its_group() {
+        let mut cfg = cfg();
+        let lane = cfg.lanes.get_mut("deepseek").unwrap();
+        lane.base_url = Some("http://127.0.0.1:4610".into());
+        lane.model = Some("g".into());
+        let mut chat = Chat::new(&cfg);
+        let data = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        onerig_core::gateway::write_endpoint(data.path(), "127.0.0.1:4610").unwrap();
+        onerig_core::gateway::write_status(data.path(), &ours_status(now)).unwrap();
+
+        chat.refresh_quota(&cfg, data.path(), now);
+
+        let row = chat
+            .lanes
+            .iter()
+            .find(|row| row.name == "deepseek")
+            .unwrap();
+        assert_eq!(row.quota.as_deref(), Some("gateway 1/2"));
+
+        let empty = tempfile::tempdir().unwrap();
+        onerig_core::gateway::write_endpoint(empty.path(), "127.0.0.1:4610").unwrap();
+        chat.refresh_quota(&cfg, empty.path(), now);
+        let row = chat
+            .lanes
+            .iter()
+            .find(|row| row.name == "deepseek")
+            .unwrap();
+        assert_eq!(row.quota.as_deref(), Some("gateway not running"));
     }
 
     #[test]

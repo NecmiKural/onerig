@@ -33,10 +33,14 @@ pub fn report(
 ) -> (Vec<String>, bool) {
     let mut ready = true;
     let mut probed = Vec::new();
-    let mut lines: Vec<String> = lanes_in_roles(config)
-        .into_iter()
+    let names = lanes_in_roles(config);
+    let now = quota::now_ms();
+    let store = QuotaStore::read(data_home);
+    let gateway = onerig_core::gateway::View::read(data_home, now);
+    let mut lines: Vec<String> = names
+        .iter()
         .map(|name| {
-            let lane = &config.lanes[name];
+            let lane = &config.lanes[*name];
             let status = if lane.is_off() {
                 "off".to_string()
             } else if lane.is_manual() {
@@ -56,8 +60,10 @@ pub fn report(
                             format!("ok {}", probe.version),
                             runner,
                             config,
-                            data_home,
                             name,
+                            &store,
+                            &gateway,
+                            now,
                         )
                     }
                     Err(error) => {
@@ -69,6 +75,17 @@ pub fn report(
             format!("{name:<10} {:<6} {status}", lane.harness.name())
         })
         .collect();
+    let gateway_lines = gateway.doctor_lines(
+        names
+            .iter()
+            .map(|name| &config.lanes[*name])
+            .filter(|lane| !lane.is_off()),
+        now,
+    );
+    if !gateway_lines.is_empty() {
+        lines.push(String::new());
+        lines.extend(gateway_lines);
+    }
     if let Some(checker) = checker {
         let updates = update_lines(&probed, checker);
         if !updates.is_empty() {
@@ -180,18 +197,22 @@ fn with_quota(
     status: String,
     runner: &mut dyn Runner,
     config: &Config,
-    data_home: &Path,
     lane: &str,
+    store: &QuotaStore,
+    gateway: &onerig_core::gateway::View,
+    now: u64,
 ) -> String {
-    if let Some(report) = runner.quota(lane) {
-        return quota_line(status, &report, None);
-    }
     let Some(config_lane) = config.lanes.get(lane) else {
         return status;
     };
-    let now = quota::now_ms();
-    let store = QuotaStore::read(data_home);
-    match store.current_seen(&quota::pool_key(config_lane), now) {
+    // A lane on our gateway leaves its quota to the group line below.
+    if gateway.is_ours(config_lane) {
+        return status;
+    }
+    if let Some(report) = runner.quota(lane) {
+        return quota_line(status, &report, None);
+    }
+    match quota::current_for_lane(config_lane, store, gateway, now) {
         Some((report, seen_at)) => {
             quota_line(status, &report, Some(quota::seen_ago_text(seen_at, now)))
         }
@@ -351,6 +372,100 @@ model = "sonnet"
         let (lines, _) = report(&config, &mut Probes, data.path(), None);
 
         assert_eq!(lines, ["plan       claude ok 2.1.330 (Claude Code)"]);
+    }
+
+    fn ours_config() -> Config {
+        config::parse(
+            r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan"]
+
+[lanes.plan]
+harness = "claude"
+bin = "claude"
+model = "g"
+base_url = "http://127.0.0.1:4610"
+"#,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn ours_status(now: u64) -> onerig_core::gateway::Status {
+        onerig_core::gateway::Status {
+            v: 1,
+            pid: 4242,
+            listen: "127.0.0.1:4610".into(),
+            updated_at: now,
+            groups: BTreeMap::from([(
+                "g".to_string(),
+                onerig_core::gateway::GroupStatus {
+                    api: "messages".into(),
+                    members: vec![onerig_core::gateway::MemberStatus {
+                        name: "key".into(),
+                        vendor: "api.anthropic.com".into(),
+                        state: onerig_core::gateway::MemberState::Ready,
+                        until: None,
+                        retry_at: None,
+                        reason: None,
+                    }],
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn an_ours_lane_shows_its_lane_line_and_then_its_group() {
+        let config = ours_config();
+        let data = tempfile::tempdir().unwrap();
+        let now = onerig_core::quota::now_ms();
+        onerig_core::gateway::write_endpoint(data.path(), "127.0.0.1:4610").unwrap();
+        onerig_core::gateway::write_status(data.path(), &ours_status(now)).unwrap();
+        let mut store = QuotaStore::default();
+        store.record(
+            &quota::pool_key(&config.lanes["plan"]),
+            &[QuotaWindowReport {
+                window: QuotaWindow::SevenDay,
+                remaining_fraction: 0.14,
+                reset_at: Some(now + 3 * 86_400_000),
+            }],
+            false,
+            now,
+        );
+        store.save(data.path()).unwrap();
+
+        let (lines, ready) = report(&config, &mut Probes, data.path(), None);
+
+        assert_eq!(
+            lines,
+            [
+                "plan       claude ok 2.1.330 (Claude Code)",
+                "",
+                "gateway g (messages): key ready",
+            ]
+        );
+        assert!(ready);
+    }
+
+    #[test]
+    fn an_ours_lane_without_a_status_file_says_the_gateway_is_not_running() {
+        let config = ours_config();
+        let data = tempfile::tempdir().unwrap();
+        onerig_core::gateway::write_endpoint(data.path(), "127.0.0.1:4610").unwrap();
+
+        let (lines, ready) = report(&config, &mut Probes, data.path(), None);
+
+        assert_eq!(
+            lines,
+            [
+                "plan       claude ok 2.1.330 (Claude Code)",
+                "",
+                "gateway: onerig-gateway is not running",
+            ]
+        );
+        assert!(ready);
     }
 
     #[cfg(unix)]

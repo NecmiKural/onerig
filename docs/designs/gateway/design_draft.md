@@ -535,6 +535,15 @@ finds the key with `gateway::key_for` and gives it to those adapters.
   `doctor` adds one line per group a lane uses: its members and states, or
   "onerig-gateway is not running" for a stale or missing file. A spent key
   shows "tried again at <time>", never "renews".
+
+  As built: the panel says `gateway not running` for a stale or missing
+  file and `gateway has no group <model>` when the file has no such group;
+  the dot is green only while a member is ready. `doctor` leaves the quota
+  part off a gateway lane's own line and, after the lane lines, prints
+  `gateway <group> (<api>): <member> ready, <member> cooling until Tue
+  13:05, <member> spent, tried again at Tue 14:00, <member> refused (no
+  key)`, a member cooling until a restart as `cooling until restart`. These
+  lines never change whether `doctor` reports the lanes ready.
 - `onerig gateway <args>` (section 7).
 - Usage and cost stay as step 14a has them: the harness reports usage from
   the answers, and a lane `price` gives the cost, since a group name has no
