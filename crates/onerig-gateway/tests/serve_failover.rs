@@ -146,6 +146,26 @@ fn a_first_event_error_moves_the_request_to_the_next_member() {
     ]));
 }
 
+/// OpenAI's type for a server failure, which the gateway's own Chat ending
+/// also uses (found by the harness check, design section 12).
+#[test]
+fn a_chat_first_event_server_error_moves_the_request_to_the_next_member() {
+    let (a, b, gateway) = two(
+        Api::Chat,
+        Reply::stream(vec![
+            b"data: {\"error\":{\"message\":\"down\",\"type\":\"server_error\"}}\n\n".to_vec(),
+        ]),
+        Reply::plain(200, b"second".to_vec()),
+    );
+
+    let (status, _, body) = send(&gateway, Api::Chat);
+
+    assert_eq!(status, 200);
+    assert_eq!(body, b"second");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 1);
+}
+
 #[test]
 fn a_connect_error_moves_the_request_to_the_next_member() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

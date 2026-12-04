@@ -114,7 +114,7 @@ pub fn of_first_event(kind: &str, headers: &[(String, String)], now_ms: u64) -> 
         "rate_limit_error" => Verdict::RateLimited {
             until_ms: rate_limit_until(headers, now_ms),
         },
-        "overloaded_error" | "api_error" | "response.failed" => Verdict::Cool {
+        "overloaded_error" | "api_error" | "response.failed" | "server_error" => Verdict::Cool {
             for_ms: Some(SERVER_COOL_MS),
         },
         _ => Verdict::PassOn,
@@ -530,7 +530,12 @@ mod tests {
             of_first_event("rate_limit_error", &headers, 0),
             Verdict::RateLimited { until_ms: 5_000 }
         );
-        for kind in ["overloaded_error", "api_error", "response.failed"] {
+        for kind in [
+            "overloaded_error",
+            "api_error",
+            "response.failed",
+            "server_error",
+        ] {
             assert_eq!(
                 of_first_event(kind, &headers, 0),
                 Verdict::Cool {
