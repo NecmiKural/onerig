@@ -512,3 +512,67 @@ fn undo_without_a_run_explains_and_exits_1() {
     assert_eq!(output.status.code(), Some(1), "{error}");
     assert!(error.contains("no onerig run with a snapshot"), "{error}");
 }
+
+/// `onerig gateway <args>` hands its arguments to `onerig-gateway` on `PATH`
+/// unchanged, even onerig's own `--config`, passes its exit code back, and
+/// never hands it the Telegram token.
+#[cfg(unix)]
+#[test]
+fn onerig_gateway_runs_the_companion_with_its_arguments_and_without_the_bot_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = world(vec![]);
+    let bin = world.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let seen = world.root.join("seen.txt");
+    let program = bin.join("onerig-gateway");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" \"token=${{ONERIG_TELEGRAM_TOKEN-unset}}\" >> '{}'\nexit 4\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    // The second order is the one onerig's own parser would get wrong.
+    for args in [
+        ["serve", "--config", "g.toml"],
+        ["--config", "g.toml", "check"],
+    ] {
+        let output = world
+            .command(env!("CARGO_BIN_EXE_onerig"))
+            .arg("gateway")
+            .args(args)
+            .env("PATH", &path)
+            .env("ONERIG_TELEGRAM_TOKEN", "123:secret")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(4), "{args:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "serve\n--config\ng.toml\ntoken=unset\n--config\ng.toml\ncheck\ntoken=unset\n"
+    );
+}
+
+#[test]
+fn onerig_gateway_without_the_companion_says_how_to_install_it() {
+    let world = world(vec![]);
+    let empty = world.root.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let output = world
+        .command(env!("CARGO_BIN_EXE_onerig"))
+        .args(["gateway", "status"])
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(error.contains("cargo install onerig-gateway"), "{error}");
+}
