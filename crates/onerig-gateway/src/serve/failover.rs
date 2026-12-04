@@ -14,8 +14,8 @@ use super::stream::{
     self, Held, StreamEnd, end_chunks, end_word, write_chunk, write_head, write_whole,
 };
 use super::{
-    Inbound, Shared, Unread, header, is_event_stream, passed_response_headers, read_answer, refuse,
-    send,
+    Inbound, Shared, Tried, Unread, header, is_event_stream, passed_response_headers, read_answer,
+    refuse, send,
 };
 
 /// One member that has its key, with the id its state is kept under.
@@ -269,15 +269,17 @@ pub(super) fn run<'a>(
     let mut request = Some(request);
     let deadline = started + shared.limits.first_event;
     let mut kept: Vec<(&Candidate<'a>, Verdict)> = Vec::new();
-    let mut last: Option<Answer> = None;
+    let mut pending: Option<(&Candidate<'a>, Tried, Answer)> = None;
     let mut last_upstream = "-".to_string();
     let mut every_starred = true;
     for (index, candidate) in ready.iter().enumerate() {
         if expired(index, deadline, Instant::now()) {
             break;
         }
+        log_left_behind(shared, inbound, pending.take());
         last_upstream = candidate.upstream.name.clone();
-        match attempt(shared, inbound, candidate, &mut request, &kept) {
+        let (attempt, tried) = attempt(shared, inbound, candidate, &mut request, &kept);
+        match attempt {
             Attempt::Done {
                 status,
                 answer,
@@ -288,8 +290,11 @@ pub(super) fn run<'a>(
                 if let Some(answer) = answer {
                     apply_kept(shared, &kept, super::now_ms());
                     remember(shared, inbound, candidate);
+                    log_line(shared, inbound, candidate, &tried, answer_word(&answer));
                     let request = request.take().expect("no stream took the request");
                     write_answer(request, inbound.shape, answer);
+                } else {
+                    log_line(shared, inbound, candidate, &tried, word(&ending));
                 }
                 return (status, last_upstream, ending);
             }
@@ -300,22 +305,49 @@ pub(super) fn run<'a>(
                     apply(shared, candidate, &verdict, super::now_ms());
                     every_starred = false;
                 }
-                last = Some(answer);
+                pending = Some((candidate, tried, answer));
             }
         }
     }
     let now_ms = super::now_ms();
+    let (candidate, tried, answer) = pending
+        .take()
+        .expect("a tried member leaves an attempt to log");
     if every_starred {
-        let answer = last.expect("a tried member leaves an answer");
         let status = answer.status();
+        log_line(shared, inbound, candidate, &tried, answer_word(&answer));
         let request = request.take().expect("no stream took the request");
         write_answer(request, inbound.shape, answer);
         return (status, last_upstream, Ending::PassedOn);
     }
+    log_line(shared, inbound, candidate, &tried, "group out");
     apply_kept(shared, &kept, now_ms);
     let request = request.take().expect("no stream took the request");
     let status = group_answer(shared, inbound, keyed, now_ms, request);
     (status, last_upstream, Ending::GroupOut)
+}
+
+/// Writes one member's line under the request's group and conversation.
+fn log_line(
+    shared: &Shared,
+    inbound: &Inbound<'_>,
+    candidate: &Candidate<'_>,
+    tried: &Tried,
+    outcome: &str,
+) {
+    super::log_attempt(shared, inbound, &candidate.upstream.name, tried, outcome);
+}
+
+/// Logs a failed attempt whose answer is dropped because another member is
+/// now being tried.
+fn log_left_behind(
+    shared: &Shared,
+    inbound: &Inbound<'_>,
+    pending: Option<(&Candidate<'_>, Tried, Answer)>,
+) {
+    if let Some((candidate, tried, _answer)) = pending {
+        log_line(shared, inbound, candidate, &tried, "next member");
+    }
 }
 
 /// The time before the first event is spent, so no further member is tried
@@ -330,41 +362,32 @@ fn attempt(
     candidate: &Candidate<'_>,
     request: &mut Option<tiny_http::Request>,
     kept: &[(&Candidate<'_>, Verdict)],
-) -> Attempt {
+) -> (Attempt, Tried) {
     let at = super::now_ms();
     let started = Instant::now();
     let upstream = &candidate.upstream;
     let response = match send(shared, inbound, &candidate.member, upstream, candidate.key) {
         Ok(response) => response,
         Err(refusal) => {
-            super::log_attempt(
-                shared,
-                inbound,
-                &upstream.name,
+            let tried = Tried {
                 at,
-                None,
-                None,
-                "next member",
-            );
-            return Attempt::Failed {
+                status: None,
+                ms: None,
+            };
+            let attempt = Attempt::Failed {
                 verdict: verdict::of_transport_error(),
                 answer: Answer::Refusal(refusal),
             };
+            return (attempt, tried);
         }
     };
-    let status = response.status().as_u16();
-    let ms = started.elapsed().as_millis() as u64;
-    let attempt = answer_for(shared, inbound, candidate, response, at, request, kept);
-    super::log_attempt(
-        shared,
-        inbound,
-        &upstream.name,
+    let tried = Tried {
         at,
-        Some(status),
-        Some(ms),
-        outcome(&attempt),
-    );
-    attempt
+        status: Some(response.status().as_u16()),
+        ms: Some(started.elapsed().as_millis() as u64),
+    };
+    let attempt = answer_for(shared, inbound, candidate, response, at, request, kept);
+    (attempt, tried)
 }
 
 /// What a member's response means for the request, once its headers are in.
@@ -414,11 +437,12 @@ fn answer_for(
     )
 }
 
-/// The log word for what one attempt did.
-fn outcome(attempt: &Attempt) -> &'static str {
-    match attempt {
-        Attempt::Failed { .. } => "next member",
-        Attempt::Done { ending, .. } => word(ending),
+/// The log word for an answer written to the harness: a refusal the gateway
+/// made replaced the member's answer; any other answer went as it came.
+fn answer_word(answer: &Answer) -> &'static str {
+    match answer {
+        Answer::Refusal(_) => "replaced",
+        _ => "passed on",
     }
 }
 

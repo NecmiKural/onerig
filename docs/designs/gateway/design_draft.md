@@ -429,8 +429,9 @@ write comes within 10 s anyway.
 - A stale or missing file gives no report.
 
 `<data home>/onerig/gateway/log.jsonl` gets one line per upstream attempt,
-written when the attempt's outcome is known (for a relayed stream, when
-the stream ends):
+written when the attempt's outcome is known: for an attempt that fails
+over, when the next member is tried or the request ends; for a relayed
+stream, when the stream ends:
 
 ```json
 {"at":1764000000000,"group":"claude-api","member":"anthropic-work",
@@ -443,14 +444,17 @@ the stream ends):
   `session_id` is in the file; `status` is the member's status and `ms`
   the milliseconds to its headers, both `null` when it could not be
   reached.
-- `outcome` is what the attempt did: `next member` when its answer moves
-  the request on (a status, a first event or a failed read that fails
-  over, a stream that ends before its first event, or no answer at all),
-  `passed on` when its whole answer goes to the harness (every
-  `count_tokens` answer does), or, for a relayed stream, `streamed`,
-  `ended early` or `harness gone`. Whether another member was then tried,
-  and what the harness got in the end (the last answer, or the group-out
-  answer of 4.5), is on the request's line on the screen (section 7).
+- `outcome` is what became of the attempt:
+  - `next member`: another member was tried after it;
+  - `passed on`: its answer went to the harness as it came, including the
+    last answer when every member failed with a starred row (4.4) and a
+    `count_tokens` answer;
+  - `replaced`: the harness got the gateway's own error instead and no
+    other member was tried (the member could not be reached, or its
+    answer was too large or could not be read);
+  - `group out`: it was the last member tried and the harness got the
+    group-out answer of 4.5;
+  - `streamed`, `ended early` or `harness gone`: a relayed stream.
 - Never a body, a header, a key, a key variable's name or a URL.
 - Lines are written under one lock, so they never interleave. When the
   file has reached 10 MiB, the next line first renames it to
@@ -617,9 +621,10 @@ Each fake is scripted per request (status, headers, events, pauses, a cut).
 - Status file: written on a state change, its content (no key, no URL, a
   spent key's `retry_at`), deleted on a clean stop; the Windows rename
   retry removes its temporary. Log: one line per attempt with its outcome
-  (`next member`, `passed on`, `streamed`, `ended early`), `null` status
-  for a member that could not be reached, the conversation as 8 hex
-  digits, no body, header, key or URL, and the rename to `log.1.jsonl`.
+  (`next member`, `passed on` also for the last starred answer,
+  `replaced`, `group out`, `streamed`, `ended early`), `null` status for
+  a member that could not be reached, the conversation as 8 hex digits,
+  no body, header, key or URL, and the rename to `log.1.jsonl`.
 - onerig: `is_ours` for the scheme, the address family, the port and the
   path; `key_for` gives the token for our lane and `onerig` otherwise,
   including after the gateway stopped (endpoint record kept, status file

@@ -528,51 +528,50 @@ fn count_tokens(
     ) {
         Ok(response) => response,
         Err(refusal) => {
-            log_attempt(shared, &inbound, &upstream, at, None, None, "passed on");
+            let tried = Tried {
+                at,
+                status: None,
+                ms: None,
+            };
+            log_attempt(shared, &inbound, &upstream, &tried, "replaced");
             let status = refusal.status;
             refuse(request, inbound.shape, &refusal);
             return (status, group, upstream, Ending::PassedOn);
         }
     };
-    let status = response.status().as_u16();
-    let ms = started.elapsed().as_millis() as u64;
-    log_attempt(
-        shared,
-        &inbound,
-        &upstream,
+    let tried = Tried {
         at,
-        Some(status),
-        Some(ms),
-        "passed on",
-    );
-    let status = pass_back(
+        status: Some(response.status().as_u16()),
+        ms: Some(started.elapsed().as_millis() as u64),
+    };
+    let (status, outcome) = pass_back(
         request,
         response,
         inbound.shape,
         &candidate.upstream,
         &shared.limits,
     );
+    log_attempt(shared, &inbound, &upstream, &tried, outcome);
     (status, group, upstream, Ending::PassedOn)
+}
+
+/// What one attempt gave before its outcome is known.
+pub(super) struct Tried {
+    pub(super) at: u64,
+    pub(super) status: Option<u16>,
+    pub(super) ms: Option<u64>,
 }
 
 /// Writes one line of the attempt log; a failure is printed and the request
 /// goes on (design section 6).
-fn log_attempt(
-    shared: &Shared,
-    inbound: &Inbound<'_>,
-    member: &str,
-    at: u64,
-    status: Option<u16>,
-    ms: Option<u64>,
-    outcome: &str,
-) {
+fn log_attempt(shared: &Shared, inbound: &Inbound<'_>, member: &str, tried: &Tried, outcome: &str) {
     let line = crate::log::Line {
-        at,
+        at: tried.at,
         group: inbound.group.name.as_str(),
         member,
         conversation: crate::log::conversation_tag(&inbound.conversation),
-        status,
-        ms,
+        status: tried.status,
+        ms: tried.ms,
         outcome,
     };
     if let Err(error) = shared.log.write(&line) {
@@ -662,25 +661,26 @@ impl Unread {
 }
 
 /// `count_tokens`' answer, read whole and sent with its length (design
-/// section 4.3: a non-streamed answer).
+/// section 4.3: a non-streamed answer); gives the status written and the
+/// log word for it.
 fn pass_back(
     request: tiny_http::Request,
     response: ureq::http::Response<ureq::Body>,
     shape: Shape,
     upstream: &Upstream,
     limits: &Limits,
-) -> u16 {
+) -> (u16, &'static str) {
     let status = response.status().as_u16();
     let headers = passed_response_headers(response.headers());
     match read_answer(response, upstream, limits.max_body) {
         Ok(body) => {
             write_whole(request, status, &headers, &body);
-            status
+            (status, "passed on")
         }
         Err(unread) => {
             let refusal = unread.into_refusal();
             refuse(request, shape, &refusal);
-            refusal.status
+            (refusal.status, "replaced")
         }
     }
 }
