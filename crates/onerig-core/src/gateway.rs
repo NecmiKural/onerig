@@ -163,6 +163,87 @@ impl View {
         let model = lane.model.as_deref()?;
         self.status.as_ref()?.groups.get(model)
     }
+
+    /// The chat panel's text for a lane on this gateway: `gateway <ready>/
+    /// <members>`, `gateway not running`, or `gateway has no group <model>`.
+    /// `None` when the lane is not ours.
+    pub fn panel_text(&self, lane: &crate::config::Lane, now_ms: u64) -> Option<String> {
+        if !self.is_ours(lane) {
+            return None;
+        }
+        let Some(status) = &self.status else {
+            return Some("gateway not running".to_string());
+        };
+        let Some(model) = lane.model.as_deref() else {
+            return Some("gateway has no group".to_string());
+        };
+        let Some(group) = status.groups.get(model) else {
+            return Some(format!("gateway has no group {model}"));
+        };
+        let ready = group
+            .members
+            .iter()
+            .filter(|member| is_ready(member, now_ms))
+            .count();
+        Some(format!("gateway {ready}/{}", group.members.len()))
+    }
+
+    /// `onerig doctor`'s lines for the groups the ours lanes use, in order of
+    /// first use; empty when no lane is ours.
+    pub fn doctor_lines<'a>(
+        &self,
+        lanes: impl IntoIterator<Item = &'a crate::config::Lane>,
+        now_ms: u64,
+    ) -> Vec<String> {
+        self.doctor_lines_with(lanes, now_ms, crate::quota::clock_text)
+    }
+
+    /// Like `doctor_lines`, with the clock formatter given so tests do not
+    /// depend on the machine's time zone.
+    fn doctor_lines_with<'a>(
+        &self,
+        lanes: impl IntoIterator<Item = &'a crate::config::Lane>,
+        now_ms: u64,
+        clock: fn(u64) -> String,
+    ) -> Vec<String> {
+        let ours: Vec<&crate::config::Lane> = lanes
+            .into_iter()
+            .filter(|lane| self.is_ours(lane))
+            .collect();
+        if ours.is_empty() {
+            return Vec::new();
+        }
+        let Some(status) = &self.status else {
+            return vec!["gateway: onerig-gateway is not running".to_string()];
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        let mut lines = Vec::new();
+        for lane in ours {
+            let Some(model) = lane.model.as_deref() else {
+                continue;
+            };
+            if seen.contains(&model) {
+                continue;
+            }
+            seen.push(model);
+            match status.groups.get(model) {
+                Some(group) => {
+                    let members: Vec<String> = group
+                        .members
+                        .iter()
+                        .map(|member| member_text(member, now_ms, clock))
+                        .collect();
+                    lines.push(format!(
+                        "gateway {model} ({}): {}",
+                        group.api,
+                        members.join(", ")
+                    ));
+                }
+                None => lines.push(format!("gateway {model}: no such group in onerig-gateway")),
+            }
+        }
+        lines
+    }
 }
 
 /// A member is ready at `now_ms` when it is Ready, or Cooling with an `until`
@@ -172,6 +253,33 @@ fn is_ready(member: &MemberStatus, now_ms: u64) -> bool {
         MemberState::Ready => true,
         MemberState::Cooling => member.until.is_some_and(|until| until <= now_ms),
         MemberState::Spent | MemberState::Refused => false,
+    }
+}
+
+/// One member of a doctor line: its name and what it is doing.
+fn member_text(member: &MemberStatus, now_ms: u64, clock: fn(u64) -> String) -> String {
+    format!("{} {}", member.name, state_text(member, now_ms, clock))
+}
+
+/// What a member is doing: `ready`, `cooling until Tue 13:00`, `spent, tried
+/// again at Tue 14:00`, `refused (no key)` and the like.
+fn state_text(member: &MemberStatus, now_ms: u64, clock: fn(u64) -> String) -> String {
+    match member.state {
+        _ if is_ready(member, now_ms) => "ready".to_string(),
+        MemberState::Cooling => member
+            .until
+            .map_or("cooling until restart".to_string(), |until| {
+                format!("cooling until {}", clock(until))
+            }),
+        MemberState::Spent => member.retry_at.map_or("spent".to_string(), |retry_at| {
+            format!("spent, tried again at {}", clock(retry_at))
+        }),
+        _ => member
+            .reason
+            .as_ref()
+            .map_or("refused".to_string(), |reason| {
+                format!("refused ({reason})")
+            }),
     }
 }
 
@@ -754,5 +862,203 @@ mod tests {
 
         assert_eq!(view.group(&no_url), None);
         assert_eq!(view.group(&lane), fresh.groups.get("claude-api"));
+    }
+
+    fn gateway_lane(model: Option<&str>) -> crate::config::Lane {
+        let mut lane = lane(Some("http://127.0.0.1:4610"));
+        lane.model = model.map(str::to_string);
+        lane
+    }
+
+    fn view_with(status: Option<Status>) -> View {
+        View {
+            endpoint: Some(record(DEFAULT_LISTEN)),
+            status,
+        }
+    }
+
+    fn status_of(groups: BTreeMap<String, GroupStatus>) -> Status {
+        Status {
+            v: 1,
+            pid: 4242,
+            listen: DEFAULT_LISTEN.into(),
+            updated_at: 1_000_000,
+            groups,
+        }
+    }
+
+    #[test]
+    fn the_panel_shows_an_ours_lane_by_its_ready_members() {
+        let now = 10_000;
+        let groups = BTreeMap::from([(
+            "g".to_string(),
+            group(vec![
+                member("ready", MemberState::Ready, None, None),
+                member("cooling", MemberState::Cooling, Some(now + 5_000), None),
+            ]),
+        )]);
+        let view = view_with(Some(status_of(groups)));
+
+        assert_eq!(
+            view.panel_text(&gateway_lane(Some("g")), now).as_deref(),
+            Some("gateway 1/2")
+        );
+    }
+
+    #[test]
+    fn a_cooling_member_past_its_until_counts_as_ready_in_the_panel() {
+        let now = 10_000;
+        let groups = BTreeMap::from([(
+            "g".to_string(),
+            group(vec![member(
+                "cooling",
+                MemberState::Cooling,
+                Some(now),
+                None,
+            )]),
+        )]);
+        let view = view_with(Some(status_of(groups)));
+
+        assert_eq!(
+            view.panel_text(&gateway_lane(Some("g")), now).as_deref(),
+            Some("gateway 1/1")
+        );
+    }
+
+    #[test]
+    fn the_panel_says_when_the_gateway_is_not_running_or_has_no_such_group() {
+        let now = 10_000;
+        let lane = gateway_lane(Some("g"));
+
+        assert_eq!(
+            view_with(None).panel_text(&lane, now).as_deref(),
+            Some("gateway not running")
+        );
+
+        let view = view_with(Some(status_of(BTreeMap::new())));
+        assert_eq!(
+            view.panel_text(&lane, now).as_deref(),
+            Some("gateway has no group g")
+        );
+
+        let mut no_model = lane.clone();
+        no_model.model = None;
+        assert_eq!(
+            view.panel_text(&no_model, now).as_deref(),
+            Some("gateway has no group")
+        );
+    }
+
+    #[test]
+    fn the_panel_says_nothing_for_a_lane_that_is_not_ours() {
+        let view = view_with(Some(status_of(BTreeMap::new())));
+        let mut other = gateway_lane(Some("g"));
+        other.base_url = Some("http://127.0.0.1:3425".into());
+
+        assert_eq!(view.panel_text(&other, 10_000), None);
+        assert_eq!(
+            View::default().panel_text(&gateway_lane(Some("g")), 10_000),
+            None
+        );
+    }
+
+    #[test]
+    fn doctor_lines_describe_every_member_state() {
+        let now = 10_000;
+        let refused = MemberStatus {
+            reason: Some("429".into()),
+            ..member("refused", MemberState::Refused, None, None)
+        };
+        let groups = BTreeMap::from([(
+            "g".to_string(),
+            group(vec![
+                member("ready", MemberState::Ready, None, None),
+                member("cooling", MemberState::Cooling, Some(now + 5_000), None),
+                member("restart", MemberState::Cooling, None, None),
+                member("warm", MemberState::Cooling, Some(now - 1), None),
+                member("spent", MemberState::Spent, None, Some(now + 7_000)),
+                member("spent-forever", MemberState::Spent, None, None),
+                refused,
+                member("refused-bare", MemberState::Refused, None, None),
+            ]),
+        )]);
+        let view = view_with(Some(status_of(groups)));
+        let lanes = [gateway_lane(Some("g"))];
+
+        let lines = view.doctor_lines_with(&lanes, now, |at| format!("t{at}"));
+
+        assert_eq!(
+            lines,
+            [
+                "gateway g (messages): ready ready, cooling cooling until t15000, \
+                 restart cooling until restart, warm ready, spent spent, tried again \
+                 at t17000, spent-forever spent, refused refused (429), refused-bare refused"
+            ]
+        );
+    }
+
+    #[test]
+    fn doctor_lines_follow_first_use_skip_other_lanes_and_do_not_repeat_a_group() {
+        let groups = BTreeMap::from([
+            (
+                "g1".to_string(),
+                group(vec![member("one", MemberState::Ready, None, None)]),
+            ),
+            (
+                "g2".to_string(),
+                group(vec![member("two", MemberState::Ready, None, None)]),
+            ),
+        ]);
+        let view = view_with(Some(status_of(groups)));
+        let mut other = gateway_lane(Some("g2"));
+        other.base_url = Some("http://127.0.0.1:3425".into());
+        let lanes = [
+            other,
+            gateway_lane(Some("g1")),
+            gateway_lane(Some("g1")),
+            gateway_lane(Some("g2")),
+        ];
+
+        let lines = view.doctor_lines_with(&lanes, 10_000, |at| format!("t{at}"));
+
+        assert_eq!(
+            lines,
+            [
+                "gateway g1 (messages): one ready",
+                "gateway g2 (messages): two ready"
+            ]
+        );
+    }
+
+    #[test]
+    fn doctor_lines_name_a_group_the_status_does_not_have() {
+        let view = view_with(Some(status_of(BTreeMap::new())));
+        let lanes = [gateway_lane(Some("missing"))];
+
+        assert_eq!(
+            view.doctor_lines_with(&lanes, 10_000, |at| format!("t{at}")),
+            ["gateway missing: no such group in onerig-gateway"]
+        );
+    }
+
+    #[test]
+    fn doctor_lines_say_the_gateway_is_not_running_or_are_empty_without_an_ours_lane() {
+        let lanes = [gateway_lane(Some("g"))];
+        assert_eq!(
+            view_with(None).doctor_lines_with(&lanes, 10_000, |at| format!("t{at}")),
+            ["gateway: onerig-gateway is not running"]
+        );
+        assert_eq!(
+            view_with(None).doctor_lines(&lanes, 10_000),
+            ["gateway: onerig-gateway is not running"]
+        );
+
+        let mut other = gateway_lane(Some("g"));
+        other.base_url = Some("http://127.0.0.1:3425".into());
+        assert!(
+            view_with(None)
+                .doctor_lines_with(&[other], 10_000, |at| format!("t{at}"))
+                .is_empty()
+        );
     }
 }

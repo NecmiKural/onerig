@@ -241,21 +241,30 @@ pub fn panel_text(report: &QuotaReport) -> String {
 
 /// `resets Tue 13:00` in the machine's local time.
 pub fn reset_text(reset_at: u64) -> String {
-    reset_text_with_offset(reset_at, local_offset_seconds(reset_at))
+    format!("resets {}", clock_text(reset_at))
 }
 
 /// `resets Tue 13:00`, with the offset given in seconds east of UTC.
 pub fn reset_text_with_offset(reset_at: u64, offset_seconds: i64) -> String {
-    let shifted = reset_at as i64 + offset_seconds.saturating_mul(1000);
+    format!(
+        "resets {}",
+        clock_text_with_offset(reset_at, offset_seconds)
+    )
+}
+
+/// `Tue 13:00` in the machine's local time.
+pub fn clock_text(at: u64) -> String {
+    clock_text_with_offset(at, local_offset_seconds(at))
+}
+
+/// `Tue 13:00`, with the offset given in seconds east of UTC.
+pub fn clock_text_with_offset(at: u64, offset_seconds: i64) -> String {
+    let shifted = at as i64 + offset_seconds.saturating_mul(1000);
     let shifted = shifted.max(0) as u64;
     let days = shifted / MS_PER_DAY;
     let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((days + 4) % 7) as usize];
     let seconds = (shifted % MS_PER_DAY) / 1000;
-    format!(
-        "resets {weekday} {:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60
-    )
+    format!("{weekday} {:02}:{:02}", seconds / 3600, seconds / 60 % 60)
 }
 
 /// `2 h ago`, `just now`, `45 min ago` or `3 d ago`.
@@ -569,6 +578,19 @@ mod tests {
             reset_text_with_offset(1_795_899_600_000, 3_600),
             "resets Sat 22:00"
         );
+    }
+
+    #[test]
+    fn the_clock_text_is_the_reset_text_without_its_prefix() {
+        let at = 1_795_899_600_000;
+
+        assert_eq!(
+            clock_text_with_offset(at, 3_600),
+            reset_text_with_offset(at, 3_600).trim_start_matches("resets ")
+        );
+        assert_eq!(clock_text_with_offset(at, 0), "Sat 21:00");
+        assert_eq!(clock_text_with_offset(at, 3_600), "Sat 22:00");
+        assert_eq!(clock_text(at), reset_text(at).trim_start_matches("resets "));
     }
 
     fn report_text(report: &QuotaReport) -> String {
