@@ -44,6 +44,9 @@ pub struct Limits {
     /// How often the status file is rewritten when no state changes (design
     /// section 6); tests shorten it.
     pub status_every: Duration,
+    /// The size at which `log.jsonl` is renamed to `log.1.jsonl` (design
+    /// section 6); tests shorten it.
+    pub log_rotate_at: u64,
     pub max_body: usize,
     pub max_requests: usize,
 }
@@ -56,6 +59,7 @@ impl Default for Limits {
             idle: Duration::from_secs(300),
             first_event: Duration::from_secs(180),
             status_every: Duration::from_secs(10),
+            log_rotate_at: crate::log::ROTATE_AT,
             max_body: crate::admit::MAX_BODY,
             max_requests: 32,
         }
@@ -104,6 +108,7 @@ struct Shared {
     in_flight: AtomicUsize,
     states: Mutex<state::States>,
     conversations: Mutex<conversation::Conversations>,
+    log: crate::log::Log,
     data_home: PathBuf,
     ticks: Sender<Tick>,
 }
@@ -196,6 +201,7 @@ fn start_spawning(
 
     let (ticks, tick_receiver) = std::sync::mpsc::channel();
     let running_ticks = ticks.clone();
+    let log = crate::log::Log::new(data_home, limits.log_rotate_at);
     let shared = Arc::new(Shared {
         config,
         keys,
@@ -206,6 +212,7 @@ fn start_spawning(
         in_flight: AtomicUsize::new(0),
         states: Mutex::new(state::States::default()),
         conversations: Mutex::new(conversation::Conversations::default()),
+        log,
         data_home: data_home.to_path_buf(),
         ticks,
     });
@@ -510,6 +517,8 @@ fn count_tokens(
     group: String,
 ) -> (u16, String, String, Ending) {
     let upstream = candidate.upstream.name.clone();
+    let at = now_ms();
+    let started = Instant::now();
     let response = match send(
         shared,
         &inbound,
@@ -519,11 +528,23 @@ fn count_tokens(
     ) {
         Ok(response) => response,
         Err(refusal) => {
+            log_attempt(shared, &inbound, &upstream, at, None, None, "passed on");
             let status = refusal.status;
             refuse(request, inbound.shape, &refusal);
             return (status, group, upstream, Ending::PassedOn);
         }
     };
+    let status = response.status().as_u16();
+    let ms = started.elapsed().as_millis() as u64;
+    log_attempt(
+        shared,
+        &inbound,
+        &upstream,
+        at,
+        Some(status),
+        Some(ms),
+        "passed on",
+    );
     let status = pass_back(
         request,
         response,
@@ -532,6 +553,31 @@ fn count_tokens(
         &shared.limits,
     );
     (status, group, upstream, Ending::PassedOn)
+}
+
+/// Writes one line of the attempt log; a failure is printed and the request
+/// goes on (design section 6).
+fn log_attempt(
+    shared: &Shared,
+    inbound: &Inbound<'_>,
+    member: &str,
+    at: u64,
+    status: Option<u16>,
+    ms: Option<u64>,
+    outcome: &str,
+) {
+    let line = crate::log::Line {
+        at,
+        group: inbound.group.name.as_str(),
+        member,
+        conversation: crate::log::conversation_tag(&inbound.conversation),
+        status,
+        ms,
+        outcome,
+    };
+    if let Err(error) = shared.log.write(&line) {
+        eprintln!("onerig-gateway: cannot write the log: {error}");
+    }
 }
 
 fn accept<'a>(
