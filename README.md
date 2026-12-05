@@ -373,6 +373,16 @@ within five minutes; the phone keeps a session for 30 days, and
 `/remote unpair web` ends every session. The page takes the same commands as
 the bot. Both can run at once.
 
+To reach the page from another computer without a Tailscale account, bind
+loopback (`listen = "127.0.0.1:8765"`) and tunnel the port with
+[tailcat](https://github.com/tailscale/tailcat): run `tailcat serve 8765` on
+the machine running onerig (use `tailcat genkey` and `--allow` for a saved,
+restricted address) and `tailcat forward <address> 8765:8765` on the other
+computer, then open `http://127.0.0.1:8765`. Keep the same local port on both
+ends (`tailcat browse` picks a random port, which fails the `Host` check).
+Because `tailcat` has no mobile VPN app, phones still need Tailscale or the
+Telegram bot.
+
 ## Working with copass
 
 [copass](https://github.com/NecmiKural/copass) hands a coding session from one
