@@ -24,7 +24,7 @@ use crate::remote::telegram::{
 };
 use crate::remote::{
     self, Accepted, BotEvent, Dropped, MAX_CHOICES, Offer, Outbound, PHONE_COMMANDS, RemoteCommand,
-    RemoteConfig, TelegramConfig, TopicEntry, TopicMap,
+    RemoteConfig, RemoteModelCmd, RemoteModelScope, TelegramConfig, TopicEntry, TopicMap,
 };
 
 /// What to do when the bot token is missing: onerig reads it only at start.
@@ -208,6 +208,22 @@ fn runs_in_tab(command: &RemoteCommand) -> bool {
             | RemoteCommand::Btw(_)
             | RemoteCommand::Go(_)
             | RemoteCommand::Stop
+    )
+}
+
+/// Commands from an unmapped topic that answer globally without opening a
+/// session tab.
+fn is_unmapped_global(command: &RemoteCommand) -> bool {
+    matches!(
+        command,
+        RemoteCommand::Help
+            | RemoteCommand::Status
+            | RemoteCommand::Profile(_)
+            | RemoteCommand::Update { .. }
+            | RemoteCommand::Pair(_)
+            | RemoteCommand::Tab(_)
+            | RemoteCommand::Refused(_)
+            | RemoteCommand::Resume(None)
     )
 }
 
@@ -854,7 +870,7 @@ impl Screen {
             self.remote_record_and_answer(index, raw, "not run: onerig was in a raw session");
             return;
         }
-        self.run_remote_command(index, command, raw);
+        self.run_remote_command(index, command, raw, false);
     }
 
     /// Runs `run` with `thread` as the reply thread, restoring the previous
@@ -892,11 +908,90 @@ impl Screen {
         }
     }
 
-    /// A topic nobody mapped: open a tab for it and handle the message there.
+    /// A topic nobody mapped: global/control commands answer without opening
+    /// a session tab, `/new` and `/resume <id>` claim the topic, and work
+    /// commands open and map a tab on demand.
     fn handle_unmapped_topic(&mut self, thread: i64, command: RemoteCommand, raw: &str) {
-        if let Some(index) = self.open_topic_tab(thread, true) {
-            self.handle_in_topic(index, command, raw);
+        if is_unmapped_global(&command) {
+            self.run_on_target(command, raw);
+            return;
         }
+        match command {
+            RemoteCommand::Model(cmd) => self.handle_unmapped_model(thread, cmd, raw),
+            RemoteCommand::New => {
+                let _ = self.open_topic_tab(thread, true);
+            }
+            RemoteCommand::Resume(Some(id)) => self.handle_unmapped_resume(thread, &id),
+            other => {
+                if let Some(index) = self.open_topic_tab(thread, true) {
+                    self.handle_in_topic(index, other, raw);
+                }
+            }
+        }
+    }
+
+    fn run_on_target(&mut self, command: RemoteCommand, raw: &str) {
+        self.ensure_remote_target();
+        let target = self.remote_target;
+        self.run_remote_command(target, command, raw, false);
+    }
+
+    fn handle_unmapped_model(&mut self, thread: i64, cmd: RemoteModelCmd, raw: &str) {
+        if matches!(cmd, RemoteModelCmd::Reset) {
+            self.tell_phone("no session override outside a session topic");
+            return;
+        }
+        let opens_session = matches!(
+            &cmd,
+            RemoteModelCmd::Roles {
+                scope: RemoteModelScope::Session
+            } | RemoteModelCmd::Harnesses {
+                scope: RemoteModelScope::Session,
+                ..
+            } | RemoteModelCmd::Step {
+                scope: RemoteModelScope::Session,
+                ..
+            }
+        );
+        if opens_session {
+            if let Some(index) = self.open_topic_tab(thread, true) {
+                self.handle_in_topic(index, RemoteCommand::Model(cmd), raw);
+            }
+            return;
+        }
+        self.run_on_target(RemoteCommand::Model(cmd), raw);
+    }
+
+    fn handle_unmapped_resume(&mut self, thread: i64, id: &str) {
+        let active = self.active;
+        let opened = self.open_session(id);
+        self.active = active;
+        let index = match opened {
+            Ok(index) => index,
+            Err(err) => {
+                self.tell_phone(&err);
+                return;
+            }
+        };
+        if let Some(other) = self.tab_thread(index) {
+            let line = made_topic_line(index + 1, &format!("session {id}"), self.topic_link(other));
+            self.tell_phone(&line);
+            return;
+        }
+        self.map_topic(thread, index);
+        if let Some(chat_id) = self.telegram_chat_id()
+            && let Some(remote) = &self.remote
+        {
+            let name = remote::topic_name(self.tabs[index].owner_title().as_deref(), index + 1);
+            let _ = remote.out_tx.send(Outbound::RenameTopic {
+                chat_id,
+                thread,
+                name,
+            });
+        }
+        let line = format!("tab {}: session {id}", index + 1);
+        self.say_to(index, &line);
+        self.tell_phone(&line);
     }
 
     /// The map, only while both the bot and the file say topics are on.
@@ -964,7 +1059,7 @@ impl Screen {
             self.remote_record_and_answer(target, raw, &line);
             return;
         }
-        self.run_remote_command(target, command, raw);
+        self.run_remote_command(target, command, raw, false);
     }
 
     fn handle_in_topic(&mut self, index: usize, command: RemoteCommand, raw: &str) {
@@ -972,7 +1067,7 @@ impl Screen {
             self.remote_record_and_answer(index, raw, "in a topic, the topic is the tab");
             return;
         }
-        self.run_remote_command(index, command, raw);
+        self.run_remote_command(index, command, raw, true);
     }
 
     /// A topic of a session no tab holds: open it there, then handle the
@@ -1034,7 +1129,7 @@ impl Screen {
     }
 
     fn open_created_topic(&mut self, thread: i64, implicit: bool) {
-        if self.declining_remote || self.tabs.is_empty() {
+        if implicit || self.declining_remote || self.tabs.is_empty() {
             return;
         }
         let Some(map) = self.topic_routing() else {
@@ -1043,7 +1138,7 @@ impl Screen {
         if map.get(thread).is_some() {
             return;
         }
-        self.open_topic_tab(thread, implicit);
+        self.open_topic_tab(thread, false);
     }
 
     fn telegram_chat_id(&self) -> Option<i64> {
@@ -1100,15 +1195,27 @@ impl Screen {
         self.tell_phone(&line);
     }
 
-    fn run_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
+    fn run_remote_command(
+        &mut self,
+        index: usize,
+        command: RemoteCommand,
+        raw: &str,
+        in_mapped_topic: bool,
+    ) {
         if let Some(line) = submitted_line(&command) {
             self.remote_submit(index, raw, &line);
             return;
         }
-        self.dispatch_remote_command(index, command, raw);
+        self.dispatch_remote_command(index, command, raw, in_mapped_topic);
     }
 
-    fn dispatch_remote_command(&mut self, index: usize, command: RemoteCommand, raw: &str) {
+    fn dispatch_remote_command(
+        &mut self,
+        index: usize,
+        command: RemoteCommand,
+        raw: &str,
+        in_mapped_topic: bool,
+    ) {
         if let Some(answer) = self.remote_answer(&command) {
             self.remote_record_and_answer(index, raw, &answer);
             return;
@@ -1119,21 +1226,25 @@ impl Screen {
             RemoteCommand::New => self.handle_remote_new(index, raw),
             RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
             command @ (RemoteCommand::Profile(_)
-            | RemoteCommand::Model { .. }
-            | RemoteCommand::Update { .. }) => self.dispatch_change_command(index, raw, command),
+            | RemoteCommand::Model(_)
+            | RemoteCommand::Update { .. }) => {
+                self.dispatch_change_command(index, raw, in_mapped_topic, command)
+            }
             _ => {}
         }
     }
 
     /// The commands that change something and share the same refusals.
-    fn dispatch_change_command(&mut self, index: usize, raw: &str, command: RemoteCommand) {
+    fn dispatch_change_command(
+        &mut self,
+        index: usize,
+        raw: &str,
+        in_mapped_topic: bool,
+        command: RemoteCommand,
+    ) {
         match command {
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
-            RemoteCommand::Model {
-                role,
-                provider,
-                model,
-            } => self.handle_remote_model(index, raw, role, provider, model),
+            RemoteCommand::Model(cmd) => self.handle_remote_model(index, raw, in_mapped_topic, cmd),
             RemoteCommand::Update { now } => self.handle_remote_update_command(index, raw, now),
             _ => {}
         }
@@ -1309,7 +1420,7 @@ impl Screen {
 
     /// A bare `/profile`: a button for each saved profile, the current one marked.
     fn remote_profile_offer(&mut self, index: usize, raw: &str) {
-        let config = self.tabs[index].config.clone();
+        let config = self.base.config.clone();
         if config.profiles.is_empty() {
             self.remote_record_and_answer(
                 index,
@@ -1890,7 +2001,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Resume(_)
         | RemoteCommand::Tab(_)
         | RemoteCommand::Go(_)
-        | RemoteCommand::Model { .. }
+        | RemoteCommand::Model(_)
         | RemoteCommand::Profile(_)
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
@@ -2902,6 +3013,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        assert!(text.contains("scope: default config"), "{text}");
         assert!(
             text.contains("planner: plan [claude · opus (high, ultracode)]"),
             "{text}"
@@ -2963,7 +3075,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_model_role_offers_the_providers_the_configuration_already_uses() {
+    fn a_bare_model_role_offers_configured_and_installed_harnesses() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
         let (mut screen, out) = model_screen(&case, &["s1"]);
@@ -2972,7 +3084,7 @@ mod tests {
         screen.drain_all();
 
         let queued = outbound_all(&out);
-        assert_eq!(offer_choices(&queued), ["claude", "opencode"]);
+        assert_eq!(offer_choices(&queued), ["Claude Code", "OpenCode"]);
         let text = queued
             .iter()
             .find_map(|outbound| match outbound {
@@ -2984,27 +3096,119 @@ mod tests {
             text.contains("worker: w1 [opencode · opencode-go/deepseek-v4.1-flash]"),
             "{text}"
         );
-        assert!(text.contains("which provider?"), "{text}");
-    }
+        assert!(text.contains("which harness?"), "{text}");
 
-    #[test]
-    fn model_refuses_a_provider_the_configuration_never_used() {
-        let mut case = fixture(vec![]);
-        model_config(&mut case);
-        let (mut screen, out) = model_screen(&case, &["s1"]);
-
-        screen.inject_remote_update(update_text(700, 800, "private", "/model worker openai"));
-        screen.drain_all();
-
-        let sent = outbound_text(&out).join("\n");
-        assert!(
-            sent.contains("openai has no lane in the configuration; add one on the screen"),
-            "{sent}"
+        let (mut installed, out) = model_screen(&case, &["s2"]);
+        installed.base.installed_harnesses = vec![
+            onerig_core::config::HarnessKind::Codex,
+            onerig_core::config::HarnessKind::OpenCode,
+        ];
+        installed.inject_remote_update(update_text(700, 800, "private", "/model worker"));
+        installed.drain_all();
+        assert_eq!(
+            offer_choices(&outbound_all(&out)),
+            ["Claude Code", "Codex", "OpenCode"]
         );
     }
 
     #[test]
-    fn a_model_provider_offer_lists_the_screens_default_models() {
+    fn model_codex_offers_sub_providers_and_deepseek_saves_codex_deepseek() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker codex"));
+        screen.drain_all();
+        assert_eq!(offer_choices(&outbound_all(&out)), ["OpenAI", "DeepSeek"]);
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker codex deepseek",
+        ));
+        screen.drain_all();
+        let expected: Vec<String> =
+            onerig_core::catalog::default_models(onerig_core::catalog::ProviderId::CodexDeepseek)
+                .iter()
+                .map(|m| (*m).to_string())
+                .collect();
+        assert_eq!(offer_choices(&outbound_all(&out)), expected);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            &format!("/model worker codex deepseek {}", expected[0]),
+        ));
+        screen.drain_all();
+        let worker = &screen.tabs[0].config.roles.worker;
+        let lane = &screen.tabs[0].config.lanes[&worker[0]];
+        assert_eq!(lane.harness, onerig_core::config::HarnessKind::Codex);
+        assert_eq!(
+            lane.provider,
+            Some(onerig_core::config::CodexProvider::Deepseek)
+        );
+        assert_eq!(lane.model.as_deref(), Some(expected[0].as_str()));
+    }
+
+    #[test]
+    fn model_claude_offers_models_then_efforts_and_saves_effort() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner claude sonnet",
+        ));
+        screen.drain_all();
+        assert_eq!(
+            offer_choices(&outbound_all(&out)),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner claude sonnet extra",
+        ));
+        screen.drain_all();
+        let lane = &screen.tabs[0].config.lanes["plan"];
+        assert_eq!(lane.model.as_deref(), Some("sonnet"));
+        assert_eq!(lane.effort, onerig_core::config::Effort::Xhigh);
+        assert!(lane.ultracode);
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(700, 800, "private", "/model planner claude"));
+        screen.drain_all();
+        assert!(!offer_choices(&outbound_all(&out)).is_empty());
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner claude nope",
+        ));
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner claude sonnet nope",
+        ));
+        screen.drain_all();
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("no model nope for claude"), "{sent}");
+        assert!(sent.contains("unknown effort nope"), "{sent}");
+    }
+
+    #[test]
+    fn a_model_opencode_offer_lists_groups_then_models() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
         let (mut screen, out) = model_screen(&case, &["s1"]);
@@ -3012,13 +3216,14 @@ mod tests {
         screen.inject_remote_update(update_text(700, 800, "private", "/model worker opencode"));
         screen.drain_all();
 
-        let expected: Vec<String> =
+        let defaults: Vec<(String, String)> =
             onerig_core::catalog::default_models(onerig_core::catalog::ProviderId::OpenCode)
                 .iter()
-                .map(|model| (*model).to_string())
+                .map(|m| ((*m).to_string(), (*m).to_string()))
                 .collect();
+        let groups = onerig_core::catalog::opencode_groups(&defaults);
         let queued = outbound_all(&out);
-        assert_eq!(offer_choices(&queued), expected);
+        assert_eq!(offer_choices(&queued), groups);
         let text = queued
             .iter()
             .find_map(|outbound| match outbound {
@@ -3026,7 +3231,120 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(text.contains("worker opencode: which model?"), "{text}");
+        assert!(text.contains("worker opencode: which group?"), "{text}");
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            &format!("/model worker opencode {}", groups[0]),
+        ));
+        screen.drain_all();
+        let expected: Vec<String> =
+            onerig_core::catalog::opencode_models_in_group(&defaults, &groups[0])
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect();
+        assert_eq!(offer_choices(&outbound_all(&out)), expected);
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker opencode opencode-go nope",
+        ));
+        screen.drain_all();
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("no model nope for opencode opencode-go"),
+            "{sent}"
+        );
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker opencode opencode-go kimi-k3.1-pro",
+        ));
+        screen.drain_all();
+        let worker = &screen.tabs[0].config.roles.worker;
+        assert_eq!(
+            screen.tabs[0].config.lanes[&worker[0]].model.as_deref(),
+            Some("opencode-go/kimi-k3.1-pro")
+        );
+    }
+
+    #[test]
+    fn antigravity_direct_is_allowed_across_all_roles_when_risk_accepted_and_refused_otherwise() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner antigravity",
+        ));
+        screen.drain_all();
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains(
+                "antigravity direct requires accepting vendor terms once via /model on the screen"
+            ),
+            "{sent}"
+        );
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker antigravity gemini-4-neon-high",
+        ));
+        screen.drain_all();
+        let w = &screen.tabs[0].config.lanes[&screen.tabs[0].config.roles.worker[0]];
+        assert_eq!(w.harness, onerig_core::config::HarnessKind::Agy);
+        assert_eq!(w.mode, onerig_core::config::Mode::Handover);
+
+        let mut accepted = fixture(vec![]);
+        model_config(&mut accepted);
+        let mut agy = accepted.base.config.lanes["w2"].clone();
+        agy.harness = onerig_core::config::HarnessKind::Agy;
+        agy.mode = onerig_core::config::Mode::Direct;
+        agy.model = Some("gemini-4-neon-high".to_string());
+        agy.script = None;
+        agy.accept_vendor_terms_risk = true;
+        accepted.base.config.lanes.insert("w2".to_string(), agy);
+        let (mut screen, _out) = model_screen(&accepted, &["s2"]);
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model planner antigravity gemini-4-neon-high",
+        ));
+        screen.drain_all();
+        let p = &screen.tabs[0].config.lanes[&screen.tabs[0].config.roles.planner[0]];
+        assert_eq!(p.harness, onerig_core::config::HarnessKind::Agy);
+        assert_eq!(p.mode, onerig_core::config::Mode::Direct);
+        assert!(p.accept_vendor_terms_risk);
+
+        let (mut base_only, _out2) = model_screen(&accepted, &["s3"]);
+        base_only.tabs[0].config.roles.worker.retain(|n| n != "w2");
+        base_only.tabs[0].config.lanes.remove("w2");
+        base_only.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model session planner antigravity gemini-4-neon-high",
+        ));
+        base_only.drain_all();
+        let p_sess = &base_only.tabs[0].config.lanes[&base_only.tabs[0].config.roles.planner[0]];
+        assert_eq!(p_sess.harness, onerig_core::config::HarnessKind::Agy);
+        assert_eq!(p_sess.mode, onerig_core::config::Mode::Direct);
+        assert!(p_sess.accept_vendor_terms_risk);
     }
 
     #[test]
@@ -3052,20 +3370,28 @@ mod tests {
         screen.tabs[0].chat.agy_models =
             vec![("gemini-4-pro".to_string(), "Gemini 4 Pro".to_string())];
 
-        screen.inject_remote_update(update_text(700, 800, "private", "/model worker gemini"));
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model worker antigravity",
+        ));
         screen.drain_all();
 
         let queued = outbound_all(&out);
         assert_eq!(offer_choices(&queued), ["Gemini 4 Pro"]);
         let page = state.lock().unwrap().outbound_texts().join("\n");
-        assert!(page.contains("/model worker gemini gemini-4-pro"), "{page}");
+        assert!(
+            page.contains("/model default worker antigravity gemini-4-pro"),
+            "{page}"
+        );
 
         let _ = out.try_iter().count();
         screen.inject_remote_update(update_text(
             700,
             800,
             "private",
-            "/model worker gemini gemini-4-pro",
+            "/model worker antigravity gemini-4-pro",
         ));
         screen.drain_all();
 
@@ -3132,7 +3458,7 @@ mod tests {
             700,
             800,
             "private",
-            "/model planner claude sonnet",
+            "/model planner claude sonnet high",
         ));
         screen.drain_all();
 
@@ -3150,11 +3476,23 @@ mod tests {
 
         screen.inject_remote_update(update_text(700, 800, "private", "/model worker opencode"));
         screen.drain_all();
+        let group_offer = offer_in(&screen, None);
+        let groups = offer_choices(&outbound_all(&out));
+        let picked_group = groups.iter().position(|g| g == "opencode-go").unwrap() + 1;
+        let _ = out.try_iter().count();
+
+        screen.inject_remote_update(update_tap(
+            700,
+            800,
+            "private",
+            &format!("{} {picked_group}", group_offer.id),
+        ));
+        screen.drain_all();
         let offer = offer_in(&screen, None);
         let labels = offer_choices(&outbound_all(&out));
         let picked = labels
             .iter()
-            .position(|label| label == "opencode-go/kimi-k3.1-pro")
+            .position(|label| label == "kimi-k3.1-pro")
             .unwrap()
             + 1;
         let _ = out.try_iter().count();
@@ -3199,7 +3537,7 @@ mod tests {
 
         let sent = outbound_text(&out).join("\n");
         assert!(
-            sent.contains("no model nope for opencode; /model worker opencode lists them"),
+            sent.contains("no model nope for opencode; /model default worker opencode lists them"),
             "{sent}"
         );
         assert_eq!(screen.tabs[0].config, before);
@@ -3245,6 +3583,84 @@ mod tests {
         assert!(
             sent.contains("the model picker is open on the screen"),
             "{sent}"
+        );
+    }
+
+    #[test]
+    fn per_topic_session_model_override_saves_independently_reopens_and_resets() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut tabs = open(&case, &["s1", "s2"]);
+        for tab in &mut tabs {
+            tab.agy_fetched = true;
+            tab.opencode_fetched = true;
+        }
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.remote.as_mut().unwrap().topics = Some(true);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s1");
+        map_topic_on(&mut screen, &case.base.main_repo, 67, "s2");
+        screen.refresh_remote_taps();
+
+        // Another tab working must not block a session-scoped /model edit.
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        screen.inject_remote_update(update_in_topic("/model", 66));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Choices { text, .. } if text.contains("scope: this session")
+            )),
+            "{queued:?}"
+        );
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_in_topic("/model worker claude sonnet high", 66));
+        screen.drain_all();
+        assert!(screen.tabs[0].session_models.is_some());
+        assert_eq!(
+            screen.tabs[0].config.lanes[&screen.tabs[0].config.roles.worker[0]].harness,
+            onerig_core::config::HarnessKind::Claude
+        );
+        assert_eq!(
+            screen.tabs[0].config.lanes[&screen.tabs[0].config.roles.worker[0]]
+                .model
+                .as_deref(),
+            Some("sonnet")
+        );
+        assert!(screen.tabs[1].session_models.is_none());
+        assert_eq!(
+            screen.tabs[1].config.roles.worker,
+            screen.base.config.roles.worker
+        );
+
+        // Closing the tab and messaging its topic reopens with models.toml intact.
+        screen.tabs[1].chat.main_busy = None;
+        assert_eq!(screen.close_tab(0), CloseOutcome::Closed);
+        screen.inject_remote_update(update_in_topic("/stop", 66));
+        screen.drain_all();
+        let reopened = screen
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id() == "s1")
+            .unwrap();
+        assert!(screen.tabs[reopened].session_models.is_some());
+        assert_eq!(
+            screen.tabs[reopened].config.lanes[&screen.tabs[reopened].config.roles.worker[0]]
+                .model
+                .as_deref(),
+            Some("sonnet")
+        );
+
+        // /model reset clears the per-session override back to default.
+        screen.inject_remote_update(update_in_topic("/model reset", 66));
+        screen.drain_all();
+        assert!(screen.tabs[reopened].session_models.is_none());
+        assert_eq!(
+            screen.tabs[reopened].config.roles.worker,
+            screen.base.config.roles.worker
         );
     }
 
@@ -4159,7 +4575,7 @@ mod tests {
         let case = fixture(vec![]);
         let (mut screen, _out) = model_screen(&case, &["s1"]);
 
-        screen.inject_remote_update(update_in_topic("/status", 55));
+        screen.inject_remote_update(update_in_topic("/stop", 55));
         screen.inject_bot_event(BotEvent::Me {
             topics: true,
             username: Some("onerig_bot".into()),
@@ -4168,7 +4584,7 @@ mod tests {
 
         assert_eq!(screen.tabs.len(), 2, "the update saw topic mode on");
         let lines = screen.tabs[1].chat.lines.join("\n");
-        assert!(lines.contains("you (remote): /status"), "{lines}");
+        assert!(lines.contains("you (remote): /stop"), "{lines}");
     }
 
     #[test]
@@ -4491,12 +4907,12 @@ mod tests {
         let case = fixture(vec![]);
         let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
 
-        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.inject_remote_update(update_in_topic("/stop", 88));
         screen.drain_all();
 
         assert_eq!(screen.tabs.len(), 3);
         let lines = screen.tabs[2].chat.lines.join("\n");
-        assert!(lines.contains("you (remote): /status"), "{lines}");
+        assert!(lines.contains("you (remote): /stop"), "{lines}");
         let queued = outbound_all(&out);
         assert!(
             queued.contains(&Outbound::RenameTopic {
@@ -4530,7 +4946,7 @@ mod tests {
         std::fs::write(&blocked, "not a folder").unwrap();
         screen.base.main_repo = blocked.join("repo");
 
-        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.inject_remote_update(update_in_topic("/stop", 88));
         screen.drain_all();
 
         assert_eq!(screen.tabs.len(), 1);
@@ -4577,6 +4993,13 @@ mod tests {
         let (mut implicit, out) = topic_screen(&case, &["s1"]);
         implicit.inject_remote_update(topic_created(91, true));
         implicit.drain_all();
+        assert_eq!(
+            implicit.tabs.len(),
+            1,
+            "an implicit topic waits until session work arrives"
+        );
+        implicit.inject_remote_update(update_in_topic("/stop", 91));
+        implicit.drain_all();
         assert_eq!(implicit.tabs.len(), 2);
         let queued = outbound_all(&out);
         assert!(
@@ -4586,6 +5009,67 @@ mod tests {
                 name: "session 2".into(),
             }),
             "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn global_commands_in_unmapped_topic_open_no_tab_and_new_resume_claim_it() {
+        let case = fixture(vec![]);
+        let closed_id = "20261201-101500-ab99";
+        drop(onerig_core::session::SessionDir::create(&case.base.main_repo, closed_id).unwrap());
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(topic_created(95, true));
+        for cmd in ["/pair 123456", "/status", "/help", "/model", "/model reset"] {
+            screen.inject_remote_update(update_in_topic(cmd, 95));
+        }
+        screen.drain_all();
+        assert_eq!(
+            screen.tabs.len(),
+            1,
+            "control/global commands in an unmapped topic never open empty tabs"
+        );
+        let queued = outbound_all(&out);
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Text { text, .. }
+                    if text.contains("no session override outside a session topic")
+            )),
+            "{queued:?}"
+        );
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Choices { text, .. } if text.contains("scope: default config")
+            )),
+            "{queued:?}"
+        );
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_in_topic("/new", 95));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 0);
+        assert_eq!(
+            remote::load_topics(&remote::topics_path(&case.base.remote_path), 700)
+                .unwrap()
+                .get(95)
+                .map(|entry| entry.session.clone()),
+            Some(screen.tabs[1].session_id())
+        );
+
+        screen.inject_remote_update(update_in_topic(&format!("/resume {closed_id}"), 96));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.tabs[2].session_id(), closed_id);
+        assert_eq!(screen.active, 0);
+        assert_eq!(
+            remote::load_topics(&remote::topics_path(&case.base.remote_path), 700)
+                .unwrap()
+                .get(96)
+                .map(|entry| entry.session.clone()),
+            Some(closed_id.to_string())
         );
     }
 
@@ -4951,7 +5435,7 @@ mod tests {
         let case = fixture(vec![]);
         let (mut screen, _out) = topic_screen(&case, &["s1"]);
 
-        screen.inject_remote_update(update_in_topic("/status", 88));
+        screen.inject_remote_update(update_in_topic("/stop", 88));
         screen.drain_all();
 
         assert_eq!(screen.tabs.len(), 2);

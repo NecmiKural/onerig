@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{SessionModels, parse_session_models, session_models_to_toml};
 use crate::store::{
     Lock, LockError, Phase, RunDir, StoreError, UsageTotals, append_jsonl, create_sub_dir,
     format_error, io_error, open_dir, read_jsonl, sorted_entries, write_text_atomically,
@@ -94,12 +95,43 @@ impl SessionDir {
         write_text_atomically(&path, &text).map_err(|e| io_error(&path, e))
     }
 
+    pub fn read_models(&self, allow_fake: bool) -> Result<Option<SessionModels>, StoreError> {
+        let path = self.models_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&path, e)),
+        };
+        parse_session_models(&text, allow_fake)
+            .map(Some)
+            .map_err(|e| format_error(&path, e))
+    }
+
+    pub fn write_models(&self, models: &SessionModels) -> Result<(), StoreError> {
+        let path = self.models_path();
+        let text = session_models_to_toml(models);
+        write_text_atomically(&path, &text).map_err(|e| io_error(&path, e))
+    }
+
+    pub fn clear_models(&self) -> Result<bool, StoreError> {
+        let path = self.models_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(&path, e)),
+        }
+    }
+
     fn transcript_path(&self) -> PathBuf {
         self.path.join("transcript.jsonl")
     }
 
     fn usage_path(&self) -> PathBuf {
         self.path.join("usage.json")
+    }
+
+    fn models_path(&self) -> PathBuf {
+        self.path.join("models.toml")
     }
 }
 
@@ -579,5 +611,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn session_models_persist_and_clear_in_session_dir() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create(repo.path(), "s1").unwrap();
+        assert_eq!(dir.read_models(false).unwrap(), None);
+        assert!(!dir.clear_models().unwrap());
+
+        let base = crate::config::parse(crate::config::EXAMPLE, false).unwrap();
+        let models = crate::config::session_models_from_config(&base);
+        dir.write_models(&models).unwrap();
+
+        let reopened = SessionDir::open(repo.path(), "s1").unwrap();
+        assert_eq!(reopened.read_models(false).unwrap(), Some(models));
+        assert!(reopened.clear_models().unwrap());
+        assert_eq!(reopened.read_models(false).unwrap(), None);
     }
 }

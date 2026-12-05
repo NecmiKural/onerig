@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use onerig_core::catalog::{ProviderId, RoleSlot, providers_for_single_role, providers_for_worker};
+use onerig_core::catalog::{HarnessChoice, RoleSlot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -653,28 +653,29 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
     },
 ];
 
-/// The phone's provider tokens (design 4.1); `AgyDirect` has none on purpose.
-pub(crate) const PROVIDER_TOKENS: [(&str, ProviderId); 5] = [
-    ("claude", ProviderId::Claude),
-    ("openai", ProviderId::CodexOpenai),
-    ("deepseek", ProviderId::CodexDeepseek),
-    ("opencode", ProviderId::OpenCode),
-    ("gemini", ProviderId::AgyHandover),
-];
-
-pub(crate) fn provider_token(provider: ProviderId) -> Option<&'static str> {
-    PROVIDER_TOKENS
-        .iter()
-        .find(|(_, id)| *id == provider)
-        .map(|(token, _)| *token)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteModelScope {
+    Auto,
+    Session,
+    Default,
 }
 
-/// The providers a role takes, in the picker's order.
-pub(crate) fn role_providers(role: RoleSlot) -> &'static [ProviderId] {
-    match role {
-        RoleSlot::Worker => providers_for_worker(),
-        RoleSlot::Planner | RoleSlot::Reviewer => providers_for_single_role(),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteModelCmd {
+    Roles {
+        scope: RemoteModelScope,
+    },
+    Reset,
+    Harnesses {
+        scope: RemoteModelScope,
+        role: RoleSlot,
+    },
+    Step {
+        scope: RemoteModelScope,
+        role: RoleSlot,
+        harness: HarnessChoice,
+        args: Vec<String>,
+    },
 }
 
 /// What an accepted message asks the screen to do.
@@ -688,19 +689,10 @@ pub(crate) enum RemoteCommand {
     Go(Option<String>),
     Stop,
     Btw(String),
-    Model {
-        role: Option<RoleSlot>,
-        provider: Option<ProviderId>,
-        model: Option<String>,
-    },
+    Model(RemoteModelCmd),
     Profile(Option<String>),
-    Update {
-        now: bool,
-    },
-    Lane {
-        lane: String,
-        task: String,
-    },
+    Update { now: bool },
+    Lane { lane: String, task: String },
     Planner(String),
     Pair(String),
     Refused(String),
@@ -771,54 +763,44 @@ fn parse_profile(rest: &str) -> RemoteCommand {
     RemoteCommand::Profile(Some(rest.to_string()))
 }
 
-/// `/model [role [provider [model]]]`: at most three words, each a value the
-/// configuration can take.
+/// `/model [default|session] [role [harness [args...]]]` or `/model reset`.
 fn parse_model(rest: &str) -> RemoteCommand {
     let words: Vec<&str> = rest.split_whitespace().collect();
-    if words.len() > 3 {
-        return refused();
+    if words.as_slice() == ["reset"] {
+        return RemoteCommand::Model(RemoteModelCmd::Reset);
     }
-    let Some((role_word, tail)) = words.split_first() else {
-        return RemoteCommand::Model {
-            role: None,
-            provider: None,
-            model: None,
-        };
+    let (scope, tail) = match words.first().copied() {
+        Some("default") => (RemoteModelScope::Default, &words[1..]),
+        Some("session") => (RemoteModelScope::Session, &words[1..]),
+        _ => (RemoteModelScope::Auto, words.as_slice()),
+    };
+    let Some((role_word, tail)) = tail.split_first() else {
+        return RemoteCommand::Model(RemoteModelCmd::Roles { scope });
     };
     let Some(role) = parse_role(role_word) else {
         return refused();
     };
-    let Some((provider_word, tail)) = tail.split_first() else {
-        return RemoteCommand::Model {
-            role: Some(role),
-            provider: None,
-            model: None,
-        };
+    let Some((harness_word, tail)) = tail.split_first() else {
+        return RemoteCommand::Model(RemoteModelCmd::Harnesses { scope, role });
     };
-    let Some(provider) = provider_by_token(provider_word) else {
+    let Some(harness) = HarnessChoice::from_token(harness_word) else {
         return refused();
     };
-    if !role_providers(role).contains(&provider) {
+    if tail.len() > 2 {
         return refused();
     }
-    RemoteCommand::Model {
-        role: Some(role),
-        provider: Some(provider),
-        model: tail.first().map(|word| (*word).to_string()),
-    }
+    RemoteCommand::Model(RemoteModelCmd::Step {
+        scope,
+        role,
+        harness,
+        args: tail.iter().map(|word| (*word).to_string()).collect(),
+    })
 }
 
 fn parse_role(word: &str) -> Option<RoleSlot> {
     [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker]
         .into_iter()
         .find(|role| role.label() == word)
-}
-
-fn provider_by_token(word: &str) -> Option<ProviderId> {
-    PROVIDER_TOKENS
-        .iter()
-        .find(|(token, _)| *token == word)
-        .map(|(_, provider)| *provider)
 }
 
 fn parse_tab(rest: &str) -> RemoteCommand {
@@ -1932,70 +1914,100 @@ mod tests {
 
         assert_eq!(
             parse_command("/model", &lanes),
-            RemoteCommand::Model {
-                role: None,
-                provider: None,
-                model: None,
-            }
+            RemoteCommand::Model(RemoteModelCmd::Roles {
+                scope: RemoteModelScope::Auto
+            })
+        );
+        assert_eq!(
+            parse_command("/model default", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Roles {
+                scope: RemoteModelScope::Default
+            })
+        );
+        assert_eq!(
+            parse_command("/model session", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Roles {
+                scope: RemoteModelScope::Session
+            })
+        );
+        assert_eq!(
+            parse_command("/model reset", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Reset)
         );
         assert_eq!(
             parse_command("/model worker", &lanes),
-            RemoteCommand::Model {
-                role: Some(RoleSlot::Worker),
-                provider: None,
-                model: None,
-            }
+            RemoteCommand::Model(RemoteModelCmd::Harnesses {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+            })
         );
         assert_eq!(
-            parse_command("/model planner claude", &lanes),
-            RemoteCommand::Model {
-                role: Some(RoleSlot::Planner),
-                provider: Some(ProviderId::Claude),
-                model: None,
-            }
+            parse_command("/model session planner claude", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Planner,
+                harness: HarnessChoice::Claude,
+                args: vec![],
+            })
         );
         assert_eq!(
-            parse_command("/model worker gemini gemini-4-neon-high", &lanes),
-            RemoteCommand::Model {
-                role: Some(RoleSlot::Worker),
-                provider: Some(ProviderId::AgyHandover),
-                model: Some("gemini-4-neon-high".to_string()),
-            }
+            parse_command("/model planner claude claude-opus-5-5 extra", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Planner,
+                harness: HarnessChoice::Claude,
+                args: vec!["claude-opus-5-5".into(), "extra".into()],
+            })
+        );
+        assert_eq!(
+            parse_command("/model default worker agy gemini-4-neon-high", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Default,
+                role: RoleSlot::Worker,
+                harness: HarnessChoice::Agy,
+                args: vec!["gemini-4-neon-high".into()],
+            })
+        );
+        assert_eq!(
+            parse_command("/model reviewer antigravity", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Reviewer,
+                harness: HarnessChoice::Agy,
+                args: vec![],
+            })
+        );
+        assert_eq!(
+            parse_command("/model worker codex deepseek deepseek-flash", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                harness: HarnessChoice::Codex,
+                args: vec!["deepseek".into(), "deepseek-flash".into()],
+            })
         );
         assert_eq!(
             parse_command("/model reviewer opencode", &lanes),
-            RemoteCommand::Model {
-                role: Some(RoleSlot::Reviewer),
-                provider: Some(ProviderId::OpenCode),
-                model: None,
-            }
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Reviewer,
+                harness: HarnessChoice::OpenCode,
+                args: vec![],
+            })
         );
 
         for text in [
             "/model boss",
+            "/model default reset",
+            "/model session reset",
+            "/model reset now",
             "/model worker nope",
-            "/model worker antigravity",
-            "/model planner gemini",
-            "/model reviewer gemini",
-            "/model worker claude a b",
+            "/model worker gemini",
+            "/model worker deepseek",
+            "/model worker claude a b c",
         ] {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
-    }
-
-    #[test]
-    fn every_provider_but_the_antigravity_direct_lane_has_a_token() {
-        for provider in [
-            ProviderId::Claude,
-            ProviderId::CodexOpenai,
-            ProviderId::CodexDeepseek,
-            ProviderId::OpenCode,
-            ProviderId::AgyHandover,
-        ] {
-            assert!(provider_token(provider).is_some(), "{}", provider.label());
-        }
-        assert_eq!(provider_token(ProviderId::AgyDirect), None);
-        assert_eq!(PROVIDER_TOKENS.len(), 5);
     }
 
     #[test]

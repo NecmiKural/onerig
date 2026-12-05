@@ -231,9 +231,12 @@ Inside interactive chat:
 - `/go` approves a waiting plan (or resumes a paused run).
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
-- `/model` opens the modal picker for role providers, models, Claude
-  thinking depth (`low`..`max` + `ultracode`), Antigravity mode (`handover` /
-  `direct`), and ordered fail-over chains (saved to `config.toml`).
+- `/model` opens the harness-first modal picker (`Role -> Harness -> Model`):
+  Claude thinking depth (`low`..`max` via `Tab`, `ultracode` via `u`),
+  Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`), OpenCode
+  groups, and ordered fail-over chains. Press `s` in Roles to switch between
+  `default config` (`config.toml`) and `this session`
+  (`.onerig/sessions/<id>/models.toml`), or `r` to reset session overrides.
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
@@ -316,9 +319,10 @@ While the chat screen runs, you can follow and steer it from Telegram:
 3. From the phone: plain text goes to the planner; `/go <id>` approves the
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
    and `/tab <n>` work as on the screen. `/help` lists the commands, `/new`
-   and `/resume` open a tab, `/model` and `/profile` change the configuration
-   (`/config undo` on the screen reverts it), and `/update` asks first, then
-   installs and restarts. Choices come as buttons in the bot's chat.
+   `/resume <id>` open a tab, `/model` (`[default|session]`, `/model reset`) and
+   `/profile` change role models or profiles (`/config undo` on the screen
+   reverts default saves), and `/update` asks first, then installs and
+   restarts. Choices come as buttons in the bot's chat.
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
 
@@ -332,9 +336,15 @@ restarts; `/remote unpair` forgets the phone.
 
 `/remote topics on` turns on topics in the bot's chat (Threaded Mode in
 BotFather does the same). Each topic is then one session: start a topic, or
-write under "All Messages", which opens a topic of its own (onerig names that
-one "session N"), and a new tab opens on the screen and takes the message.
-Writing in the topic of a session that is closed opens it again; `/tab` is
+write a session message under "All Messages", which opens and maps a topic
+("session N") and a tab on the screen on demand. Global/control commands in
+an unmapped or implicit topic (`/help`, `/status`, `/pair`, `/tab`, bare
+`/resume`, `/profile`, `/update`, `/model`, `/model reset`) answer without
+opening an empty session tab, while `/new` and `/resume <id>` claim the topic
+directly. Inside a mapped topic, `/model` defaults to `this session`
+(saved independently per topic in `models.toml` even while other tabs work);
+outside mapped topics it defaults to `default config`. Writing in the topic of
+a session that is closed opens it again with its overrides intact; `/tab` is
 refused in a topic, since the topic is the tab. Each tab answers in its own
 topic, so you can switch topics to talk to different tabs. When you delete a
 topic, its tab's next message comes outside topics with a note, and

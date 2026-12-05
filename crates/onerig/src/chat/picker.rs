@@ -3,11 +3,12 @@
 
 use onerig_core::adapter::{agy, opencode};
 use onerig_core::catalog::{
-    LaneSpec, ProviderId, RoleSlot, add_chain_lane, any_agy_risk_accepted, default_models,
-    move_chain_lane, provider_of, providers_for_single_role, providers_for_worker,
-    remove_chain_lane, role_lanes, set_chain_lane,
+    ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot, add_chain_lane,
+    any_agy_risk_accepted, available_harnesses, default_models, harness_choice_of, move_chain_lane,
+    opencode_groups, opencode_models_in_group, provider_of, remove_chain_lane, role_lanes,
+    set_chain_lane,
 };
-use onerig_core::config::{Config, Effort, HarnessKind, Lane};
+use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,12 @@ pub struct PickerView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelScope {
+    Default,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditTarget {
     Edit(RoleSlot, usize),
     Add(RoleSlot),
@@ -33,19 +40,26 @@ pub enum EditTarget {
 enum Step {
     Roles {
         selected: usize,
+        notice: Option<String>,
     },
     RoleChain {
         slot: RoleSlot,
         selected: usize,
         notice: Option<String>,
     },
-    ChooseProvider {
+    ChooseHarness {
         target: EditTarget,
+        selected: usize,
+    },
+    ChooseGroup {
+        target: EditTarget,
+        harness: HarnessChoice,
         selected: usize,
     },
     ChooseModel {
         target: EditTarget,
         provider: ProviderId,
+        group: Option<String>,
         effort: Effort,
         ultracode: bool,
         selected: usize,
@@ -63,24 +77,69 @@ enum Step {
 pub enum PickerAction {
     None,
     Close,
-    Apply(Config, String),
+    Apply {
+        scope: ModelScope,
+        config: Config,
+        summary: String,
+    },
+    ResetSession,
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelPicker {
-    config: Config,
+    default_config: Config,
+    session_config: Config,
+    scope: ModelScope,
+    has_session_override: bool,
+    can_edit_default: bool,
+    installed: Option<Vec<HarnessKind>>,
     agy_models: Vec<(String, String)>,
     opencode_models: Vec<(String, String)>,
     step: Step,
 }
 
 impl ModelPicker {
+    #[cfg(test)]
     pub fn new(config: Config, agy_models: Vec<(String, String)>) -> ModelPicker {
-        ModelPicker {
+        Self::with_context(
+            config.clone(),
             config,
             agy_models,
-            opencode_models: Vec::new(),
-            step: Step::Roles { selected: 0 },
+            Vec::new(),
+            false,
+            true,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_context(
+        default_config: Config,
+        session_config: Config,
+        agy_models: Vec<(String, String)>,
+        opencode_models: Vec<(String, String)>,
+        has_session_override: bool,
+        can_edit_default: bool,
+        installed: Option<Vec<HarnessKind>>,
+    ) -> ModelPicker {
+        let scope = if !can_edit_default || has_session_override {
+            ModelScope::Session
+        } else {
+            ModelScope::Default
+        };
+        ModelPicker {
+            default_config,
+            session_config,
+            scope,
+            has_session_override,
+            can_edit_default,
+            installed,
+            agy_models,
+            opencode_models,
+            step: Step::Roles {
+                selected: 0,
+                notice: None,
+            },
         }
     }
 
@@ -93,24 +152,57 @@ impl ModelPicker {
     }
 
     pub fn sync_config(&mut self, config: Config) {
-        self.config = config;
+        self.default_config = config.clone();
+        if !self.has_session_override {
+            self.session_config = config;
+        }
+    }
+
+    fn active_config(&self) -> &Config {
+        match self.scope {
+            ModelScope::Default => &self.default_config,
+            ModelScope::Session => &self.session_config,
+        }
+    }
+
+    fn set_active_config(&mut self, next: Config) {
+        match self.scope {
+            ModelScope::Default => {
+                self.default_config = next.clone();
+                if !self.has_session_override {
+                    self.session_config = next;
+                }
+            }
+            ModelScope::Session => {
+                self.session_config = next;
+                self.has_session_override = true;
+            }
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         match self.step.clone() {
-            Step::Roles { selected } => self.on_roles(key, selected),
+            Step::Roles { selected, .. } => self.on_roles(key, selected),
             Step::RoleChain { slot, selected, .. } => self.on_role_chain(key, slot, selected),
-            Step::ChooseProvider { target, selected } => {
-                self.on_choose_provider(key, target, selected)
+            Step::ChooseHarness { target, selected } => {
+                self.on_choose_harness(key, target, selected)
             }
+            Step::ChooseGroup {
+                target,
+                harness,
+                selected,
+            } => self.on_choose_group(key, target, harness, selected),
             Step::ChooseModel {
                 target,
                 provider,
+                group,
                 effort,
                 ultracode,
                 selected,
                 custom,
-            } => self.on_choose_model(key, target, provider, effort, ultracode, selected, custom),
+            } => self.on_choose_model(
+                key, target, provider, group, effort, ultracode, selected, custom,
+            ),
             Step::ConfirmRisk {
                 target,
                 model,
@@ -122,22 +214,12 @@ impl ModelPicker {
     fn on_roles(&mut self, key: KeyEvent, selected: usize) -> PickerAction {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => PickerAction::Close,
-            KeyCode::Up => {
-                self.step = Step::Roles {
-                    selected: selected.saturating_sub(1),
-                };
-                PickerAction::None
-            }
-            KeyCode::Down => {
-                self.step = Step::Roles {
-                    selected: (selected + 1).min(2),
-                };
-                PickerAction::None
-            }
+            KeyCode::Up | KeyCode::Down => self.move_roles(key.code, selected),
+            KeyCode::Char('s') if self.can_edit_default => self.toggle_roles_scope(selected),
+            KeyCode::Char('r') if self.has_session_override => self.reset_roles_override(selected),
             KeyCode::Enter => {
-                let slot = slot_for_row(selected);
                 self.step = Step::RoleChain {
-                    slot,
+                    slot: slot_for_row(selected),
                     selected: 0,
                     notice: None,
                 };
@@ -147,38 +229,74 @@ impl ModelPicker {
         }
     }
 
+    fn move_roles(&mut self, code: KeyCode, selected: usize) -> PickerAction {
+        let next = if code == KeyCode::Up {
+            selected.saturating_sub(1)
+        } else {
+            (selected + 1).min(2)
+        };
+        self.step = Step::Roles {
+            selected: next,
+            notice: None,
+        };
+        PickerAction::None
+    }
+
+    fn toggle_roles_scope(&mut self, selected: usize) -> PickerAction {
+        self.scope = match self.scope {
+            ModelScope::Default => ModelScope::Session,
+            ModelScope::Session => ModelScope::Default,
+        };
+        self.step = Step::Roles {
+            selected,
+            notice: None,
+        };
+        PickerAction::None
+    }
+
+    fn reset_roles_override(&mut self, selected: usize) -> PickerAction {
+        self.has_session_override = false;
+        self.session_config = self.default_config.clone();
+        if self.can_edit_default {
+            self.scope = ModelScope::Default;
+        }
+        self.step = Step::Roles {
+            selected,
+            notice: None,
+        };
+        PickerAction::ResetSession
+    }
+
     fn on_role_chain(&mut self, key: KeyEvent, slot: RoleSlot, selected: usize) -> PickerAction {
         if let Some(action) = self.on_chain_nav_or_reorder(key, slot, selected) {
             return action;
         }
-        let len = role_lanes(&self.config, slot).len();
+        let len = role_lanes(self.active_config(), slot).len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.step = Step::Roles {
                     selected: row_for_slot(slot),
+                    notice: None,
                 };
                 PickerAction::None
             }
             KeyCode::Enter if len > 0 => {
                 let target = EditTarget::Edit(slot, selected);
-                if self
-                    .current_lane(target)
-                    .is_some_and(|lane| lane.harness == HarnessKind::Command)
-                {
-                    // A command lane is set in the file; the picker has no
-                    // provider that could describe it, so it stays as it is.
+                let kind = self.current_lane(target).map(|lane| lane.harness);
+                if matches!(kind, Some(HarnessKind::Command | HarnessKind::Pi)) {
+                    let word = kind.map_or("lane", HarnessKind::name);
                     self.step = Step::RoleChain {
                         slot,
                         selected,
-                        notice: Some("command lane: edit it in the configuration file".into()),
+                        notice: Some(format!("{word} lane: edit it in the configuration file")),
                     };
                 } else {
-                    self.open_provider(target);
+                    self.open_harness(target);
                 }
                 PickerAction::None
             }
             KeyCode::Char('a') => {
-                self.open_provider(EditTarget::Add(slot));
+                self.open_harness(EditTarget::Add(slot));
                 PickerAction::None
             }
             KeyCode::Char('x') | KeyCode::Delete => self.delete_chain_lane(slot, selected),
@@ -192,7 +310,7 @@ impl ModelPicker {
         slot: RoleSlot,
         selected: usize,
     ) -> Option<PickerAction> {
-        let len = role_lanes(&self.config, slot).len();
+        let len = role_lanes(self.active_config(), slot).len();
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Up if shift => Some(self.move_chain(slot, selected, -1)),
@@ -220,45 +338,47 @@ impl ModelPicker {
     }
 
     fn move_chain(&mut self, slot: RoleSlot, selected: usize, delta: isize) -> PickerAction {
-        let mut next = self.config.clone();
+        let mut next = self.active_config().clone();
         if let Some(new_idx) = move_chain_lane(&mut next, slot, selected, delta) {
-            self.config = next.clone();
+            self.set_active_config(next.clone());
             self.step = Step::RoleChain {
                 slot,
                 selected: new_idx,
                 notice: None,
             };
-            return PickerAction::Apply(
-                next,
-                format!(
+            return PickerAction::Apply {
+                scope: self.scope,
+                summary: format!(
                     "{} order: {}",
                     slot.label(),
-                    role_lanes(&self.config, slot).join(" → ")
+                    role_lanes(&next, slot).join(" → ")
                 ),
-            );
+                config: next,
+            };
         }
         PickerAction::None
     }
 
     fn delete_chain_lane(&mut self, slot: RoleSlot, selected: usize) -> PickerAction {
-        let mut next = self.config.clone();
+        let mut next = self.active_config().clone();
         match remove_chain_lane(&mut next, slot, selected) {
             Ok(()) => {
                 let new_sel = selected.min(role_lanes(&next, slot).len().saturating_sub(1));
-                self.config = next.clone();
+                self.set_active_config(next.clone());
                 self.step = Step::RoleChain {
                     slot,
                     selected: new_sel,
                     notice: None,
                 };
-                PickerAction::Apply(
-                    next,
-                    format!(
+                PickerAction::Apply {
+                    scope: self.scope,
+                    summary: format!(
                         "{} order: {}",
                         slot.label(),
-                        role_lanes(&self.config, slot).join(" → ")
+                        role_lanes(&next, slot).join(" → ")
                     ),
-                )
+                    config: next,
+                }
             }
             Err(msg) => {
                 self.step = Step::RoleChain {
@@ -271,67 +391,224 @@ impl ModelPicker {
         }
     }
 
-    fn open_provider(&mut self, target: EditTarget) {
-        let list = providers_for(target);
-        let current = self.current_lane(target).and_then(provider_of);
-        let selected = current
-            .and_then(|p| list.iter().position(|&item| item == p))
-            .unwrap_or(0);
-        self.step = Step::ChooseProvider { target, selected };
+    fn harnesses_for_picker(&self) -> Vec<HarnessChoice> {
+        let Some(installed) = &self.installed else {
+            return ALL_HARNESSES.to_vec();
+        };
+        let list = available_harnesses(self.active_config(), installed);
+        if list.is_empty() {
+            ALL_HARNESSES.to_vec()
+        } else {
+            list
+        }
     }
 
-    fn on_choose_provider(
+    fn open_harness(&mut self, target: EditTarget) {
+        let list = self.harnesses_for_picker();
+        let current = self.current_lane(target).and_then(harness_choice_of);
+        let selected = current
+            .and_then(|h| list.iter().position(|&item| item == h))
+            .unwrap_or(0);
+        self.step = Step::ChooseHarness { target, selected };
+    }
+
+    fn on_choose_harness(
         &mut self,
         key: KeyEvent,
         target: EditTarget,
         selected: usize,
     ) -> PickerAction {
-        let list = providers_for(target);
+        let list = self.harnesses_for_picker();
         match key.code {
             KeyCode::Esc => {
-                self.back_from_provider(target);
+                self.back_to_chain(target);
                 PickerAction::None
             }
             KeyCode::Up => {
-                self.step = Step::ChooseProvider {
+                self.step = Step::ChooseHarness {
                     target,
                     selected: selected.saturating_sub(1),
                 };
                 PickerAction::None
             }
             KeyCode::Down => {
-                self.step = Step::ChooseProvider {
+                self.step = Step::ChooseHarness {
                     target,
                     selected: (selected + 1).min(list.len().saturating_sub(1)),
                 };
                 PickerAction::None
             }
             KeyCode::Enter => {
-                let provider = list[selected];
-                let current_lane = self.current_lane(target);
-                let (effort, ultracode) = initial_effort(current_lane);
-                let models = self.models_for(provider);
-                let model_sel = current_lane
-                    .and_then(|l| l.model.as_deref())
-                    .and_then(|m| models.iter().position(|(id, _)| id == m))
-                    .unwrap_or(0);
-                // A gateway OpenCode lane's model is the gateway's name for it,
-                // so the list of OpenCode model ids cannot offer it.
-                let custom = current_lane
-                    .filter(|l| l.harness == HarnessKind::OpenCode && l.base_url.is_some())
-                    .map(|_| String::new());
-                self.step = Step::ChooseModel {
-                    target,
-                    provider,
-                    effort,
-                    ultracode,
-                    selected: model_sel,
-                    custom,
-                };
+                self.select_harness(target, list[selected]);
                 PickerAction::None
             }
             _ => PickerAction::None,
         }
+    }
+
+    fn select_harness(&mut self, target: EditTarget, harness: HarnessChoice) {
+        match harness {
+            HarnessChoice::Claude => self.enter_model(target, ProviderId::Claude, None, None),
+            HarnessChoice::Agy => self.enter_agy_model(target),
+            HarnessChoice::Codex => {
+                if self.is_gateway_codex(target) {
+                    self.enter_model(target, ProviderId::CodexDeepseek, None, None);
+                } else {
+                    let current = self.current_lane(target).and_then(provider_of);
+                    let selected = current
+                        .and_then(|p| CODEX_PROVIDERS.iter().position(|(_, _, id)| *id == p))
+                        .unwrap_or(0);
+                    self.step = Step::ChooseGroup {
+                        target,
+                        harness,
+                        selected,
+                    };
+                }
+            }
+            HarnessChoice::OpenCode => {
+                if self.is_gateway_opencode(target) {
+                    self.enter_model(target, ProviderId::OpenCode, None, Some(String::new()));
+                } else {
+                    let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
+                    let current_group = self
+                        .current_lane(target)
+                        .filter(|l| l.harness == HarnessKind::OpenCode)
+                        .and_then(|l| l.model.as_deref())
+                        .map(|m| m.split_once('/').map_or("other", |(g, _)| g));
+                    let selected = current_group
+                        .and_then(|g| groups.iter().position(|item| item == g))
+                        .unwrap_or(0);
+                    self.step = Step::ChooseGroup {
+                        target,
+                        harness,
+                        selected,
+                    };
+                }
+            }
+        }
+    }
+
+    fn is_gateway_codex(&self, target: EditTarget) -> bool {
+        self.current_lane(target).is_some_and(|lane| {
+            lane.harness == HarnessKind::Codex && lane.provider == Some(CodexProvider::Gateway)
+        })
+    }
+
+    fn is_gateway_opencode(&self, target: EditTarget) -> bool {
+        self.current_lane(target)
+            .is_some_and(|lane| lane.harness == HarnessKind::OpenCode && lane.base_url.is_some())
+    }
+
+    fn enter_agy_model(&mut self, target: EditTarget) {
+        let provider = if !is_worker_target(target) {
+            ProviderId::AgyDirect
+        } else if let Some(existing) = self
+            .current_lane(target)
+            .and_then(provider_of)
+            .filter(|p| matches!(p, ProviderId::AgyDirect | ProviderId::AgyHandover))
+        {
+            existing
+        } else if self.risk_accepted() {
+            ProviderId::AgyDirect
+        } else {
+            ProviderId::AgyHandover
+        };
+        self.enter_model(target, provider, None, None);
+    }
+
+    fn on_choose_group(
+        &mut self,
+        key: KeyEvent,
+        target: EditTarget,
+        harness: HarnessChoice,
+        selected: usize,
+    ) -> PickerAction {
+        let len = self.group_rows(harness).len();
+        match key.code {
+            KeyCode::Esc => {
+                self.open_harness(target);
+                PickerAction::None
+            }
+            KeyCode::Up => {
+                self.step = Step::ChooseGroup {
+                    target,
+                    harness,
+                    selected: selected.saturating_sub(1),
+                };
+                PickerAction::None
+            }
+            KeyCode::Down => {
+                self.step = Step::ChooseGroup {
+                    target,
+                    harness,
+                    selected: (selected + 1).min(len.saturating_sub(1)),
+                };
+                PickerAction::None
+            }
+            KeyCode::Enter => {
+                self.select_group(target, harness, selected);
+                PickerAction::None
+            }
+            _ => PickerAction::None,
+        }
+    }
+
+    fn group_rows(&self, harness: HarnessChoice) -> Vec<String> {
+        match harness {
+            HarnessChoice::Codex => CODEX_PROVIDERS
+                .iter()
+                .map(|(_, label, _)| (*label).to_string())
+                .collect(),
+            HarnessChoice::OpenCode => {
+                let mut rows = opencode_groups(&self.models_for(ProviderId::OpenCode));
+                rows.push("[Custom model...]".to_string());
+                rows
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn select_group(&mut self, target: EditTarget, harness: HarnessChoice, selected: usize) {
+        match harness {
+            HarnessChoice::Codex => {
+                let provider = CODEX_PROVIDERS[selected].2;
+                self.enter_model(target, provider, None, None);
+            }
+            HarnessChoice::OpenCode => {
+                let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
+                if let Some(group) = groups.get(selected) {
+                    self.enter_model(target, ProviderId::OpenCode, Some(group.clone()), None);
+                } else {
+                    self.enter_model(target, ProviderId::OpenCode, None, Some(String::new()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn enter_model(
+        &mut self,
+        target: EditTarget,
+        provider: ProviderId,
+        group: Option<String>,
+        custom: Option<String>,
+    ) {
+        let current_lane = self.current_lane(target);
+        let (effort, ultracode) = initial_effort(current_lane);
+        let models = self.listed_group_models(provider, group.as_deref());
+        let selected = current_lane
+            .and_then(|l| l.model.as_deref())
+            .and_then(|m| models.iter().position(|(id, _)| id == m))
+            .unwrap_or(0);
+        self.step = Step::ChooseModel {
+            target,
+            provider,
+            group,
+            effort,
+            ultracode,
+            selected,
+            custom,
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,28 +617,32 @@ impl ModelPicker {
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
+        group: Option<String>,
         effort: Effort,
         ultracode: bool,
         selected: usize,
         custom: Option<String>,
     ) -> PickerAction {
         if let Some(buf) = custom {
-            return self.on_custom_model(key, target, provider, effort, ultracode, selected, buf);
+            return self.on_custom_model(
+                key, target, provider, group, effort, ultracode, selected, buf,
+            );
         }
         if key.code == KeyCode::Enter {
-            return self.confirm_model_row(target, provider, effort, ultracode, selected);
+            return self.confirm_model_row(target, provider, group, effort, ultracode, selected);
         }
         if key.code == KeyCode::Esc {
-            self.open_provider(target);
+            self.back_from_model(target, provider, group);
             return PickerAction::None;
         }
-        let max_idx = self.models_for(provider).len();
+        let max_idx = self.listed_group_models(provider, group.as_deref()).len();
         let (next_provider, next_effort_val, next_ultra, next_sel) = step_model_options(
             key.code, target, provider, effort, ultracode, selected, max_idx,
         );
         self.step = Step::ChooseModel {
             target,
             provider: next_provider,
+            group,
             effort: next_effort_val,
             ultracode: next_ultra,
             selected: next_sel,
@@ -370,19 +651,51 @@ impl ModelPicker {
         PickerAction::None
     }
 
+    fn back_from_model(&mut self, target: EditTarget, provider: ProviderId, group: Option<String>) {
+        if let Some(group) = group {
+            let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
+            let selected = groups.iter().position(|g| g == &group).unwrap_or(0);
+            self.step = Step::ChooseGroup {
+                target,
+                harness: HarnessChoice::OpenCode,
+                selected,
+            };
+            return;
+        }
+        if matches!(
+            provider,
+            ProviderId::CodexOpenai | ProviderId::CodexDeepseek
+        ) && !self.is_gateway_codex(target)
+        {
+            let selected = CODEX_PROVIDERS
+                .iter()
+                .position(|(_, _, id)| *id == provider)
+                .unwrap_or(0);
+            self.step = Step::ChooseGroup {
+                target,
+                harness: HarnessChoice::Codex,
+                selected,
+            };
+            return;
+        }
+        self.open_harness(target);
+    }
+
     fn confirm_model_row(
         &mut self,
         target: EditTarget,
         provider: ProviderId,
+        group: Option<String>,
         effort: Effort,
         ultracode: bool,
         selected: usize,
     ) -> PickerAction {
-        let models = self.models_for(provider);
+        let models = self.listed_group_models(provider, group.as_deref());
         if selected >= models.len() {
             self.step = Step::ChooseModel {
                 target,
                 provider,
+                group,
                 effort,
                 ultracode,
                 selected,
@@ -405,6 +718,7 @@ impl ModelPicker {
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
+        group: Option<String>,
         effort: Effort,
         ultracode: bool,
         selected: usize,
@@ -412,14 +726,19 @@ impl ModelPicker {
     ) -> PickerAction {
         match key.code {
             KeyCode::Esc => {
-                self.step = Step::ChooseModel {
-                    target,
-                    provider,
-                    effort,
-                    ultracode,
-                    selected,
-                    custom: None,
-                };
+                if self.is_gateway_opencode(target) {
+                    self.open_harness(target);
+                } else {
+                    self.step = Step::ChooseModel {
+                        target,
+                        provider,
+                        group,
+                        effort,
+                        ultracode,
+                        selected,
+                        custom: None,
+                    };
+                }
                 PickerAction::None
             }
             KeyCode::Enter => {
@@ -434,6 +753,7 @@ impl ModelPicker {
                 self.step = Step::ChooseModel {
                     target,
                     provider,
+                    group,
                     effort,
                     ultracode,
                     selected,
@@ -446,6 +766,7 @@ impl ModelPicker {
                 self.step = Step::ChooseModel {
                     target,
                     provider,
+                    group,
                     effort,
                     ultracode,
                     selected,
@@ -477,6 +798,7 @@ impl ModelPicker {
                 self.step = Step::ChooseModel {
                     target,
                     provider: ProviderId::AgyDirect,
+                    group: None,
                     effort,
                     ultracode: false,
                     selected: 0,
@@ -488,6 +810,10 @@ impl ModelPicker {
         }
     }
 
+    fn risk_accepted(&self) -> bool {
+        any_agy_risk_accepted(&self.default_config) || any_agy_risk_accepted(self.active_config())
+    }
+
     fn commit_selection(
         &mut self,
         target: EditTarget,
@@ -496,7 +822,18 @@ impl ModelPicker {
         effort: Effort,
         ultracode: bool,
     ) -> PickerAction {
-        if provider == ProviderId::AgyDirect && !any_agy_risk_accepted(&self.config) {
+        if provider == ProviderId::AgyDirect && !self.risk_accepted() {
+            if self.scope == ModelScope::Session {
+                self.step = Step::Roles {
+                    selected: row_for_slot(match target {
+                        EditTarget::Edit(slot, _) | EditTarget::Add(slot) => slot,
+                    }),
+                    notice: Some(
+                        "accept Antigravity risk in default config first (press s)".into(),
+                    ),
+                };
+                return PickerAction::None;
+            }
             self.step = Step::ConfirmRisk {
                 target,
                 model,
@@ -523,7 +860,7 @@ impl ModelPicker {
         ultracode: bool,
         accept_risk: bool,
     ) -> PickerAction {
-        let mut next = self.config.clone();
+        let mut next = self.active_config().clone();
         let spec = LaneSpec {
             provider,
             model: model.clone(),
@@ -557,11 +894,16 @@ impl ModelPicker {
                 format!("{} added: {name} ({model})", slot.label())
             }
         };
-        self.config = next.clone();
-        PickerAction::Apply(next, summary)
+        self.set_active_config(next.clone());
+        PickerAction::Apply {
+            scope: self.scope,
+            config: next,
+            summary,
+        }
     }
 
-    fn back_from_provider(&mut self, target: EditTarget) {
+    fn back_to_chain(&mut self, target: EditTarget) {
+        let active = self.active_config();
         self.step = match target {
             EditTarget::Edit(slot, idx) => Step::RoleChain {
                 slot,
@@ -570,36 +912,55 @@ impl ModelPicker {
             },
             EditTarget::Add(slot) => Step::RoleChain {
                 slot,
-                selected: role_lanes(&self.config, slot).len().saturating_sub(1),
+                selected: role_lanes(active, slot).len().saturating_sub(1),
                 notice: None,
             },
         };
     }
 
     fn current_lane(&self, target: EditTarget) -> Option<&Lane> {
+        let active = self.active_config();
         let name = match target {
-            EditTarget::Edit(slot, idx) => role_lanes(&self.config, slot).get(idx)?,
+            EditTarget::Edit(slot, idx) => role_lanes(active, slot).get(idx)?,
             EditTarget::Add(_) => return None,
         };
-        self.config.lanes.get(name)
+        active.lanes.get(name)
     }
 
     fn models_for(&self, provider: ProviderId) -> Vec<(String, String)> {
         listed_models(provider, &self.agy_models, &self.opencode_models)
     }
 
+    fn listed_group_models(
+        &self,
+        provider: ProviderId,
+        group: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let models = self.models_for(provider);
+        match (provider, group) {
+            (ProviderId::OpenCode, Some(group)) => opencode_models_in_group(&models, group),
+            _ => models,
+        }
+    }
+
     pub fn view(&self) -> PickerView {
         match &self.step {
-            Step::Roles { selected } => self.view_roles(*selected),
+            Step::Roles { selected, notice } => self.view_roles(*selected, notice.as_deref()),
             Step::RoleChain {
                 slot,
                 selected,
                 notice,
             } => self.view_chain(*slot, *selected, notice.as_deref()),
-            Step::ChooseProvider { target, selected } => self.view_providers(*target, *selected),
+            Step::ChooseHarness { target, selected } => self.view_harnesses(*target, *selected),
+            Step::ChooseGroup {
+                target,
+                harness,
+                selected,
+            } => self.view_groups(*target, *harness, *selected),
             Step::ChooseModel {
                 target,
                 provider,
+                group,
                 effort,
                 ultracode,
                 selected,
@@ -607,6 +968,7 @@ impl ModelPicker {
             } => self.view_models(
                 *target,
                 *provider,
+                group.as_deref(),
                 *effort,
                 *ultracode,
                 *selected,
@@ -634,34 +996,47 @@ impl ModelPicker {
         }
     }
 
-    fn view_roles(&self, selected: usize) -> PickerView {
+    fn view_roles(&self, selected: usize, notice: Option<&str>) -> PickerView {
+        let active = self.active_config();
         let rows = [
             format!(
                 "planner : {}",
-                role_chain_summary(&self.config, &self.config.roles.planner)
+                role_chain_summary(active, &active.roles.planner)
             ),
             format!(
                 "reviewer: {}",
-                role_chain_summary(&self.config, &self.config.roles.reviewer)
+                role_chain_summary(active, &active.roles.reviewer)
             ),
             format!(
                 "worker  : {}",
-                role_chain_summary(&self.config, &self.config.roles.worker)
+                role_chain_summary(active, &active.roles.worker)
             ),
         ];
+        let mut lines = to_picker_lines(rows, selected);
+        if let Some(msg) = notice {
+            lines.push(PickerLine {
+                text: format!("! {msg}"),
+                selected: false,
+            });
+        }
+        let title = match self.scope {
+            ModelScope::Default => " Models & Providers ",
+            ModelScope::Session => " Models & Providers (this session) ",
+        };
         PickerView {
-            title: " Models & Providers ".into(),
-            lines: to_picker_lines(rows, selected),
-            footer: "Up/Down select  Enter edit  Esc/q close".into(),
+            title: title.into(),
+            lines,
+            footer: roles_footer(self.can_edit_default, self.has_session_override),
         }
     }
 
     fn view_chain(&self, slot: RoleSlot, selected: usize, notice: Option<&str>) -> PickerView {
-        let mut lines: Vec<PickerLine> = role_lanes(&self.config, slot)
+        let active = self.active_config();
+        let mut lines: Vec<PickerLine> = role_lanes(active, slot)
             .iter()
             .enumerate()
             .map(|(i, name)| PickerLine {
-                text: format!("{}. {}", i + 1, lane_summary(&self.config, name)),
+                text: format!("{}. {}", i + 1, lane_summary(active, name)),
                 selected: i == selected,
             })
             .collect();
@@ -683,45 +1058,79 @@ impl ModelPicker {
         }
     }
 
-    fn view_providers(&self, target: EditTarget, selected: usize) -> PickerView {
-        let rows = providers_for(target).iter().map(|p| p.label().to_string());
+    fn view_harnesses(&self, target: EditTarget, selected: usize) -> PickerView {
+        let rows = self
+            .harnesses_for_picker()
+            .into_iter()
+            .map(|h| h.label().to_string());
         PickerView {
-            title: format!(" Provider for {} ", target_label(target)),
+            title: format!(" Harness for {} ", target_label(target)),
             lines: to_picker_lines(rows, selected),
             footer: "Enter select  Esc back".into(),
         }
     }
 
+    fn view_groups(
+        &self,
+        target: EditTarget,
+        harness: HarnessChoice,
+        selected: usize,
+    ) -> PickerView {
+        let rows = self.group_rows(harness);
+        let noun = if harness == HarnessChoice::Codex {
+            "Provider"
+        } else {
+            "Group"
+        };
+        PickerView {
+            title: format!(
+                " {} — {noun} for {} ",
+                harness.label(),
+                target_label(target)
+            ),
+            lines: to_picker_lines(rows, selected),
+            footer: "Enter select  Esc back".into(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn view_models(
         &self,
         target: EditTarget,
         provider: ProviderId,
+        group: Option<&str>,
         effort: Effort,
         ultracode: bool,
         selected: usize,
         custom: Option<&str>,
     ) -> PickerView {
-        let mut lines = to_picker_lines(self.model_rows(provider), selected);
+        let mut lines = to_picker_lines(self.model_rows(provider, group), selected);
         if let Some(buf) = custom {
             lines.push(PickerLine {
                 text: format!("Model name: {buf}_"),
                 selected: true,
             });
         }
+        let title = match group {
+            Some(group) => format!(" Model — {} / {group} ", provider.label()),
+            None => format!(" Model — {} ", provider.label()),
+        };
         PickerView {
-            title: format!(" Model — {} ", provider.label()),
+            title,
             lines,
             footer: model_footer(target, provider, effort, ultracode, custom.is_some()),
         }
     }
 
-    fn model_rows(&self, provider: ProviderId) -> Vec<String> {
+    fn model_rows(&self, provider: ProviderId, group: Option<&str>) -> Vec<String> {
         let mut rows: Vec<String> = self
-            .models_for(provider)
+            .listed_group_models(provider, group)
             .into_iter()
             .map(|(id, label)| {
                 if id == label {
                     id
+                } else if group.is_some() {
+                    label
                 } else {
                     format!("{id}  ({label})")
                 }
@@ -730,6 +1139,18 @@ impl ModelPicker {
         rows.push("[Custom model...]".into());
         rows
     }
+}
+
+fn roles_footer(can_edit_default: bool, has_session_override: bool) -> String {
+    let mut parts = vec!["Up/Down select", "Enter edit"];
+    if can_edit_default {
+        parts.push("s default/session");
+    }
+    if has_session_override {
+        parts.push("r reset session");
+    }
+    parts.push("Esc/q close");
+    parts.join("  ")
 }
 
 fn step_model_options(
@@ -826,16 +1247,6 @@ fn row_for_slot(slot: RoleSlot) -> usize {
         RoleSlot::Planner => 0,
         RoleSlot::Reviewer => 1,
         RoleSlot::Worker => 2,
-    }
-}
-
-fn providers_for(target: EditTarget) -> &'static [ProviderId] {
-    let slot = match target {
-        EditTarget::Edit(slot, _) | EditTarget::Add(slot) => slot,
-    };
-    match slot {
-        RoleSlot::Planner | RoleSlot::Reviewer => providers_for_single_role(),
-        RoleSlot::Worker => providers_for_worker(),
     }
 }
 
@@ -994,15 +1405,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(lane_summary(&cfg, "local"), "local [command · /opt/llm]");
-        for provider in providers_for_single_role()
-            .iter()
-            .chain(providers_for_worker())
-        {
-            assert!(
-                !provider.label().to_lowercase().contains("command"),
-                "{}",
-                provider.label()
-            );
+        for harness in ALL_HARNESSES {
+            assert!(!harness.label().is_empty());
         }
 
         let mut picker = ModelPicker::new(cfg.clone(), Vec::new());
@@ -1117,13 +1521,16 @@ mod tests {
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter)); // Worker chain
-        picker.handle_key(key(KeyCode::Enter)); // Edit pool -> provider
-        picker.handle_key(key(KeyCode::Enter)); // OpenCode -> typed model entry
+        picker.handle_key(key(KeyCode::Enter)); // Edit pool -> ChooseHarness (OpenCode pre-selected)
+        picker.handle_key(key(KeyCode::Enter)); // OpenCode gateway -> typed model entry
         assert!(picker.view().footer.contains("Type model name"));
         for c in "group/coder-next".chars() {
             picker.handle_key(key(KeyCode::Char(c)));
         }
-        let PickerAction::Apply(updated, _) = picker.handle_key(key(KeyCode::Enter)) else {
+        let PickerAction::Apply {
+            config: updated, ..
+        } = picker.handle_key(key(KeyCode::Enter))
+        else {
             panic!("expected Apply");
         };
 
@@ -1142,15 +1549,23 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, Vec::new());
 
-        // Enter Planner chain, Enter index 0 -> ChooseProvider -> OpenAI (1) -> gpt-5.4 (0).
+        // Enter Planner chain, Enter index 0 -> ChooseHarness (Claude=0) -> Down Codex (1) -> ChooseGroup (OpenAI=0) -> gpt-5.4 (0).
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
         assert!(picker.view().title.contains("Planner Fail-Over"));
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(picker.view().title.contains("Harness for planner lane"));
         picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(picker.view().title.contains("Codex — Provider"));
         picker.handle_key(key(KeyCode::Enter));
         let action = picker.handle_key(key(KeyCode::Enter));
 
-        let PickerAction::Apply(updated, summary) = action else {
+        let PickerAction::Apply {
+            config: updated,
+            summary,
+            ..
+        } = action
+        else {
             panic!("expected Apply, got {action:?}");
         };
         assert!(summary.contains("OpenAI"));
@@ -1165,10 +1580,15 @@ mod tests {
 
         // Add backup DeepSeek planner lane in the planner chain.
         picker.handle_key(key(KeyCode::Char('a')));
-        picker.handle_key(key(KeyCode::Down));
-        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down)); // Codex
         picker.handle_key(key(KeyCode::Enter));
-        let PickerAction::Apply(with_backup, _) = picker.handle_key(key(KeyCode::Enter)) else {
+        picker.handle_key(key(KeyCode::Down)); // DeepSeek
+        picker.handle_key(key(KeyCode::Enter));
+        let PickerAction::Apply {
+            config: with_backup,
+            ..
+        } = picker.handle_key(key(KeyCode::Enter))
+        else {
             panic!("expected backup planner Apply");
         };
         assert_eq!(with_backup.roles.planner.len(), 2);
@@ -1185,17 +1605,21 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
 
         // Move index 0 down -> swaps gemini and deepseek.
-        let PickerAction::Apply(reordered, _) = picker.handle_key(key(KeyCode::Char(']'))) else {
+        let PickerAction::Apply {
+            config: reordered, ..
+        } = picker.handle_key(key(KeyCode::Char(']')))
+        else {
             panic!("expected reorder");
         };
         assert_eq!(reordered.roles.worker, ["deepseek", "gemini"]);
 
-        // Add Claude worker (provider 0, Tab -> high, model 1 -> sonnet).
+        // Add Claude worker (harness 0, Tab -> high, model 1 -> sonnet).
         picker.handle_key(key(KeyCode::Char('a')));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Tab));
         picker.handle_key(key(KeyCode::Down));
-        let PickerAction::Apply(added, _) = picker.handle_key(key(KeyCode::Enter)) else {
+        let PickerAction::Apply { config: added, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
             panic!("expected add");
         };
         assert_eq!(added.roles.worker.len(), 3);
@@ -1203,11 +1627,11 @@ mod tests {
         // Remove twice succeeds, removing last active shows inline notice instead of Apply.
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('x'))),
-            PickerAction::Apply(_, _)
+            PickerAction::Apply { .. }
         ));
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('x'))),
-            PickerAction::Apply(_, _)
+            PickerAction::Apply { .. }
         ));
         assert_eq!(
             picker.handle_key(key(KeyCode::Char('x'))),
@@ -1227,18 +1651,20 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, vec![("gemini-4-neon-high".into(), "Neon".into())]);
 
-        // Reviewer (row 1) -> chain item 0 -> AgyDirect (row 3) -> live model 0 -> ConfirmRisk.
+        // Reviewer (row 1) -> chain item 0 -> ChooseHarness -> Antigravity (row 2) -> live model 0 -> ConfirmRisk.
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
-        for _ in 0..3 {
-            picker.handle_key(key(KeyCode::Down));
-        }
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter));
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
         assert!(picker.view().title.contains("Risk"));
 
-        let PickerAction::Apply(updated, _) = picker.handle_key(key(KeyCode::Char('y'))) else {
+        let PickerAction::Apply {
+            config: updated, ..
+        } = picker.handle_key(key(KeyCode::Char('y')))
+        else {
             panic!("expected Apply on y");
         };
         assert!(updated.lanes[&updated.roles.reviewer[0]].accept_vendor_terms_risk);
@@ -1293,7 +1719,8 @@ mod tests {
         picker.handle_key(key(KeyCode::Char('x')));
         picker.handle_key(key(KeyCode::Backspace));
         picker.handle_key(key(KeyCode::Char('1')));
-        let PickerAction::Apply(saved, _) = picker.handle_key(key(KeyCode::Enter)) else {
+        let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
             panic!("expected custom Apply");
         };
         assert_eq!(
@@ -1301,7 +1728,7 @@ mod tests {
             Some("m1")
         );
 
-        // Back from Custom -> ChooseModel -> ChooseProvider -> RoleChain -> Roles.
+        // Back from Custom -> ChooseModel -> ChooseHarness -> RoleChain -> Roles.
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         for _ in 0..6 {
@@ -1310,21 +1737,23 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Esc));
         picker.handle_key(key(KeyCode::Esc));
-        assert!(picker.view().title.contains("Provider for planner lane"));
+        assert!(picker.view().title.contains("Harness for planner lane"));
         picker.handle_key(key(KeyCode::Esc));
         assert!(picker.view().title.contains("Planner Fail-Over"));
         picker.handle_key(key(KeyCode::Esc));
         assert!(picker.view().title.contains("Models & Providers"));
 
-        // Worker edit & ConfirmRisk cancel ('n') & RoleChain Esc.
+        // Worker edit: gemini (AgyHandover) -> ChooseHarness (Agy=2 pre-selected) -> Agy model -> Tab -> Direct -> ConfirmRisk -> 'n' cancels.
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter));
         assert!(picker.view().title.contains("Worker Fail-Over"));
         picker.handle_key(key(KeyCode::Enter));
-        assert!(picker.view().title.contains("worker lane"));
-        picker.handle_key(key(KeyCode::Up));
-        picker.handle_key(key(KeyCode::Enter));
+        assert!(picker.view().title.contains("Harness for worker lane"));
+        picker.handle_key(key(KeyCode::Enter)); // Agy pre-selected
+        assert!(picker.view().footer.contains("mode: handover"));
+        picker.handle_key(key(KeyCode::Tab));
+        assert!(picker.view().footer.contains("mode: direct"));
         picker.handle_key(key(KeyCode::Enter));
         assert!(picker.view().title.contains("Risk"));
         picker.handle_key(key(KeyCode::Char('n')));
@@ -1346,11 +1775,11 @@ mod tests {
         picker.handle_key(key(KeyCode::Up));
         assert!(matches!(
             picker.handle_key(shift(KeyCode::Down)),
-            PickerAction::Apply(_, _)
+            PickerAction::Apply { .. }
         ));
         assert!(matches!(
             picker.handle_key(shift(KeyCode::Up)),
-            PickerAction::Apply(_, _)
+            PickerAction::Apply { .. }
         ));
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('['))),
@@ -1382,7 +1811,7 @@ mod tests {
             "new worker lane"
         );
 
-        // Model list cursor Tab/Up/Down/u on Claude (xhigh, max, ultracode) and Tab mode switch on Agy worker.
+        // Model list cursor Tab/Up/Down/u on Claude (xhigh, max, ultracode).
         let mut m = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
@@ -1394,27 +1823,18 @@ mod tests {
         assert!(m.view().footer.contains("xhigh"));
         m.handle_key(key(KeyCode::Char('u'))); // ultracode on
         assert!(m.view().footer.contains("ultracode: on"));
-        let PickerAction::Apply(claude_saved, _) = m.handle_key(key(KeyCode::Enter)) else {
+        let PickerAction::Apply {
+            config: claude_saved,
+            ..
+        } = m.handle_key(key(KeyCode::Enter))
+        else {
             panic!("expected Claude Apply");
         };
         assert_eq!(claude_saved.lanes["plan"].effort, Effort::Xhigh);
         assert!(claude_saved.lanes["plan"].ultracode);
         assert!(lane_summary(&claude_saved, "plan").contains("ultracode"));
 
-        // Agy worker handover <-> direct toggle with Tab.
-        let mut w = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
-        w.handle_key(key(KeyCode::Down));
-        w.handle_key(key(KeyCode::Down));
-        w.handle_key(key(KeyCode::Enter)); // Worker chain -> gemini (handover)
-        w.handle_key(key(KeyCode::Enter)); // Provider
-        w.handle_key(key(KeyCode::Enter)); // Model (AgyHandover)
-        assert!(w.view().footer.contains("mode: handover"));
-        w.handle_key(key(KeyCode::Tab));
-        assert!(w.view().footer.contains("mode: direct"));
-        w.handle_key(key(KeyCode::Enter));
-        assert!(w.view().title.contains("Risk"));
-
-        // OpenCode provider + dynamic models + lane summary.
+        // OpenCode harness -> dynamic group -> model -> lane summary.
         let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
         oc.set_harness_models(
             HarnessKind::OpenCode,
@@ -1424,11 +1844,14 @@ mod tests {
         oc.handle_key(key(KeyCode::Down));
         oc.handle_key(key(KeyCode::Enter)); // Worker chain
         oc.handle_key(key(KeyCode::Char('a'))); // Add worker lane
-        for _ in 0..5 {
-            oc.handle_key(key(KeyCode::Down)); // ProviderId::OpenCode
+        for _ in 0..3 {
+            oc.handle_key(key(KeyCode::Down)); // OpenCode (index 3)
         }
         oc.handle_key(key(KeyCode::Enter));
-        let PickerAction::Apply(oc_cfg, _) = oc.handle_key(key(KeyCode::Enter)) else {
+        assert!(oc.view().title.contains("OpenCode — Group"));
+        oc.handle_key(key(KeyCode::Enter)); // group "opencode-go"
+        assert!(oc.view().title.contains("opencode-go"));
+        let PickerAction::Apply { config: oc_cfg, .. } = oc.handle_key(key(KeyCode::Enter)) else {
             panic!("expected OpenCode Apply");
         };
         assert_eq!(
@@ -1436,5 +1859,94 @@ mod tests {
             Some("opencode-go/kimi-k3")
         );
         assert!(lane_summary(&oc_cfg, "opencode").contains("opencode · opencode-go/kimi-k3"));
+    }
+
+    #[test]
+    fn session_scope_saves_session_override_and_reset_clears_it() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut picker = ModelPicker::with_context(
+            cfg.clone(),
+            cfg,
+            Vec::new(),
+            Vec::new(),
+            false,
+            true,
+            Some(vec![HarnessKind::Claude]),
+        );
+        assert_eq!(picker.view().title, " Models & Providers ");
+        assert!(picker.view().footer.contains("s default/session"));
+        assert!(!picker.view().footer.contains("r reset session"));
+
+        picker.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(picker.view().title, " Models & Providers (this session) ");
+
+        // Edit planner -> Claude -> sonnet (index 1).
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Down));
+        let PickerAction::Apply { scope, config, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected session Apply");
+        };
+        assert_eq!(scope, ModelScope::Session);
+        assert_eq!(config.lanes["plan"].model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            picker.default_config.lanes["plan"].model.as_deref(),
+            Some("opus")
+        );
+
+        // Back to Roles: 'r' reset session is now offered and resets to default.
+        picker.handle_key(key(KeyCode::Esc));
+        assert!(picker.view().footer.contains("r reset session"));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Char('r'))),
+            PickerAction::ResetSession
+        );
+        assert_eq!(picker.view().title, " Models & Providers ");
+    }
+
+    #[test]
+    fn installed_slice_filters_harnesses_and_falls_back_when_empty() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut picker = ModelPicker::with_context(
+            cfg.clone(),
+            cfg,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            Some(vec![HarnessKind::Claude]),
+        );
+        assert_eq!(picker.view().title, " Models & Providers (this session) ");
+        assert!(!picker.view().footer.contains("s default/session"));
+        // 's' is ignored when can_edit_default is false.
+        picker.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(picker.view().title, " Models & Providers (this session) ");
+
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter));
+        let view = picker.view();
+        let labels: Vec<&str> = view.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(labels, ["Claude Code", "Codex", "Antigravity"]);
+
+        let fake = parse(
+            "[roles]\nplanner = [\"f\"]\nreviewer = [\"f\"]\nworker = [\"f\"]\n\
+             [lanes.f]\nharness = \"fake\"\nscript = \"s.json\"\n",
+            true,
+        )
+        .unwrap();
+        let mut empty = ModelPicker::with_context(
+            fake.clone(),
+            fake,
+            Vec::new(),
+            Vec::new(),
+            false,
+            true,
+            Some(Vec::new()),
+        );
+        empty.handle_key(key(KeyCode::Enter));
+        empty.handle_key(key(KeyCode::Enter));
+        assert_eq!(empty.view().lines.len(), 4);
     }
 }

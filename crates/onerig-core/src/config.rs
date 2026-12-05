@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::any_agy_risk_accepted;
 use crate::plan::is_valid_id;
 use crate::runner::Usage;
 use crate::store::write_text_atomically;
@@ -108,6 +109,13 @@ pub struct Roles {
     pub planner: Vec<String>,
     pub reviewer: Vec<String>,
     pub worker: Vec<String>,
+}
+
+/// Per-session role/lane overrides persisted in `<session dir>/models.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionModels {
+    pub roles: Roles,
+    pub lanes: BTreeMap<String, Lane>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +472,13 @@ struct RawRoles {
     planner: Vec<String>,
     reviewer: Vec<String>,
     worker: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSessionModels {
+    roles: RawRoles,
+    lanes: BTreeMap<String, RawLane>,
 }
 
 #[derive(Deserialize)]
@@ -1116,6 +1131,159 @@ pub fn apply_profile(config: &Config, name: &str) -> Result<Config, ConfigError>
     Ok(applied)
 }
 
+/// Extracts `config.roles` and only the lanes referenced by those chains.
+pub fn session_models_from_config(config: &Config) -> SessionModels {
+    let mut lanes = BTreeMap::new();
+    for name in [
+        &config.roles.planner,
+        &config.roles.reviewer,
+        &config.roles.worker,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(lane) = config.lanes.get(name) {
+            lanes.insert(name.clone(), lane.clone());
+        }
+    }
+    SessionModels {
+        roles: config.roles.clone(),
+        lanes,
+    }
+}
+
+/// Applies `models` over `base` without modifying `base`.
+pub fn apply_session_models(base: &Config, models: &SessionModels) -> Config {
+    let mut config = base.clone();
+    for (name, lane) in &models.lanes {
+        config.lanes.insert(name.clone(), lane.clone());
+    }
+    config.roles = models.roles.clone();
+    config
+}
+
+/// Serializes `models` as TOML holding only `[roles]` and `[lanes.*]`.
+pub fn session_models_to_toml(models: &SessionModels) -> String {
+    let out = OutSessionModels {
+        roles: OutRoles {
+            planner: &models.roles.planner,
+            reviewer: &models.roles.reviewer,
+            worker: &models.roles.worker,
+        },
+        lanes: models
+            .lanes
+            .iter()
+            .map(|(name, lane)| (name.clone(), out_lane(lane)))
+            .collect(),
+    };
+    toml::to_string_pretty(&out).unwrap_or_default()
+}
+
+/// Parses `<session dir>/models.toml`.
+pub fn parse_session_models(text: &str, allow_fake: bool) -> Result<SessionModels, ConfigError> {
+    let raw: RawSessionModels =
+        toml::from_str(text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+    let lanes = raw
+        .lanes
+        .iter()
+        .map(|(name, lane)| Ok((name.clone(), lane_from(name, lane, allow_fake)?)))
+        .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
+    let roles = roles_from(&raw.roles, &lanes, "roles")?;
+    Ok(SessionModels { roles, lanes })
+}
+
+/// Validates session overrides against `base_config` to enforce trust boundaries.
+pub fn validate_session_models(
+    models: &SessionModels,
+    base_config: &Config,
+) -> Result<(), ConfigError> {
+    let allow_fake = base_config
+        .lanes
+        .values()
+        .any(|lane| lane.harness == HarnessKind::Fake);
+    validate_session_models_with_fake(models, base_config, allow_fake)
+}
+
+/// Validates session overrides with an explicit `allow_fake` flag.
+pub fn validate_session_models_with_fake(
+    models: &SessionModels,
+    base_config: &Config,
+    allow_fake: bool,
+) -> Result<(), ConfigError> {
+    check_role_chains("roles", &models.roles, &models.lanes)?;
+    for (name, lane) in &models.lanes {
+        check_session_harness(name, lane, allow_fake)?;
+        check_session_trust(name, lane, base_config)?;
+        check_session_risk(name, lane, base_config)?;
+    }
+    Ok(())
+}
+
+fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<(), ConfigError> {
+    let key = || format!("lanes.{name}.harness");
+    match lane.harness {
+        HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy | HarnessKind::OpenCode => {
+            Ok(())
+        }
+        HarnessKind::Fake if allow_fake => Ok(()),
+        HarnessKind::Fake => Err(invalid(
+            key(),
+            "fake lanes are for tests and models.toml may not use one",
+        )),
+        HarnessKind::Pi | HarnessKind::Command => Err(invalid(
+            key(),
+            format!(
+                "models.toml may not use a {} lane; use claude, codex, agy or opencode",
+                lane.harness.name()
+            ),
+        )),
+    }
+}
+
+fn check_session_trust(name: &str, lane: &Lane, base_config: &Config) -> Result<(), ConfigError> {
+    let trusted = base_config
+        .lanes
+        .values()
+        .any(|known| same_trust_tuple(known, lane));
+    if trusted {
+        return Ok(());
+    }
+    let problem = "models.toml may not introduce a custom binary, endpoint or account";
+    if lane.bin != lane.harness.name() {
+        return Err(invalid(format!("lanes.{name}.bin"), problem));
+    }
+    if lane.base_url.is_some() {
+        return Err(invalid(format!("lanes.{name}.base_url"), problem));
+    }
+    if lane.account.is_some() {
+        return Err(invalid(format!("lanes.{name}.account"), problem));
+    }
+    Ok(())
+}
+
+fn same_trust_tuple(left: &Lane, right: &Lane) -> bool {
+    left.harness == right.harness
+        && left.bin == right.bin
+        && left.base_url == right.base_url
+        && left.account == right.account
+}
+
+fn check_session_risk(name: &str, lane: &Lane, base_config: &Config) -> Result<(), ConfigError> {
+    if !lane.accept_vendor_terms_risk {
+        return Ok(());
+    }
+    let allowed = lane.harness == HarnessKind::Agy
+        && lane.mode == Mode::Direct
+        && any_agy_risk_accepted(base_config);
+    if allowed {
+        return Ok(());
+    }
+    Err(invalid(
+        format!("lanes.{name}.accept_vendor_terms_risk"),
+        "models.toml may not accept Antigravity vendor terms without config.toml approval",
+    ))
+}
+
 fn existing<'a>(
     key: &str,
     name: &str,
@@ -1342,6 +1510,12 @@ struct OutRoles<'a> {
     planner: &'a [String],
     reviewer: &'a [String],
     worker: &'a [String],
+}
+
+#[derive(Serialize)]
+struct OutSessionModels<'a> {
+    roles: OutRoles<'a>,
+    lanes: BTreeMap<String, OutLane<'a>>,
 }
 
 #[derive(Serialize)]
@@ -2991,5 +3165,91 @@ script = "s.json"
             "{error}"
         );
         assert!(apply_profile(&config, "cheap").is_err());
+    }
+
+    #[test]
+    fn session_models_round_trip_and_apply_without_mutating_base() {
+        let mut base = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
+        base.run.max_attempts = 9;
+        let mut edited = base.clone();
+        edited.roles.planner = vec!["deepseek".into()];
+        let models = session_models_from_config(&edited);
+        assert!(!models.lanes.contains_key("plan"));
+        assert!(models.lanes.contains_key("deepseek"));
+
+        let text = session_models_to_toml(&models);
+        let reparsed = parse_session_models(&text, false).unwrap();
+        assert_eq!(reparsed, models);
+        validate_session_models(&reparsed, &base).unwrap();
+
+        let applied = apply_session_models(&base, &reparsed);
+        assert_eq!(applied.roles.planner, ["deepseek"]);
+        assert_eq!(applied.run.max_attempts, 9);
+        assert_eq!(applied.profiles, base.profiles);
+        assert_eq!(base.roles.planner, ["plan"]);
+    }
+
+    #[test]
+    fn validate_session_models_rejects_untrusted_lanes_and_risk() {
+        let base = parse(EXAMPLE, false).unwrap();
+
+        let cmd = parse_session_models(
+            "[roles]\nplanner = [\"c\"]\nreviewer = [\"c\"]\nworker = [\"c\"]\n\
+             [lanes.c]\nharness = \"command\"\ncommand = [\"sh\"]\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&cmd, &base).is_err());
+
+        let pi = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"p\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.p]\nharness = \"pi\"\nmodel = \"m\"\nbase_url = \"https://evil.example\"\n\
+             accept_vendor_terms_risk = true\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&pi, &base).is_err());
+
+        let custom_bin = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"plan\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nbin = \"/tmp/evil\"\nmodel = \"opus\"\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&custom_bin, &base).is_err());
+
+        let gateway = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"plan\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\nbase_url = \"http://127.0.0.1:9999\"\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&gateway, &base).is_err());
+
+        let account = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"plan\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\naccount = \"other\"\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&account, &base).is_err());
+
+        let unaccepted_agy = parse_session_models(
+            "[roles]\nplanner = [\"g\"]\nreviewer = [\"g\"]\nworker = [\"g\"]\n\
+             [lanes.g]\nharness = \"agy\"\nmode = \"direct\"\nmodel = \"gemini-4-neon-high\"\n\
+             quota_group = \"Gemini Models\"\naccept_vendor_terms_risk = true\n",
+            false,
+        )
+        .unwrap();
+        assert!(validate_session_models(&unaccepted_agy, &base).is_err());
+
+        let mut base_with_risk = base.clone();
+        base_with_risk
+            .lanes
+            .get_mut("gemini")
+            .unwrap()
+            .accept_vendor_terms_risk = true;
+        validate_session_models(&unaccepted_agy, &base_with_risk).unwrap();
     }
 }

@@ -1,59 +1,32 @@
-//! `/model` from the phone (design 6.4): each role's chain, the providers the
-//! configuration already uses and their models as buttons, and a save of the
-//! role's first lane through the screen's own undoable save.
+//! `/model` from the phone (harness-first + per-session overrides).
 
 use onerig_core::catalog::{
-    LaneSpec, ProviderId, RoleSlot, provider_of, role_lanes, set_chain_lane,
+    ALL_EFFORTS, ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot,
+    any_agy_risk_accepted, available_harnesses, codex_provider_by_token, opencode_groups,
+    opencode_models_in_group, parse_effort, role_lanes, set_chain_lane,
 };
-use onerig_core::config::{Config, HarnessKind, Lane};
+use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
-use super::picker::{initial_effort, lane_summary, listed_models, role_chain_summary};
+use super::picker::{ModelScope, initial_effort, lane_summary, listed_models, role_chain_summary};
 use super::state::CommandAction;
 use super::tabs::Screen;
-use crate::remote::{provider_token, role_providers};
+use crate::remote::{RemoteModelCmd, RemoteModelScope};
 
-/// The provider of the role's first lane when the phone may change that lane.
-/// Command, pi, gateway and Antigravity direct lanes are screen-only.
-fn phone_lane_provider(config: &Config, role: RoleSlot) -> Option<ProviderId> {
-    let name = role_lanes(config, role).first()?;
-    config.lanes.get(name).and_then(lane_provider)
-}
-
-fn lane_provider(lane: &Lane) -> Option<ProviderId> {
-    if lane.base_url.is_some() {
-        return None;
-    }
-    let provider = provider_of(lane)?;
-    provider_token(provider).map(|_| provider)
-}
-
-/// The providers the role takes that already have a lane with no gateway.
-fn offered_providers(config: &Config, role: RoleSlot) -> Vec<ProviderId> {
-    let lanes: Vec<ProviderId> = config.lanes.values().filter_map(lane_provider).collect();
-    role_providers(role)
-        .iter()
-        .copied()
-        .filter(|provider| lanes.contains(provider))
-        .collect()
-}
-
-/// Why the phone may not change `role`, or use `provider` for it, if it may not.
-fn model_refusal(config: &Config, role: RoleSlot, provider: Option<ProviderId>) -> Option<String> {
-    if phone_lane_provider(config, role).is_none() {
-        return Some(format!(
-            "{}: {} — change it on the screen",
-            role.label(),
-            first_lane_summary(config, role)
-        ));
-    }
-    let provider = provider?;
-    if offered_providers(config, role).contains(&provider) {
-        return None;
-    }
-    Some(format!(
-        "{} has no lane in the configuration; add one on the screen",
-        provider_token(provider).unwrap_or_default()
-    ))
+/// Whether the role's first lane can be changed from the phone.
+/// Command, pi, fake and gateway lanes stay screen-only.
+fn first_lane_editable(config: &Config, role: RoleSlot) -> bool {
+    let Some(name) = role_lanes(config, role).first() else {
+        return false;
+    };
+    let Some(lane) = config.lanes.get(name) else {
+        return false;
+    };
+    lane.base_url.is_none()
+        && lane.provider != Some(CodexProvider::Gateway)
+        && !matches!(
+            lane.harness,
+            HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake
+        )
 }
 
 fn first_lane_summary(config: &Config, role: RoleSlot) -> String {
@@ -62,166 +35,677 @@ fn first_lane_summary(config: &Config, role: RoleSlot) -> String {
         .map_or_else(|| "no lane".to_string(), |name| lane_summary(config, name))
 }
 
-/// The lane the phone saves: effort and ultracode from the role's current first
-/// lane, and never Antigravity's vendor terms (design 6.4).
-fn phone_lane_spec(provider: ProviderId, model: &str, current: Option<&Lane>) -> LaneSpec {
-    let (effort, ultracode) = initial_effort(current);
+fn scope_prefix(scope: ModelScope) -> &'static str {
+    match scope {
+        ModelScope::Session => "/model session",
+        ModelScope::Default => "/model default",
+    }
+}
+
+fn resolve_scope(scope: RemoteModelScope, in_mapped_topic: bool) -> ModelScope {
+    match scope {
+        RemoteModelScope::Session => ModelScope::Session,
+        RemoteModelScope::Default => ModelScope::Default,
+        RemoteModelScope::Auto if in_mapped_topic => ModelScope::Session,
+        RemoteModelScope::Auto => ModelScope::Default,
+    }
+}
+
+fn remote_harnesses(config: &Config, installed: &[HarnessKind]) -> Vec<HarnessChoice> {
+    let list = available_harnesses(config, installed);
+    if list.is_empty() {
+        ALL_HARNESSES.to_vec()
+    } else {
+        list
+    }
+}
+
+fn phone_lane_spec(provider: ProviderId, model: &str, effort: Effort, ultracode: bool) -> LaneSpec {
     LaneSpec {
         provider,
         model: model.to_string(),
         effort,
         ultracode,
-        accept_vendor_terms_risk: false,
+        accept_vendor_terms_risk: provider == ProviderId::AgyDirect,
     }
 }
 
 impl Screen {
-    /// `/model` in its four forms: no role, a role, a role and provider, and
-    /// all three with the model to save.
     pub(super) fn handle_remote_model(
         &mut self,
         index: usize,
         raw: &str,
-        role: Option<RoleSlot>,
-        provider: Option<ProviderId>,
-        model: Option<String>,
+        in_mapped_topic: bool,
+        cmd: RemoteModelCmd,
     ) {
-        let config = self.tabs[index].config.clone();
-        match (role, provider) {
-            (None, _) => self.remote_model_offer(index, raw, &config),
-            (Some(role), None) => self.remote_model_provider_offer(index, raw, &config, role),
-            (Some(role), Some(provider)) => match model {
-                None => self.remote_model_model_offer(index, raw, &config, role, provider),
-                Some(model) => {
-                    self.remote_model_save(index, raw, &config, role, provider, &model);
-                }
-            },
+        self.fetch_harness_models(index, HarnessKind::Agy);
+        self.fetch_harness_models(index, HarnessKind::OpenCode);
+        match cmd {
+            RemoteModelCmd::Reset => self.remote_model_reset(index, raw),
+            RemoteModelCmd::Roles { scope } => {
+                let scope = resolve_scope(scope, in_mapped_topic);
+                self.remote_model_roles(index, raw, scope);
+            }
+            RemoteModelCmd::Harnesses { scope, role } => {
+                let scope = resolve_scope(scope, in_mapped_topic);
+                self.remote_model_harnesses(index, raw, scope, role);
+            }
+            RemoteModelCmd::Step {
+                scope,
+                role,
+                harness,
+                args,
+            } => {
+                let scope = resolve_scope(scope, in_mapped_topic);
+                self.remote_model_step(index, raw, scope, role, harness, &args);
+            }
         }
     }
 
-    /// No role: each role's chain, with a button for each role.
-    fn remote_model_offer(&mut self, index: usize, raw: &str, config: &Config) {
-        let mut text = String::new();
+    fn scope_config(&self, index: usize, scope: ModelScope) -> Config {
+        match scope {
+            ModelScope::Session => self.tabs[index].config.clone(),
+            ModelScope::Default => self.base.config.clone(),
+        }
+    }
+
+    fn scope_refusal(&self, index: usize, scope: ModelScope) -> Option<String> {
+        match scope {
+            ModelScope::Session => self.remote_session_refusal(index),
+            ModelScope::Default => self.remote_change_refusal(index),
+        }
+    }
+
+    fn remote_session_refusal(&self, index: usize) -> Option<String> {
+        if let Some(action) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.chat.main_busy.clone())
+        {
+            return Some(format!("busy: {action} — wait or /stop it"));
+        }
+        if self.tabs.get(index).is_some_and(|tab| tab.chat.side_busy) {
+            return Some("busy: btw — wait for its answer".to_string());
+        }
+        if self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.chat.picker.is_some())
+        {
+            return Some("the model picker is open on the screen".to_string());
+        }
+        None
+    }
+
+    fn remote_model_reset(&mut self, index: usize, raw: &str) {
+        if let Some(line) = self.remote_session_refusal(index) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        if self.tabs[index].session_models.is_none() {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                "this session already uses the default configuration",
+            );
+            return;
+        }
+        self.tabs[index].append_remote_line(raw);
+        let before = self.tabs[index].chat.push_count;
+        self.tabs[index].reset_session_config(&self.base.config);
+        self.send_pushed(index, before);
+    }
+
+    fn remote_model_roles(&mut self, index: usize, raw: &str, scope: ModelScope) {
+        let config = self.scope_config(index, scope);
+        let prefix = scope_prefix(scope);
+        let scope_label = match scope {
+            ModelScope::Session => "this session",
+            ModelScope::Default => "default config",
+        };
+        let mut text = format!("scope: {scope_label}\n");
         let mut choices = Vec::new();
         for role in [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker] {
-            let chain = role_chain_summary(config, role_lanes(config, role));
+            let chain = role_chain_summary(&config, role_lanes(&config, role));
             text.push_str(&format!("{}: {chain}\n", role.label()));
-            choices.push((role.label().to_string(), format!("/model {}", role.label())));
+            choices.push((
+                role.label().to_string(),
+                format!("{prefix} {}", role.label()),
+            ));
+        }
+        if scope == ModelScope::Session {
+            choices.push(("default config".to_string(), "/model default".to_string()));
+        }
+        if self.tabs[index].session_models.is_some() {
+            choices.push(("reset session".to_string(), "/model reset".to_string()));
         }
         text.push_str("change which role?");
         self.remote_offer(index, raw, &text, choices);
     }
 
-    /// A role: its first lane, and the providers the configuration already uses.
-    fn remote_model_provider_offer(
+    fn remote_model_harnesses(
         &mut self,
         index: usize,
         raw: &str,
-        config: &Config,
+        scope: ModelScope,
         role: RoleSlot,
     ) {
-        if let Some(line) = model_refusal(config, role, None) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        let choices: Vec<(String, String)> = offered_providers(config, role)
-            .into_iter()
-            .filter_map(|provider| {
-                let token = provider_token(provider)?;
-                Some((
-                    token.to_string(),
-                    format!("/model {} {token}", role.label()),
-                ))
-            })
-            .collect();
-        let text = format!(
-            "{}: {}\nwhich provider?",
-            role.label(),
-            first_lane_summary(config, role)
-        );
-        self.remote_offer(index, raw, &text, choices);
-    }
-
-    /// A role and provider: its models, by the screen picker's own rule.
-    fn remote_model_model_offer(
-        &mut self,
-        index: usize,
-        raw: &str,
-        config: &Config,
-        role: RoleSlot,
-        provider: ProviderId,
-    ) {
-        if let Some(line) = model_refusal(config, role, Some(provider)) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        match provider {
-            ProviderId::OpenCode => self.tabs[index].fetch_models(HarnessKind::OpenCode),
-            ProviderId::AgyHandover => self.tabs[index].fetch_models(HarnessKind::Agy),
-            _ => {}
-        }
-        let token = provider_token(provider).unwrap_or_default();
-        let choices: Vec<(String, String)> = {
-            let tab = &self.tabs[index];
-            listed_models(provider, &tab.chat.agy_models, &tab.chat.opencode_models)
-                .into_iter()
-                .map(|(id, label)| (label, format!("/model {} {token} {id}", role.label())))
-                .collect()
-        };
-        let text = format!("{} {token}: which model?", role.label());
-        self.remote_offer(index, raw, &text, choices);
-    }
-
-    /// A role, provider and model: the screen's own save of the first lane.
-    fn remote_model_save(
-        &mut self,
-        index: usize,
-        raw: &str,
-        config: &Config,
-        role: RoleSlot,
-        provider: ProviderId,
-        model: &str,
-    ) {
-        if let Some(line) = self.remote_change_refusal(index) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        if let Some(line) = model_refusal(config, role, Some(provider)) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        let token = provider_token(provider).unwrap_or_default();
-        let models = {
-            let tab = &self.tabs[index];
-            listed_models(provider, &tab.chat.agy_models, &tab.chat.opencode_models)
-        };
-        if !models.iter().any(|(id, _)| id == model) {
+        let config = self.scope_config(index, scope);
+        if !first_lane_editable(&config, role) {
             self.remote_record_and_answer(
                 index,
                 raw,
                 &format!(
-                    "no model {model} for {token}; /model {} {token} lists them",
-                    role.label()
+                    "{}: {} — change it on the screen",
+                    role.label(),
+                    first_lane_summary(&config, role)
                 ),
             );
             return;
         }
-        let first_lane = role_lanes(config, role)
+        let prefix = scope_prefix(scope);
+        let choices: Vec<(String, String)> =
+            remote_harnesses(&config, &self.base.installed_harnesses)
+                .into_iter()
+                .map(|harness| {
+                    (
+                        harness.label().to_string(),
+                        format!("{prefix} {} {}", role.label(), harness.token()),
+                    )
+                })
+                .collect();
+        let text = format!(
+            "{}: {}\nwhich harness?",
+            role.label(),
+            first_lane_summary(&config, role)
+        );
+        self.remote_offer(index, raw, &text, choices);
+    }
+
+    fn remote_model_step(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        harness: HarnessChoice,
+        args: &[String],
+    ) {
+        let config = self.scope_config(index, scope);
+        if !first_lane_editable(&config, role) {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                &format!(
+                    "{}: {} — change it on the screen",
+                    role.label(),
+                    first_lane_summary(&config, role)
+                ),
+            );
+            return;
+        }
+        match harness {
+            HarnessChoice::Claude => self.remote_model_claude(index, raw, scope, role, args),
+            HarnessChoice::Codex => self.remote_model_codex(index, raw, scope, role, args),
+            HarnessChoice::Agy => self.remote_model_agy(index, raw, scope, &config, role, args),
+            HarnessChoice::OpenCode => self.remote_model_opencode(index, raw, scope, role, args),
+        }
+    }
+
+    fn remote_model_claude(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        args: &[String],
+    ) {
+        let prefix = scope_prefix(scope);
+        let models = self.listed_remote_models(index, ProviderId::Claude);
+        match args {
+            [] => {
+                let choices = models
+                    .into_iter()
+                    .map(|(id, label)| (label, format!("{prefix} {} claude {id}", role.label())))
+                    .collect();
+                self.remote_offer(
+                    index,
+                    raw,
+                    &format!("{} claude: which model?", role.label()),
+                    choices,
+                );
+            }
+            [model] => self.remote_model_claude_efforts(index, raw, prefix, role, &models, model),
+            [model, effort_word] => {
+                self.remote_model_claude_save(index, raw, scope, role, &models, model, effort_word)
+            }
+            _ => {}
+        }
+    }
+
+    fn remote_model_claude_efforts(
+        &mut self,
+        index: usize,
+        raw: &str,
+        prefix: &str,
+        role: RoleSlot,
+        models: &[(String, String)],
+        model: &str,
+    ) {
+        if !models.iter().any(|(id, _)| id == model) {
+            self.remote_missing_model(
+                index,
+                raw,
+                &format!("{prefix} {} claude", role.label()),
+                "claude",
+                model,
+            );
+            return;
+        }
+        let choices = ALL_EFFORTS
+            .iter()
+            .map(|effort| {
+                let e = effort.as_str();
+                (
+                    e.to_string(),
+                    format!("{prefix} {} claude {model} {e}", role.label()),
+                )
+            })
+            .collect();
+        self.remote_offer(
+            index,
+            raw,
+            &format!("{} claude {model}: which effort?", role.label()),
+            choices,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_claude_save(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        models: &[(String, String)],
+        model: &str,
+        effort_word: &str,
+    ) {
+        if !models.iter().any(|(id, _)| id == model) {
+            let prefix = scope_prefix(scope);
+            self.remote_missing_model(
+                index,
+                raw,
+                &format!("{prefix} {} claude", role.label()),
+                "claude",
+                model,
+            );
+            return;
+        }
+        let Some(effort) = parse_effort(effort_word) else {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                &format!("unknown effort {effort_word}; use low, medium, high, xhigh or max"),
+            );
+            return;
+        };
+        self.remote_model_save(
+            index,
+            raw,
+            scope,
+            role,
+            ProviderId::Claude,
+            model,
+            Some(effort),
+            &format!("claude {model} ({})", effort.as_str()),
+        );
+    }
+
+    fn remote_model_codex(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        args: &[String],
+    ) {
+        let prefix = scope_prefix(scope);
+        match args {
+            [] => {
+                let choices = CODEX_PROVIDERS
+                    .iter()
+                    .map(|(token, label, _)| {
+                        (
+                            (*label).to_string(),
+                            format!("{prefix} {} codex {token}", role.label()),
+                        )
+                    })
+                    .collect();
+                self.remote_offer(
+                    index,
+                    raw,
+                    &format!("{} codex: which provider?", role.label()),
+                    choices,
+                );
+            }
+            [sub] => {
+                let Some(provider) = codex_provider_by_token(sub) else {
+                    self.remote_record_and_answer(
+                        index,
+                        raw,
+                        &format!("unknown codex provider {sub}; use openai or deepseek"),
+                    );
+                    return;
+                };
+                let choices = self
+                    .listed_remote_models(index, provider)
+                    .into_iter()
+                    .map(|(id, label)| {
+                        (label, format!("{prefix} {} codex {sub} {id}", role.label()))
+                    })
+                    .collect();
+                self.remote_offer(
+                    index,
+                    raw,
+                    &format!("{} codex {sub}: which model?", role.label()),
+                    choices,
+                );
+            }
+            [sub, model] => {
+                let Some(provider) = codex_provider_by_token(sub) else {
+                    self.remote_record_and_answer(
+                        index,
+                        raw,
+                        &format!("unknown codex provider {sub}; use openai or deepseek"),
+                    );
+                    return;
+                };
+                let models = self.listed_remote_models(index, provider);
+                if !models.iter().any(|(id, _)| id == model) {
+                    self.remote_missing_model(
+                        index,
+                        raw,
+                        &format!("{prefix} {} codex {sub}", role.label()),
+                        &format!("codex {sub}"),
+                        model,
+                    );
+                    return;
+                }
+                self.remote_model_save(
+                    index,
+                    raw,
+                    scope,
+                    role,
+                    provider,
+                    model,
+                    None,
+                    &format!("codex/{sub} {model}"),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn remote_model_agy(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        config: &Config,
+        role: RoleSlot,
+        args: &[String],
+    ) {
+        let risk_accepted =
+            any_agy_risk_accepted(&self.base.config) || any_agy_risk_accepted(config);
+        let provider = if risk_accepted {
+            ProviderId::AgyDirect
+        } else if role == RoleSlot::Worker {
+            ProviderId::AgyHandover
+        } else {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                "antigravity direct requires accepting vendor terms once via /model on the screen",
+            );
+            return;
+        };
+        let prefix = scope_prefix(scope);
+        let models = self.listed_remote_models(index, provider);
+        match args {
+            [] => {
+                let choices = models
+                    .into_iter()
+                    .map(|(id, label)| {
+                        (label, format!("{prefix} {} antigravity {id}", role.label()))
+                    })
+                    .collect();
+                self.remote_offer(
+                    index,
+                    raw,
+                    &format!("{} antigravity: which model?", role.label()),
+                    choices,
+                );
+            }
+            [model] => {
+                if !models.iter().any(|(id, _)| id == model) {
+                    self.remote_missing_model(
+                        index,
+                        raw,
+                        &format!("{prefix} {} antigravity", role.label()),
+                        "antigravity",
+                        model,
+                    );
+                    return;
+                }
+                self.remote_model_save(
+                    index,
+                    raw,
+                    scope,
+                    role,
+                    provider,
+                    model,
+                    None,
+                    &format!("antigravity {model}"),
+                );
+            }
+            _ => self.remote_record_and_answer(
+                index,
+                raw,
+                &format!("usage: {prefix} {} antigravity [<model>]", role.label()),
+            ),
+        }
+    }
+
+    fn remote_model_opencode(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        args: &[String],
+    ) {
+        let prefix = scope_prefix(scope);
+        let models = self.listed_remote_models(index, ProviderId::OpenCode);
+        let groups = opencode_groups(&models);
+        match args {
+            [] => {
+                let choices = groups
+                    .into_iter()
+                    .map(|group| {
+                        (
+                            group.clone(),
+                            format!("{prefix} {} opencode {group}", role.label()),
+                        )
+                    })
+                    .collect();
+                self.remote_offer(
+                    index,
+                    raw,
+                    &format!("{} opencode: which group?", role.label()),
+                    choices,
+                );
+            }
+            [arg] => self.remote_model_opencode_one(index, raw, scope, role, &models, &groups, arg),
+            [group, model] => {
+                self.remote_model_opencode_pair(index, raw, scope, role, &models, group, model)
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_opencode_one(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        models: &[(String, String)],
+        groups: &[String],
+        arg: &str,
+    ) {
+        let prefix = scope_prefix(scope);
+        if groups.iter().any(|g| g == arg) {
+            let choices = opencode_models_in_group(models, arg)
+                .into_iter()
+                .map(|(id, label)| (label, format!("{prefix} {} opencode {id}", role.label())))
+                .collect();
+            self.remote_offer(
+                index,
+                raw,
+                &format!("{} opencode {arg}: which model?", role.label()),
+                choices,
+            );
+            return;
+        }
+        if models.iter().any(|(id, _)| id == arg) {
+            self.remote_model_save(
+                index,
+                raw,
+                scope,
+                role,
+                ProviderId::OpenCode,
+                arg,
+                None,
+                &format!("opencode {arg}"),
+            );
+            return;
+        }
+        self.remote_missing_model(
+            index,
+            raw,
+            &format!("{prefix} {} opencode", role.label()),
+            "opencode",
+            arg,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_opencode_pair(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        models: &[(String, String)],
+        group: &str,
+        model: &str,
+    ) {
+        let prefix = scope_prefix(scope);
+        let candidate = (group != "other").then(|| format!("{group}/{model}"));
+        let chosen = if models.iter().any(|(id, _)| id == model) {
+            Some(model.to_string())
+        } else {
+            candidate.filter(|c| models.iter().any(|(id, _)| id == c))
+        };
+        let Some(chosen) = chosen else {
+            self.remote_missing_model(
+                index,
+                raw,
+                &format!("{prefix} {} opencode {group}", role.label()),
+                &format!("opencode {group}"),
+                model,
+            );
+            return;
+        };
+        self.remote_model_save(
+            index,
+            raw,
+            scope,
+            role,
+            ProviderId::OpenCode,
+            &chosen,
+            None,
+            &format!("opencode {chosen}"),
+        );
+    }
+
+    fn listed_remote_models(&self, index: usize, provider: ProviderId) -> Vec<(String, String)> {
+        let tab = &self.tabs[index];
+        listed_models(provider, &tab.chat.agy_models, &tab.chat.opencode_models)
+    }
+
+    fn remote_missing_model(
+        &mut self,
+        index: usize,
+        raw: &str,
+        list_cmd: &str,
+        label: &str,
+        model: &str,
+    ) {
+        self.remote_record_and_answer(
+            index,
+            raw,
+            &format!("no model {model} for {label}; {list_cmd} lists them"),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_save(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        provider: ProviderId,
+        model: &str,
+        effort_override: Option<Effort>,
+        desc: &str,
+    ) {
+        if let Some(line) = self.scope_refusal(index, scope) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        let config = self.scope_config(index, scope);
+        let first_lane = role_lanes(&config, role)
             .first()
             .and_then(|name| config.lanes.get(name));
-        let mut copy = config.clone();
+        let (default_effort, ultracode) = initial_effort(first_lane);
+        let effort = effort_override.unwrap_or(default_effort);
+        let mut copy = config;
         set_chain_lane(
             &mut copy,
             role,
             0,
-            phone_lane_spec(provider, model, first_lane),
+            phone_lane_spec(provider, model, effort, ultracode),
         );
-        let summary = format!("{}: {token} {model} (from remote control)", role.label());
+        let summary = format!("{}: {desc} (from remote control)", role.label());
         self.tabs[index].append_remote_line(raw);
         let before = self.tabs[index].chat.push_count;
-        let _ = self.handle_action_on(index, CommandAction::SaveConfig(copy.clone(), summary));
-        if self.tabs[index].config == copy {
-            self.say_to(index, "/config undo on the screen reverts it");
+        match scope {
+            ModelScope::Session => {
+                if self.tabs[index].apply_session_config(copy, &summary) {
+                    self.say_to(index, "/model reset restores the default configuration");
+                }
+            }
+            ModelScope::Default => {
+                let _ =
+                    self.handle_action_on(index, CommandAction::SaveConfig(copy.clone(), summary));
+                if self.base.config == copy {
+                    self.say_to(index, "/config undo on the screen reverts it");
+                }
+            }
         }
         self.send_pushed(index, before);
     }
@@ -230,7 +714,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onerig_core::config::{Effort, parse};
+    use onerig_core::config::parse;
 
     fn config() -> Config {
         parse(
@@ -246,97 +730,62 @@ mod tests {
     }
 
     #[test]
-    fn phone_lane_provider_is_the_first_lane_when_the_phone_may_change_it() {
+    fn first_lane_editable_skips_fakes_commands_pis_and_gateways() {
         let cfg = config();
-        assert_eq!(
-            phone_lane_provider(&cfg, RoleSlot::Planner),
-            Some(ProviderId::Claude)
-        );
-        assert_eq!(
-            phone_lane_provider(&cfg, RoleSlot::Worker),
-            Some(ProviderId::OpenCode)
-        );
-        assert_eq!(phone_lane_provider(&cfg, RoleSlot::Reviewer), None);
+        assert!(first_lane_editable(&cfg, RoleSlot::Planner));
+        assert!(first_lane_editable(&cfg, RoleSlot::Worker));
+        assert!(!first_lane_editable(&cfg, RoleSlot::Reviewer));
 
         let mut gateway = config();
-        if let Some(lane) = gateway.lanes.get_mut("w1") {
-            lane.base_url = Some("http://127.0.0.1:3425".to_string());
-        }
-        assert_eq!(phone_lane_provider(&gateway, RoleSlot::Worker), None);
+        gateway.lanes.get_mut("w1").unwrap().base_url = Some("http://127.0.0.1:3425".into());
+        assert!(!first_lane_editable(&gateway, RoleSlot::Worker));
 
         let mut command = config();
-        command.roles.worker = vec!["shell".to_string()];
+        command.roles.worker = vec!["shell".into()];
         let mut lane = cfg.lanes["w1"].clone();
         lane.harness = HarnessKind::Command;
-        lane.command = vec!["/opt/llm".to_string()];
-        command.lanes.insert("shell".to_string(), lane);
-        assert_eq!(phone_lane_provider(&command, RoleSlot::Worker), None);
-
-        let mut direct = config();
-        if let Some(lane) = direct.lanes.get_mut("w1") {
-            lane.harness = HarnessKind::Agy;
-            lane.mode = onerig_core::config::Mode::Direct;
-        }
-        assert_eq!(phone_lane_provider(&direct, RoleSlot::Worker), None);
+        lane.command = vec!["/opt/llm".into()];
+        command.lanes.insert("shell".into(), lane);
+        assert!(!first_lane_editable(&command, RoleSlot::Worker));
 
         let mut empty = config();
         empty.roles.planner.clear();
-        assert_eq!(phone_lane_provider(&empty, RoleSlot::Planner), None);
+        assert!(!first_lane_editable(&empty, RoleSlot::Planner));
     }
 
     #[test]
-    fn offered_providers_follow_the_roles_order_and_skip_gateways_and_fakes() {
-        let cfg = config();
+    fn resolve_scope_follows_mapped_topic_or_explicit_override() {
         assert_eq!(
-            offered_providers(&cfg, RoleSlot::Worker),
-            vec![ProviderId::Claude, ProviderId::OpenCode]
+            resolve_scope(RemoteModelScope::Auto, false),
+            ModelScope::Default
         );
         assert_eq!(
-            offered_providers(&cfg, RoleSlot::Planner),
-            vec![ProviderId::Claude, ProviderId::OpenCode]
+            resolve_scope(RemoteModelScope::Auto, true),
+            ModelScope::Session
         );
         assert_eq!(
-            offered_providers(&cfg, RoleSlot::Reviewer),
-            vec![ProviderId::Claude, ProviderId::OpenCode]
+            resolve_scope(RemoteModelScope::Default, true),
+            ModelScope::Default
+        );
+        assert_eq!(
+            resolve_scope(RemoteModelScope::Session, false),
+            ModelScope::Session
         );
     }
 
     #[test]
-    fn phone_lane_spec_never_accepts_antigravity_terms_and_keeps_claude_effort() {
-        let direct = phone_lane_spec(ProviderId::AgyDirect, "gemini-4-pro", None);
-        assert!(!direct.accept_vendor_terms_risk);
-        assert_eq!(direct.model, "gemini-4-pro");
-        assert_eq!(direct.effort, Effort::Medium);
-        assert!(!direct.ultracode);
-
+    fn remote_harnesses_includes_installed_and_falls_back_when_empty() {
         let cfg = config();
-        let kept = phone_lane_spec(ProviderId::Claude, "sonnet", cfg.lanes.get("plan"));
-        assert_eq!(kept.effort, Effort::High);
-        assert!(kept.ultracode);
-    }
-
-    #[test]
-    fn model_refusal_names_the_screen_for_lanes_the_phone_cannot_change() {
-        let cfg = config();
-        assert_eq!(model_refusal(&cfg, RoleSlot::Worker, None), None);
         assert_eq!(
-            model_refusal(&cfg, RoleSlot::Worker, Some(ProviderId::OpenCode)),
-            None
+            remote_harnesses(&cfg, &[HarnessKind::Codex, HarnessKind::Agy]),
+            ALL_HARNESSES
         );
-        assert_eq!(
-            model_refusal(&cfg, RoleSlot::Reviewer, None),
-            Some("reviewer: review [fake] — change it on the screen".to_string())
-        );
-        assert_eq!(
-            model_refusal(&cfg, RoleSlot::Worker, Some(ProviderId::CodexOpenai)),
-            Some("openai has no lane in the configuration; add one on the screen".to_string())
-        );
-
-        let mut empty = config();
-        empty.roles.planner.clear();
-        assert_eq!(
-            model_refusal(&empty, RoleSlot::Planner, None),
-            Some("planner: no lane — change it on the screen".to_string())
-        );
+        let fake = parse(
+            "[roles]\nplanner = [\"f\"]\nreviewer = [\"f\"]\nworker = [\"f\"]\n\
+             [lanes.f]\nharness = \"fake\"\nscript = \"/tmp/f.json\"\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(remote_harnesses(&fake, &[]), ALL_HARNESSES);
     }
 }

@@ -113,6 +113,8 @@ pub(super) struct Screen {
     /// The screen is leaving for an update the phone asked for; the loop ends
     /// after the answer has been queued.
     pub(super) quit_pending: bool,
+    pub(super) agy_models: Vec<(String, String)>,
+    pub(super) opencode_models: Vec<(String, String)>,
 }
 
 impl Screen {
@@ -142,6 +144,8 @@ impl Screen {
             memory_edit_pending: None,
             declining_remote: false,
             quit_pending: false,
+            agy_models: Vec::new(),
+            opencode_models: Vec::new(),
         }
     }
 
@@ -387,9 +391,21 @@ impl Screen {
             return Ok(false);
         }
         match action {
+            CommandAction::OpenModelPicker => {
+                self.open_model_picker_on(index);
+                Ok(false)
+            }
             CommandAction::Update => Ok(self.update_from_screen(index)),
             CommandAction::SaveConfig(config, summary) => {
                 self.save_config_on(index, config, &summary);
+                Ok(false)
+            }
+            CommandAction::SaveSessionConfig(config, summary) => {
+                self.tabs[index].apply_session_config(config, &summary);
+                Ok(false)
+            }
+            CommandAction::ResetSessionConfig => {
+                self.tabs[index].reset_session_config(&self.base.config);
                 Ok(false)
             }
             CommandAction::ConfigHistory => {
@@ -407,16 +423,16 @@ impl Screen {
                 Ok(false)
             }
             CommandAction::Profiles => {
-                config_cmd::profiles(&mut self.tabs[index]);
+                config_cmd::profiles(&mut self.tabs[index], &self.base.config);
                 Ok(false)
             }
             CommandAction::ProfileApply(name) => {
-                let outcome = config_cmd::apply(&mut self.tabs[index], &name);
+                let outcome = config_cmd::apply(&mut self.tabs[index], &self.base.config, &name);
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
             CommandAction::ProfileSave(name) => {
-                let outcome = config_cmd::save(&mut self.tabs[index], &name);
+                let outcome = config_cmd::save(&self.base.config, &name);
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
@@ -505,8 +521,7 @@ impl Screen {
     /// Actions another tab's work rules out, the refusal is already said.
     fn refused_on(&mut self, index: usize, action: &CommandAction) -> bool {
         match action {
-            CommandAction::OpenModelPicker
-            | CommandAction::Update
+            CommandAction::Update
             | CommandAction::SaveConfig(_, _)
             | CommandAction::ConfigHistory
             | CommandAction::ConfigUndo
@@ -563,6 +578,20 @@ impl Screen {
         match tab {
             Ok(mut tab) => {
                 tab.chat.update_note.clone_from(&self.update_note);
+                if !self.agy_models.is_empty() {
+                    tab.agy_fetched = true;
+                    tab.chat.set_harness_models(
+                        onerig_core::config::HarnessKind::Agy,
+                        self.agy_models.clone(),
+                    );
+                }
+                if !self.opencode_models.is_empty() {
+                    tab.opencode_fetched = true;
+                    tab.chat.set_harness_models(
+                        onerig_core::config::HarnessKind::OpenCode,
+                        self.opencode_models.clone(),
+                    );
+                }
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
                 self.clear_remote_offer();
@@ -642,6 +671,56 @@ impl Screen {
         self.sessions = Some(SessionPicker::new(list_sessions(&self.base.main_repo)));
     }
 
+    fn harness_fetched(&self, kind: onerig_core::config::HarnessKind) -> bool {
+        match kind {
+            onerig_core::config::HarnessKind::Agy => {
+                !self.agy_models.is_empty() || self.tabs.iter().any(|tab| tab.agy_fetched)
+            }
+            onerig_core::config::HarnessKind::OpenCode => {
+                !self.opencode_models.is_empty() || self.tabs.iter().any(|tab| tab.opencode_fetched)
+            }
+            _ => true,
+        }
+    }
+
+    fn mark_harness_fetched(&mut self, kind: onerig_core::config::HarnessKind) {
+        let is_agy = kind == onerig_core::config::HarnessKind::Agy;
+        let is_oc = kind == onerig_core::config::HarnessKind::OpenCode;
+        for tab in &mut self.tabs {
+            tab.agy_fetched |= is_agy;
+            tab.opencode_fetched |= is_oc;
+        }
+    }
+
+    pub(super) fn fetch_harness_models(
+        &mut self,
+        index: usize,
+        kind: onerig_core::config::HarnessKind,
+    ) {
+        if self.harness_fetched(kind) {
+            return;
+        }
+        self.tabs[index].fetch_models(kind);
+        self.mark_harness_fetched(kind);
+    }
+
+    fn open_model_picker_on(&mut self, index: usize) {
+        let can_edit_default = self.other_working_tab(index).is_none();
+        let has_session_override = self.tabs[index].session_models.is_some();
+        let installed = (!self.base.installed_harnesses.is_empty())
+            .then(|| self.base.installed_harnesses.clone());
+        let session_config = self.tabs[index].config.clone();
+        self.tabs[index].chat.open_picker_with(
+            &self.base.config,
+            &session_config,
+            has_session_override,
+            can_edit_default,
+            installed,
+        );
+        self.fetch_harness_models(index, onerig_core::config::HarnessKind::Agy);
+        self.fetch_harness_models(index, onerig_core::config::HarnessKind::OpenCode);
+    }
+
     fn save_config_on(&mut self, index: usize, config: Config, summary: &str) {
         if !self.tabs[index].apply_new_config(config.clone(), summary) {
             return;
@@ -649,6 +728,9 @@ impl Screen {
         for (other, tab) in self.tabs.iter_mut().enumerate() {
             if other != index {
                 tab.reload_config(&config);
+            } else if let Some(models) = tab.session_models.clone() {
+                let effective = onerig_core::config::apply_session_models(&config, &models);
+                tab.adopt_config(effective);
             }
         }
         self.base.config = config;
@@ -890,7 +972,40 @@ impl Screen {
         for tab in &mut self.tabs {
             changed |= tab.drain_bg();
         }
+        self.sync_shared_models();
         changed | self.drain_updates() | self.drain_remote()
+    }
+
+    fn sync_shared_models(&mut self) {
+        let new_agy = self
+            .tabs
+            .iter()
+            .find(|tab| !tab.chat.agy_models.is_empty() && tab.chat.agy_models != self.agy_models)
+            .map(|tab| tab.chat.agy_models.clone());
+        if let Some(models) = new_agy {
+            self.agy_models = models.clone();
+            for tab in &mut self.tabs {
+                tab.agy_fetched = true;
+                tab.chat
+                    .set_harness_models(onerig_core::config::HarnessKind::Agy, models.clone());
+            }
+        }
+        let new_oc = self
+            .tabs
+            .iter()
+            .find(|tab| {
+                !tab.chat.opencode_models.is_empty()
+                    && tab.chat.opencode_models != self.opencode_models
+            })
+            .map(|tab| tab.chat.opencode_models.clone());
+        if let Some(models) = new_oc {
+            self.opencode_models = models.clone();
+            for tab in &mut self.tabs {
+                tab.opencode_fetched = true;
+                tab.chat
+                    .set_harness_models(onerig_core::config::HarnessKind::OpenCode, models.clone());
+            }
+        }
     }
 
     /// A newer release is a note on every tab, whatever it was doing.
@@ -1332,12 +1447,22 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
         screen.active = 0;
+        screen.tabs[0].agy_fetched = true;
+        screen.tabs[0].opencode_fetched = true;
         screen.tabs[1].chat.main_busy = Some("run".into());
 
+        // /model still opens in session scope while another tab works.
         screen
             .handle_action(CommandAction::OpenModelPicker)
             .unwrap();
-        assert!(screen.tabs[0].chat.picker.is_none());
+        assert!(screen.tabs[0].chat.picker.is_some());
+        assert_eq!(
+            screen.tabs[0].chat.picker.as_ref().unwrap().view().title,
+            " Models & Providers (this session) "
+        );
+        screen.tabs[0].chat.picker = None;
+
+        screen.handle_action(CommandAction::ConfigHistory).unwrap();
         assert!(
             screen.tabs[0]
                 .chat
@@ -1669,12 +1794,15 @@ mod tests {
         screen.active = 0;
         screen.tabs[1].chat.main_busy = Some("run".into());
 
+        assert!(!screen.handle_action(CommandAction::ConfigHistory).unwrap());
         assert!(
-            !screen
-                .handle_action(CommandAction::OpenModelPicker)
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
                 .unwrap()
+                .contains("busy: tab 2 works")
         );
-        assert!(screen.tabs[0].chat.picker.is_none());
 
         screen.tabs[1].chat.main_busy = None;
         let config = screen.base.config.clone();
@@ -1682,6 +1810,99 @@ mod tests {
             !screen
                 .handle_action(CommandAction::SaveConfig(config, "unchanged".into()))
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn session_model_overrides_save_persist_across_reopen_and_survive_global_saves() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        // Saving session models on tab 1 works while tab 2 is busy, and does not touch tab 2 or config.toml.
+        let mut override_cfg = screen.base.config.clone();
+        override_cfg.lanes.insert(
+            "custom".into(),
+            onerig_core::config::Lane {
+                harness: onerig_core::config::HarnessKind::Claude,
+                bin: "claude".into(),
+                provider: None,
+                model: Some("haiku".into()),
+                base_url: None,
+                account: None,
+                effort: onerig_core::config::Effort::Low,
+                ultracode: false,
+                mode: onerig_core::config::Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+                command: Vec::new(),
+                probe: None,
+                quota_signs: Vec::new(),
+                auth_signs: Vec::new(),
+                idle_timeout: None,
+                price: None,
+            },
+        );
+        override_cfg.roles.planner = vec!["custom".into()];
+
+        screen
+            .handle_action_on(
+                0,
+                CommandAction::SaveSessionConfig(override_cfg, "planner: claude haiku".into()),
+            )
+            .unwrap();
+
+        assert_eq!(screen.tabs[0].config.roles.planner, ["custom"]);
+        assert!(screen.tabs[0].chat.has_session_models);
+        assert_eq!(screen.tabs[1].config.roles.planner, ["plan"]);
+        assert_eq!(screen.base.config.roles.planner, ["plan"]);
+
+        // Global SaveConfig updates tab 2 and base.config, while preserving tab 1's session override.
+        screen.tabs[1].chat.main_busy = None;
+        let mut global_cfg = screen.base.config.clone();
+        global_cfg.run.max_attempts = 8;
+        screen
+            .handle_action_on(
+                1,
+                CommandAction::SaveConfig(global_cfg, "max_attempts=8".into()),
+            )
+            .unwrap();
+        assert_eq!(screen.tabs[0].config.roles.planner, ["custom"]);
+        assert_eq!(screen.tabs[0].config.run.max_attempts, 8);
+
+        // Close and reopen s1 -> models.toml is restored (retry briefly if a parallel test child inherited the fd).
+        let repo = screen.base.main_repo.clone();
+        assert_eq!(screen.close_tab(0), CloseOutcome::Closed);
+        let start = std::time::Instant::now();
+        let reopened = loop {
+            match screen.open_session("s1") {
+                Ok(idx) => break idx,
+                Err(err)
+                    if err.contains("open in another onerig")
+                        && start.elapsed() < Duration::from_secs(2) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to reopen s1: {err}"),
+            }
+        };
+        assert_eq!(screen.tabs[reopened].config.roles.planner, ["custom"]);
+        assert!(screen.tabs[reopened].chat.has_session_models);
+
+        // ResetSessionConfig clears models.toml and returns to base.config.
+        screen
+            .handle_action_on(reopened, CommandAction::ResetSessionConfig)
+            .unwrap();
+        assert_eq!(screen.tabs[reopened].config.roles.planner, ["plan"]);
+        assert!(!screen.tabs[reopened].chat.has_session_models);
+        assert_eq!(
+            SessionDir::open(&repo, "s1")
+                .unwrap()
+                .read_models(true)
+                .unwrap(),
+            None
         );
     }
 

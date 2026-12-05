@@ -457,8 +457,13 @@ fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
     let tasks = Paragraph::new(panel_task_lines(chat, tasks_area)).block(tasks_block(chat));
     frame.render_widget(tasks, tasks_area);
 
+    let lanes_title = if chat.has_session_models {
+        " Lanes · session "
+    } else {
+        " Lanes "
+    };
     let lanes = Paragraph::new(panel_lane_lines(chat, lanes_area))
-        .block(style::frame().title(Line::from(" Lanes ").bold()));
+        .block(style::frame().title(Line::from(lanes_title).bold()));
     frame.render_widget(lanes, lanes_area);
 }
 

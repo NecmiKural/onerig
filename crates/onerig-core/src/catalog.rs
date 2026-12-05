@@ -11,13 +11,190 @@ pub enum RoleSlot {
     Worker,
 }
 
+const ROLE_LABELS: [&str; 3] = ["planner", "reviewer", "worker"];
+
 impl RoleSlot {
     pub fn label(self) -> &'static str {
-        match self {
-            RoleSlot::Planner => "planner",
-            RoleSlot::Reviewer => "reviewer",
-            RoleSlot::Worker => "worker",
+        ROLE_LABELS[self as usize]
+    }
+}
+
+/// The harnesses `/model` offers first; sub-groups (Codex provider, OpenCode
+/// model group, Claude effort) come after the harness is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessChoice {
+    Claude,
+    Codex,
+    Agy,
+    OpenCode,
+}
+
+pub const ALL_HARNESSES: [HarnessChoice; 4] = [
+    HarnessChoice::Claude,
+    HarnessChoice::Codex,
+    HarnessChoice::Agy,
+    HarnessChoice::OpenCode,
+];
+
+const HARNESS_META: [(HarnessChoice, HarnessKind, &str, &[&str]); 4] = [
+    (
+        HarnessChoice::Claude,
+        HarnessKind::Claude,
+        "Claude Code",
+        &["claude"],
+    ),
+    (
+        HarnessChoice::Codex,
+        HarnessKind::Codex,
+        "Codex",
+        &["codex"],
+    ),
+    (
+        HarnessChoice::Agy,
+        HarnessKind::Agy,
+        "Antigravity",
+        &["antigravity", "agy"],
+    ),
+    (
+        HarnessChoice::OpenCode,
+        HarnessKind::OpenCode,
+        "OpenCode",
+        &["opencode"],
+    ),
+];
+
+impl HarnessChoice {
+    fn meta(
+        self,
+    ) -> &'static (
+        HarnessChoice,
+        HarnessKind,
+        &'static str,
+        &'static [&'static str],
+    ) {
+        &HARNESS_META[self as usize]
+    }
+
+    pub fn label(self) -> &'static str {
+        self.meta().2
+    }
+
+    /// The word `/model` accepts for this harness.
+    pub fn token(self) -> &'static str {
+        self.meta().3[0]
+    }
+
+    pub fn kind(self) -> HarnessKind {
+        self.meta().1
+    }
+
+    /// `token()`, plus the shorter `agy` alias for Antigravity.
+    pub fn from_token(word: &str) -> Option<HarnessChoice> {
+        HARNESS_META
+            .iter()
+            .find(|(_, _, _, words)| words.contains(&word))
+            .map(|(choice, _, _, _)| *choice)
+    }
+}
+
+pub fn harness_choice_of(lane: &Lane) -> Option<HarnessChoice> {
+    match lane.harness {
+        HarnessKind::Claude => Some(HarnessChoice::Claude),
+        HarnessKind::Codex => Some(HarnessChoice::Codex),
+        HarnessKind::Agy => Some(HarnessChoice::Agy),
+        HarnessKind::OpenCode => Some(HarnessChoice::OpenCode),
+        HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => None,
+    }
+}
+
+/// The harnesses installed on this machine or already configured in a lane,
+/// in `ALL_HARNESSES` order.
+pub fn available_harnesses(config: &Config, installed: &[HarnessKind]) -> Vec<HarnessChoice> {
+    ALL_HARNESSES
+        .into_iter()
+        .filter(|choice| {
+            installed.contains(&choice.kind())
+                || config
+                    .lanes
+                    .values()
+                    .any(|lane| lane.harness == choice.kind())
+        })
+        .collect()
+}
+
+/// The Codex sub-providers, in picker order.
+pub const CODEX_PROVIDERS: [(&str, &str, ProviderId); 2] = [
+    ("openai", "OpenAI", ProviderId::CodexOpenai),
+    ("deepseek", "DeepSeek", ProviderId::CodexDeepseek),
+];
+
+pub fn codex_provider_by_token(token: &str) -> Option<ProviderId> {
+    CODEX_PROVIDERS
+        .iter()
+        .find(|(word, _, _)| *word == token)
+        .map(|(_, _, provider)| *provider)
+}
+
+pub fn codex_provider_token(provider: ProviderId) -> Option<&'static str> {
+    CODEX_PROVIDERS
+        .iter()
+        .find(|(_, _, id)| *id == provider)
+        .map(|(word, _, _)| *word)
+}
+
+fn opencode_group_of(id: &str) -> &str {
+    id.split_once('/').map_or("other", |(prefix, _)| prefix)
+}
+
+/// Unique OpenCode model groups, in first-seen order.
+pub fn opencode_groups(models: &[(String, String)]) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for (id, _) in models {
+        let group = opencode_group_of(id);
+        if !groups.iter().any(|known| known == group) {
+            groups.push(group.to_string());
         }
+    }
+    groups
+}
+
+/// The `(full_id, short_label)` entries of `group`, in their original order.
+pub fn opencode_models_in_group(models: &[(String, String)], group: &str) -> Vec<(String, String)> {
+    models
+        .iter()
+        .filter(|(id, _)| opencode_group_of(id) == group)
+        .map(|(id, label)| {
+            let short = if id == label {
+                label
+                    .strip_prefix(&format!("{group}/"))
+                    .unwrap_or(label)
+                    .to_string()
+            } else {
+                label.clone()
+            };
+            (id.clone(), short)
+        })
+        .collect()
+}
+
+/// The Claude effort levels, in picker order.
+pub const ALL_EFFORTS: [Effort; 5] = [
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+    Effort::Max,
+];
+
+/// `ALL_EFFORTS`' words; `"extra"` is an alias for `"xhigh"`.
+pub fn parse_effort(word: &str) -> Option<Effort> {
+    match word {
+        "low" => Some(Effort::Low),
+        "medium" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "xhigh" | "extra" => Some(Effort::Xhigh),
+        "max" => Some(Effort::Max),
+        _ => None,
     }
 }
 
@@ -90,11 +267,13 @@ const CLAUDE_MODELS: [&str; 6] = [
 ];
 const OPENAI_MODELS: [&str; 4] = ["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"];
 const DEEPSEEK_MODELS: [&str; 3] = ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"];
-const AGY_MODELS: [&str; 6] = [
+const AGY_MODELS: [&str; 8] = [
     "gemini-4-carbon-high",
     "gemini-4-hydrogen-medium",
     "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
     "gemini-3.8-flash-high",
+    "claude-opus-5-5-high",
     "claude-sonnet-5-5-medium",
     "gpt-oss-120b-medium",
 ];
@@ -839,5 +1018,147 @@ mod tests {
             None,
         );
         assert!(!handover_with_risk.accept_vendor_terms_risk);
+    }
+
+    #[test]
+    fn harness_choices_have_stable_labels_tokens_and_aliases() {
+        assert_eq!(
+            ALL_HARNESSES,
+            [
+                HarnessChoice::Claude,
+                HarnessChoice::Codex,
+                HarnessChoice::Agy,
+                HarnessChoice::OpenCode
+            ]
+        );
+        assert_eq!(HarnessChoice::Claude.label(), "Claude Code");
+        assert_eq!(HarnessChoice::Codex.label(), "Codex");
+        assert_eq!(HarnessChoice::Agy.label(), "Antigravity");
+        assert_eq!(HarnessChoice::OpenCode.label(), "OpenCode");
+        assert_eq!(
+            ALL_HARNESSES.map(HarnessChoice::token),
+            ["claude", "codex", "antigravity", "opencode"]
+        );
+        for choice in ALL_HARNESSES {
+            assert_eq!(HarnessChoice::from_token(choice.token()), Some(choice));
+            let lane = Lane {
+                harness: choice.kind(),
+                bin: choice.kind().name().into(),
+                provider: None,
+                model: Some("m".into()),
+                base_url: None,
+                account: None,
+                effort: Effort::Medium,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+                command: Vec::new(),
+                probe: None,
+                quota_signs: Vec::new(),
+                auth_signs: Vec::new(),
+                idle_timeout: None,
+                price: None,
+            };
+            assert_eq!(harness_choice_of(&lane), Some(choice));
+        }
+        assert_eq!(HarnessChoice::from_token("agy"), Some(HarnessChoice::Agy));
+        assert_eq!(HarnessChoice::from_token("pi"), None);
+    }
+
+    #[test]
+    fn available_harnesses_merges_installed_and_configured_in_order() {
+        let config = base_config();
+        assert_eq!(
+            available_harnesses(&config, &[]),
+            [
+                HarnessChoice::Claude,
+                HarnessChoice::Codex,
+                HarnessChoice::Agy
+            ]
+        );
+        assert_eq!(
+            available_harnesses(&config, &[HarnessKind::OpenCode]),
+            ALL_HARNESSES
+        );
+        let fake = parse(
+            "[roles]\nplanner = [\"f\"]\nreviewer = [\"f\"]\nworker = [\"f\"]\n\n\
+             [lanes.f]\nharness = \"fake\"\nscript = \"s.json\"\n",
+            true,
+        )
+        .unwrap();
+        assert!(available_harnesses(&fake, &[]).is_empty());
+        assert_eq!(harness_choice_of(&fake.lanes["f"]), None);
+    }
+
+    #[test]
+    fn codex_sub_providers_and_claude_efforts_parse_expected_tokens() {
+        assert_eq!(
+            CODEX_PROVIDERS.map(|(token, label, _)| (token, label)),
+            [("openai", "OpenAI"), ("deepseek", "DeepSeek")]
+        );
+        assert_eq!(
+            codex_provider_by_token("openai"),
+            Some(ProviderId::CodexOpenai)
+        );
+        assert_eq!(
+            codex_provider_by_token("deepseek"),
+            Some(ProviderId::CodexDeepseek)
+        );
+        assert_eq!(codex_provider_by_token("gateway"), None);
+        assert_eq!(
+            codex_provider_token(ProviderId::CodexOpenai),
+            Some("openai")
+        );
+        assert_eq!(
+            codex_provider_token(ProviderId::CodexDeepseek),
+            Some("deepseek")
+        );
+        assert_eq!(codex_provider_token(ProviderId::Claude), None);
+
+        for effort in ALL_EFFORTS {
+            assert_eq!(parse_effort(effort.as_str()), Some(effort));
+        }
+        assert_eq!(parse_effort("extra"), Some(Effort::Xhigh));
+        assert_eq!(parse_effort("none"), None);
+    }
+
+    #[test]
+    fn opencode_groups_and_models_split_on_first_slash() {
+        let models = vec![
+            (
+                "opencode-go/deepseek-v4-pro".to_string(),
+                "opencode-go/deepseek-v4-pro".to_string(),
+            ),
+            ("zeta/alpha".to_string(), "zeta/Alpha Custom".to_string()),
+            ("solo".to_string(), "Solo".to_string()),
+            (
+                "opencode-go/kimi-k3.1-pro".to_string(),
+                "opencode-go/kimi-k3.1-pro".to_string(),
+            ),
+        ];
+        assert_eq!(opencode_groups(&models), ["opencode-go", "zeta", "other"]);
+        assert_eq!(
+            opencode_models_in_group(&models, "opencode-go"),
+            [
+                (
+                    "opencode-go/deepseek-v4-pro".to_string(),
+                    "deepseek-v4-pro".to_string()
+                ),
+                (
+                    "opencode-go/kimi-k3.1-pro".to_string(),
+                    "kimi-k3.1-pro".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            opencode_models_in_group(&models, "zeta"),
+            [("zeta/alpha".to_string(), "zeta/Alpha Custom".to_string())]
+        );
+        assert_eq!(
+            opencode_models_in_group(&models, "other"),
+            [("solo".to_string(), "Solo".to_string())]
+        );
     }
 }

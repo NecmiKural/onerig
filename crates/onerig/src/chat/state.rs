@@ -8,7 +8,7 @@ use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::format::{LogFormatter, format_transcript_entry};
-use crate::chat::picker::{ModelPicker, PickerAction, role_chain_summary};
+use crate::chat::picker::{ModelPicker, ModelScope, PickerAction, role_chain_summary};
 use crate::lanes::lanes_in_roles;
 use crate::plain;
 use crate::remote::proposal_id;
@@ -171,6 +171,8 @@ pub enum CommandAction {
     Btw(String),
     OpenModelPicker,
     SaveConfig(Config, String),
+    SaveSessionConfig(Config, String),
+    ResetSessionConfig,
     ConfigHistory,
     ConfigUndo,
     ConfigUndoYes,
@@ -214,6 +216,7 @@ pub struct Chat {
     pub opencode_models: Vec<(String, String)>,
     pub slash_selected: usize,
     pub update_note: Option<String>,
+    pub has_session_models: bool,
     /// The session's usage across its runs and planner turns.
     pub session_usage: UsageTotals,
     /// Counts lines pushed since the screen started, so a remote command can
@@ -242,6 +245,7 @@ impl Chat {
             opencode_models: Vec::new(),
             slash_selected: 0,
             update_note: None,
+            has_session_models: false,
             session_usage: UsageTotals::default(),
             push_count: 0,
         };
@@ -514,8 +518,26 @@ impl Chat {
     }
 
     pub fn open_picker(&mut self, config: &Config) {
-        let mut picker = ModelPicker::new(config.clone(), self.agy_models.clone());
-        picker.set_harness_models(HarnessKind::OpenCode, self.opencode_models.clone());
+        self.open_picker_with(config, config, false, true, None);
+    }
+
+    pub fn open_picker_with(
+        &mut self,
+        default_config: &Config,
+        session_config: &Config,
+        has_session_override: bool,
+        can_edit_default: bool,
+        installed: Option<Vec<HarnessKind>>,
+    ) {
+        let picker = ModelPicker::with_context(
+            default_config.clone(),
+            session_config.clone(),
+            self.agy_models.clone(),
+            self.opencode_models.clone(),
+            has_session_override,
+            can_edit_default,
+            installed,
+        );
         self.picker = Some(picker);
     }
 
@@ -606,7 +628,17 @@ impl Chat {
                 self.picker = None;
                 CommandAction::None
             }
-            PickerAction::Apply(new_cfg, summary) => CommandAction::SaveConfig(new_cfg, summary),
+            PickerAction::Apply {
+                scope: ModelScope::Default,
+                config,
+                summary,
+            } => CommandAction::SaveConfig(config, summary),
+            PickerAction::Apply {
+                scope: ModelScope::Session,
+                config,
+                summary,
+            } => CommandAction::SaveSessionConfig(config, summary),
+            PickerAction::ResetSession => CommandAction::ResetSessionConfig,
         }
     }
 

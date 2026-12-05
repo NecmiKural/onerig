@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use onerig_core::config::{self, Config};
+use onerig_core::config::{self, Config, HarnessKind, SessionModels};
 use onerig_core::halt::Halt;
 use onerig_core::plan::owner_plan;
 use onerig_core::run::{self, Env, NewRun};
@@ -94,6 +94,8 @@ struct TabBase {
     stop: Halt,
     exe: PathBuf,
     plain_folder: bool,
+    allow_fake: bool,
+    installed_harnesses: Vec<HarnessKind>,
 }
 
 pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
@@ -103,6 +105,13 @@ pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
 /// The screen with one tab per session, the last one active. Tabs are built
 /// before the terminal changes, so a held lock stops here.
 fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
+    let allow_fake = std::env::var_os("ONERIG_TEST").is_some()
+        || ctx
+            .config
+            .lanes
+            .values()
+            .any(|lane| lane.harness == HarnessKind::Fake);
+    let installed_harnesses = detect_installed_harnesses();
     let base = TabBase {
         config: ctx.config,
         config_path: ctx.config_path,
@@ -112,11 +121,25 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         stop: ctx.stop,
         exe: ctx.exe,
         plain_folder: ctx.plain_folder,
+        allow_fake,
+        installed_harnesses,
     };
     let tabs = open_tabs(&base, ctx.sessions, ctx.resume)?;
     let mut screen = Screen::new(base, tabs);
     screen.update_result = ctx.update_result;
     Ok(screen)
+}
+
+fn detect_installed_harnesses() -> Vec<HarnessKind> {
+    [
+        HarnessKind::Claude,
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+        HarnessKind::OpenCode,
+    ]
+    .into_iter()
+    .filter(|kind| onerig_core::process::which(Path::new(kind.name())).is_some())
+    .collect()
 }
 
 fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow::Result<Vec<Tab>> {
@@ -186,6 +209,7 @@ struct Tab {
     _lock: Lock,
     /// The folder is not a git repository.
     plain_folder: bool,
+    session_models: Option<SessionModels>,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
     chat: Chat,
@@ -207,18 +231,66 @@ struct Tab {
     pending_undo: Option<config_cmd::PendingUndo>,
 }
 
+fn load_valid_session_models(
+    base: &TabBase,
+    session: &SessionDir,
+) -> Result<Option<SessionModels>, String> {
+    let models = session
+        .read_models(base.allow_fake)
+        .map_err(|err| format!("cannot read session models.toml: {err}"))?;
+    let Some(models) = models else {
+        return Ok(None);
+    };
+    config::validate_session_models_with_fake(&models, &base.config, base.allow_fake)
+        .map_err(|err| format!("ignoring untrusted session models.toml: {err}"))?;
+    Ok(Some(models))
+}
+
 impl Tab {
     fn new(base: &TabBase, session: SessionDir, resume: bool) -> anyhow::Result<Tab> {
         let lock = session.lock()?;
         let main_halt = base.stop.with_shared_quit();
         let (tx, rx) = mpsc::channel();
-        let runner = Lanes::build(&base.config, &main_halt, &base.main_repo, &base.data_home)?;
+        let (mut session_models, mut session_warning) =
+            match load_valid_session_models(base, &session) {
+                Ok(models) => (models, None),
+                Err(err) => (None, Some(err)),
+            };
+        let (effective_config, runner) = match &session_models {
+            Some(models) => {
+                let candidate = config::apply_session_models(&base.config, models);
+                match Lanes::build(&candidate, &main_halt, &base.main_repo, &base.data_home) {
+                    Ok(runner) => (candidate, runner),
+                    Err(err) => {
+                        session_models = None;
+                        session_warning = Some(format!(
+                            "ignoring session models.toml (cannot build lanes): {err}"
+                        ));
+                        (
+                            base.config.clone(),
+                            Lanes::build(
+                                &base.config,
+                                &main_halt,
+                                &base.main_repo,
+                                &base.data_home,
+                            )?,
+                        )
+                    }
+                }
+            }
+            None => (
+                base.config.clone(),
+                Lanes::build(&base.config, &main_halt, &base.main_repo, &base.data_home)?,
+            ),
+        };
         let guard_warning = runner.guard_warning().map(str::to_string);
         let raw_seq = session.next_raw_log_seq();
         let session_usage = session.read_usage()?;
+        let mut chat = Chat::new(&effective_config);
+        chat.has_session_models = session_models.is_some();
         let mut tab = Tab {
-            chat: Chat::new(&base.config),
-            config: base.config.clone(),
+            chat,
+            config: effective_config,
             config_path: base.config_path.clone(),
             main_repo: base.main_repo.clone(),
             data_home: base.data_home.clone(),
@@ -226,6 +298,7 @@ impl Tab {
             session,
             _lock: lock,
             plain_folder: base.plain_folder,
+            session_models,
             transcript: Vec::new(),
             raw_seq,
             formatter: LogFormatter::default(),
@@ -246,6 +319,9 @@ impl Tab {
             .refresh_quota(&tab.config, &tab.data_home, now_ms());
         if resume {
             tab.replay_session()?;
+        }
+        if let Some(warning) = session_warning {
+            tab.chat.push_system(&warning);
         }
         if let Some(warning) = vendor_terms_warning(&tab.config) {
             tab.chat.push_system(&warning);
@@ -442,6 +518,8 @@ impl Tab {
             CommandAction::None
             | CommandAction::OpenModelPicker
             | CommandAction::SaveConfig(_, _)
+            | CommandAction::SaveSessionConfig(_, _)
+            | CommandAction::ResetSessionConfig
             | CommandAction::ConfigHistory
             | CommandAction::ConfigUndo
             | CommandAction::ConfigUndoYes
@@ -524,12 +602,7 @@ impl Tab {
         }
         match Lanes::build(&new_cfg, &self.main_halt, &self.main_repo, &self.data_home) {
             Ok(runner) => {
-                self.config = new_cfg;
-                self.runner = Some(runner);
-                self.pending_undo = None;
-                self.chat.refresh_config(&self.config);
-                self.chat
-                    .refresh_quota(&self.config, &self.data_home, now_ms());
+                self.install_config(new_cfg, runner);
                 self.append_record(TranscriptEntry::System {
                     text: format!("saved config: {summary}"),
                 });
@@ -543,6 +616,54 @@ impl Tab {
         }
     }
 
+    fn apply_session_config(&mut self, new_cfg: Config, summary: &str) -> bool {
+        let runner = match Lanes::build(&new_cfg, &self.main_halt, &self.main_repo, &self.data_home)
+        {
+            Ok(runner) => runner,
+            Err(err) => {
+                self.chat
+                    .push_system(&format!("cannot rebuild lanes: {err}"));
+                return false;
+            }
+        };
+        let models = config::session_models_from_config(&new_cfg);
+        if let Err(err) = self.session.write_models(&models) {
+            self.chat
+                .push_system(&format!("cannot save session models: {err}"));
+            return false;
+        }
+        self.session_models = Some(models);
+        self.install_config(new_cfg, runner);
+        self.append_record(TranscriptEntry::System {
+            text: format!("saved session models: {summary}"),
+        });
+        true
+    }
+
+    fn reset_session_config(&mut self, base_config: &Config) -> bool {
+        if let Err(err) = self.session.clear_models() {
+            self.chat
+                .push_system(&format!("cannot clear session models: {err}"));
+            return false;
+        }
+        self.session_models = None;
+        self.adopt_config(base_config.clone());
+        self.append_record(TranscriptEntry::System {
+            text: "reset session models to default config".to_string(),
+        });
+        true
+    }
+
+    fn install_config(&mut self, config: Config, runner: Lanes) {
+        self.pending_undo = None;
+        self.config = config;
+        self.runner = Some(runner);
+        self.chat.has_session_models = self.session_models.is_some();
+        self.chat.refresh_config(&self.config);
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
+    }
+
     fn is_project_config(&self) -> bool {
         self.config_path == onerig_core::project_config::local_path(&self.main_repo)
     }
@@ -550,19 +671,23 @@ impl Tab {
     /// Takes a configuration this tab wrote: no file write, just this tab's
     /// runner and panel.
     fn adopt_config(&mut self, config: Config) {
-        self.pending_undo = None;
-        self.config = config;
-        self.rebuild_runner();
-        self.chat.refresh_config(&self.config);
-        self.chat
-            .refresh_quota(&self.config, &self.data_home, now_ms());
+        match Lanes::build(&config, &self.main_halt, &self.main_repo, &self.data_home) {
+            Ok(runner) => self.install_config(config, runner),
+            Err(err) => self
+                .chat
+                .push_system(&format!("cannot rebuild runner: {err}")),
+        }
     }
 
     /// Takes a configuration saved by another tab: an open `/model` picker
     /// holds the old copy and must close, and the tab says why it changed.
-    fn reload_config(&mut self, config: &Config) {
+    fn reload_config(&mut self, base_config: &Config) {
         let closed_picker = self.chat.picker.take().is_some();
-        self.adopt_config(config.clone());
+        let effective = match &self.session_models {
+            Some(models) => config::apply_session_models(base_config, models),
+            None => base_config.clone(),
+        };
+        self.adopt_config(effective);
         let text = if closed_picker {
             "the configuration changed in another tab; the /model picker was closed"
         } else {
@@ -1102,6 +1227,8 @@ pub(super) mod test_support {
             stop: Halt::new(),
             exe: PathBuf::from("/nonexistent/onerig"),
             plain_folder: false,
+            allow_fake: true,
+            installed_harnesses: Vec::new(),
         };
         Fixture { _tmp: tmp, base }
     }

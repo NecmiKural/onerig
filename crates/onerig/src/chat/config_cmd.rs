@@ -104,16 +104,16 @@ pub(super) fn undo_yes(tab: &mut Tab) -> ConfigOutcome {
     restore(tab, pending.config, pending.bytes, pending.time)
 }
 
-/// `/profile`: the profiles, marking the one equal to `[roles]`.
-pub(super) fn profiles(tab: &mut Tab) -> ConfigOutcome {
-    if tab.config.profiles.is_empty() {
+/// `/profile`: the profiles, marking the one equal to `[roles]` in `base_config`.
+pub(super) fn profiles(tab: &mut Tab, base_config: &Config) -> ConfigOutcome {
+    if base_config.profiles.is_empty() {
         tab.chat
             .push_system("no profiles; /profile save <name> stores the current roles");
         return ConfigOutcome::Handled;
     }
     tab.chat.push_system("profiles:");
-    for (name, roles) in &tab.config.profiles {
-        let active = *roles == tab.config.roles;
+    for (name, roles) in &base_config.profiles {
+        let active = *roles == base_config.roles;
         tab.chat.push_system(&format!(
             "  {name}{}: plan {}, rev {}, work {}",
             if active { " (active)" } else { "" },
@@ -125,9 +125,9 @@ pub(super) fn profiles(tab: &mut Tab) -> ConfigOutcome {
     ConfigOutcome::Handled
 }
 
-/// `/profile <name>`: copy the profile's chains over `[roles]` and save.
-pub(super) fn apply(tab: &mut Tab, name: &str) -> ConfigOutcome {
-    match config::apply_profile(&tab.config, name) {
+/// `/profile <name>`: copy the profile's chains over `[roles]` in `base_config` and save.
+pub(super) fn apply(tab: &mut Tab, base_config: &Config, name: &str) -> ConfigOutcome {
+    match config::apply_profile(base_config, name) {
         Ok(config) => ConfigOutcome::Save(config, format!("profile {name}")),
         Err(error) => {
             tab.chat
@@ -137,9 +137,9 @@ pub(super) fn apply(tab: &mut Tab, name: &str) -> ConfigOutcome {
     }
 }
 
-/// `/profile save <name>`: store the current `[roles]` under `name`.
-pub(super) fn save(tab: &mut Tab, name: &str) -> ConfigOutcome {
-    let mut config = tab.config.clone();
+/// `/profile save <name>`: store `base_config.roles` under `name`.
+pub(super) fn save(base_config: &Config, name: &str) -> ConfigOutcome {
+    let mut config = base_config.clone();
     config
         .profiles
         .insert(name.to_string(), config.roles.clone());
@@ -421,7 +421,11 @@ mod tests {
             .profiles
             .insert("other".into(), chains("plan", "w1"));
 
-        assert!(matches!(profiles(&mut c.tab), ConfigOutcome::Handled));
+        let base = c.tab.config.clone();
+        assert!(matches!(
+            profiles(&mut c.tab, &base),
+            ConfigOutcome::Handled
+        ));
 
         let joined = lines(&c.tab);
         assert!(joined.contains("cheap (active)"), "{joined}");
@@ -430,10 +434,10 @@ mod tests {
 
     #[test]
     fn saving_a_profile_stores_the_current_roles() {
-        let mut c = case();
+        let c = case();
         let roles = c.tab.config.roles.clone();
 
-        let ConfigOutcome::Save(saved, summary) = save(&mut c.tab, "best") else {
+        let ConfigOutcome::Save(saved, summary) = save(&c.tab.config, "best") else {
             panic!("expected a save");
         };
 
@@ -446,7 +450,11 @@ mod tests {
     fn switching_to_a_missing_profile_says_so() {
         let mut c = case();
 
-        assert!(matches!(apply(&mut c.tab, "nope"), ConfigOutcome::Handled));
+        let base = c.tab.config.clone();
+        assert!(matches!(
+            apply(&mut c.tab, &base, "nope"),
+            ConfigOutcome::Handled
+        ));
 
         assert!(
             lines(&c.tab).contains("there is no profile named nope"),
