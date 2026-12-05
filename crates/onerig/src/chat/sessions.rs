@@ -23,6 +23,14 @@ pub enum SessionPick {
     Close,
 }
 
+/// Resolution of a `/resume <query>` target by run ID or title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionResolve {
+    Exact(String),
+    Ambiguous(Vec<SessionEntry>),
+    NotFound,
+}
+
 /// The folders under the sessions root, newest first, with those that have no
 /// transcript at all left out.
 pub fn list_sessions(repo: &Path) -> Vec<SessionEntry> {
@@ -44,6 +52,53 @@ pub fn list_recent_sessions(repo: &Path, limit: usize) -> Vec<SessionEntry> {
         .collect()
 }
 
+/// Resolves a `/resume <query>` argument by exact session ID, exact case-insensitive
+/// title, or case-insensitive title substring across open tabs and saved sessions.
+pub fn resolve_session_target(repo: &Path, open: &[SessionEntry], query: &str) -> SessionResolve {
+    let query = query.trim();
+    if query.is_empty() {
+        return SessionResolve::NotFound;
+    }
+    if onerig_core::store::is_run_id(query) {
+        return SessionResolve::Exact(query.to_string());
+    }
+    let entries = merged_sessions(repo, open);
+    let needle = query.to_lowercase();
+    resolve_by_predicate(&entries, |entry| entry.title.to_lowercase() == needle)
+        .or_else(|| {
+            resolve_by_predicate(&entries, |entry| {
+                entry.title.to_lowercase().contains(&needle)
+            })
+        })
+        .unwrap_or(SessionResolve::NotFound)
+}
+
+fn merged_sessions(repo: &Path, open: &[SessionEntry]) -> Vec<SessionEntry> {
+    let mut entries: Vec<SessionEntry> = open.to_vec();
+    for disk in list_sessions(repo) {
+        if !entries.iter().any(|existing| existing.id == disk.id) {
+            entries.push(disk);
+        }
+    }
+    entries
+}
+
+fn resolve_by_predicate(
+    entries: &[SessionEntry],
+    matches: impl Fn(&SessionEntry) -> bool,
+) -> Option<SessionResolve> {
+    let mut found: Vec<SessionEntry> = entries
+        .iter()
+        .filter(|entry| matches(entry))
+        .cloned()
+        .collect();
+    match found.len() {
+        0 => None,
+        1 => Some(SessionResolve::Exact(found.remove(0).id)),
+        _ => Some(SessionResolve::Ambiguous(found)),
+    }
+}
+
 fn session_ids(repo: &Path) -> Vec<String> {
     let root = sessions_root(repo);
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -59,11 +114,12 @@ fn session_ids(repo: &Path) -> Vec<String> {
 
 fn entry(repo: &Path, id: String) -> Option<SessionEntry> {
     let session = SessionDir::open(repo, &id).ok()?;
+    let custom_title = session.read_title().ok().flatten();
     let records = session.read_transcript().ok()?;
-    if records.is_empty() {
+    if records.is_empty() && custom_title.is_none() {
         return None;
     }
-    let title = session_title(&records);
+    let title = custom_title.unwrap_or_else(|| session_title(&records));
     Some(SessionEntry { id, title })
 }
 
@@ -403,6 +459,97 @@ mod tests {
         assert_eq!(
             owner_title(&[owner("fix the parser\nmore")]),
             Some("fix the parser".to_string())
+        );
+    }
+
+    #[test]
+    fn custom_titles_override_owner_titles_and_include_empty_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        let s1 = SessionDir::create(repo, "20261201-080000-aaaa").unwrap();
+        s1.append(&owner("first message", false)).unwrap();
+        s1.write_title("custom auth work").unwrap();
+
+        let s2 = SessionDir::create(repo, "20261202-080000-bbbb").unwrap();
+        s2.write_title("titled empty").unwrap();
+
+        let _s3 = SessionDir::create(repo, "20261203-080000-cccc").unwrap();
+
+        let listed = list_sessions(repo);
+        assert_eq!(
+            listed,
+            vec![
+                SessionEntry {
+                    id: "20261202-080000-bbbb".to_string(),
+                    title: "titled empty".to_string(),
+                },
+                SessionEntry {
+                    id: "20261201-080000-aaaa".to_string(),
+                    title: "custom auth work".to_string(),
+                },
+            ]
+        );
+        assert_eq!(list_recent_sessions(repo, 1), vec![listed[0].clone()]);
+    }
+
+    #[test]
+    fn resolve_session_target_handles_ids_titles_ambiguity_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        let s1 = SessionDir::create(repo, "20261201-080000-aaaa").unwrap();
+        s1.write_title("Auth Bug").unwrap();
+        let s2 = SessionDir::create(repo, "20261202-080000-bbbb").unwrap();
+        s2.write_title("Auth").unwrap();
+        let s3 = SessionDir::create(repo, "20261203-080000-cccc").unwrap();
+        s3.append(&owner("Billing fix", false)).unwrap();
+
+        let open = vec![SessionEntry {
+            id: "20261204-080000-dddd".to_string(),
+            title: "Open Tab".to_string(),
+        }];
+
+        assert_eq!(
+            resolve_session_target(repo, &open, "20261201-080000-aaaa"),
+            SessionResolve::Exact("20261201-080000-aaaa".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "auth"),
+            SessionResolve::Exact("20261202-080000-bbbb".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "billing fix"),
+            SessionResolve::Exact("20261203-080000-cccc".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "bill"),
+            SessionResolve::Exact("20261203-080000-cccc".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "open tab"),
+            SessionResolve::Exact("20261204-080000-dddd".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "au"),
+            SessionResolve::Ambiguous(vec![
+                SessionEntry {
+                    id: "20261202-080000-bbbb".to_string(),
+                    title: "Auth".to_string(),
+                },
+                SessionEntry {
+                    id: "20261201-080000-aaaa".to_string(),
+                    title: "Auth Bug".to_string(),
+                },
+            ])
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "../etc/passwd"),
+            SessionResolve::NotFound
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "   "),
+            SessionResolve::NotFound
         );
     }
 }

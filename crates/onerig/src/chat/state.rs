@@ -30,7 +30,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 16] = [
+const SLASH_COMMANDS: [SlashCommand; 17] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -63,8 +63,8 @@ const SLASH_COMMANDS: [SlashCommand; 16] = [
     },
     SlashCommand {
         name: "/new",
-        usage: "/new",
-        description: "open a new tab",
+        usage: "/new [<title>]",
+        description: "open a new tab, optionally with a title",
         takes_arg: false,
     },
     SlashCommand {
@@ -83,6 +83,12 @@ const SLASH_COMMANDS: [SlashCommand; 16] = [
         name: "/sessions",
         usage: "/sessions",
         description: "open an earlier session in a tab",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/title",
+        usage: "/title [<name>]",
+        description: "show or set this session's title",
         takes_arg: false,
     },
     SlashCommand {
@@ -182,12 +188,13 @@ pub enum CommandAction {
     StopMain,
     Update,
     Quit,
-    NewTab,
+    NewTab(Option<String>),
     NextTab,
     PrevTab,
     SwitchTab(usize),
     CloseTab,
     OpenSessions,
+    Title(Option<String>),
     ToggleMouse,
     Remote(RemoteAction),
     Raw { lane: Option<String>, copass: bool },
@@ -673,7 +680,7 @@ impl Chat {
             return None;
         }
         match key.code {
-            KeyCode::Char('t') => Some(CommandAction::NewTab),
+            KeyCode::Char('t') => Some(CommandAction::NewTab(None)),
             KeyCode::Char('n') => Some(CommandAction::NextTab),
             KeyCode::Char('p') => Some(CommandAction::PrevTab),
             KeyCode::Char('c') => Some(CommandAction::StopMain),
@@ -983,21 +990,35 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-/// The tab commands; `Some` only for `/new`, `/close`, `/sessions` and `/tab`.
+/// The tab commands; `Some` only for commands that work while a tab is busy.
 fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
     let (name, rest) = match raw.split_once(char::is_whitespace) {
         Some((name, rest)) => (name, Some(rest.trim())),
         None => (raw, None),
     };
     match name {
-        "/new" => Some(Ok(CommandAction::NewTab)),
+        "/new" => Some(Ok(CommandAction::NewTab(optional_arg(rest)))),
         "/close" => Some(Ok(CommandAction::CloseTab)),
         "/sessions" => Some(Ok(CommandAction::OpenSessions)),
+        "/title" => Some(Ok(CommandAction::Title(optional_arg(rest)))),
         "/tab" => Some(switch_command(rest)),
+        _ => screen_toggle_command(name, rest),
+    }
+}
+
+fn screen_toggle_command(
+    name: &str,
+    rest: Option<&str>,
+) -> Option<Result<CommandAction, &'static str>> {
+    match name {
         "/mouse" => Some(mouse_command(rest)),
         "/remote" => Some(remote_command(rest)),
         _ => None,
     }
+}
+
+fn optional_arg(rest: Option<&str>) -> Option<String> {
+    rest.filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 /// The `/tab` argument: a whole number of one or more.
@@ -1541,7 +1562,22 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         chat.main_busy = Some("run".into());
 
-        assert_eq!(type_line(&mut chat, &cfg, "/new"), CommandAction::NewTab);
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/new"),
+            CommandAction::NewTab(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/new   my task  "),
+            CommandAction::NewTab(Some("my task".into()))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/title"),
+            CommandAction::Title(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/title   my title "),
+            CommandAction::Title(Some("my title".into()))
+        );
         assert_eq!(
             type_line(&mut chat, &cfg, "/close"),
             CommandAction::CloseTab
@@ -1572,7 +1608,10 @@ mod tests {
         assert!(chat.input.is_empty());
 
         let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
-        assert_eq!(chat.handle_key(ctrl('t'), &cfg), CommandAction::NewTab);
+        assert_eq!(
+            chat.handle_key(ctrl('t'), &cfg),
+            CommandAction::NewTab(None)
+        );
         assert_eq!(chat.handle_key(ctrl('n'), &cfg), CommandAction::NextTab);
         assert_eq!(chat.handle_key(ctrl('p'), &cfg), CommandAction::PrevTab);
 

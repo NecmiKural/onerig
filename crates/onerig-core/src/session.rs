@@ -122,6 +122,27 @@ impl SessionDir {
         }
     }
 
+    /// Reads the explicit custom session title from `title.txt`, if present and non-empty.
+    pub fn read_title(&self) -> Result<Option<String>, StoreError> {
+        let path = self.title_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&path, e)),
+        };
+        let cleaned = clean_title_text(&text);
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(cleaned.chars().take(MAX_TITLE_CHARS).collect()))
+    }
+
+    /// Writes the explicit custom session title atomically to `title.txt`.
+    pub fn write_title(&self, title: &str) -> Result<(), StoreError> {
+        let path = self.title_path();
+        write_text_atomically(&path, title).map_err(|e| io_error(&path, e))
+    }
+
     fn transcript_path(&self) -> PathBuf {
         self.path.join("transcript.jsonl")
     }
@@ -133,6 +154,72 @@ impl SessionDir {
     fn models_path(&self) -> PathBuf {
         self.path.join("models.toml")
     }
+
+    fn title_path(&self) -> PathBuf {
+        self.path.join("title.txt")
+    }
+}
+
+/// Maximum number of characters allowed in a session title (matches Telegram's topic limit).
+pub const MAX_TITLE_CHARS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleError {
+    Empty,
+    TooLong { len: usize, max: usize },
+}
+
+impl std::fmt::Display for TitleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TitleError::Empty => f.write_str("title cannot be empty"),
+            TitleError::TooLong { len, max } => {
+                write!(f, "title is too long ({len} chars, max {max})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TitleError {}
+
+fn is_invisible_title_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{FEFF}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{FFFC}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn clean_title_text(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|&ch| !(ch.is_control() && !ch.is_whitespace()) && !is_invisible_title_char(ch))
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validates and normalizes a user-supplied session title.
+pub fn sanitize_title(raw: &str) -> Result<String, TitleError> {
+    let cleaned = clean_title_text(raw);
+    if cleaned.is_empty() {
+        return Err(TitleError::Empty);
+    }
+    let len = cleaned.chars().count();
+    if len > MAX_TITLE_CHARS {
+        return Err(TitleError::TooLong {
+            len,
+            max: MAX_TITLE_CHARS,
+        });
+    }
+    Ok(cleaned)
 }
 
 /// Whether the session folder holds a transcript with at least one record.
@@ -628,5 +715,58 @@ mod tests {
         assert_eq!(reopened.read_models(false).unwrap(), Some(models));
         assert!(reopened.clear_models().unwrap());
         assert_eq!(reopened.read_models(false).unwrap(), None);
+    }
+
+    #[test]
+    fn sanitize_title_normalizes_strips_invisible_and_checks_length() {
+        assert_eq!(
+            sanitize_title("  fix \n\t auth\x00\u{200B}\u{202E}  bug  "),
+            Ok("fix auth bug".to_string())
+        );
+        assert_eq!(sanitize_title(""), Err(TitleError::Empty));
+        assert_eq!(TitleError::Empty.to_string(), "title cannot be empty");
+        assert_eq!(sanitize_title("   \n\t "), Err(TitleError::Empty));
+        assert_eq!(
+            sanitize_title("\x00\x1b\u{200B}\u{FEFF}"),
+            Err(TitleError::Empty)
+        );
+
+        let exact = "ü".repeat(MAX_TITLE_CHARS);
+        assert_eq!(sanitize_title(&exact), Ok(exact.clone()));
+
+        let over = format!("{exact}a");
+        let too_long = TitleError::TooLong {
+            len: MAX_TITLE_CHARS + 1,
+            max: MAX_TITLE_CHARS,
+        };
+        assert_eq!(sanitize_title(&over), Err(too_long.clone()));
+        assert_eq!(
+            too_long.to_string(),
+            format!("title is too long (129 chars, max {MAX_TITLE_CHARS})")
+        );
+    }
+
+    #[test]
+    fn session_title_persists_and_truncates_oversize_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create(repo.path(), "s1").unwrap();
+        assert_eq!(dir.read_title().unwrap(), None);
+
+        dir.write_title("refactor parser").unwrap();
+        let reopened = SessionDir::open(repo.path(), "s1").unwrap();
+        assert_eq!(
+            reopened.read_title().unwrap(),
+            Some("refactor parser".to_string())
+        );
+
+        let long = "ş".repeat(MAX_TITLE_CHARS + 20);
+        dir.write_title(&long).unwrap();
+        assert_eq!(
+            reopened.read_title().unwrap(),
+            Some("ş".repeat(MAX_TITLE_CHARS))
+        );
+
+        dir.write_title("   \u{200B} ").unwrap();
+        assert_eq!(reopened.read_title().unwrap(), None);
     }
 }

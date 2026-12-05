@@ -706,6 +706,9 @@ fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
     }
     let selected = chat.slash_selected.min(matches.len() - 1);
     let height = u16::try_from(matches.len() + 2).unwrap_or(7).min(available);
+    let visible = usize::from(height.saturating_sub(2));
+    let offset = (selected + 1).saturating_sub(visible);
+    let end = (offset + visible).min(matches.len());
     let width = full.width.saturating_sub(4).clamp(20, 68);
     let popup = Rect {
         x: full.x + 1,
@@ -714,7 +717,7 @@ fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
         height,
     };
     frame.render_widget(Clear, popup);
-    let lines = slash_popup_lines(&matches, selected);
+    let lines = slash_popup_lines(&matches[offset..end], selected - offset);
     let block = style::frame().title(" Commands (Tab fill · Enter run) ");
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
@@ -1859,8 +1862,9 @@ mod tests {
             .expect("the popup title is on screen");
         assert_eq!(column_of(&wide[y], "╭"), 1, "row: {}", wide[y]);
 
-        // Every command plus the two borders, the last one at `y + rows - 1`.
-        let rows = chat.slash_matches().len() + 2;
+        // Every command plus the two borders, clamped to the 18 rows available
+        // between row two and `input.y = 20`.
+        let rows = (chat.slash_matches().len() + 2).min(18);
         let bottom_row = &wide[y + rows - 1];
         assert_eq!(column_of(bottom_row, "╰"), 1, "row: {bottom_row}");
         assert_eq!(column_of(bottom_row, "╯"), 19, "row: {bottom_row}");

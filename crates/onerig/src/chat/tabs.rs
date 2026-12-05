@@ -453,8 +453,22 @@ impl Screen {
                 self.request_memory_edit(index);
                 Ok(false)
             }
-            other => self.tabs[index].handle_action(other),
+            other => self.run_tab_action(index, other),
         }
+    }
+
+    fn run_tab_action(&mut self, index: usize, action: CommandAction) -> anyhow::Result<bool> {
+        let can_auto_rename = matches!(
+            action,
+            CommandAction::SendPlanner(_) | CommandAction::DirectLane { .. }
+        ) && self.tabs[index].auto_title_topic
+            && self.tabs[index].custom_title.is_none()
+            && self.tabs[index].owner_title().is_none();
+        let quit = self.tabs[index].handle_action(action)?;
+        if can_auto_rename {
+            self.maybe_auto_rename_topic(index);
+        }
+        Ok(quit)
     }
 
     /// The screen's own `/update` makes the phone hear an updating message
@@ -492,11 +506,12 @@ impl Screen {
         match action {
             CommandAction::Quit => Some(true),
             CommandAction::CloseTab => Some(self.close_tab(index).quits()),
-            CommandAction::NewTab
+            CommandAction::NewTab(_)
             | CommandAction::NextTab
             | CommandAction::PrevTab
             | CommandAction::SwitchTab(_)
             | CommandAction::OpenSessions
+            | CommandAction::Title(_)
             | CommandAction::Remote(_) => {
                 self.tab_move_on(index, action);
                 Some(false)
@@ -505,14 +520,15 @@ impl Screen {
         }
     }
 
-    /// The tab commands that move between or open tabs.
+    /// The tab commands that move between, open, or rename tabs.
     fn tab_move_on(&mut self, index: usize, action: &CommandAction) {
         match action {
-            CommandAction::NewTab => self.open_new_tab(),
+            CommandAction::NewTab(title) => self.open_new_tab_with_title(title.as_deref()),
             CommandAction::NextTab => self.cycle_tab(1),
             CommandAction::PrevTab => self.cycle_tab(-1),
             CommandAction::SwitchTab(number) => self.switch_tab(*number),
             CommandAction::OpenSessions => self.open_sessions(),
+            CommandAction::Title(title) => self.handle_title_on(index, title.as_deref()),
             CommandAction::Remote(remote) => self.handle_remote_action_on(index, *remote),
             _ => {}
         }
@@ -539,19 +555,51 @@ impl Screen {
 
     /// Opens a tab and shows why when it cannot.
     fn open_new_tab(&mut self) {
-        if let Err(err) = self.new_tab() {
+        self.open_new_tab_with_title(None);
+    }
+
+    fn open_new_tab_with_title(&mut self, raw_title: Option<&str>) {
+        if let Err(err) = self.new_tab_with_title(raw_title) {
             self.say(&err);
         }
     }
 
-    pub(super) fn new_tab(&mut self) -> Result<usize, String> {
+    pub(super) fn new_tab_with_title(&mut self, raw_title: Option<&str>) -> Result<usize, String> {
+        let cleaned = match raw_title {
+            Some(raw) => {
+                Some(onerig_core::session::sanitize_title(raw).map_err(|err| err.to_string())?)
+            }
+            None => None,
+        };
         let session =
             match SessionDir::create(&self.base.main_repo, &new_session_id(std::process::id())) {
                 Ok(session) => session,
                 Err(err) => return Err(format!("cannot open a new tab: {err}")),
             };
-        let tab = Tab::new(&self.base, session, false);
-        self.push_tab(tab, "cannot open a new tab")
+        let mut tab = Tab::new(&self.base, session, false)
+            .map_err(|err| format!("cannot open a new tab: {err}"))?;
+        if let Some(title) = cleaned {
+            tab.session
+                .write_title(&title)
+                .map_err(|err| format!("cannot save title: {err}"))?;
+            tab.custom_title = Some(title);
+        }
+        self.push_tab(Ok(tab), "cannot open a new tab")
+    }
+
+    fn handle_title_on(&mut self, index: usize, raw: Option<&str>) {
+        let Some(raw) = raw else {
+            let line = self.tabs[index].title_status_line();
+            self.say_to(index, &line);
+            return;
+        };
+        match self.tabs[index].set_custom_title(raw) {
+            Ok(title) => {
+                self.sync_tab_topic_title(index, &title);
+                self.say_to(index, &format!("title: {title}"));
+            }
+            Err(err) => self.say_to(index, &err),
+        }
     }
 
     pub(super) fn open_session(&mut self, id: &str) -> Result<usize, String> {
@@ -1772,7 +1820,7 @@ mod tests {
         screen.active = 0;
 
         for action in [
-            CommandAction::NewTab,
+            CommandAction::NewTab(None),
             CommandAction::NextTab,
             CommandAction::PrevTab,
             CommandAction::SwitchTab(1),
@@ -2070,7 +2118,7 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
 
-        assert!(!screen.handle_action(CommandAction::NewTab).unwrap());
+        assert!(!screen.handle_action(CommandAction::NewTab(None)).unwrap());
 
         assert_eq!(screen.tabs.len(), 2);
         let tab = screen.tabs.last().unwrap();
@@ -2941,5 +2989,111 @@ mod tests {
             Some("kept-1")
         );
         assert!(!marker.exists(), "the lane's own program did not run");
+    }
+
+    #[test]
+    fn title_command_shows_persists_validates_and_works_while_busy() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0].chat.main_busy = Some("run".into());
+
+        assert!(!screen.handle_action(CommandAction::Title(None)).unwrap());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("untitled — /title <name> to set one")
+        );
+
+        assert!(
+            !screen
+                .handle_action(CommandAction::Title(Some("\x00\u{200B}".into())))
+                .unwrap()
+        );
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("title cannot be empty")
+        );
+
+        let too_long = "x".repeat(onerig_core::session::MAX_TITLE_CHARS + 1);
+        assert!(
+            !screen
+                .handle_action(CommandAction::Title(Some(too_long)))
+                .unwrap()
+        );
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("title is too long")
+        );
+
+        assert!(
+            !screen
+                .handle_action(CommandAction::Title(Some("  auth   fixes ".into())))
+                .unwrap()
+        );
+        assert_eq!(screen.tabs[0].title(), "auth fixes");
+        assert_eq!(
+            screen.tabs[0].chat.lines.last().unwrap(),
+            "onerig  title: auth fixes"
+        );
+
+        assert!(!screen.handle_action(CommandAction::Title(None)).unwrap());
+        assert_eq!(
+            screen.tabs[0].chat.lines.last().unwrap(),
+            "onerig  session s1: auth fixes"
+        );
+
+        assert_eq!(
+            screen.tabs[0].session.read_title().unwrap(),
+            Some("auth fixes".to_string())
+        );
+
+        let s2 = SessionDir::create(&case.base.main_repo, "s2").unwrap();
+        s2.write_title("reopened title").unwrap();
+        let reopened = Tab::new(&case.base, s2, true).unwrap();
+        assert_eq!(reopened.title(), "reopened title");
+    }
+
+    #[test]
+    fn new_tab_with_title_opens_titled_session_and_rejects_invalid_title_without_opening() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        assert!(
+            !screen
+                .handle_action(CommandAction::NewTab(Some("my feature".into())))
+                .unwrap()
+        );
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].title(), "my feature");
+        assert_eq!(
+            screen.tabs[1].session.read_title().unwrap(),
+            Some("my feature".to_string())
+        );
+
+        assert!(
+            !screen
+                .handle_action(CommandAction::NewTab(Some("\x00".into())))
+                .unwrap()
+        );
+        assert_eq!(screen.tabs.len(), 2);
+        assert!(
+            screen.tabs[1]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("title cannot be empty")
+        );
     }
 }

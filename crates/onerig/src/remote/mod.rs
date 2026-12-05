@@ -608,13 +608,18 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
     },
     PhoneCommand {
         name: "new",
-        usage: "/new",
-        description: "open a new tab and send messages there",
+        usage: "/new [<title>]",
+        description: "open a new tab, optionally with a title",
     },
     PhoneCommand {
         name: "resume",
-        usage: "/resume",
-        description: "open an earlier session in a tab",
+        usage: "/resume [<id|title>]",
+        description: "open an earlier session by id or title",
+    },
+    PhoneCommand {
+        name: "title",
+        usage: "/title [<name>]",
+        description: "show or set this session's title",
     },
     PhoneCommand {
         name: "tab",
@@ -683,8 +688,9 @@ pub(crate) enum RemoteModelCmd {
 pub(crate) enum RemoteCommand {
     Help,
     Status,
-    New,
+    New(Option<String>),
     Resume(Option<String>),
+    Title(Option<String>),
     Tab(Option<u32>),
     Go(Option<String>),
     Stop,
@@ -721,15 +727,21 @@ fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
     if rest.is_empty() {
         return parse_bare(head);
     }
+    parse_slash_with_arg(head, rest).unwrap_or_else(refused)
+}
+
+fn parse_slash_with_arg(head: &str, rest: &str) -> Option<RemoteCommand> {
     match head {
-        "/tab" => parse_tab(rest),
-        "/go" if is_proposal_id(rest) => RemoteCommand::Go(Some(rest.to_string())),
-        "/resume" if onerig_core::store::is_run_id(rest) => {
-            RemoteCommand::Resume(Some(rest.to_string()))
+        "/new" => Some(RemoteCommand::New(Some(rest.to_string()))),
+        "/title" => Some(RemoteCommand::Title(Some(rest.to_string()))),
+        "/tab" => Some(parse_tab(rest)),
+        "/go" if is_proposal_id(rest) => Some(RemoteCommand::Go(Some(rest.to_string()))),
+        "/resume" => Some(RemoteCommand::Resume(Some(rest.to_string()))),
+        "/btw" => Some(RemoteCommand::Btw(rest.to_string())),
+        "/pair" if !rest.contains(char::is_whitespace) => {
+            Some(RemoteCommand::Pair(rest.to_string()))
         }
-        "/btw" => RemoteCommand::Btw(rest.to_string()),
-        "/pair" if !rest.contains(char::is_whitespace) => RemoteCommand::Pair(rest.to_string()),
-        _ => refused(),
+        _ => None,
     }
 }
 
@@ -824,7 +836,8 @@ fn parse_bare(head: &str) -> RemoteCommand {
 fn plain_command(head: &str) -> Option<RemoteCommand> {
     match head {
         "/status" => Some(RemoteCommand::Status),
-        "/new" => Some(RemoteCommand::New),
+        "/new" => Some(RemoteCommand::New(None)),
+        "/title" => Some(RemoteCommand::Title(None)),
         "/stop" => Some(RemoteCommand::Stop),
         "/help" => Some(RemoteCommand::Help),
         _ => None,
@@ -1897,11 +1910,11 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 11);
-        assert_eq!(PHONE_COMMANDS[10].name, "update");
-        assert_eq!(PHONE_COMMANDS[10].usage, "/update");
+        assert_eq!(PHONE_COMMANDS.len(), 12);
+        assert_eq!(PHONE_COMMANDS[11].name, "update");
+        assert_eq!(PHONE_COMMANDS[11].usage, "/update");
         assert_eq!(
-            PHONE_COMMANDS[10].description,
+            PHONE_COMMANDS[11].description,
             "check for a newer onerig and install it"
         );
         assert!(help_text().contains("/update  check for a newer onerig and install it"));
@@ -2011,11 +2024,19 @@ mod tests {
     }
 
     #[test]
-    fn new_and_resume_parse_in_every_accepted_form_and_refuse_the_rest() {
+    fn new_resume_and_title_parse_every_accepted_form() {
         let lanes = vec!["work".to_string()];
-        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
 
-        assert_eq!(parse_command("/new", &lanes), RemoteCommand::New);
+        assert_eq!(parse_command("/new", &lanes), RemoteCommand::New(None));
+        assert_eq!(
+            parse_command("/new  my feature ", &lanes),
+            RemoteCommand::New(Some("my feature".to_string()))
+        );
+        assert_eq!(parse_command("/title", &lanes), RemoteCommand::Title(None));
+        assert_eq!(
+            parse_command("/title  My Session ", &lanes),
+            RemoteCommand::Title(Some("My Session".to_string()))
+        );
         assert_eq!(
             parse_command("/resume", &lanes),
             RemoteCommand::Resume(None)
@@ -2024,32 +2045,36 @@ mod tests {
             parse_command("/resume 20261201-101500-ab12", &lanes),
             RemoteCommand::Resume(Some("20261201-101500-ab12".to_string()))
         );
-
-        for text in [
-            "/new x",
-            "/resume ../x",
-            "/resume a b",
-            "/resume 20261201-101500-AB12",
-        ] {
-            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
-        }
+        assert_eq!(
+            parse_command("/resume My Session", &lanes),
+            RemoteCommand::Resume(Some("My Session".to_string()))
+        );
+        assert_eq!(
+            parse_command("/resume ../x", &lanes),
+            RemoteCommand::Resume(Some("../x".to_string()))
+        );
     }
 
     #[test]
-    fn the_menu_lists_new_and_resume_right_after_status() {
+    fn the_menu_lists_new_resume_and_title_right_after_status() {
         let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
         let status = names.iter().position(|name| *name == "status").unwrap();
 
-        assert_eq!(&names[status + 1..status + 3], ["new", "resume"]);
-        assert_eq!(PHONE_COMMANDS[status + 1].usage, "/new");
+        assert_eq!(&names[status + 1..status + 4], ["new", "resume", "title"]);
+        assert_eq!(PHONE_COMMANDS[status + 1].usage, "/new [<title>]");
         assert_eq!(
             PHONE_COMMANDS[status + 1].description,
-            "open a new tab and send messages there"
+            "open a new tab, optionally with a title"
         );
-        assert_eq!(PHONE_COMMANDS[status + 2].usage, "/resume");
+        assert_eq!(PHONE_COMMANDS[status + 2].usage, "/resume [<id|title>]");
         assert_eq!(
             PHONE_COMMANDS[status + 2].description,
-            "open an earlier session in a tab"
+            "open an earlier session by id or title"
+        );
+        assert_eq!(PHONE_COMMANDS[status + 3].usage, "/title [<name>]");
+        assert_eq!(
+            PHONE_COMMANDS[status + 3].description,
+            "show or set this session's title"
         );
     }
 

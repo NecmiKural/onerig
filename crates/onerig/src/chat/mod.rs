@@ -229,6 +229,11 @@ struct Tab {
     outbound: Option<OutboundTap>,
     /// A project revision `/config undo` showed and `/config undo yes` restores.
     pending_undo: Option<config_cmd::PendingUndo>,
+    /// Explicit custom title persisted in `title.txt` (overrides `owner_title`).
+    custom_title: Option<String>,
+    /// Whether the tab's Telegram topic still carries a generic `"session N"`
+    /// placeholder and should be renamed automatically on the first message.
+    auto_title_topic: bool,
 }
 
 fn load_valid_session_models(
@@ -286,6 +291,7 @@ impl Tab {
         let guard_warning = runner.guard_warning().map(str::to_string);
         let raw_seq = session.next_raw_log_seq();
         let session_usage = session.read_usage()?;
+        let custom_title = session.read_title().ok().flatten();
         let mut chat = Chat::new(&effective_config);
         chat.has_session_models = session_models.is_some();
         let mut tab = Tab {
@@ -313,6 +319,8 @@ impl Tab {
             owner_recorded: false,
             outbound: None,
             pending_undo: None,
+            custom_title,
+            auto_title_topic: false,
         };
         tab.chat.session_usage = session_usage;
         tab.chat
@@ -529,12 +537,13 @@ impl Tab {
             | CommandAction::StopMain
             | CommandAction::Update
             | CommandAction::Quit
-            | CommandAction::NewTab
+            | CommandAction::NewTab(_)
             | CommandAction::NextTab
             | CommandAction::PrevTab
             | CommandAction::SwitchTab(_)
             | CommandAction::CloseTab
             | CommandAction::OpenSessions
+            | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }
             | CommandAction::Memory
@@ -696,14 +705,43 @@ impl Tab {
         self.chat.push_system(text);
     }
 
-    /// The first line of the first non-btw owner message, or `new session`.
+    /// Explicit custom title when set, otherwise the first non-btw owner line.
+    fn effective_title(&self) -> Option<String> {
+        self.custom_title.clone().or_else(|| self.owner_title())
+    }
+
+    /// The custom title, the first line of the first non-btw owner message, or `new session`.
     fn title(&self) -> String {
-        crate::chat::sessions::session_title(&self.transcript)
+        self.effective_title()
+            .unwrap_or_else(|| "new session".to_string())
     }
 
     /// The first line of the first non-btw owner message, when there is one.
     fn owner_title(&self) -> Option<String> {
         crate::chat::sessions::owner_title(&self.transcript)
+    }
+
+    fn title_status_line(&self) -> String {
+        if let Some(title) = &self.custom_title {
+            format!("session {}: {title}", self.session_id())
+        } else if let Some(title) = self.owner_title() {
+            format!("session {}: {title} (auto)", self.session_id())
+        } else {
+            format!(
+                "session {}: untitled — /title <name> to set one",
+                self.session_id()
+            )
+        }
+    }
+
+    fn set_custom_title(&mut self, raw: &str) -> Result<String, String> {
+        let cleaned = onerig_core::session::sanitize_title(raw).map_err(|err| err.to_string())?;
+        self.session
+            .write_title(&cleaned)
+            .map_err(|err| format!("cannot save title: {err}"))?;
+        self.custom_title = Some(cleaned.clone());
+        self.auto_title_topic = false;
+        Ok(cleaned)
     }
 
     fn start_planner_turn(&mut self, text: String, btw: bool, active: Option<ActiveRun>) {

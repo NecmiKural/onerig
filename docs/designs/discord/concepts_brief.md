@@ -33,11 +33,14 @@ buttons, the offers, the session map, the per-tab outbound.
 4. **One channel, one session.** A channel the owner creates under the
    category opens a new tab and session; a message in a channel goes to its
    session (reopened when needed); each tab answers in its channel. `/new`
-   and `/resume` have the bot create the channel. Discord, unlike Telegram,
-   reports a deleted channel (`CHANNEL_DELETE`), so the map is cleaned at
-   once.
+   and `/resume` have the bot create the channel, and `/title` (plus
+   first-message auto-titling for untitled sessions) renames the mapped
+   channel as well as Telegram topics. Discord, unlike Telegram, reports a
+   deleted channel (`CHANNEL_DELETE`), so the map is cleaned at once.
 5. **The same commands.** Registered as the server's slash commands (they
-   show in Discord's "/" menu with their descriptions), with buttons as
+   show in Discord's "/" menu with their descriptions) via diff-based
+   ("safe") startup sync so unchanged commands are not rewritten on every
+   start (see `docs/designs/inspirations/hermes-agent.md`), with buttons as
    message components; a press arrives as an interaction and is answered
    within Discord's 3 seconds.
 6. **No port, as before.** Discord delivers events over its Gateway, a
