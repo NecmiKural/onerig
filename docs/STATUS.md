@@ -1,10 +1,15 @@
 # Status: where the work stands
 
-Last updated 2026-12-06 (v0.2.9). Update this file in the same
+Last updated 2026-12-06 (v0.2.10). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.10 is on crates.io (`onerig`, `onerig-core`, and
+  `onerig-gateway`), adding harness-first `/model` with per-session overrides
+  and deferred implicit Telegram topic routing (step 32), plus session titles
+  (`/title`, `/new [<title>]`, Telegram topic rename, first-message
+  auto-rename, and `/resume <id|title>`, step 38).
 - onerig 0.2.9 is on crates.io (`onerig`, `onerig-core`, and the new
   `onerig-gateway`), adding the optional gateway companion (31a, 31b: a
   loopback gateway that passes the three model APIs through, tries a group's
