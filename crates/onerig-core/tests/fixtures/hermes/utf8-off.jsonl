@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "", "session_id": "", "timestamp": 1796585515628}
+{"type": "text", "text": "héron", "timestamp": 1796585518651}
+{"type": "text", "text": " ✓ 鷺", "timestamp": 1796585518657}
+{"type": "result", "session_id": "local-fb4b7ad2da98d54cc01917fd087150fee901495452beacf4b860447db437aaf2", "exit_code": 0, "text": "héron ✓ 鷺", "tokens": {"input": 13852, "output": 58, "total": 13910, "cache_read": 384, "cache_write": 0}, "duration_ms": 3124, "timestamp": 1796585518753}

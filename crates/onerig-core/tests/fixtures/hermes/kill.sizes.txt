@@ -1,0 +1,14 @@
+t+0s after kill: 30 bytes
+t+10s after kill: 74 bytes
+t+20s after kill: 114 bytes
+still growing: yes. The model's python -c was blocked, so it wrote ticks.py and ran "python ticks.py > ticks.txt" through the terminal tool.
+ticker process tree at t+~25s: python.exe ticks.py <- python.exe (venv launcher) <- bash.exe <- bash.exe <- bash.exe -c "source <hermes home>/cache/terminal/hermes-snap-<id>.sh ...; python ticks.py > ticks.txt" <- python.exe = the running Hermes gateway (the PID that gateway-before.txt reports), not the killed CLI.
+stopped by hand with Stop-Process on the ticker shells and python processes only (no hermes pause: the live gateway was running): 182 bytes, 5 s later 182 bytes.relaunch: 3 s after the hand stop the gateway started the same command again (a new bash -c ... python ticks.py > ticks.txt, parent = the gateway), truncating ticks.txt; it was left to finish on its own:
+22:29:46: 290 bytes, ticks.py processes 2
+22:29:56: 330 bytes, ticks.py processes 2
+22:30:07: 350 bytes, ticks.py processes 0
+22:30:17: 350 bytes, ticks.py processes 0
+22:30:27: 350 bytes, ticks.py processes 0
+22:30:37: 350 bytes, ticks.py processes 0
+22:30:48: 350 bytes, ticks.py processes 0
+after the relaunched command ended, the toy also held start.txt and end.txt next to ticks.py and ticks.txt (written by the turn that went on inside the gateway; removed by the toy reset, not kept).

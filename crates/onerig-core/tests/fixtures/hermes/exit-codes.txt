@@ -8,3 +8,12 @@ json exit 0
 no-home exit 1
 usage exit 0
 no-query exit 2
+gateway-before exit 0
+kill timed out after 20 s
+env exit 0
+terminal-backend exit 0
+utf8-off exit 0
+utf8-on exit 0
+slice1 exit 0
+safe exit 0
+gateway-after exit 0
