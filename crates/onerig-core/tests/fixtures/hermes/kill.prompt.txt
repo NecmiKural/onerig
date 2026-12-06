@@ -1,0 +1,1 @@
+Use your terminal tool to run this command and wait for it: python -c "import time; [print(i, flush=True) or time.sleep(1) for i in range(90)]" > ticks.txt

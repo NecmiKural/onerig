@@ -1,0 +1,1 @@
+Read notes.txt and reply with only the secret word in it.

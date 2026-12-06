@@ -22,9 +22,10 @@ a `result` line with `exit_code: 1` and
 `It looks like Hermes isn't configured yet`. onerig spawns `hermes` from PATH, so on
 this computer it would get that answer.
 
-Provider OpenCode Go (`opencode-go`), the home default model; no `-m` except
-in `bad-model`. The `init` line `model` is empty, so the model name is not
-in the captures.
+Provider OpenCode Go (`opencode-go`), the home default model
+`deepseek-v4.1-flash`; no `-m` except in `bad-model` and `safe`. The `init`
+line `model` is empty unless `-m` is given: `bad-model` names the model it
+was given and `safe` names `deepseek-v4.1-flash`.
 
 Windows 11 Pro 10.0.26300, PowerShell 7.6.10. Each run went through
 `cmd /d /s /c` with the prompt on stdin from `NAME.prompt.txt`, stdout to
@@ -38,13 +39,20 @@ slashes. In `no-yolo.jsonl` the final reply streams the toy path across five
 text deltas; those five deltas were rewritten by hand to `"/"`, `"w"`, `"o"`,
 `"r"`, `"k &&"`, so they still join to the redacted `result.text`. No emails,
 keys or machine names were found; the only at-sign characters are diff hunk
-headers.
+headers. In `gateway-before.txt` and `gateway-after.txt` the install id in
+the login item's file name (`Hermes_Gateway_<hex>.vbs`) became `<redacted>`.
 
 Line endings: Hermes wrote CRLF on stdout and stderr, kept byte for byte
 (`core.autocrlf` false in the clone, no `.gitattributes`). The `.prompt.txt`
 files are LF with no final newline; `task.git.txt` and `no-yolo.git.txt` are
 LF. Empty files: `no-query.jsonl`, `no-query.prompt.txt`, `no-home.jsonl`,
-`usage.err`.
+`usage.err`. `kill.sizes.txt` is LF (written by hand during the capture).
+
+The rows from `gateway-before.txt` to `safe.jsonl` come from capture section
+3b, run on 2026-12-06 in the same environment, with the Hermes gateway
+running throughout (same PID before and after). `utf8-off`, `utf8-on` and
+`slice1` ran without `PYTHONIOENCODING`: `utf8-off` with neither it nor
+`PYTHONUTF8`, `utf8-on` and `slice1` with `PYTHONUTF8=1` only.
 
 The letter `S` in the table stands for
 `chat --oneshot --query-file - --format stream-json`.
@@ -65,6 +73,14 @@ The letter `S` in the table stands for
 | `json.jsonl` and `.err` | `hermes S`, answer with only a JSON object listing the files, used two tools, then answered | 0 |
 | `no-home.jsonl` and `.err` | `hermes S` with `HERMES_HOME` set to an empty folder, stdout empty, stderr a Python traceback ending in `ModuleNotFoundError: No module named 'ruamel'` (this install finds its dependencies through its home) | 1 |
 | `usage.json` and `.err` | `hermes usage --json`, provider, `windows[]` with `used_percent` and `resets_at` | 0 |
+| `gateway-before.txt` and `gateway-after.txt` | `hermes gateway status`, before the first 3b run and after the last; both say the login item is installed and the gateway process is running, same PID | 0 |
+| `kill.jsonl`, `.err` and `kill.sizes.txt` | `hermes S`, run a 90-second ticker into `ticks.txt` through the terminal tool, process tree killed after 20 s; its `python -c` came back blocked, so it wrote `ticks.py` and ran that; `kill.sizes.txt` holds the `ticks.txt` sizes after the kill | timed out |
+| `env.jsonl` and `.err` | `hermes S` with `ONERIG_PROBE=reached` set on the CLI, print it through the terminal tool; two `terminal` calls, the variable was unset there | 0 |
+| `terminal-backend.txt` | `hermes config get terminal.backend`, `local` | 0 |
+| `utf8-off.jsonl` and `.err` | `hermes S`, "Reply with exactly: héron ✓ 鷺", without `PYTHONIOENCODING` and `PYTHONUTF8` | 0 |
+| `utf8-on.jsonl` and `.err` | the same with `PYTHONUTF8=1` | 0 |
+| `slice1.jsonl` and `.err` | `hermes S --ignore-rules --source tool -t terminal,file` with `PYTHONUTF8=1`, read `notes.txt` and reply with the secret word, one `read_file` call | 0 |
+| `safe.jsonl` and `.err` | `hermes S --safe-mode -m deepseek-v4.1-flash`, "Reply with exactly the word pong.", 120 s limit | 0 |
 | `exit-codes.txt` | the exit code of every run above, in run order | - |
 
 No model listing: the help texts show no non-interactive one, so capture step
@@ -101,3 +117,22 @@ Notes for the adapters:
 - A one-shot call sends roughly 14 000 input tokens before the prompt
   (system prompt, skills and memory of the home); pong used 13 852 input and
   4 output tokens.
+- Killing the CLI does not stop the turn. The terminal tool's commands run
+  under the Hermes gateway process, not under the CLI: after the CLI's
+  process tree was killed, `ticks.txt` grew from 30 to 74 to 114 bytes at
+  10-second intervals, with no CLI process alive. When the ticker was
+  stopped by hand, the gateway started the same command again within 3 s,
+  and the turn went on to write two more files (`start.txt`, `end.txt`) in
+  the toy. Details in `kill.sizes.txt`.
+- A variable set in the CLI's environment does not reach the terminal tool
+  (`env.jsonl`), consistent with the commands running under the gateway.
+- A killed run's stdout stops after a `tool_use` line: no `tool_result`, no
+  `result` line, and stderr holds only the `Session:` line, without the
+  closing `session_id:` line.
+- `PYTHONUTF8` makes no difference: `utf8-off` and `utf8-on` carry the same
+  raw UTF-8 bytes for "héron ✓ 鷺", with no `\u` escapes, also without
+  `PYTHONIOENCODING`.
+- `slice1.err` holds only the session lines: no MCP server or plugin
+  output.
+- `--safe-mode` works with `-m` alone (no `--provider`); its `init` line
+  names the model.
