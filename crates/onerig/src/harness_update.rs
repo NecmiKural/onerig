@@ -578,6 +578,12 @@ mod tests {
             method("opencode", "/home/u/.opencode/bin/opencode"),
             InstallMethod::OpenCodeInstaller
         );
+        assert_eq!(
+            method("opencode", "/usr/bin/opencode"),
+            InstallMethod::Unknown {
+                package: Some("opencode-ai".into()),
+            }
+        );
         assert_eq!(method("agy", "/usr/bin/agy"), InstallMethod::Agy);
         assert_eq!(
             method("codex", "/usr/bin/codex"),
