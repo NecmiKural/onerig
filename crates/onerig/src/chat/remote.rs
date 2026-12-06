@@ -3845,13 +3845,25 @@ mod tests {
         // Closing the tab and messaging its topic reopens with models.toml intact.
         screen.tabs[1].chat.main_busy = None;
         assert_eq!(screen.close_tab(0), CloseOutcome::Closed);
-        screen.inject_remote_update(update_in_topic("/stop", 66));
-        screen.drain_all();
-        let reopened = screen
-            .tabs
-            .iter()
-            .position(|tab| tab.session_id() == "s1")
-            .unwrap();
+        // Retry briefly if a parallel test child inherited the lock fd, as the screen-side twin does.
+        let start = std::time::Instant::now();
+        let reopened = loop {
+            screen.inject_remote_update(update_in_topic("/stop", 66));
+            screen.drain_all();
+            if let Some(index) = screen.tabs.iter().position(|tab| tab.session_id() == "s1") {
+                break index;
+            }
+            let sent = outbound_text(&out).join("\n");
+            assert!(
+                sent.contains("is open in another onerig"),
+                "s1 did not reopen: {sent}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "s1 did not reopen: {sent}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(screen.tabs[reopened].session_models.is_some());
         assert_eq!(
             screen.tabs[reopened].config.lanes[&screen.tabs[reopened].config.roles.worker[0]]
