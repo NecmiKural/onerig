@@ -1,9 +1,10 @@
 //! Hermes Agent (`hermes chat --oneshot --format stream-json`) as a worker
-//! (`docs/designs/hermes/design_draft.md`). The stream's shape is read from
-//! upstream's `hermes_cli/stream_json.py`; the fixtures in
-//! `tests/fixtures/hermes/` are hand-written from it and not yet verified
-//! against a real run. onerig does not drive it yet: `lanes.rs` refuses a
-//! Hermes lane until stopping the CLI is known to stop the turn (design 3.10).
+//! (`docs/designs/hermes/design_draft.md`). The stream shape is read from
+//! upstream's `hermes_cli/stream_json.py` and checked against output recorded
+//! on the owner's Windows computer (`tests/fixtures/hermes/`, see its
+//! README.md). onerig does not drive it: `lanes.rs` refuses a Hermes lane
+//! because a one-shot Hermes turn runs in the Hermes gateway process, which
+//! onerig cannot stop (design 3.10).
 
 use serde_json::Value;
 
@@ -263,8 +264,9 @@ fn first_line(stdout: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! The fixtures are hand-written from upstream's emitter, not captured:
-    //! these tests pin the adapter to the documented contract only.
+    //! The fixtures are real output recorded on Windows with CRLF line ends,
+    //! except `error.jsonl`, which is hand-written because no capture stands
+    //! for an HTTP 429.
 
     use super::*;
     use crate::config::{Effort, HarnessKind, Mode};
@@ -277,6 +279,20 @@ mod tests {
     const PONG: &str = include_str!("../../tests/fixtures/hermes/pong.jsonl");
     const TASK: &str = include_str!("../../tests/fixtures/hermes/task.jsonl");
     const ERROR: &str = include_str!("../../tests/fixtures/hermes/error.jsonl");
+    const BAD_MODEL: &str = include_str!("../../tests/fixtures/hermes/bad-model.jsonl");
+    const BAD_MODEL_ERR: &str = include_str!("../../tests/fixtures/hermes/bad-model.err");
+    const NO_YOLO: &str = include_str!("../../tests/fixtures/hermes/no-yolo.jsonl");
+    const NO_YOLO_ERR: &str = include_str!("../../tests/fixtures/hermes/no-yolo.err");
+    const NO_HOME: &str = include_str!("../../tests/fixtures/hermes/no-home.jsonl");
+    const NO_HOME_ERR: &str = include_str!("../../tests/fixtures/hermes/no-home.err");
+    const NO_QUERY: &str = include_str!("../../tests/fixtures/hermes/no-query.jsonl");
+    const NO_QUERY_ERR: &str = include_str!("../../tests/fixtures/hermes/no-query.err");
+    const KILL: &str = include_str!("../../tests/fixtures/hermes/kill.jsonl");
+    const KILL_ERR: &str = include_str!("../../tests/fixtures/hermes/kill.err");
+    const SLICE1: &str = include_str!("../../tests/fixtures/hermes/slice1.jsonl");
+    const UTF8_ON: &str = include_str!("../../tests/fixtures/hermes/utf8-on.jsonl");
+    const UTF8_OFF: &str = include_str!("../../tests/fixtures/hermes/utf8-off.jsonl");
+    const SAFE: &str = include_str!("../../tests/fixtures/hermes/safe.jsonl");
 
     fn lane(bin: &str) -> Lane {
         Lane {
@@ -420,18 +436,19 @@ mod tests {
                     model: Some("deepseek-v4-flash".into())
                 }],
                 vec![],
-                vec![],
                 vec![
                     HarnessEvent::Text {
                         text: "pong".into()
                     },
                     HarnessEvent::Session {
-                        id: "20261206_101500_a1b2c3".into()
+                        id:
+                            "local-9175f1fe263f2fa1877e3acfa5694f2d6a6f3dc3f04398e4f8c546bec81fb2bf"
+                                .into()
                     },
                     HarnessEvent::Usage(Usage {
-                        input: 5120,
-                        output: 3,
-                        cache_read: 4096,
+                        input: 13_852,
+                        output: 4,
+                        cache_read: 384,
                         cache_write: 0,
                         cost_micros: None,
                     }),
@@ -478,10 +495,14 @@ mod tests {
         assert_eq!(
             tools,
             [
-                tool("read_file", "calc.py"),
-                tool("patch", "calc.py"),
-                tool("write_file", "test_calc.py"),
-                tool("terminal", "python -m unittest -q"),
+                tool("read_file", "/work\\calc.py"),
+                tool("read_file", "/work\\test_calc.py"),
+                tool("patch", "/work\\calc.py"),
+                tool("write_file", "/work\\test_calc.py"),
+                tool(
+                    "terminal",
+                    "cd \"/work\" && python3 -m unittest test_calc -v 2>&1"
+                ),
             ]
         );
     }
@@ -558,13 +579,170 @@ mod tests {
                 structured: None
             }
         );
-        // The deltas of the first turn are not part of the final reply.
+        // The joined text deltas start with two newlines and miss one newline
+        // inside the reply; result.text is the reply kept.
         assert_eq!(
             hermes().outcome(&worker(), &out(TASK, Some(0), "")),
             Outcome::Done {
-                text: "Added `subtract` and a test; both tests pass ✓".into(),
+                text: "Done.\n\n- calc.py: added `subtract(a, b)` returning `a - b`.\n\
+                       - test_calc.py: created (didn't exist) with two unittest cases \
+                       \u{2014} 5-3=2 and 3-5=-2.\n\
+                       - Test run: `python3 -m unittest test_calc -v` \u{2192} Ran 2 tests, OK."
+                    .into(),
                 structured: None
             }
+        );
+    }
+
+    #[test]
+    fn a_bad_model_failure_is_reported_with_the_providers_message() {
+        let expected_error = "HTTP 400: Model no-such-model-xyz isn't included in OpenCode Go. \
+                              See the models it includes at https://opencode.ai/console/go.";
+
+        assert_eq!(
+            hermes().parse(BAD_MODEL.lines().next().unwrap()),
+            [HarnessEvent::Started {
+                model: Some("no-such-model-xyz".into())
+            }]
+        );
+        assert_eq!(
+            failed(hermes().outcome(&worker(), &out(BAD_MODEL, Some(1), BAD_MODEL_ERR))),
+            (FailureKind::Unknown, expected_error.into())
+        );
+    }
+
+    #[test]
+    fn a_blocked_tool_result_still_completes_the_turn() {
+        let last: Value = serde_json::from_str(NO_YOLO.lines().last().unwrap()).unwrap();
+        let text = last["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("Added `multiply(a, b)` to calc.py"),
+            "{text}"
+        );
+
+        assert_eq!(
+            hermes().outcome(&worker(), &out(NO_YOLO, Some(0), NO_YOLO_ERR)),
+            Outcome::Done {
+                text: text.into(),
+                structured: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_broken_install_with_no_stream_names_the_module_error() {
+        let (kind, message) =
+            failed(hermes().outcome(&worker(), &out(NO_HOME, Some(1), NO_HOME_ERR)));
+
+        assert_eq!(kind, FailureKind::Unknown);
+        assert_eq!(
+            message,
+            format!(
+                "Hermes ended without a result (exit code 1): {}",
+                NO_HOME_ERR.trim()
+            )
+        );
+        assert!(
+            message.ends_with("ModuleNotFoundError: No module named 'ruamel'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_missing_query_is_refused_as_an_old_hermes() {
+        assert_eq!(
+            failed(hermes().outcome(&worker(), &out(NO_QUERY, Some(2), NO_QUERY_ERR))),
+            (
+                FailureKind::Unknown,
+                format!(
+                    "{REFUSED} (exit code 2): Error: --format stream-json requires -q/--query."
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn a_killed_run_stops_after_a_tool_use_with_no_result_and_no_session() {
+        let events: Vec<HarnessEvent> = KILL.lines().flat_map(|l| hermes().parse(l)).collect();
+        let tool = |name: &str, detail: &str| HarnessEvent::Tool {
+            name: name.into(),
+            detail: detail.into(),
+        };
+
+        assert_eq!(
+            events,
+            [
+                HarnessEvent::Started {
+                    model: Some("deepseek-v4-flash".into())
+                },
+                tool(
+                    "terminal",
+                    "python -c \"import time; [print(i, flush=True) or time.sleep(1) for i in \
+                     range(90)]\" > ticks.txt"
+                ),
+                tool("write_file", "/work\\ticks.py"),
+                tool(
+                    "terminal",
+                    "cd \"/work\" && time python ticks.py > ticks.txt"
+                ),
+            ]
+        );
+        assert_eq!(
+            failed(hermes().outcome(&worker(), &out(KILL, None, KILL_ERR))),
+            (
+                FailureKind::Unknown,
+                format!(
+                    "Hermes ended without a result (a signal): {}",
+                    KILL_ERR.trim()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn the_slice_one_command_line_reads_one_file_and_replies_heron() {
+        let tools: Vec<HarnessEvent> = SLICE1
+            .lines()
+            .flat_map(|l| hermes().parse(l))
+            .filter(|event| matches!(event, HarnessEvent::Tool { .. }))
+            .collect();
+
+        assert_eq!(
+            tools,
+            [HarnessEvent::Tool {
+                name: "read_file".into(),
+                detail: "notes.txt".into()
+            }]
+        );
+        assert_eq!(
+            hermes().outcome(&worker(), &out(SLICE1, Some(0), "")),
+            Outcome::Done {
+                text: "heron".into(),
+                structured: None
+            }
+        );
+    }
+
+    #[test]
+    fn utf8_output_keeps_the_reply_intact_with_and_without_pythonutf8() {
+        for stream in [UTF8_OFF, UTF8_ON] {
+            assert_eq!(
+                hermes().outcome(&worker(), &out(stream, Some(0), "")),
+                Outcome::Done {
+                    text: "héron ✓ 鷺".into(),
+                    structured: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn safe_mode_names_the_model_on_its_init_line() {
+        assert_eq!(
+            hermes().parse(SAFE.lines().next().unwrap()),
+            [HarnessEvent::Started {
+                model: Some("deepseek-v4.1-flash".into())
+            }]
         );
     }
 
