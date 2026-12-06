@@ -2,7 +2,8 @@
 //! (`docs/designs/hermes/design_draft.md`). The stream's shape is read from
 //! upstream's `hermes_cli/stream_json.py`; the fixtures in
 //! `tests/fixtures/hermes/` are hand-written from it and not yet verified
-//! against a real run.
+//! against a real run. onerig does not drive it yet: `lanes.rs` refuses a
+//! Hermes lane until stopping the CLI is known to stop the turn (design 3.10).
 
 use serde_json::Value;
 

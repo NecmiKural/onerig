@@ -9,7 +9,6 @@ use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::command::Command as CommandAdapter;
-use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
@@ -158,7 +157,13 @@ fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
         HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane, data_home))),
         HarnessKind::Pi => Ok(Box::new(Pi::new(name, lane, data_home))),
-        HarnessKind::Hermes => Ok(Box::new(Hermes::new(lane))),
+        // Until the capture shows that killing the CLI stops the turn, a
+        // timed-out Hermes job could go on editing the worktree.
+        HarnessKind::Hermes => bail!(
+            "lane {name}: onerig does not run Hermes lanes yet: a Hermes turn may go on in \
+             Hermes's gateway after onerig stops the CLI, so a stopped job could keep editing \
+             the worktree (docs/designs/hermes/design_draft.md section 3.10)"
+        ),
         HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
@@ -517,26 +522,21 @@ command = ["llm", "-m", "qwen-coder"]
     }
 
     #[test]
-    fn a_hermes_lane_gets_its_own_adapter_and_no_vendor_warning() {
+    fn a_hermes_lane_is_refused_until_stopping_the_cli_is_known_to_stop_the_turn() {
         let text = "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"h\"]\n\n\
                     [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
                     [lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\"\n";
         let config = config::parse(text, false).unwrap();
-        let job = Job {
-            role: Role::Worker,
-            prompt: "p".into(),
-            cwd: PathBuf::from("/w"),
-            run_dir: PathBuf::from("/r"),
-            raw_log: PathBuf::from("/r/raw.log"),
-            schema: None,
-            resume: None,
-            persist: false,
-        };
 
-        let adapter = adapter_for("h", &config.lanes["h"], Path::new("/data")).unwrap();
+        let error = adapter_for("h", &config.lanes["h"], Path::new("/data"))
+            .err()
+            .unwrap()
+            .to_string();
 
-        assert_eq!(adapter.spawn(&job).args[..2], ["chat", "--oneshot"]);
-        assert!(!adapter.reports_cost());
+        assert!(error.starts_with("lane h: "), "{error}");
+        assert!(error.contains("gateway"), "{error}");
+        assert!(error.contains("section 3.10"), "{error}");
+        assert!(sort_lanes(&config, Path::new("/data")).is_err());
         assert_eq!(vendor_terms_warning(&config), None);
     }
 

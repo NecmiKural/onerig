@@ -209,10 +209,14 @@ sessions stay unsaved); runs in a plain folder never do. Set
   model = "deepseek-v4-flash"
   ```
 
-  Not yet tried against a real Hermes run: the adapter is built from Hermes's
-  documented stream and hand-written test data
-  (`docs/designs/hermes/design_draft.md`). No `/model`, accounts, gateway,
-  quota or `/raw` for it yet.
+  **onerig does not run Hermes lanes yet**: a lane like this one stops the
+  run with a message. A Hermes chat may hand its turn to Hermes's gateway,
+  which onerig cannot stop when it stops the CLI, so a timed-out job could
+  keep editing the worktree. The refusal is lifted once a capture on a real
+  Hermes shows that stopping the CLI stops the turn
+  (`docs/designs/hermes/design_draft.md` section 3.10). The adapter is built
+  from Hermes's documented stream and hand-written test data. No `/model`,
+  accounts, gateway, quota or `/raw` for it yet.
 
 ### A warning about `agy` in `direct` mode
 

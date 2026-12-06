@@ -157,8 +157,11 @@ run (slice 4) waits for the capture to answer section 3.10.
     turn, which could keep editing the worktree after onerig moved on; the
     variables onerig sets (`PATH` with the guard, `PYTHONUTF8`) would not
     reach the tools; and `hermes pause` would hold the job until the idle
-    limit. Slice 1 cannot answer this and changes nothing for it, because
-    it runs nothing. The live run (slice 4) does not happen until the
+    limit. Slice 1 cannot answer this, so it refuses to run Hermes at all:
+    `lanes.rs` `adapter_for` turns a Hermes lane down with a message that
+    names the gateway and this section, and every way onerig starts a job
+    goes through it (a review finding on the slice 1 pull request: a gate
+    on paper alone left the adapter runnable). The live run (slice 4) does not happen until the
     capture shows that killing the CLI in the middle of a tool call stops
     that tool, and that a variable set on the CLI reaches the terminal
     tool (section 8). If either fails, the options are a flag or setting
@@ -304,7 +307,7 @@ none.
 | `config.rs` `check_session_harness` | exhaustive | refused | `models.toml` with a Hermes lane |
 | `config.rs` worker-only check (`auto_role_lanes`) | silent (`==` on pi) | refused in planner and reviewer | both roles |
 | `config.rs` `account_home`, `EXAMPLE` | generic | `EXAMPLE` unchanged | none needed |
-| `lanes.rs` `adapter_for` | exhaustive | handled | builds a Hermes adapter |
+| `lanes.rs` `adapter_for` | exhaustive | refused until the capture (section 3.10) | a Hermes lane in a role stops the run with a message naming the gateway and section 3.10 |
 | `lanes.rs` `login_command` | exhaustive | refused | message says no login command |
 | `lanes.rs` `vendor_terms_warning` | silent (`_ => {}`) | no warning (section 5) | a Hermes-only config warns nothing |
 | `adapter/mod.rs` module list, `account_variable`, `account_removals` | exhaustive | `None`, empty | both, and `add_account_env` adds nothing |
@@ -384,7 +387,7 @@ Added by this draft to `capture.md` (section 3b there):
 3. `doctor`: install method and update line, `hermes usage --json` quota,
    maybe a sign-in check.
 4. The owner's live run on Windows, only after section 8 items 10 and 11
-   are answered (section 3.10). Workers run without the PATH guard there.
+   are answered (section 3.10) and the `adapter_for` refusal is lifted. Workers run without the PATH guard there.
 
 Later still, each its own decision: `--yolo` with a guard that works on
 Windows, accounts through `HERMES_HOME`, gateway lanes through
