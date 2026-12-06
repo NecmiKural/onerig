@@ -247,6 +247,13 @@ sign-in failure. What a wrong match costs:
 So the lists stay short on purpose and are replaced, not extended, once
 the capture is in.
 
+The capture gave two failure texts, and both are rightly `Unknown`: a
+wrong model is the provider's HTTP 400 in `result.error` (`bad-model`),
+and a broken home is a Python traceback on stderr with no stream
+(`no-home`). It had no quota or sign-in failure, so the lists above stay
+as they are, and the hand-written `error.jsonl` (HTTP 429) still pins
+the quota path.
+
 ### 4.4 Probe, quota and the rest
 
 - `probe_spawns`: one spawn, `<bin> --version`. `probe_result`: exit code
@@ -349,6 +356,12 @@ They are marked "hand-written, unverified" in
 them say so in a comment. When the capture lands, the hand-written files
 are replaced, the tests rerun, and the signs in section 4.3 rewritten from
 the real failure texts.
+
+The capture has landed: `pong.jsonl` and `task.jsonl` are the real output,
+and the folder holds every capture file (its `README.md` lists them, CRLF
+kept). The adapter tests also run on `bad-model`, `no-yolo`, `no-home`,
+`no-query`, `kill`, `slice1`, `utf8-off`, `utf8-on` and `safe`.
+`error.jsonl` stays hand-written, since no capture stands for an HTTP 429.
 
 ## 8. To confirm from the capture (checklist)
 

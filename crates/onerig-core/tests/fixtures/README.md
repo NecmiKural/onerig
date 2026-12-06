@@ -97,27 +97,17 @@ Notes for the adapters:
   it as a starred row (the request may be at fault), and onerig retries the
   lane once before it moves on.
 
-## Hermes Agent: hand-written, unverified
+## Hermes Agent: captured on Windows
 
-**These files are hand-written, not captured.** Hermes Agent is not
-installed where slice 1 was built, and the real capture on the owner's
-Windows computer (`docs/designs/hermes/capture.md`, branch
-`fixtures/hermes`) had not landed yet. They follow the contract in
-`docs/designs/hermes/concepts_brief.md` section 2 and upstream's emitter,
-`hermes_cli/stream_json.py` at `7aeb4e6` (JSON written with `", "` and
-`": "` separators and a `timestamp` on every line, `init` with an empty
-`session_id`, the final reply repeated whole in `result.text`). The model
-name, session ids, tool outputs and the error text are invented. Tests
-built on them pin the adapter to the documented contract only; they verify
-nothing about a real Hermes run. Replace the folder with the capture when
-it lands.
+Real output of Hermes Agent v0.22.5, recorded on the owner's Windows
+computer on 2026-12-06 with `docs/designs/hermes/capture.md` (sections 1
+to 3b). `hermes/README.md` lists every file with its command and exit
+code, the redactions, and notes for the adapter. Lines end in CRLF, kept
+byte for byte; the adapter tests read them with `str::lines`, which drops
+the `\r` as the process driver does.
 
-| File | What it stands for |
-|------|--------------------|
-| `hermes/pong.jsonl` | `hermes chat --oneshot --query-file - --format stream-json`, "Reply with exactly the word pong.": `init`, two `text` deltas, `result` with `exit_code: 0` |
-| `hermes/task.jsonl` | the toy subtract task of `capture.md` run 4: `read_file`, `patch`, `write_file` and `terminal` tool calls, each `tool_use` followed by its `tool_result`, a first-turn text delta that is not part of the final reply, a non-ASCII character in the reply |
-| `hermes/error.jsonl` | a provider refusal: `init` with empty `model` and `session_id`, then `result` with `exit_code: 1` and an `error` naming HTTP 429 |
-
-LF line ends. A real Windows capture may have CRLF; the adapter test
-`deltas_tool_results_unknown_lines_and_garbage_yield_nothing_and_crlf_still_parses`
-covers a line ending in `\r`.
+One file is still hand-written: `hermes/error.jsonl`, a provider refusal
+(`init`, then `result` with `exit_code: 1` and an `error` naming HTTP
+429), in the shape of the captured `bad-model.jsonl` but LF-terminated.
+No capture stands for an HTTP 429, so it is the only fixture that pins a
+quota failure.
