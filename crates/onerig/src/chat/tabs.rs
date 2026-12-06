@@ -401,7 +401,7 @@ impl Screen {
                 Ok(false)
             }
             CommandAction::SaveSessionConfig(config, summary) => {
-                self.tabs[index].apply_session_config(config, &summary);
+                self.tabs[index].apply_session_config(config, &summary, &self.base);
                 Ok(false)
             }
             CommandAction::ResetSessionConfig => {
@@ -1952,6 +1952,135 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_session_save_that_a_reopen_would_ignore_is_refused_and_writes_nothing() {
+        let mut case = fixture(vec![]);
+        crate::chat::test_support::command_chain_config(&mut case);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        let mut edited = screen.tabs[0].config.clone();
+        edited.lanes.get_mut("wc").unwrap().model = Some("opus".into());
+        screen
+            .handle_action_on(
+                0,
+                CommandAction::SaveSessionConfig(edited, "worker: claude opus".into()),
+            )
+            .unwrap();
+
+        assert_eq!(
+            screen.tabs[0].config.lanes["wc"].model.as_deref(),
+            Some("sonnet")
+        );
+        assert!(screen.tabs[0].session_models.is_none());
+        assert!(!screen.tabs[0].chat.has_session_models);
+        assert!(
+            SessionDir::open(&case.base.main_repo, "s1")
+                .unwrap()
+                .read_models(true)
+                .unwrap()
+                .is_none()
+        );
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("cannot save session models"), "{lines}");
+        assert!(lines.contains("command lane"), "{lines}");
+        assert!(!lines.contains("saved session models"), "{lines}");
+    }
+
+    #[test]
+    fn a_failed_session_reset_keeps_the_override_and_records_nothing() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        let mut broken = screen.base.config.clone();
+        for lane in broken
+            .lanes
+            .values_mut()
+            .filter(|lane| lane.harness == onerig_core::config::HarnessKind::Fake)
+        {
+            lane.script = Some(std::path::PathBuf::from("/nonexistent/script.json"));
+        }
+
+        let mut broken_override = broken.clone();
+        broken_override.roles.planner = vec!["w1".into()];
+        assert!(!screen.tabs[0].apply_session_config(
+            broken_override,
+            "planner: w1",
+            &screen.base.clone()
+        ));
+        assert_eq!(screen.tabs[0].config.roles.planner, ["plan"]);
+        assert!(screen.tabs[0].session_models.is_none());
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("cannot rebuild lanes"), "{lines}");
+
+        let mut override_cfg = screen.base.config.clone();
+        override_cfg.roles.planner = vec!["w1".into()];
+        assert!(screen.tabs[0].apply_session_config(
+            override_cfg,
+            "planner: w1",
+            &screen.base.clone()
+        ));
+        assert_eq!(screen.tabs[0].config.roles.planner, ["w1"]);
+        assert!(screen.tabs[0].session_models.is_some());
+
+        assert!(!screen.tabs[0].reset_session_config(&broken));
+
+        assert_eq!(screen.tabs[0].config.roles.planner, ["w1"]);
+        assert!(screen.tabs[0].session_models.is_some());
+        assert!(screen.tabs[0].chat.has_session_models);
+        assert!(
+            SessionDir::open(&case.base.main_repo, "s1")
+                .unwrap()
+                .read_models(true)
+                .unwrap()
+                .is_some()
+        );
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("cannot reset session models"), "{lines}");
+        assert!(!screen.tabs[0].transcript.iter().any(|record| matches!(
+            &record.entry,
+            TranscriptEntry::System { text } if text.contains("reset session models")
+        )));
+
+        // With lanes that build, the same reset goes through.
+        let base = screen.base.config.clone();
+        assert!(screen.tabs[0].reset_session_config(&base));
+        assert_eq!(screen.tabs[0].config.roles.planner, ["plan"]);
+        assert!(screen.tabs[0].session_models.is_none());
+        assert!(screen.tabs[0].transcript.iter().any(|record| matches!(
+            &record.entry,
+            TranscriptEntry::System { text } if text.contains("reset session models")
+        )));
+    }
+
+    #[test]
+    fn a_session_save_or_reset_that_cannot_touch_models_toml_says_so() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        std::fs::create_dir(screen.tabs[0].session.path().join("models.toml")).unwrap();
+
+        let mut override_cfg = screen.base.config.clone();
+        override_cfg.roles.planner = vec!["w1".into()];
+        assert!(!screen.tabs[0].apply_session_config(
+            override_cfg,
+            "planner: w1",
+            &screen.base.clone()
+        ));
+        assert_eq!(screen.tabs[0].config.roles.planner, ["plan"]);
+        assert!(screen.tabs[0].session_models.is_none());
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("cannot save session models"), "{lines}");
+        assert!(!lines.contains("saved session models"), "{lines}");
+
+        let base = screen.base.config.clone();
+        assert!(!screen.tabs[0].reset_session_config(&base));
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("cannot clear session models"), "{lines}");
+        assert!(!screen.tabs[0].transcript.iter().any(|record| matches!(
+            &record.entry,
+            TranscriptEntry::System { text } if text.contains("reset session models")
+        )));
     }
 
     #[test]
