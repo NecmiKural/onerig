@@ -1,0 +1,1 @@
+Add a function multiply(a, b) to calc.py that returns a * b.

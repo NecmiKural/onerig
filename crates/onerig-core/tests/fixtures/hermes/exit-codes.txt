@@ -1,0 +1,10 @@
+pong exit 0
+read exit 0
+task exit 0
+no-yolo exit 0
+resume exit 0
+bad-model exit 1
+json exit 0
+no-home exit 1
+usage exit 0
+no-query exit 2

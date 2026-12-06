@@ -1,0 +1,29 @@
+{
+  "provider": "opencode-go",
+  "source": "go_usage_api",
+  "title": "Account limits",
+  "plan": null,
+  "fetched_at": "2026-12-06T19:02:50.622459+00:00",
+  "windows": [
+    {
+      "label": "Rolling window",
+      "used_percent": 0.0,
+      "resets_at": "2026-12-06T23:49:29+00:00",
+      "detail": null
+    },
+    {
+      "label": "Weekly",
+      "used_percent": 78.0,
+      "resets_at": "2026-12-07T00:00:00+00:00",
+      "detail": null
+    },
+    {
+      "label": "Monthly",
+      "used_percent": 39.0,
+      "resets_at": "2026-12-30T00:21:09+00:00",
+      "detail": null
+    }
+  ],
+  "details": [],
+  "unavailable_reason": null
+}
