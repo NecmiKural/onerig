@@ -3542,6 +3542,37 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_session_save_that_a_reopen_would_ignore_is_refused() {
+        let mut case = fixture(vec![]);
+        crate::chat::test_support::command_chain_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model session worker claude opus high",
+        ));
+        screen.drain_all();
+
+        assert!(screen.tabs[0].session_models.is_none());
+        assert!(
+            SessionDir::open(&case.base.main_repo, "s1")
+                .unwrap()
+                .read_models(true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            screen.tabs[0].config.lanes["wc"].model.as_deref(),
+            Some("sonnet")
+        );
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("cannot save session models"), "{sent}");
+        assert!(!sent.contains("/model reset restores"), "{sent}");
+    }
+
+    #[test]
     fn a_remote_model_choice_saves_the_first_lane_and_keeps_the_chain() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
