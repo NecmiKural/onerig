@@ -1,0 +1,1 @@
+Answer with only a JSON object, no prose and no code fence: {"files": [the names of the files in this folder], "count": the number of files}.

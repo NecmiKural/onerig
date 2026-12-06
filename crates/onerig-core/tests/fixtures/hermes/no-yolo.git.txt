@@ -1,0 +1,2 @@
+## git -C toy status --short
+ M calc.py

@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/user\projects\hermes-agent\hermes_cli\main.py", line 709, in <module>
+    from hermes_cli.config import get_hermes_home
+  File "/home/user\projects\hermes-agent\hermes_cli\config.py", line 31, in <module>
+    import hermes_yaml as yaml
+  File "/home/user\projects\hermes-agent\hermes_yaml.py", line 10, in <module>
+    from ruamel.yaml import YAML
+ModuleNotFoundError: No module named 'ruamel'

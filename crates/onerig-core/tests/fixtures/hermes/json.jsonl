@@ -1,0 +1,9 @@
+{"type": "system", "subtype": "init", "model": "", "session_id": "", "timestamp": 1796583757165}
+{"type": "tool_use", "name": "search_files", "tool_call_id": "call_61a3e7ec3d0c40648fbaf2fb", "input": {"pattern": "*", "target": "files", "path": "/work"}, "timestamp": 1796583761113}
+{"type": "tool_result", "name": "search_files", "tool_call_id": "call_61a3e7ec3d0c40648fbaf2fb", "output": "{\"total_count\": 2, \"files\": [\"/work\\\\calc.py\", \"/work\\\\notes.txt\"]}", "duration_ms": 4779, "is_error": false, "timestamp": 1796583765892}
+{"type": "tool_use", "name": "terminal", "tool_call_id": "call_8b922172bca54fe1bf8cd489", "input": {"command": "ls -a1", "workdir": "/work"}, "timestamp": 1796583767577}
+{"type": "tool_result", "name": "terminal", "tool_call_id": "call_8b922172bca54fe1bf8cd489", "output": "{\"output\": \".\\n..\\n.git\\ncalc.py\\nnotes.txt\", \"exit_code\": 0, \"error\": null}", "duration_ms": 327, "is_error": false, "timestamp": 1796583767905}
+{"type": "text", "text": "\n\n{\"files\": [\"calc.py", "timestamp": 1796583769025}
+{"type": "text", "text": "\", \"notes.txt\"], \"", "timestamp": 1796583769043}
+{"type": "text", "text": "count\": 2}", "timestamp": 1796583769070}
+{"type": "result", "session_id": "local-a4c2fe878f4293022d0612b5e14224e50d71140d02ac0a167863cc86179f77be", "exit_code": 0, "text": "{\"files\": [\"calc.py\", \"notes.txt\"], \"count\": 2}", "tokens": {"input": 42164, "output": 238, "total": 42402, "cache_read": 28160, "cache_write": 0}, "duration_ms": 11953, "timestamp": 1796583769118}

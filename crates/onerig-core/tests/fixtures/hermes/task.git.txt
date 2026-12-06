@@ -1,0 +1,7 @@
+## git -C toy status --short
+ M calc.py
+?? __pycache__/
+?? test_calc.py
+## git -C toy diff --stat
+ calc.py | 4 ++++
+ 1 file changed, 4 insertions(+)
