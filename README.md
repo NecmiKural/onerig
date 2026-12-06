@@ -11,7 +11,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `agy`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `agy`, `pi`, `hermes`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -191,6 +191,28 @@ sessions stay unsaved); runs in a plain folder never do. Set
   onerig neither starts the proxy nor sees its sign-in. Routing work through a
   work account's Copilot with an unofficial proxy may be against your
   employer's policy or Microsoft's terms, hence the explicit flag.
+- **Hermes Agent (`hermes`)** drives
+  [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
+  provider and keys it already has, through
+  `hermes chat --oneshot --query-file - --format stream-json --ignore-rules
+  --source tool -t terminal,file -m <model>`. It is a worker only, with the
+  terminal and file toolsets (no memory, delegation, web or messaging), and
+  your `SOUL.md`, memory and skills are left out of its jobs. There is no
+  `--yolo`: Hermes keeps asking before dangerous commands, and with no one
+  to answer, such a command is expected to be refused or to stall until
+  onerig's idle limit ends the job (onerig's command guard does not exist on
+  Windows, and Hermes may run the turn outside onerig's process):
+
+  ```toml
+  [lanes.hermes]
+  harness = "hermes"
+  model = "deepseek-v4-flash"
+  ```
+
+  Not yet tried against a real Hermes run: the adapter is built from Hermes's
+  documented stream and hand-written test data
+  (`docs/designs/hermes/design_draft.md`). No `/model`, accounts, gateway,
+  quota or `/raw` for it yet.
 
 ### A warning about `agy` in `direct` mode
 

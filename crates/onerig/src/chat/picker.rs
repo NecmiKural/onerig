@@ -283,7 +283,10 @@ impl ModelPicker {
             KeyCode::Enter if len > 0 => {
                 let target = EditTarget::Edit(slot, selected);
                 let kind = self.current_lane(target).map(|lane| lane.harness);
-                if matches!(kind, Some(HarnessKind::Command | HarnessKind::Pi)) {
+                if matches!(
+                    kind,
+                    Some(HarnessKind::Command | HarnessKind::Pi | HarnessKind::Hermes)
+                ) {
                     let word = kind.map_or("lane", HarnessKind::name);
                     self.step = Step::RoleChain {
                         slot,
@@ -1286,8 +1289,9 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::OpenCode if lane.base_url.is_some() => {
             format!("opencode/gateway · {model}")
         }
-        HarnessKind::OpenCode => format!("opencode · {model}"),
-        HarnessKind::Pi => format!("pi · {model}"),
+        HarnessKind::OpenCode | HarnessKind::Pi | HarnessKind::Hermes => {
+            format!("{} · {model}", lane.harness.name())
+        }
         HarnessKind::Command => format!("command · {}", lane.bin),
         HarnessKind::Fake => "fake".to_string(),
     };
@@ -1392,6 +1396,35 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_hermes_lane_is_labelled_hermes_and_the_picker_leaves_it_alone() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"h\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+             [lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(lane_summary(&cfg, "h"), "h [hermes · deepseek-v4-flash]");
+
+        let mut picker = ModelPicker::new(cfg.clone(), Vec::new());
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // worker chain
+
+        let action = picker.handle_key(key(KeyCode::Enter)); // edit the hermes lane
+
+        assert_eq!(action, PickerAction::None);
+        assert!(
+            picker.view().lines.iter().any(|line| line
+                .text
+                .contains("hermes lane: edit it in the configuration file")),
+            "{:?}",
+            picker.view().lines
+        );
     }
 
     #[test]

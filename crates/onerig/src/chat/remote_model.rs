@@ -2,8 +2,8 @@
 
 use onerig_core::catalog::{
     ALL_EFFORTS, ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot,
-    any_agy_risk_accepted, available_harnesses, codex_provider_by_token, opencode_groups,
-    opencode_models_in_group, parse_effort, role_lanes, set_chain_lane,
+    any_agy_risk_accepted, available_harnesses, codex_provider_by_token, harness_choice_of,
+    opencode_groups, opencode_models_in_group, parse_effort, role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
@@ -12,8 +12,9 @@ use super::state::CommandAction;
 use super::tabs::Screen;
 use crate::remote::{RemoteModelCmd, RemoteModelScope};
 
-/// Whether the role's first lane can be changed from the phone.
-/// Command, pi, fake and gateway lanes stay screen-only.
+/// Whether the role's first lane can be changed from the phone: only a lane
+/// the picker offers, so command, pi, hermes, fake and gateway lanes (and any
+/// harness added later) stay screen-only.
 fn first_lane_editable(config: &Config, role: RoleSlot) -> bool {
     let Some(name) = role_lanes(config, role).first() else {
         return false;
@@ -23,10 +24,7 @@ fn first_lane_editable(config: &Config, role: RoleSlot) -> bool {
     };
     lane.base_url.is_none()
         && lane.provider != Some(CodexProvider::Gateway)
-        && !matches!(
-            lane.harness,
-            HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake
-        )
+        && harness_choice_of(lane).is_some()
 }
 
 fn first_lane_summary(config: &Config, role: RoleSlot) -> String {
@@ -747,6 +745,13 @@ mod tests {
         lane.command = vec!["/opt/llm".into()];
         command.lanes.insert("shell".into(), lane);
         assert!(!first_lane_editable(&command, RoleSlot::Worker));
+
+        let mut hermes = config();
+        hermes.roles.worker = vec!["h".into()];
+        let mut lane = cfg.lanes["w1"].clone();
+        lane.harness = HarnessKind::Hermes;
+        hermes.lanes.insert("h".into(), lane);
+        assert!(!first_lane_editable(&hermes, RoleSlot::Worker));
 
         let mut empty = config();
         empty.roles.planner.clear();

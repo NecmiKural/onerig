@@ -103,7 +103,7 @@ pub fn harness_choice_of(lane: &Lane) -> Option<HarnessChoice> {
         HarnessKind::Codex => Some(HarnessChoice::Codex),
         HarnessKind::Agy => Some(HarnessChoice::Agy),
         HarnessKind::OpenCode => Some(HarnessChoice::OpenCode),
-        HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
 
@@ -327,9 +327,7 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Agy if lane.mode == Mode::Direct => Some(ProviderId::AgyDirect),
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
-        HarnessKind::Pi => None,
-        HarnessKind::Command => None,
-        HarnessKind::Fake => None,
+        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
 
@@ -453,7 +451,11 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
     let takes_account = match lane.harness {
         HarnessKind::Claude | HarnessKind::OpenCode => true,
         HarnessKind::Codex => lane.provider == Some(CodexProvider::Openai),
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => false,
+        HarnessKind::Agy
+        | HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Command
+        | HarnessKind::Fake => false,
     };
     lane.account = if same_harness && takes_account && lane.base_url.is_none() {
         previous.account.clone()
@@ -1065,6 +1067,30 @@ mod tests {
         }
         assert_eq!(HarnessChoice::from_token("agy"), Some(HarnessChoice::Agy));
         assert_eq!(HarnessChoice::from_token("pi"), None);
+    }
+
+    #[test]
+    fn a_hermes_lane_is_no_picker_choice_has_no_provider_and_keeps_no_account() {
+        let mut config = base_config();
+        let mut lane = config.lanes["plan"].clone();
+        lane.harness = HarnessKind::Hermes;
+        lane.account = None;
+        config.lanes.insert("h".into(), lane.clone());
+
+        assert_eq!(harness_choice_of(&lane), None);
+        assert_eq!(provider_of(&lane), None);
+        assert_eq!(HarnessChoice::from_token("hermes"), None);
+        assert_eq!(
+            available_harnesses(&config, &[HarnessKind::Hermes]),
+            available_harnesses(&config, &[])
+        );
+
+        let previous = Lane {
+            account: Some("work".into()),
+            ..lane.clone()
+        };
+        keep_account(Some(&previous), &mut lane);
+        assert_eq!(lane.account, None);
     }
 
     #[test]

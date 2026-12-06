@@ -27,6 +27,15 @@ pub(crate) fn prepend_role(role: Role, prompt: &str) -> String {
     }
 }
 
+/// The first of `keys` holding a string in a tool's `input`, else empty: what
+/// a tool line names as the tool's target.
+pub(crate) fn first_string(input: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| input[*key].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
 pub(crate) fn json_lines(stdout: &[String]) -> Vec<Value> {
     stdout
         .iter()
@@ -174,6 +183,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod command;
+pub mod hermes;
 pub mod opencode;
 pub mod pi;
 
@@ -183,7 +193,11 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Claude => Some("CLAUDE_CONFIG_DIR"),
         HarnessKind::Codex => Some("CODEX_HOME"),
         HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Agy
+        | HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Command
+        | HarnessKind::Fake => None,
     }
 }
 
@@ -197,7 +211,11 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
         HarnessKind::Claude => &CLAUDE,
         HarnessKind::Codex => &CODEX,
         HarnessKind::OpenCode => &OPENCODE,
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => &[],
+        HarnessKind::Agy
+        | HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Command
+        | HarnessKind::Fake => &[],
     }
 }
 
@@ -239,6 +257,16 @@ pub fn extract_json_object(text: &str) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_hermes_lane_has_no_account_variable_and_removes_nothing() {
+        assert_eq!(account_variable(HarnessKind::Hermes), None);
+        assert!(account_removals(HarnessKind::Hermes).is_empty());
+
+        let mut spawn = Spawn::default();
+        add_account_env(&mut spawn, HarnessKind::Hermes, Some(Path::new("/a")));
+        assert_eq!(spawn, Spawn::default());
+    }
 
     #[test]
     fn extract_json_object_handles_raw_fenced_and_prose_wrapped_objects() {

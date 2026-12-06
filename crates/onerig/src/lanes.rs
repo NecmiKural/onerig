@@ -9,6 +9,7 @@ use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::command::Command as CommandAdapter;
+use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
@@ -157,6 +158,7 @@ fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
         HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane, data_home))),
         HarnessKind::Pi => Ok(Box::new(Pi::new(name, lane, data_home))),
+        HarnessKind::Hermes => Ok(Box::new(Hermes::new(lane))),
         HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
@@ -180,7 +182,11 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         HarnessKind::Claude => &["auth", "login"],
         HarnessKind::Codex => &["login"],
         HarnessKind::OpenCode => &["auth", "login"],
-        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Command | HarnessKind::Fake => {
+        HarnessKind::Agy
+        | HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Command
+        | HarnessKind::Fake => {
             let harness = lane.harness.name();
             return Err(format!(
                 "lane {name}: {harness} has no login command onerig can run; sign in with \
@@ -510,6 +516,30 @@ command = ["llm", "-m", "qwen-coder"]
         assert_eq!(vendor_terms_warning(&config).as_deref(), Some(PI_WARNING));
     }
 
+    #[test]
+    fn a_hermes_lane_gets_its_own_adapter_and_no_vendor_warning() {
+        let text = "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"h\"]\n\n\
+                    [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+                    [lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\"\n";
+        let config = config::parse(text, false).unwrap();
+        let job = Job {
+            role: Role::Worker,
+            prompt: "p".into(),
+            cwd: PathBuf::from("/w"),
+            run_dir: PathBuf::from("/r"),
+            raw_log: PathBuf::from("/r/raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+        };
+
+        let adapter = adapter_for("h", &config.lanes["h"], Path::new("/data")).unwrap();
+
+        assert_eq!(adapter.spawn(&job).args[..2], ["chat", "--oneshot"]);
+        assert!(!adapter.reports_cost());
+        assert_eq!(vendor_terms_warning(&config), None);
+    }
+
     fn login_lane(harness: HarnessKind, account: Option<&str>) -> Lane {
         Lane {
             harness,
@@ -590,7 +620,7 @@ command = ["llm", "-m", "qwen-coder"]
             "lane plain uses claude's usual login; sign in with claude itself"
         );
 
-        for harness in [HarnessKind::Agy, HarnessKind::Pi] {
+        for harness in [HarnessKind::Agy, HarnessKind::Pi, HarnessKind::Hermes] {
             let error =
                 login_command("x", &login_lane(harness, None), Path::new("/data")).unwrap_err();
             assert!(

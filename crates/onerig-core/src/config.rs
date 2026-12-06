@@ -126,6 +126,8 @@ pub enum HarnessKind {
     OpenCode,
     /// `pi` against an OpenAI-compatible proxy; workers only.
     Pi,
+    /// Hermes Agent's one-shot `stream-json` chat; workers only.
+    Hermes,
     /// Any program that reads a prompt on stdin and writes its answer to
     /// stdout, run directly without a shell.
     Command,
@@ -142,6 +144,7 @@ impl HarnessKind {
             HarnessKind::Codex => "codex",
             HarnessKind::OpenCode => "opencode",
             HarnessKind::Pi => "pi",
+            HarnessKind::Hermes => "hermes",
             HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
@@ -156,6 +159,7 @@ impl HarnessKind {
                 | HarnessKind::Codex
                 | HarnessKind::OpenCode
                 | HarnessKind::Pi
+                | HarnessKind::Hermes
         )
     }
 }
@@ -798,15 +802,23 @@ fn normalise_gateway_v1(url: &str) -> String {
     }
 }
 
+/// The harnesses a config file may name; `fake` is apart, for tests only.
+const NAMED_HARNESSES: [HarnessKind; 7] = [
+    HarnessKind::Claude,
+    HarnessKind::Agy,
+    HarnessKind::Codex,
+    HarnessKind::OpenCode,
+    HarnessKind::Pi,
+    HarnessKind::Hermes,
+    HarnessKind::Command,
+];
+
 fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind, ConfigError> {
+    if let Some(kind) = NAMED_HARNESSES.into_iter().find(|kind| kind.name() == text) {
+        return Ok(kind);
+    }
     let key = format!("lanes.{name}.harness");
     match text {
-        "claude" => Ok(HarnessKind::Claude),
-        "agy" => Ok(HarnessKind::Agy),
-        "codex" => Ok(HarnessKind::Codex),
-        "opencode" => Ok(HarnessKind::OpenCode),
-        "pi" => Ok(HarnessKind::Pi),
-        "command" => Ok(HarnessKind::Command),
         "fake" if allow_fake => Ok(HarnessKind::Fake),
         "fake" => Err(invalid(
             key,
@@ -814,24 +826,24 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         )),
         _ => Err(invalid(
             key,
-            "use claude, agy, codex, opencode, pi or command",
+            "use claude, agy, codex, opencode, pi, hermes or command",
         )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Command, Fake, OpenCode, Pi};
+    use HarnessKind::{Agy, Claude, Codex, Command, Fake, Hermes, OpenCode, Pi};
     let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
             raw.bin.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Fake],
+            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Fake],
         ),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi],
+            &[Claude, Agy, Codex, OpenCode, Pi, Hermes],
         ),
         (
             "base_url",
@@ -1241,7 +1253,7 @@ fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<()
             key(),
             "fake lanes are for tests and models.toml may not use one",
         )),
-        HarnessKind::Pi | HarnessKind::Command => Err(invalid(
+        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command => Err(invalid(
             key(),
             format!(
                 "models.toml may not use a {} lane; use claude, codex, agy or opencode",
@@ -1330,10 +1342,13 @@ fn auto_role_lanes(
     distinct_lanes(key, names, lanes)?;
     for name in names {
         let lane = &lanes[name];
-        if lane.harness == HarnessKind::Pi {
+        if matches!(lane.harness, HarnessKind::Pi | HarnessKind::Hermes) {
+            let harness = lane.harness.name();
             return Err(invalid(
                 key,
-                format!("lane {name} is a pi lane; pi lanes may only be in roles.worker"),
+                format!(
+                    "lane {name} is a {harness} lane; {harness} lanes may only be in roles.worker"
+                ),
             ));
         }
         if lane.is_off() || lane.is_manual() {
@@ -2793,6 +2808,140 @@ script = "s.json"
                 .to_string()
                 .contains("work account Microsoft 365 Copilot")
         );
+    }
+
+    const HERMES: &str = "\n[lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\"\n";
+
+    /// BASE with a hermes worker lane named `h`; `extra` lands in its table.
+    fn with_hermes(extra: &str) -> String {
+        with(&format!("{HERMES}{extra}"))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "h"]"#)
+    }
+
+    fn invalid_message(text: &str) -> String {
+        match parse(text, false) {
+            Err(error @ ConfigError::Invalid { .. }) => error.to_string(),
+            other => panic!("expected an invalid key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hermes_lane_parses_as_a_worker_with_its_default_or_own_bin() {
+        let config = parse(&with_hermes(""), false).unwrap();
+        let lane = &config.lanes["h"];
+
+        assert_eq!(lane.harness, HarnessKind::Hermes);
+        assert_eq!(lane.harness.name(), "hermes");
+        assert_eq!(lane.bin, "hermes");
+        assert_eq!(lane.model.as_deref(), Some("deepseek-v4-flash"));
+        assert_eq!(config.roles.worker, ["deepseek", "h"]);
+
+        let own = parse(&with_hermes("bin = \"/opt/hermes/bin/hermes\""), false).unwrap();
+        assert_eq!(own.lanes["h"].bin, "/opt/hermes/bin/hermes");
+    }
+
+    #[test]
+    fn a_hermes_lane_needs_a_model() {
+        let text = with_hermes("").replace("model = \"deepseek-v4-flash\"\n", "");
+
+        assert_eq!(invalid_key(&text), "lanes.h.model");
+    }
+
+    #[test]
+    fn only_bin_model_and_price_apply_to_a_hermes_lane() {
+        for extra in [
+            "provider = \"deepseek\"",
+            "base_url = \"http://127.0.0.1:3425\"",
+            "account = \"work\"",
+            "effort = \"high\"",
+            "ultracode = true",
+            "mode = \"direct\"",
+            "quota_group = \"g\"",
+            "accept_vendor_terms_risk = true",
+            "command = [\"hermes\"]",
+            "idle_timeout = \"5m\"",
+        ] {
+            let key = extra.split(' ').next().unwrap();
+            let text = with_hermes(extra);
+
+            assert_eq!(invalid_key(&text), format!("lanes.h.{key}"), "{extra}");
+            assert!(
+                invalid_message(&text).contains("does not apply to a hermes lane"),
+                "{extra}"
+            );
+        }
+        let priced = parse(&with_hermes("price = { input = 0.2 }"), false).unwrap();
+        assert!(priced.lanes["h"].price.is_some());
+    }
+
+    #[test]
+    fn a_hermes_lane_may_only_be_a_worker() {
+        for role in ["planner", "reviewer"] {
+            let current = if role == "planner" {
+                r#"planner = ["plan"]"#
+            } else {
+                r#"reviewer = ["review"]"#
+            };
+            let text = with_hermes("").replace(current, &format!("{role} = [\"h\"]"));
+
+            assert_eq!(invalid_key(&text), format!("roles.{role}"));
+            assert!(
+                invalid_message(&text)
+                    .contains("lane h is a hermes lane; hermes lanes may only be in roles.worker"),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unknown_harness_message_lists_hermes() {
+        let text = with("").replace("harness = \"codex\"", "harness = \"hermez\"");
+
+        assert!(
+            invalid_message(&text)
+                .contains("use claude, agy, codex, opencode, pi, hermes or command")
+        );
+    }
+
+    #[test]
+    fn models_toml_may_not_use_a_hermes_lane() {
+        let base = parse(EXAMPLE, false).unwrap();
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"h\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.h]\nharness = \"hermes\"\nmodel = \"m\"\n",
+            false,
+        )
+        .unwrap();
+
+        let error = validate_session_models(&models, &base).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("models.toml may not use a hermes lane"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_hermes_lane_round_trips_through_to_toml_with_only_its_own_keys() {
+        let plain = parse(&with_hermes(""), false).unwrap();
+        let text = to_toml(&plain);
+        let section = &text[text.find("[lanes.h]").unwrap()..];
+        let section = &section[..section[1..]
+            .find("\n[")
+            .map_or(section.len(), |end| end + 1)];
+
+        assert_eq!(
+            section.trim(),
+            "[lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\""
+        );
+        assert_eq!(parse(&text, false).unwrap(), plain);
+
+        let own = parse(&with_hermes("bin = \"/opt/hermes\""), false).unwrap();
+        let text = to_toml(&own);
+        assert!(text.contains("bin = \"/opt/hermes\""), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), own);
     }
 
     #[test]

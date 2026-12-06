@@ -900,6 +900,7 @@ mod tests {
         }
         for harness in [
             crate::config::HarnessKind::Pi,
+            crate::config::HarnessKind::Hermes,
             crate::config::HarnessKind::Agy,
             crate::config::HarnessKind::Command,
             crate::config::HarnessKind::Fake,

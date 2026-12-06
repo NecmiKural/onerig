@@ -9,6 +9,7 @@ use std::process::Command;
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
@@ -441,7 +442,7 @@ fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::OpenCode => Some("opencode"),
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Agy => Some("antigravity"),
-        HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
 
@@ -566,6 +567,7 @@ fn interactive_spawn(
         HarnessKind::OpenCode => OpenCode::new(lane, data_home).interactive(model, session, prompt),
         HarnessKind::Pi => Pi::new(name, lane, data_home).interactive(model, session, prompt),
         HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
+        HarnessKind::Hermes => Hermes::new(lane).interactive(model, session, prompt),
         HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
@@ -1169,6 +1171,33 @@ command = ["/bin/true"]
         assert_eq!(copass_agent(HarnessKind::Agy), Some("antigravity"));
         assert_eq!(copass_agent(HarnessKind::Command), None);
         assert_eq!(copass_agent(HarnessKind::Fake), None);
+        assert_eq!(copass_agent(HarnessKind::Hermes), None);
+    }
+
+    #[test]
+    fn a_hermes_lane_has_no_raw_screen_either_way() {
+        let text = format!("{LANES}\n[lanes.h]\nharness = \"hermes\"\nmodel = \"m\"\n");
+        let cfg = config(&text);
+        let data = tempfile::tempdir().unwrap();
+        let base = ctx(&cfg, Path::new("/repo"), data.path());
+
+        let error = plan(Some("h"), &base).unwrap_err();
+
+        assert!(
+            matches!(&error, RawError::NoInteractive { lane, harness: "hermes" } if lane == "h"),
+            "{error:?}"
+        );
+        assert_eq!(
+            interactive_spawn(
+                "h",
+                &cfg.lanes["h"],
+                data.path(),
+                Some("m"),
+                Some("s"),
+                "hi"
+            ),
+            None
+        );
     }
 
     #[test]
