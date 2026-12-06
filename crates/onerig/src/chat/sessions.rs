@@ -55,12 +55,12 @@ pub fn list_recent_sessions(repo: &Path, limit: usize) -> Vec<SessionEntry> {
 /// Resolves a `/resume <query>` argument by exact session ID, exact case-insensitive
 /// title, or case-insensitive title substring across open tabs and saved sessions.
 pub fn resolve_session_target(repo: &Path, open: &[SessionEntry], query: &str) -> SessionResolve {
-    let query = query.trim();
+    let query = onerig_core::session::clean_title_text(query);
     if query.is_empty() {
         return SessionResolve::NotFound;
     }
-    if onerig_core::store::is_run_id(query) {
-        return SessionResolve::Exact(query.to_string());
+    if onerig_core::store::is_run_id(&query) {
+        return SessionResolve::Exact(query);
     }
     let entries = merged_sessions(repo, open);
     let needle = query.to_lowercase();
@@ -123,17 +123,15 @@ fn entry(repo: &Path, id: String) -> Option<SessionEntry> {
     Some(SessionEntry { id, title })
 }
 
-/// The first line of the first owner message that is not a `/btw`, when there
-/// is one.
+/// The first non-blank line of the first owner message that is not a `/btw`,
+/// when there is one; a message with no non-blank line is skipped.
 pub(crate) fn owner_title(records: &[TranscriptRecord]) -> Option<String> {
     records.iter().find_map(|record| match &record.entry {
         TranscriptEntry::Owner {
             text,
             btw: false,
             remote,
-        } if !(*remote && (text.starts_with('/') || text.starts_with('@'))) => {
-            Some(first_line(text))
-        }
+        } if !(*remote && (text.starts_with('/') || text.starts_with('@'))) => first_line(text),
         _ => None,
     })
 }
@@ -143,8 +141,11 @@ pub(crate) fn session_title(records: &[TranscriptRecord]) -> String {
     owner_title(records).unwrap_or_else(|| "new session".to_string())
 }
 
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().trim().to_string()
+/// The first non-blank line of `text`, cleaned the way titles are stored.
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(onerig_core::session::clean_title_text)
+        .find(|line| !line.is_empty())
 }
 
 /// `YYYY-MM-DD HH:MM  <title>` for a session id; any other id is shown as it
@@ -494,6 +495,19 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_title_is_the_first_non_blank_line_cleaned() {
+        assert_eq!(
+            owner_title(&[owner("\n\u{200B}  \n  fix   the\tparser  \nmore", false)]),
+            Some("fix the parser".to_string())
+        );
+        assert_eq!(
+            owner_title(&[owner(" \n\u{200B}", false), owner("real title", false)]),
+            Some("real title".to_string())
+        );
+        assert_eq!(owner_title(&[owner("  ", false)]), None);
+    }
+
+    #[test]
     fn resolve_session_target_handles_ids_titles_ambiguity_and_traversal() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -521,6 +535,14 @@ mod tests {
         assert_eq!(
             resolve_session_target(repo, &open, "billing fix"),
             SessionResolve::Exact("20261203-080000-cccc".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "  billing    FIX "),
+            SessionResolve::Exact("20261203-080000-cccc".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &open, "auth\u{200B}  bug"),
+            SessionResolve::Exact("20261201-080000-aaaa".to_string())
         );
         assert_eq!(
             resolve_session_target(repo, &open, "bill"),

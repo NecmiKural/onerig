@@ -381,6 +381,8 @@ pub(crate) enum BotEvent {
     TopicMade { session: String, thread: i64 },
     /// createForumTopic failed for the session (design 11.4).
     TopicFailed { session: String },
+    /// editForumTopic failed for the topic.
+    TopicRenameFailed { thread: i64, name: String },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.

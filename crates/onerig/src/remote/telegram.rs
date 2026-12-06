@@ -43,6 +43,8 @@ pub(crate) enum ApiError {
     Timeout,
     /// A send into a topic the owner deleted (design 11.5).
     ThreadGone,
+    /// An edit that changes nothing (Telegram answers TOPIC_NOT_MODIFIED).
+    NotModified,
 }
 
 impl fmt::Display for ApiError {
@@ -52,6 +54,7 @@ impl fmt::Display for ApiError {
             Self::Http(code) => write!(formatter, "HTTP {code}"),
             Self::Timeout => formatter.write_str("timeout"),
             Self::ThreadGone => formatter.write_str("topic gone"),
+            Self::NotModified => formatter.write_str("not modified"),
         }
     }
 }
@@ -139,12 +142,15 @@ fn read_response(status: u16, body: &str) -> Result<Value, ApiError> {
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(value);
     }
-    let gone = value
+    let description = value
         .get("description")
         .and_then(Value::as_str)
-        .is_some_and(|text| text.ends_with("message thread not found"));
-    if gone {
+        .unwrap_or_default();
+    if description.ends_with("message thread not found") {
         return Err(ApiError::ThreadGone);
+    }
+    if description.ends_with("_NOT_MODIFIED") {
+        return Err(ApiError::NotModified);
     }
     match value.get("error_code").and_then(Value::as_u64) {
         Some(code) => Err(ApiError::Http(u16::try_from(code).unwrap_or(0))),
@@ -617,9 +623,9 @@ fn send_round(
             thread,
             name,
         } => {
-            let _ = paced(last_sent, clock, || {
-                api.edit_forum_topic(chat_id, thread, &name)
-            });
+            if let Some(event) = rename_topic(api, clock, last_sent, chat_id, thread, name) {
+                on_event(event);
+            }
         }
         Outbound::CreateTopic {
             chat_id,
@@ -644,6 +650,26 @@ fn create_topic(
     match paced(last_sent, clock, || api.create_forum_topic(chat_id, name)) {
         Ok(thread) => BotEvent::TopicMade { session, thread },
         Err(_) => BotEvent::TopicFailed { session },
+    }
+}
+
+/// Renames a topic at the sender pace and reduces a failure to an event:
+/// none for a success or an unchanged name, ThreadGone for a deleted topic
+/// (as a failed send), TopicRenameFailed otherwise.
+fn rename_topic(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    chat_id: i64,
+    thread: i64,
+    name: String,
+) -> Option<BotEvent> {
+    match paced(last_sent, clock, || {
+        api.edit_forum_topic(chat_id, thread, &name)
+    }) {
+        Ok(()) | Err(ApiError::NotModified) => None,
+        Err(ApiError::ThreadGone) => Some(BotEvent::ThreadGone { thread }),
+        Err(_) => Some(BotEvent::TopicRenameFailed { thread, name }),
     }
 }
 
@@ -772,6 +798,7 @@ mod tests {
         settings: Vec<bool>,
         fail_settings: bool,
         renamed: Vec<(i64, i64, String)>,
+        rename_results: VecDeque<Result<(), ApiError>>,
         created: Vec<(i64, String)>,
         topic_results: VecDeque<Result<i64, ApiError>>,
         events: Vec<&'static str>,
@@ -796,6 +823,7 @@ mod tests {
                 settings: Vec::new(),
                 fail_settings: false,
                 renamed: Vec::new(),
+                rename_results: VecDeque::new(),
                 created: Vec::new(),
                 topic_results: VecDeque::new(),
                 events: Vec::new(),
@@ -896,7 +924,7 @@ mod tests {
         ) -> Result<(), ApiError> {
             self.events.push("rename");
             self.renamed.push((chat_id, thread, name.to_string()));
-            Ok(())
+            self.rename_results.pop_front().unwrap_or(Ok(()))
         }
 
         fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError> {
@@ -1248,6 +1276,13 @@ mod tests {
                 r#"{"ok": false, "description": "Bad Request: message thread not found"}"#,
             ),
             Err(ApiError::ThreadGone)
+        );
+        assert_eq!(
+            read_response(
+                400,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: TOPIC_NOT_MODIFIED"}"#,
+            ),
+            Err(ApiError::NotModified)
         );
         assert_eq!(
             read_response(
@@ -1966,6 +2001,41 @@ mod tests {
         assert_eq!(api.events, vec!["send", "rename"]);
         assert_eq!(api.renamed, vec![(700, 77, "session 2".to_string())]);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    #[test]
+    fn a_failed_rename_is_reported_and_an_unchanged_one_is_not() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for thread in [77, 78, 79] {
+            tx.send(Outbound::RenameTopic {
+                chat_id: 700,
+                thread,
+                name: format!("name {thread}"),
+            })
+            .unwrap();
+        }
+        let mut api = FakeApi::default();
+        api.rename_results.push_back(Err(ApiError::Http(400)));
+        api.rename_results.push_back(Err(ApiError::ThreadGone));
+        api.rename_results.push_back(Err(ApiError::NotModified));
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(&mut api, &rx, &clock, &|| false, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                BotEvent::TopicRenameFailed {
+                    thread: 77,
+                    name: "name 77".to_string(),
+                },
+                BotEvent::ThreadGone { thread: 78 },
+            ]
+        );
     }
 
     fn topic_outbound() -> Outbound {
