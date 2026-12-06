@@ -216,12 +216,16 @@ fn result_events(result: &Value) -> Vec<HarnessEvent> {
         .collect()
 }
 
+/// Hermes's `input` counts the cache reads too, but `cost_micros` prices
+/// input and cache_read separately, so the cached tokens are moved out.
 fn result_usage(tokens: &Value) -> Option<HarnessEvent> {
     tokens.as_object()?;
+    let input = tokens["input"].as_u64().unwrap_or(0);
+    let cache_read = tokens["cache_read"].as_u64().unwrap_or(0);
     Some(HarnessEvent::Usage(Usage {
-        input: tokens["input"].as_u64().unwrap_or(0),
+        input: input.saturating_sub(cache_read),
         output: tokens["output"].as_u64().unwrap_or(0),
-        cache_read: tokens["cache_read"].as_u64().unwrap_or(0),
+        cache_read,
         cache_write: tokens["cache_write"].as_u64().unwrap_or(0),
         cost_micros: None,
     }))
@@ -446,7 +450,7 @@ mod tests {
                                 .into()
                     },
                     HarnessEvent::Usage(Usage {
-                        input: 13_852,
+                        input: 13_468,
                         output: 4,
                         cache_read: 384,
                         cache_write: 0,
@@ -567,6 +571,14 @@ mod tests {
             adapter
                 .parse(r#"{"type":"result","text":"","tokens":null}"#)
                 .is_empty()
+        );
+        assert_eq!(
+            adapter.parse(r#"{"type":"result","tokens":{"input":10,"cache_read":30}}"#),
+            [HarnessEvent::Usage(Usage {
+                input: 0,
+                cache_read: 30,
+                ..Usage::default()
+            })]
         );
     }
 

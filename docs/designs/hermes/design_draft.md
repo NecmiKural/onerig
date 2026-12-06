@@ -203,14 +203,17 @@ in slice 1 (no account, no generated files).
 | `text` | none (section 3, question 9) |
 | `tool_use` | `Tool { name, detail }`, detail from `input.command`, `input.pattern`, `input.path`, in that order (a `search_files` call has a pattern and a folder; the pattern says more), else empty |
 | `tool_result` | none (the start line already printed the tool) |
-| `result` | `Text { text }` when `text` is not empty; `Session { id }` when `session_id` is not empty; `Usage` from `tokens` (`input`, `output`, `cache_read`, `cache_write`; `cost_micros: None`) when `tokens` is an object |
+| `result` | `Text { text }` when `text` is not empty; `Session { id }` when `session_id` is not empty; `Usage` from `tokens` (`input` less `cache_read`, `output`, `cache_read`, `cache_write`; `cost_micros: None`) when `tokens` is an object |
 | anything else, or not JSON | none |
 
 The process driver strips a trailing `\r` before the adapter sees a line;
 a test still pins that a CRLF line parses, as a second guard.
 
-Whether `tokens.input` already counts the cache reads is to confirm from
-the capture; slice 1 adds the four counts as given, like Claude.
+`tokens.input` already counts the cache reads (section 8, item 6), so
+`Usage.input` is `tokens.input` minus `tokens.cache_read`, never below
+zero, as codex's adapter does. Taken as given, `cost_micros` would price
+the cached tokens twice, once at the input rate. Slice 1 first added the
+four counts as given; the capture showed that was wrong.
 
 ### 4.3 `outcome(&Job, &Output)`
 
@@ -376,7 +379,10 @@ From `capture.md` as it stood:
 4. What the `no-yolo` run does (question 2).
 5. The real failure texts for the signs (section 4.3), from `bad-model`,
    `no-home` and any provider error.
-6. Whether `tokens.input` includes cache reads.
+6. Whether `tokens.input` includes cache reads. **Yes**: `pong` and
+   `utf8-on` report input 13 852 for the same prompt with 384 and 13 824
+   cache reads, and `tokens.total` is input plus output. The adapter now
+   moves the cache reads out of `input` (section 4.2).
 7. The executable's form on Windows (question 8).
 8. `hermes --version`'s first line has a digit.
 9. `usage.json` and `help-model.txt`, for slices 2 and 3.
