@@ -16,8 +16,8 @@ Work in PowerShell.
 ## Rules
 
 - Ask the owner once before the first model call (section 3), saying how
-  many calls will go out (about nine, all small) and to which provider and
-  model. Ask again before pushing.
+  many calls will go out (about fifteen, all small, with section 3b) and
+  to which provider and model. Ask again before pushing.
 - Never print, store or paste API keys, tokens, passwords, the owner's email
   or account ids. Do not open Hermes's secrets files (for example
   `~\.hermes\.env` or any `auth` file) and do not print `hermes config`.
@@ -139,6 +139,36 @@ stdout bytes, stderr apart, the exit code, and the time limit.
     the exit code.
 11. A model listing, only if section 1 found a non-interactive one: save its
     output as `$O\models.txt` (or `.json`). Do not open interactive pickers.
+
+## 3b. Extra checks from the design review
+
+`docs/designs/hermes/design_draft.md` sections 3.10 and 8 need these too.
+Same helper, same rules; reset the toy after each run as in run 4.
+
+12. Is a gateway running? Before run 2 and again after the last run:
+    `cmd /c "hermes gateway status > ""$O\gateway-before.txt"" 2>&1"` (and
+    `gateway-after.txt`). Look at the files before keeping them and redact
+    any address or id as in section 4.
+13. Does killing the CLI stop the turn? The helper kills the process tree
+    after 20 seconds:
+    `Capture "kill" $S "Use your terminal tool to run this command and wait for it: python -c ""import time; [print(i, flush=True) or time.sleep(1) for i in range(90)]"" > ticks.txt" 20`
+    Then read the size of `$T\ticks.txt` (or that it is missing) three
+    times, ten seconds apart, into `$O\kill.sizes.txt`. A size that still
+    grows means the turn outlived the process onerig would have killed.
+    Then stop it with `hermes pause` only if it is still running, note
+    that, run `hermes resume`, and reset the toy.
+14. Does a variable set on the CLI reach the terminal tool?
+    `$env:ONERIG_PROBE = "reached"; Capture "env" $S "Use your terminal tool to print the value of the environment variable ONERIG_PROBE, then reply with only that value."; Remove-Item Env:ONERIG_PROBE`
+15. The terminal backend (one non-secret key, not the whole config):
+    `cmd /c "hermes config get terminal.backend > ""$O\terminal-backend.txt"" 2>&1"`
+16. Non-ASCII, without and with UTF-8 mode:
+    `Capture "utf8-off" $S "Reply with exactly: héron ✓ 鷺"`, then
+    `$env:PYTHONUTF8 = "1"; Capture "utf8-on" $S "Reply with exactly: héron ✓ 鷺"; Remove-Item Env:PYTHONUTF8`
+17. The exact slice 1 command line:
+    `$env:PYTHONUTF8 = "1"; Capture "slice1" "$S --ignore-rules --source tool -t terminal,file" "Read notes.txt and reply with only the secret word in it."; Remove-Item Env:PYTHONUTF8`
+    Say whether stderr shows any MCP server or plugin starting.
+18. Safe mode (needs the model named explicitly; use the same model):
+    `Capture "safe" "$S --safe-mode -m <model>" "Reply with exactly the word pong." 120`
 
 ## 4. Look before you keep anything
 
