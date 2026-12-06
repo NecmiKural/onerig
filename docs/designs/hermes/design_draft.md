@@ -3,13 +3,14 @@
 _Draft 2, 2026-12-06. Builds on `concepts_brief.md` (the owner's decisions
 and the contract). Covers slice 1 in full and names what later slices own.
 Draft 1 had one independent review; section 10 lists its findings and what
-was done with each._
+was done with each. The capture landed the same day (branch
+`fixtures/hermes`); section 3.10 and section 8 record what it showed._
 
 Legend: **to confirm from the capture** marks a choice that rests on
 upstream source or documentation only and must be checked against the real
 output recorded on the owner's Windows computer (`capture.md`, branch
-`fixtures/hermes`). Nothing in this draft is verified against real Hermes
-output yet.
+`fixtures/hermes`). Section 8 says which of these the capture answered;
+the adapter tests now run on its output.
 
 ## 1. Sources
 
@@ -44,7 +45,8 @@ What the upstream source adds to the brief:
   (`hermes pause`), and the emitter speaks of "the id the gateway assigned"
   and of re-attaching to "the gateway's stream". A one-shot chat may
   therefore run its turn in Hermes's shared, long-lived gateway process,
-  outside the process tree onerig starts (section 3.10).
+  outside the process tree onerig starts (section 3.10). The capture
+  confirmed that it does.
 
 ## 2. Slice 1 in one paragraph
 
@@ -57,8 +59,9 @@ with the prompt on stdin and `PYTHONUTF8=1`, turns `init`, `tool_use` and
 last `result` line. Every place a harness reaches either handles Hermes or
 refuses it on purpose; every silent place and every refusal has a test.
 Chat picker, `/model`, `doctor` updates, quota, accounts, gateway lanes and
-`/raw` stay out until later slices. Slice 1 runs nothing live; the live
-run (slice 4) waits for the capture to answer section 3.10.
+`/raw` stay out until later slices. Slice 1 runs nothing live. The capture
+answered section 3.10 with no: killing the CLI does not stop the turn, so
+the live run (slice 4) is blocked upstream.
 
 ## 3. Answers to the open questions (brief section 5), and one more
 
@@ -157,17 +160,46 @@ run (slice 4) waits for the capture to answer section 3.10.
     turn, which could keep editing the worktree after onerig moved on; the
     variables onerig sets (`PATH` with the guard, `PYTHONUTF8`) would not
     reach the tools; and `hermes pause` would hold the job until the idle
-    limit. Slice 1 cannot answer this, so it refuses to run Hermes at all:
-    `lanes.rs` `adapter_for` turns a Hermes lane down with a message that
-    names the gateway and this section, and every way onerig starts a job
-    goes through it (a review finding on the slice 1 pull request: a gate
-    on paper alone left the adapter runnable). The live run (slice 4) does not happen until the
-    capture shows that killing the CLI in the middle of a tool call stops
-    that tool, and that a variable set on the CLI reaches the terminal
-    tool (section 8). If either fails, the options are a flag or setting
-    that runs the turn in-process (upstream also ships a minimal
-    `hermes-agent --query` runner, without stream-json), or refusing the
-    harness for workers.
+    limit. Slice 1 could not answer this, so it refuses to run Hermes at
+    all: `lanes.rs` `adapter_for` turns a Hermes lane down with a message
+    that names the gateway and this section, and every way onerig starts a
+    job goes through it (a review finding on the slice 1 pull request: a
+    gate on paper alone left the adapter runnable). The live run (slice 4)
+    was to wait until the capture showed that killing the CLI in the middle
+    of a tool call stops that tool, and that a variable set on the CLI
+    reaches the terminal tool (section 8).
+
+    **The capture answered both with no (section 3b, 2026-12-06).**
+
+    - **Killing the CLI does not stop the turn.** The terminal tool's
+      commands run under the Hermes gateway process (the PID that
+      `hermes gateway status` reported before and after the runs), not
+      under the CLI. After the CLI's process tree was killed 20 s into a
+      tool call, `ticks.txt` grew from 30 to 74 to 114 bytes at 10-second
+      intervals, with no CLI process alive. When the ticker was stopped by
+      hand, the gateway started the same command again within 3 s, and the
+      turn went on to write two more files in the toy repository
+      (`kill.sizes.txt`).
+    - **A variable set on the CLI does not reach the terminal tool**
+      (`env.jsonl`), so neither would onerig's `PATH` or `PYTHONUTF8`.
+    - **Upstream does this by design** (hermes-agent `a15aacf`):
+      `hermes_cli/gateway_chat.py` `run_gateway_chat` always calls
+      `connect_gateway()`, which (`hermes_cli/gateway_client.py`) starts a
+      gateway with `ensure_gateway_runtime(home, idle_exit=True)` when none
+      is running and has "no local fallback". On `KeyboardInterrupt` the
+      one-shot prints "Detached; accepted work continues at the gateway".
+      Only the gateway RPC `session.interrupt` stops a turn, and no CLI
+      command exposes it; `hermes pause` only blocks new turns. The legacy
+      `hermes-agent --query` runner (`agent/legacy_cli.py`) runs
+      in-process, but has no stream-json and no resume.
+
+    So the `adapter_for` refusal stays, now worded as "a one-shot Hermes
+    turn runs in the Hermes gateway, which onerig cannot stop", and the
+    live run (slice 4) is blocked upstream. The ways forward are an
+    upstream feature (interrupt-on-disconnect for one-shot turns, or a
+    `hermes sessions interrupt <id>` command onerig could call when it
+    stops a job) or onerig speaking the gateway's websocket protocol
+    itself. Both are later decisions for the owner.
 
 ## 4. The adapter, `adapter/hermes.rs`
 
@@ -391,13 +423,34 @@ Added by this draft to `capture.md` (section 3b there):
 
 10. Where the turn runs: is a gateway running before and after the runs,
     and does killing the CLI in the middle of a tool call stop that tool?
-11. Does a variable set on the CLI reach the terminal tool?
+    **In the gateway, and no.** The same gateway process (PID 2976) ran
+    before and after the 3b runs (`gateway-before.txt`,
+    `gateway-after.txt`). Killing the CLI's process tree left the tool
+    running under the gateway, and the gateway started it again when it
+    was stopped by hand (`kill.jsonl`, `kill.sizes.txt`; section 3.10).
+    A killed run's stdout stops after a `tool_use` line, with no
+    `tool_result` and no `result`; the session id is only on stderr. The
+    adapter reports it as "Hermes ended without a result", with no
+    session, and a test pins that.
+11. Does a variable set on the CLI reach the terminal tool? **No**:
+    `ONERIG_PROBE=reached` was set on the CLI, and two `terminal` calls
+    found it unset (`env.jsonl`).
 12. The terminal backend (`terminal.backend`): a non-local one would run
-    commands outside the worktree.
-13. A non-ASCII reply with and without `PYTHONUTF8=1`.
+    commands outside the worktree. **`local`** (`terminal-backend.txt`).
+13. A non-ASCII reply with and without `PYTHONUTF8=1`. **Intact both
+    ways**: `utf8-off` and `utf8-on` carry the same raw UTF-8 bytes for
+    "héron ✓ 鷺", with no `\u` escapes, also without `PYTHONIOENCODING`.
+    The adapter still sets `PYTHONUTF8=1`; it changed nothing here.
 14. The exact slice 1 command line (`--ignore-rules --source tool
     -t terminal,file`), and whether an MCP server or plugin starts.
+    **It works and starts neither**: `slice1.jsonl` makes one `read_file`
+    call and replies `heron`, and `slice1.err` holds only the session
+    lines.
 15. A `--safe-mode` run, to weigh it against the owner's provider set-up.
+    **It works with `-m` alone** (no `--provider`), its `init` line names
+    the model, and the prompt took 5 798 input tokens instead of about
+    13 850 (`safe.jsonl`). Whether to pass it waits until a live run is
+    possible at all.
 
 ## 9. Later slices
 
@@ -405,8 +458,11 @@ Added by this draft to `capture.md` (section 3b there):
    detection (then automatic, section 6), `models.toml`.
 3. `doctor`: install method and update line, `hermes usage --json` quota,
    maybe a sign-in check.
-4. The owner's live run on Windows, only after section 8 items 10 and 11
-   are answered (section 3.10) and the `adapter_for` refusal is lifted. Workers run without the PATH guard there.
+4. The owner's live run on Windows. **Blocked upstream**: section 8
+   items 10 and 11 were answered with no (section 3.10), so the
+   `adapter_for` refusal stays until Hermes offers a way to stop a
+   one-shot turn or onerig speaks the gateway's protocol, both the
+   owner's decisions. Workers would run without the PATH guard there.
 
 Later still, each its own decision: `--yolo` with a guard that works on
 Windows, accounts through `HERMES_HOME`, gateway lanes through
@@ -432,6 +488,7 @@ files. Findings, by its severity:
 | 11 | Pass `--in <cwd>` on resume | not taken: same worktree, one flag fewer (4.1) |
 | 12 | Subscription providers and the vendor-terms precedent | left to the owner (5) |
 | 13 | "Every place has a test" overstated; `search_files` target | wording fixed (2, 6); detail order now command, pattern, path (4.2) |
+| 14 | From the capture, not the reviewer (section 3b, 2026-12-06): finding 2 holds. Killing the CLI does not stop the turn, which runs in the gateway by upstream design, and a variable set on the CLI does not reach the terminal tool | refusal kept and reworded; slice 4 blocked upstream; the other 3b checks passed: backend `local`, UTF-8 intact, slice 1 command line clean, `--safe-mode` works with `-m` (3.10; section 8, items 10 to 15) |
 
 The reviewer also found that `docs/STATUS.md` (step 10) says Windows has
 `.cmd` guard scripts, which the code does not have; that is outside this
