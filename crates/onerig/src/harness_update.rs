@@ -92,6 +92,11 @@ pub fn install_method(
     canonical_path: &Path,
     shim_text: Option<&str>,
 ) -> InstallMethod {
+    // A pip, uv or installer path says nothing reliable yet (design slice 3);
+    // a pip install inside Homebrew's Python would read as that formula.
+    if harness == "hermes" {
+        return InstallMethod::Unknown { package: None };
+    }
     let path = canonical_path.to_string_lossy().replace('\\', "/");
     if let Some(formula) = segment_after(&path, "/Cellar/") {
         return InstallMethod::HomebrewFormula {
@@ -102,15 +107,8 @@ pub fn install_method(
     if let Some(cask) = segment_after(&path, "/Caskroom/") {
         return InstallMethod::HomebrewCask { cask };
     }
-    if let Some(package) = npm_package_in(&path).or_else(|| shim_text.and_then(npm_package_in)) {
-        let shim = shim_text.unwrap_or("").replace('\\', "/");
-        if path.contains("/pnpm/") || shim.contains("/pnpm/") {
-            return InstallMethod::Pnpm { package };
-        }
-        if path.contains("/.bun/") || shim.contains("/.bun/") {
-            return InstallMethod::Bun { package };
-        }
-        return InstallMethod::Npm { package };
+    if let Some(method) = node_install(&path, shim_text) {
+        return method;
     }
     if harness == "claude" {
         return InstallMethod::ClaudeInstaller;
@@ -124,6 +122,19 @@ pub fn install_method(
     InstallMethod::Unknown {
         package: fallback_package(harness).map(str::to_string),
     }
+}
+
+/// An npm, pnpm or Bun install, read from the path or from the shim's text.
+fn node_install(path: &str, shim_text: Option<&str>) -> Option<InstallMethod> {
+    let package = npm_package_in(path).or_else(|| shim_text.and_then(npm_package_in))?;
+    let shim = shim_text.unwrap_or("").replace('\\', "/");
+    Some(if path.contains("/pnpm/") || shim.contains("/pnpm/") {
+        InstallMethod::Pnpm { package }
+    } else if path.contains("/.bun/") || shim.contains("/.bun/") {
+        InstallMethod::Bun { package }
+    } else {
+        InstallMethod::Npm { package }
+    })
 }
 
 fn fallback_package(harness: &str) -> Option<&'static str> {
@@ -584,6 +595,21 @@ mod tests {
             method("other", "/usr/bin/other"),
             InstallMethod::Unknown { package: None }
         );
+    }
+
+    #[test]
+    fn hermes_is_never_read_from_its_path_until_slice_three() {
+        let unknown = InstallMethod::Unknown { package: None };
+        for path in [
+            "/opt/homebrew/Cellar/python@3.12/3.12.8/bin/hermes",
+            "/home/u/.local/share/uv/tools/hermes-agent/bin/hermes",
+            "/home/u/.hermes/hermes-agent/venv/bin/hermes",
+            r"C:\Users\u\AppData\Roaming\npm\node_modules\hermes\hermes.cmd",
+        ] {
+            assert_eq!(method("hermes", path), unknown, "{path}");
+        }
+        assert_eq!(update_command(&unknown), None);
+        assert!(latest_spawn(&unknown).is_none());
     }
 
     #[test]

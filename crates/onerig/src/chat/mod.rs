@@ -131,15 +131,19 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
 }
 
 fn detect_installed_harnesses() -> Vec<HarnessKind> {
-    [
-        HarnessKind::Claude,
-        HarnessKind::Codex,
-        HarnessKind::Agy,
-        HarnessKind::OpenCode,
-    ]
-    .into_iter()
-    .filter(|kind| onerig_core::process::which(Path::new(kind.name())).is_some())
-    .collect()
+    harness_candidates()
+        .into_iter()
+        .filter(|kind| onerig_core::process::which(Path::new(kind.name())).is_some())
+        .collect()
+}
+
+/// The harnesses `/model` can offer, taken from the catalog so a harness
+/// added there is looked for here too.
+fn harness_candidates() -> Vec<HarnessKind> {
+    onerig_core::catalog::ALL_HARNESSES
+        .iter()
+        .map(|choice| choice.kind())
+        .collect()
 }
 
 fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow::Result<Vec<Tab>> {
@@ -1282,6 +1286,20 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    #[test]
+    fn installed_detection_looks_for_the_pickers_harnesses_and_not_yet_hermes() {
+        assert_eq!(
+            harness_candidates(),
+            [
+                HarnessKind::Claude,
+                HarnessKind::Codex,
+                HarnessKind::Agy,
+                HarnessKind::OpenCode,
+            ]
+        );
+        assert!(!harness_candidates().contains(&HarnessKind::Hermes));
+    }
 
     fn proposal(goal: &str) -> Proposal {
         Proposal {

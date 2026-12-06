@@ -4,7 +4,8 @@
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, add_account_env, exit_message, json_lines, role_prompt, usd_micros,
+    Adapter, Output, Spawn, add_account_env, exit_message, first_string, json_lines, role_prompt,
+    usd_micros,
 };
 use crate::config::{Effort, HarnessKind, Lane};
 use crate::runner::{
@@ -365,19 +366,11 @@ fn content_events(content: &Value) -> Vec<HarnessEvent> {
             }),
             Some("tool_use") if block["name"] != ANSWER_TOOL => Some(HarnessEvent::Tool {
                 name: block["name"].as_str()?.to_string(),
-                detail: tool_target(&block["input"]),
+                detail: first_string(&block["input"], &TOOL_TARGETS),
             }),
             _ => None,
         })
         .collect()
-}
-
-fn tool_target(input: &Value) -> String {
-    TOOL_TARGETS
-        .iter()
-        .find_map(|key| input[*key].as_str())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// One `rate_limit_event`: every window in `unifiedWindows`, or the single

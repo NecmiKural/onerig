@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "deepseek-v4-flash", "session_id": "", "timestamp": 1765015200000}
+{"type": "text", "text": "po", "timestamp": 1765015201200}
+{"type": "text", "text": "ng", "timestamp": 1765015201250}
+{"type": "result", "session_id": "20261206_101500_a1b2c3", "exit_code": 0, "text": "pong", "tokens": {"input": 5120, "output": 3, "total": 5123, "cache_read": 4096, "cache_write": 0}, "duration_ms": 1530, "timestamp": 1765015201530}

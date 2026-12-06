@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Adapter, Output, Spawn, classify_error_text, json_lines, usd_micros};
+use super::{Adapter, Output, Spawn, classify_error_text, first_string, json_lines, usd_micros};
 use crate::config::Lane;
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
 
@@ -205,7 +205,7 @@ impl Adapter for Pi {
             // print every tool twice, so the line comes from the start.
             Some("tool_execution_start") => Some(HarnessEvent::Tool {
                 name: value["toolName"].as_str().unwrap_or_default().to_string(),
-                detail: tool_detail(&value["args"]),
+                detail: first_string(&value["args"], &["path", "command", "pattern"]),
             }),
             // Once per job: every assistant turn opens its own message_start.
             Some("agent_start") => Some(HarnessEvent::Started {
@@ -267,14 +267,6 @@ fn first_line(stdout: &[String]) -> String {
         .find(|line| !line.trim().is_empty())
         .cloned()
         .unwrap_or_default()
-}
-
-fn tool_detail(args: &Value) -> String {
-    ["path", "command", "pattern"]
-        .iter()
-        .find_map(|key| args[*key].as_str())
-        .unwrap_or_default()
-        .to_string()
 }
 
 fn last_assistant_message(lines: &[Value]) -> Option<&Value> {
