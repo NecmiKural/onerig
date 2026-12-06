@@ -1231,6 +1231,17 @@ pub fn validate_session_models_with_fake(
     Ok(())
 }
 
+/// The load path checks on `models` as `models.toml` would hold them, so a
+/// save refuses what a reopen would ignore.
+pub fn check_session_models(
+    models: &SessionModels,
+    base_config: &Config,
+    allow_fake: bool,
+) -> Result<(), ConfigError> {
+    let reread = parse_session_models(&session_models_to_toml(models), allow_fake)?;
+    validate_session_models_with_fake(&reread, base_config, allow_fake)
+}
+
 fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<(), ConfigError> {
     let key = || format!("lanes.{name}.harness");
     match lane.harness {
@@ -3400,5 +3411,57 @@ script = "s.json"
             .unwrap()
             .accept_vendor_terms_risk = true;
         validate_session_models(&unaccepted_agy, &base_with_risk).unwrap();
+    }
+
+    #[test]
+    fn check_session_models_refuses_what_a_reopen_would_ignore() {
+        let text = r#"
+[roles]
+planner = ["plan"]
+reviewer = ["plan"]
+worker = ["plan", "c"]
+
+[lanes.plan]
+harness = "claude"
+model = "opus"
+
+[lanes.c]
+harness = "command"
+command = ["sh"]
+"#;
+        let base = parse(text, true).unwrap();
+        let models = session_models_from_config(&base);
+        let error = check_session_models(&models, &base, false).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "lanes.c.harness"),
+            "{error}"
+        );
+
+        let without_command = parse(
+            &text.replace("worker = [\"plan\", \"c\"]", "worker = [\"plan\"]"),
+            true,
+        )
+        .unwrap();
+        let ok_models = session_models_from_config(&without_command);
+        check_session_models(&ok_models, &base, false).unwrap();
+
+        let fake_text = r#"
+[roles]
+planner = ["f"]
+reviewer = ["f"]
+worker = ["f"]
+
+[lanes.f]
+harness = "fake"
+script = "/tmp/none.json"
+"#;
+        let fake_base = parse(fake_text, true).unwrap();
+        let fake_models = session_models_from_config(&fake_base);
+        let error = check_session_models(&fake_models, &fake_base, false).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "lanes.f.harness"),
+            "{error}"
+        );
+        check_session_models(&fake_models, &fake_base, true).unwrap();
     }
 }

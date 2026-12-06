@@ -693,7 +693,7 @@ impl Screen {
         let before = self.tabs[index].chat.push_count;
         match scope {
             ModelScope::Session => {
-                if self.tabs[index].apply_session_config(copy, &summary) {
+                if self.tabs[index].apply_session_config(copy, &summary, &self.base) {
                     self.say_to(index, "/model reset restores the default configuration");
                 }
             }

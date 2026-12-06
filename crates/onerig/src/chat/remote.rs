@@ -56,6 +56,8 @@ pub(super) struct PendingTopic {
     reply: Option<i64>,
     origin: String,
     what: String,
+    /// The name the topic is created with.
+    name: String,
 }
 
 /// The screen's side of remote control: the paired configuration, the two
@@ -534,6 +536,9 @@ impl Screen {
             BotEvent::ThreadGone { thread } => self.on_thread_gone(thread),
             BotEvent::TopicMade { session, thread } => self.on_topic_made(&session, thread),
             BotEvent::TopicFailed { session } => self.on_topic_failed(&session),
+            BotEvent::TopicRenameFailed { thread, name } => {
+                self.on_topic_rename_failed(thread, &name)
+            }
         }
     }
 
@@ -558,18 +563,14 @@ impl Screen {
         self.say(line);
     }
 
-    /// The owner deleted a topic: unmap it and tell its tab and the chat
-    /// outside topics (design 11.5).
-    fn on_thread_gone(&mut self, thread: i64) {
-        let entry = match self
+    /// The topic map entry of `thread` and the open tab it maps to.
+    fn mapped_tab(&self, thread: i64) -> Option<(TopicEntry, Option<usize>)> {
+        let entry = self
             .remote
             .as_ref()
             .and_then(|remote| remote.topic_map.as_ref().ok())
-            .and_then(|map| map.get(thread))
-        {
-            Some(entry) => entry.clone(),
-            None => return,
-        };
+            .and_then(|map| map.get(thread))?
+            .clone();
         let tab = (entry.repo == self.base.main_repo)
             .then(|| {
                 self.tabs
@@ -577,6 +578,15 @@ impl Screen {
                     .position(|tab| tab.session_id() == entry.session)
             })
             .flatten();
+        Some((entry, tab))
+    }
+
+    /// The owner deleted a topic: unmap it and tell its tab and the chat
+    /// outside topics (design 11.5).
+    fn on_thread_gone(&mut self, thread: i64) {
+        let Some((entry, tab)) = self.mapped_tab(thread) else {
+            return;
+        };
         self.unmap_topic(thread);
         let Some(index) = tab else {
             return;
@@ -590,6 +600,30 @@ impl Screen {
         self.tell_phone_outside(&note);
     }
 
+    /// A topic rename failed: say it on the open tab that topic maps to, or
+    /// outside topics when none is open.
+    fn on_topic_rename_failed(&mut self, thread: i64, name: &str) {
+        let line = format!("the Telegram topic could not be renamed to \"{name}\"");
+        match self.mapped_tab(thread).and_then(|(_, tab)| tab) {
+            Some(index) => self.say_to(index, &line),
+            None => self.say(&line),
+        }
+    }
+
+    /// A title the tab got while its topic was being made (`/title`, or the
+    /// first owner message) reaches the topic now; a topic made with that
+    /// name already is left alone.
+    fn name_made_topic(&mut self, index: usize, thread: i64, created: Option<&str>) {
+        let Some(title) = self.tabs[index].effective_title() else {
+            return;
+        };
+        self.tabs[index].auto_title_topic = false;
+        let name = remote::topic_name(Some(&title), index + 1);
+        if created != Some(name.as_str()) {
+            self.send_topic_rename(thread, name);
+        }
+    }
+
     /// The bot made the pending session's topic: map it and answer (design
     /// 11.4).
     fn on_topic_made(&mut self, session: &str, thread: i64) {
@@ -599,12 +633,13 @@ impl Screen {
             session: session.to_string(),
         };
         self.change_topic(|map| map.insert(thread, entry));
-        if let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == session)
-            && self.tabs[index].auto_title_topic
-            && let Some(title) = self.tabs[index].effective_title()
-        {
-            self.tabs[index].auto_title_topic = false;
-            self.send_topic_rename(thread, remote::topic_name(Some(&title), index + 1));
+        let created = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.pending_topics.get(session))
+            .map(|pending| pending.name.clone());
+        if let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == session) {
+            self.name_made_topic(index, thread, created.as_deref());
         }
         self.answer_pending(session, |number, what| {
             made_topic_line(number, what, link.clone())
@@ -1490,13 +1525,14 @@ impl Screen {
         };
         self.tabs[index].append_remote_line(raw);
         let session = self.tabs[new].session_id();
+        let title = self.tabs[new].effective_title();
+        let name = remote::topic_name(title.as_deref(), new + 1);
         let pending = PendingTopic {
             reply: self.remote_reply,
             origin: self.tabs[index].session_id(),
             what: what.to_string(),
+            name: name.clone(),
         };
-        let title = self.tabs[new].effective_title();
-        let name = remote::topic_name(title.as_deref(), new + 1);
         if title.is_none() {
             self.tabs[new].auto_title_topic = true;
         }
@@ -3542,6 +3578,37 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_session_save_that_a_reopen_would_ignore_is_refused() {
+        let mut case = fixture(vec![]);
+        crate::chat::test_support::command_chain_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(
+            700,
+            800,
+            "private",
+            "/model session worker claude opus high",
+        ));
+        screen.drain_all();
+
+        assert!(screen.tabs[0].session_models.is_none());
+        assert!(
+            SessionDir::open(&case.base.main_repo, "s1")
+                .unwrap()
+                .read_models(true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            screen.tabs[0].config.lanes["wc"].model.as_deref(),
+            Some("sonnet")
+        );
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("cannot save session models"), "{sent}");
+        assert!(!sent.contains("/model reset restores"), "{sent}");
+    }
+
+    #[test]
     fn a_remote_model_choice_saves_the_first_lane_and_keeps_the_chain() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
@@ -3778,13 +3845,25 @@ mod tests {
         // Closing the tab and messaging its topic reopens with models.toml intact.
         screen.tabs[1].chat.main_busy = None;
         assert_eq!(screen.close_tab(0), CloseOutcome::Closed);
-        screen.inject_remote_update(update_in_topic("/stop", 66));
-        screen.drain_all();
-        let reopened = screen
-            .tabs
-            .iter()
-            .position(|tab| tab.session_id() == "s1")
-            .unwrap();
+        // Retry briefly if a parallel test child inherited the lock fd, as the screen-side twin does.
+        let start = std::time::Instant::now();
+        let reopened = loop {
+            screen.inject_remote_update(update_in_topic("/stop", 66));
+            screen.drain_all();
+            if let Some(index) = screen.tabs.iter().position(|tab| tab.session_id() == "s1") {
+                break index;
+            }
+            let sent = outbound_text(&out).join("\n");
+            assert!(
+                sent.contains("is open in another onerig"),
+                "s1 did not reopen: {sent}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "s1 did not reopen: {sent}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(screen.tabs[reopened].session_models.is_some());
         assert_eq!(
             screen.tabs[reopened].config.lanes[&screen.tabs[reopened].config.roles.worker[0]]
@@ -5972,6 +6051,43 @@ mod tests {
     }
 
     #[test]
+    fn a_title_set_while_the_topic_is_made_names_the_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+        let session = screen.tabs[1].session_id();
+        let _ = outbound_all(&out);
+
+        screen
+            .handle_action_on(1, CommandAction::Title(Some("late name".into())))
+            .unwrap();
+        assert!(
+            !outbound_all(&out)
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::RenameTopic { .. })),
+            "the topic does not exist yet"
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session,
+            thread: 91,
+        });
+        screen.drain_all();
+
+        assert!(
+            outbound_all(&out).contains(&Outbound::RenameTopic {
+                chat_id: 700,
+                thread: 91,
+                name: "late name".to_string(),
+            }),
+            "the late title reaches the made topic"
+        );
+        assert!(!screen.tabs[1].auto_title_topic);
+    }
+
+    #[test]
     fn remote_new_with_title_creates_named_topic_and_skips_auto_rename() {
         let case = fixture(vec![]);
         let (mut screen, out) = topic_screen(&case, &["s1"]);
@@ -5994,7 +6110,13 @@ mod tests {
             thread: 91,
         });
         screen.drain_all();
-        let _ = outbound_all(&out);
+        let made = outbound_all(&out);
+        assert!(
+            !made
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::RenameTopic { .. })),
+            "the topic was made with that name: {made:?}"
+        );
 
         screen.tabs[1].runner = None;
         screen.inject_remote_update(update_in_topic("first planner message", 91));
@@ -6049,6 +6171,65 @@ mod tests {
                 .iter()
                 .any(|outbound| matches!(outbound, Outbound::RenameTopic { .. })),
             "second message must not rename topic again: {queued:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_topic_rename_is_said_on_its_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s2");
+
+        screen.inject_bot_event(BotEvent::TopicRenameFailed {
+            thread: 55,
+            name: "fix login".to_string(),
+        });
+        screen.drain_all();
+
+        let line = "the Telegram topic could not be renamed to \"fix login\"";
+        let mapped = screen.tabs[1].chat.lines.join("\n");
+        assert!(mapped.contains(line), "{mapped}");
+        let other = screen.tabs[0].chat.lines.join("\n");
+        assert!(!other.contains(line), "{other}");
+    }
+
+    #[test]
+    fn a_blank_first_message_keeps_the_automatic_topic_rename() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+        let session = screen.tabs[1].session_id();
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session,
+            thread: 91,
+        });
+        screen.drain_all();
+        let _ = outbound_all(&out);
+
+        screen.tabs[1].runner = None;
+        screen.inject_remote_update(update_in_topic("\u{200B}", 91));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            !queued
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::RenameTopic { .. })),
+            "a blank line must not name the topic: {queued:?}"
+        );
+        assert!(screen.tabs[1].auto_title_topic);
+
+        screen.inject_remote_update(update_in_topic("add retry logic", 91));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::RenameTopic {
+                chat_id: 700,
+                thread: 91,
+                name: "add retry logic".to_string(),
+            }),
+            "{queued:?}"
         );
     }
 

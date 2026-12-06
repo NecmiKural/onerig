@@ -629,7 +629,14 @@ impl Tab {
         }
     }
 
-    fn apply_session_config(&mut self, new_cfg: Config, summary: &str) -> bool {
+    fn apply_session_config(&mut self, new_cfg: Config, summary: &str, base: &TabBase) -> bool {
+        let models = config::session_models_from_config(&new_cfg);
+        if let Err(err) = config::check_session_models(&models, &base.config, base.allow_fake) {
+            self.chat.push_system(&format!(
+                "cannot save session models: {err}\nsession models keep every lane of every role chain; save this change to the default configuration instead"
+            ));
+            return false;
+        }
         let runner = match Lanes::build(&new_cfg, &self.main_halt, &self.main_repo, &self.data_home)
         {
             Ok(runner) => runner,
@@ -639,7 +646,6 @@ impl Tab {
                 return false;
             }
         };
-        let models = config::session_models_from_config(&new_cfg);
         if let Err(err) = self.session.write_models(&models) {
             self.chat
                 .push_system(&format!("cannot save session models: {err}"));
@@ -654,13 +660,27 @@ impl Tab {
     }
 
     fn reset_session_config(&mut self, base_config: &Config) -> bool {
+        let runner = match Lanes::build(
+            base_config,
+            &self.main_halt,
+            &self.main_repo,
+            &self.data_home,
+        ) {
+            Ok(runner) => runner,
+            Err(err) => {
+                self.chat.push_system(&format!(
+                    "cannot reset session models: cannot rebuild lanes: {err}"
+                ));
+                return false;
+            }
+        };
         if let Err(err) = self.session.clear_models() {
             self.chat
                 .push_system(&format!("cannot clear session models: {err}"));
             return false;
         }
         self.session_models = None;
-        self.adopt_config(base_config.clone());
+        self.install_config(base_config.clone(), runner);
         self.append_record(TranscriptEntry::System {
             text: "reset session models to default config".to_string(),
         });
@@ -1273,6 +1293,22 @@ pub(super) mod test_support {
             installed_harnesses: Vec::new(),
         };
         Fixture { _tmp: tmp, base }
+    }
+
+    /// The fixture's configuration with a worker chain of a claude lane and
+    /// a command lane, which `models.toml` may not hold.
+    pub(super) fn command_chain_config(case: &mut Fixture) {
+        let script = case.base.config.lanes["w1"].script.clone().unwrap();
+        let text = format!(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"wc\", \"cmd\"]\n\n\
+             [lanes.plan]\nharness = \"fake\"\nscript = '{}'\n\n\
+             [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\n\
+             [lanes.wc]\nharness = \"claude\"\nmodel = \"sonnet\"\nbin = \"/nonexistent/claude\"\n\n\
+             [lanes.cmd]\nharness = \"command\"\ncommand = [\"sh\"]\n",
+            script.display(),
+            script.display()
+        );
+        case.base.config = config::parse(&text, true).unwrap();
     }
 }
 
