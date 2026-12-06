@@ -198,7 +198,9 @@ fn is_invisible_title_char(ch: char) -> bool {
     )
 }
 
-fn clean_title_text(raw: &str) -> String {
+/// `raw` without control or invisible characters and with whitespace runs
+/// collapsed to one space, the way titles are stored.
+pub fn clean_title_text(raw: &str) -> String {
     let filtered: String = raw
         .chars()
         .filter(|&ch| !(ch.is_control() && !ch.is_whitespace()) && !is_invisible_title_char(ch))
