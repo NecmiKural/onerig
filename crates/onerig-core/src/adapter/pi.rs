@@ -6,9 +6,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Adapter, Output, Spawn, classify_error_text, first_string, json_lines, usd_micros};
+use super::{
+    Adapter, Output, Spawn, classify_error_text, first_string, json_lines, overflow, usd_micros,
+};
 use crate::config::Lane;
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
+use crate::runner::{
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
+};
 
 const QUOTA_SIGNS: [&str; 7] = [
     "peruserthrottled",
@@ -27,6 +31,36 @@ const AUTH_SIGNS: [&str; 6] = [
     "login",
     "invalid proxy server token",
 ];
+
+/// `@mariozechner/pi-ai` 0.73.1's `OVERFLOW_PATTERNS`
+/// (`dist/utils/overflow.js`), each as the pieces that must appear in order.
+const OVERFLOW_PHRASES: &[&[&str]] = &[
+    &["prompt is too long"],
+    &["request_too_large"],
+    &["input is too long for requested model"],
+    &["exceeds the context window"],
+    &["input token count", "exceeds the maximum"],
+    &["maximum prompt length is "],
+    &["reduce the length of the messages"],
+    &["maximum context length is ", " tokens"],
+    &["exceeds the limit of "],
+    &["exceeds the available context size"],
+    &["greater than the context length"],
+    &["context window exceeds limit"],
+    &["exceeded model token limit"],
+    &["too large for model with "],
+    &["model_context_window_exceeded"],
+    &["prompt too long; exceeded"],
+    &["context_length_exceeded"],
+    &["context length exceeded"],
+    &["too many tokens"],
+    &["token limit exceeded"],
+];
+
+/// pi's `NON_OVERFLOW_PATTERNS` (0.73.1), but for its two throttling
+/// prefixes (shared, in `overflow.rs`); they win over the list above.
+const NON_OVERFLOW_PHRASES: &[&[&str]] = &[&["rate limit"], &["too many requests"]];
+
 const PROVIDER: &str = "onerig";
 const TOOLS: &str = "read,grep,find,ls,edit,write";
 const FINAL_MESSAGE: &str = "Follow the onerig task above.";
@@ -241,6 +275,9 @@ impl Adapter for Pi {
                     answer["stopReason"].as_str().unwrap_or("an unknown reason")
                 )
             });
+        if is_context_overflow(answer, &message) {
+            return Outcome::failed(FailureKind::ContextOverflow, message);
+        }
         classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message)
     }
 
@@ -297,6 +334,15 @@ fn unanswered(output: &Output) -> String {
     } else {
         format!("pi ended without an answer and exit code {exit}: {tail}")
     }
+}
+
+/// Whether the last assistant message is pi's own context overflow: `stopReason`
+/// `error` and an `errorMessage` holding one of pi's overflow phrases and none
+/// of its non-overflow ones. Checked before the quota signs, since a token count
+/// can hold `429`.
+fn is_context_overflow(answer: &Value, message: &str) -> bool {
+    answer["stopReason"] == "error"
+        && overflow::is_overflow(message, OVERFLOW_PHRASES, NON_OVERFLOW_PHRASES)
 }
 
 #[cfg(test)]
@@ -676,6 +722,69 @@ mod tests {
         assert!(matches!(pi().outcome(&job(), &out(&length, Some(1))),
             Outcome::Failed { kind: FailureKind::Unknown, message, .. }
             if message == "pi ended with stopReason length"));
+    }
+
+    #[test]
+    fn a_context_overflow_is_its_own_kind_and_throttling_stays_quota() {
+        let overflow = [assistant_end(
+            "error",
+            Some("prompt is too long: 213429 tokens > 200000 maximum"),
+        )];
+        let throttling = [assistant_end(
+            "error",
+            Some("Throttling error: Too many tokens, please wait"),
+        )];
+        let rate_limit = [assistant_end("error", Some("rate limit: too many tokens"))];
+        let no_body = [assistant_end("error", Some("400 (no body)"))];
+        let not_an_error = [assistant_end("length", Some("prompt is too long"))];
+
+        let overflow = pi().outcome(&job(), &out(&overflow, Some(1)));
+        let throttling = pi().outcome(&job(), &out(&throttling, Some(1)));
+        let rate_limit = pi().outcome(&job(), &out(&rate_limit, Some(1)));
+        let no_body = pi().outcome(&job(), &out(&no_body, Some(1)));
+        let not_an_error = pi().outcome(&job(), &out(&not_an_error, Some(1)));
+
+        assert!(
+            matches!(&overflow, Outcome::Failed { kind: FailureKind::ContextOverflow, message, .. }
+            if message == "prompt is too long: 213429 tokens > 200000 maximum"),
+            "{overflow:?}"
+        );
+        assert!(matches!(
+            throttling,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rate_limit,
+            Outcome::Failed {
+                kind: FailureKind::Quota,
+                ..
+            }
+        ));
+        assert!(matches!(
+            no_body,
+            Outcome::Failed {
+                kind: FailureKind::Unknown,
+                ..
+            }
+        ));
+        assert!(
+            !matches!(
+                not_an_error,
+                Outcome::Failed {
+                    kind: FailureKind::ContextOverflow,
+                    ..
+                }
+            ),
+            "{not_an_error:?}"
+        );
+    }
+
+    #[test]
+    fn the_overflow_and_non_overflow_phrases_are_lower_case_and_never_empty() {
+        overflow::check_phrases(&[OVERFLOW_PHRASES, NON_OVERFLOW_PHRASES]);
     }
 
     #[test]

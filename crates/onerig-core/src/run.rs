@@ -518,6 +518,8 @@ enum Asked<T> {
 enum Unusable {
     Pause(PauseReason, String, Option<u64>),
     Retry(String),
+    /// The prompt no longer fits: the next lane, without a second try here.
+    NextLane(String),
 }
 
 fn classify<T>(
@@ -526,16 +528,10 @@ fn classify<T>(
 ) -> Result<T, Unusable> {
     match outcome {
         Outcome::Failed {
-            kind: FailureKind::Quota,
+            kind,
             message,
             reset_at,
-        } => Err(Unusable::Pause(PauseReason::Quota, message, reset_at)),
-        Outcome::Failed {
-            kind: FailureKind::Auth,
-            message,
-            ..
-        } => Err(Unusable::Pause(PauseReason::Auth, message, None)),
-        Outcome::Failed { message, .. } => Err(Unusable::Retry(message)),
+        } => Err(unusable(kind, message, reset_at)),
         Outcome::Done {
             structured: Some(value),
             ..
@@ -545,6 +541,16 @@ fn classify<T>(
         } => Err(Unusable::Retry(
             "the answer had no structured result".to_string(),
         )),
+    }
+}
+
+/// What a failed planner or reviewer job means for the run.
+fn unusable(kind: FailureKind, message: String, reset_at: Option<u64>) -> Unusable {
+    match kind {
+        FailureKind::Quota => Unusable::Pause(PauseReason::Quota, message, reset_at),
+        FailureKind::Auth => Unusable::Pause(PauseReason::Auth, message, None),
+        FailureKind::ContextOverflow => Unusable::NextLane(message),
+        FailureKind::Timeout | FailureKind::Unknown => Unusable::Retry(message),
     }
 }
 
@@ -923,6 +929,7 @@ impl<'a> Machine<'a> {
                 Err(Unusable::Pause(reason, message, until)) => {
                     return Ok(Asked::Pause(reason, message, until));
                 }
+                Err(Unusable::NextLane(message)) => return Ok(Asked::Failed(message)),
                 Err(Unusable::Retry(message)) => problem = message,
             }
         }

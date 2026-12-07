@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 
 use super::{
     Adapter, Output, Spawn, add_account_env, append_schema_instruction, classify_error_text,
-    exit_message, json_lines, prepend_role, structured_or_done, usd_micros,
+    exit_message, json_lines, overflow, prepend_role, structured_or_done, usd_micros,
 };
 use crate::config::{HarnessKind, Lane};
-use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
+use crate::runner::{
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
+};
 
 /// The provider name onerig adds to OpenCode's configuration for a gateway.
 const GATEWAY_PROVIDER: &str = "onerig-gateway";
@@ -40,6 +42,65 @@ const AUTH_SIGNS: [&str; 9] = [
     "auth login",
     "authentication",
     "invalid proxy server token",
+];
+
+/// OpenCode 2.4.1's own context-overflow phrases, its `On` list, each written
+/// as the pieces that must appear in order (design section 6.2).
+const OVERFLOW_PHRASES: &[&[&str]] = &[
+    &["prompt is too long"],
+    &["input is too long for requested model"],
+    &["input is too long for the requested model"],
+    &["input is too long for selected model"],
+    &["input is too long for the selected model"],
+    &["too large for the model", "configured input limit"],
+    &["exceeded this model context window limit"],
+    &["exceeds the context window"],
+    &["exceeds ", "maximum context length of "],
+    &["exceeds ", "maximum context length ("],
+    &["exceeds ", "maximum context length("],
+    &["input token count", "exceeds the maximum"],
+    &["number of input tokens exceeds maximum length"],
+    &["tokens in request more than max tokens allowed"],
+    &["maximum prompt length is "],
+    &["reduce the length of the messages"],
+    &["requested input length ", "exceeds maximum input length"],
+    &["maximum context length is ", " tokens"],
+    &["exceeds ", "maximum allowed input length of ", " token"],
+    &["input", "is longer than the model", "context length"],
+    &["exceeds the limit of "],
+    &["exceeds the available context size"],
+    &["greater than the context length"],
+    &["`inputs` tokens + `max_new_tokens` must be <= "],
+    &["context window exceeds limit"],
+    &["context window exceeded"],
+    &["exceeded model token limit"],
+    &["context_length_exceeded"],
+    &["context length exceeded"],
+    &["context_length exceeded"],
+    &["context length_exceeded"],
+    &["context length is only ", " tokens"],
+    &["input length", "exceeds", "context length"],
+    &["prompt too long"],
+    &["prompt exceeds max length"],
+    &["prompt 超长"],
+    &["too large for model with ", " maximum context length"],
+    &["prompt has ", "but the configured context size is "],
+    &["model_context_window_exceeded"],
+    &["range of input length should be"],
+    &["too many tokens"],
+    &["token limit exceeded"],
+    &["request_too_large"],
+];
+
+/// OpenCode 2.4.1's `Un` list, but for its two throttling prefixes (shared,
+/// in `overflow.rs`): a message that matches one of these is not an overflow
+/// although an overflow phrase is in it.
+const NON_OVERFLOW_PHRASES: &[&[&str]] = &[
+    &["rate limit"],
+    &["too many requests"],
+    &["max_tokens must be less than"],
+    &["max tokens must be less than"],
+    &["too many tokens", "please wait"],
 ];
 
 /// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
@@ -298,7 +359,10 @@ impl Adapter for OpenCode {
 
     fn outcome(&self, job: &Job, output: &Output) -> Outcome {
         let lines = json_lines(&output.stdout);
-        if let Some(msg) = last_error(&lines) {
+        if let Some((error_type, msg)) = last_error(&lines) {
+            if is_context_overflow(&error_type, &msg) {
+                return Outcome::failed(FailureKind::ContextOverflow, msg);
+            }
             return classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, msg);
         }
         let text = last_text(&lines);
@@ -405,17 +469,30 @@ fn last_text(lines: &[Value]) -> String {
         .to_string()
 }
 
-fn last_error(lines: &[Value]) -> Option<String> {
+/// The last error event's type and message; a line without a message is
+/// skipped, as before.
+fn last_error(lines: &[Value]) -> Option<(String, String)> {
     lines
         .iter()
         .rev()
         .filter(|v| v["type"] == "error")
         .find_map(|v| {
-            v["error"]["message"]
+            let message = v["error"]["message"]
                 .as_str()
-                .or_else(|| v["message"].as_str())
+                .or_else(|| v["message"].as_str())?;
+            Some((
+                v["error"]["type"].as_str().unwrap_or_default().to_string(),
+                message.to_string(),
+            ))
         })
-        .map(str::to_string)
+}
+
+/// Whether this error event is a context overflow: a `provider.invalid-request`
+/// whose message holds an `On` phrase and no `Un` one. Checked before the quota
+/// and auth signs, since a token count can hold `429`.
+fn is_context_overflow(error_type: &str, message: &str) -> bool {
+    error_type == "provider.invalid-request"
+        && overflow::is_overflow(message, OVERFLOW_PHRASES, NON_OVERFLOW_PHRASES)
 }
 
 #[cfg(test)]
@@ -434,6 +511,7 @@ mod tests {
     const GATEWAY_CUT: &str = include_str!("../../tests/fixtures/opencode/gateway-cut.jsonl");
     const GATEWAY_FIRST_ERROR: &str =
         include_str!("../../tests/fixtures/opencode/gateway-first-error.jsonl");
+    const OVERFLOW: &str = include_str!("../../tests/fixtures/opencode/overflow.jsonl");
 
     fn opencode_with(model: &str) -> OpenCode {
         OpenCode::new(
@@ -557,6 +635,10 @@ mod tests {
             stdout: text.lines().map(str::to_string).collect(),
             stderr_tail: String::new(),
         }
+    }
+
+    fn error_line(kind: &str, message: &str) -> String {
+        json!({ "type": "error", "error": { "type": kind, "message": message } }).to_string()
     }
 
     #[test]
@@ -888,6 +970,79 @@ mod tests {
                 "{name}: {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_provider_context_overflow_is_its_own_kind_but_rate_limits_are_not() {
+        let adapter = opencode();
+        let message =
+            "prompt has 213,429 tokens, but the configured context size is 200,000 tokens";
+        let fixture = adapter.outcome(&job(Role::Worker, None), &out(OVERFLOW, Some(1)));
+        let counted = adapter.outcome(
+            &job(Role::Worker, None),
+            &out(&error_line("provider.invalid-request", message), Some(1)),
+        );
+        let other_type = adapter.outcome(
+            &job(Role::Worker, None),
+            &out(&error_line("provider.rate-limit", message), Some(1)),
+        );
+        let unrelated = adapter.outcome(
+            &job(Role::Worker, None),
+            &out(
+                &error_line("provider.invalid-request", "model does not support tools"),
+                Some(1),
+            ),
+        );
+        let rate_limit = adapter.outcome(
+            &job(Role::Worker, None),
+            &out(
+                &error_line("provider.invalid-request", "rate limit: too many tokens"),
+                Some(1),
+            ),
+        );
+        let max_tokens = adapter.outcome(
+            &job(Role::Worker, None),
+            &out(
+                &error_line(
+                    "provider.invalid-request",
+                    "max_tokens must be less than 8192",
+                ),
+                Some(1),
+            ),
+        );
+
+        assert!(
+            matches!(
+                &fixture,
+                Outcome::Failed {
+                    kind: FailureKind::ContextOverflow,
+                    ..
+                }
+            ),
+            "{fixture:?}"
+        );
+        assert!(
+            matches!(&counted, Outcome::Failed { kind: FailureKind::ContextOverflow, message, .. }
+            if message == "prompt has 213,429 tokens, but the configured context size is 200,000 tokens"),
+            "{counted:?}"
+        );
+        for outcome in [other_type, unrelated, rate_limit, max_tokens] {
+            assert!(
+                !matches!(
+                    outcome,
+                    Outcome::Failed {
+                        kind: FailureKind::ContextOverflow,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_overflow_and_non_overflow_phrases_are_lower_case_and_never_empty() {
+        overflow::check_phrases(&[OVERFLOW_PHRASES, NON_OVERFLOW_PHRASES]);
     }
 
     #[test]

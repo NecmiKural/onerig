@@ -2079,6 +2079,32 @@ fn resume_works_from_inside_the_runs_worktree() {
 }
 
 #[test]
+fn a_reviewer_that_overflows_moves_to_the_next_reviewer_lane_at_once() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            work("w1", "a.txt"),
+            fail("review", "context_overflow"),
+            approve_on("w2"),
+        ],
+    );
+    f.config.roles.reviewer.push("w2".into());
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let lanes: Vec<String> = f
+        .jobs()
+        .into_iter()
+        .filter(|job| job["role"] == "reviewer")
+        .map(|job| job["lane"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(lanes, ["review", "w2"]);
+}
+
+#[test]
 fn a_planner_and_a_reviewer_that_fail_once_get_a_second_try() {
     let f = fixture(
         r#"["w1"]"#,

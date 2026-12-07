@@ -445,6 +445,11 @@ fn from_result(job: &Job, result: &Value) -> Outcome {
         }
         return Outcome::Done { text, structured };
     }
+    failed_result(result, text)
+}
+
+/// A result line that is an error: its API status, then its text, decide the kind.
+fn failed_result(result: &Value, text: String) -> Outcome {
     let message = if text.is_empty() {
         format!(
             "Claude stopped: {}",
@@ -461,7 +466,18 @@ fn from_result(job: &Job, result: &Value) -> Outcome {
     if result["api_error_status"] == 422 && quota_sign(&message) {
         return Outcome::failed(FailureKind::Quota, message);
     }
+    if is_context_overflow(result, &message) {
+        return Outcome::failed(FailureKind::ContextOverflow, message);
+    }
     classify_message(message)
+}
+
+/// Claude Code 2.1.337 uses `Prompt is too long` as the text of every context
+/// overflow (it tests it with `startsWith`), lists `prompt_too_long` among its
+/// terminal reasons, and writes `Prompt is too long · automatic compaction
+/// failed: <cause>` when a compaction fails. Only an error result gets here.
+fn is_context_overflow(result: &Value, message: &str) -> bool {
+    result["terminal_reason"] == "prompt_too_long" || message.starts_with("Prompt is too long")
 }
 
 fn quota_sign(message: &str) -> bool {
@@ -502,6 +518,7 @@ mod tests {
     const GATEWAY_CUT: &str = include_str!("../../tests/fixtures/claude/gateway-cut.jsonl");
     const GATEWAY_FIRST_ERROR: &str =
         include_str!("../../tests/fixtures/claude/gateway-first-error.jsonl");
+    const OVERFLOW: &str = include_str!("../../tests/fixtures/claude/overflow.jsonl");
 
     fn claude() -> Claude {
         Claude::new(
@@ -1187,6 +1204,61 @@ mod tests {
             matches!(&logged_out, Outcome::Failed { kind: FailureKind::Auth, message, .. }
             if message.starts_with("Not logged in") && message.contains("print mode"))
         );
+    }
+
+    #[test]
+    fn a_context_overflow_from_claude_is_its_own_failure_kind() {
+        let fixture = claude().outcome(&job(Role::Worker, None), &output_with_exit(OVERFLOW, 1));
+        let error = |result: &str, reason: &str| {
+            line(
+                json!({ "type": "result", "subtype": "error_during_execution",
+                         "is_error": true, "result": result, "terminal_reason": reason }),
+            )
+        };
+        let overflows = [
+            error("Prompt is too long", ""),
+            error("Prompt is too long · automatic compaction failed: x", ""),
+            error("API Error: 400 the request was refused", "prompt_too_long"),
+        ];
+        let unrelated = error("API Error: 400 Prompt is too long", "api_error");
+        let success = line(
+            json!({ "type": "result", "subtype": "success", "is_error": false,
+                                   "result": "Prompt is too long is the message I saw" }),
+        );
+
+        assert!(
+            matches!(&fixture, Outcome::Failed { kind: FailureKind::ContextOverflow, message, .. }
+            if message == "Prompt is too long"),
+            "{fixture:?}"
+        );
+        for text in &overflows {
+            let outcome = claude().outcome(&job(Role::Worker, None), &output(text));
+            assert!(
+                matches!(
+                    &outcome,
+                    Outcome::Failed {
+                        kind: FailureKind::ContextOverflow,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+        let unrelated = claude().outcome(&job(Role::Worker, None), &output(&unrelated));
+        assert!(
+            matches!(
+                &unrelated,
+                Outcome::Failed {
+                    kind: FailureKind::Unknown,
+                    ..
+                }
+            ),
+            "{unrelated:?}"
+        );
+        assert!(matches!(
+            claude().outcome(&job(Role::Worker, None), &output(&success)),
+            Outcome::Done { .. }
+        ));
     }
 
     #[test]

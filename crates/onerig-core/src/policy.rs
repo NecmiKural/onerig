@@ -288,8 +288,10 @@ pub fn after_failure(
         },
         FailureKind::Auth => AfterFailure::PauseAuth,
         FailureKind::Timeout => AfterFailure::SkipLane,
-        FailureKind::Unknown if unknown_streak == 0 => AfterFailure::RetrySameLane,
-        FailureKind::Unknown => AfterFailure::SkipLane,
+        FailureKind::Unknown | FailureKind::ContextOverflow if unknown_streak == 0 => {
+            AfterFailure::RetrySameLane
+        }
+        FailureKind::Unknown | FailureKind::ContextOverflow => AfterFailure::SkipLane,
     }
 }
 
@@ -302,7 +304,7 @@ pub fn last_end(kind: FailureKind) -> LastEnd {
     match kind {
         FailureKind::Quota => LastEnd::Quota,
         FailureKind::Timeout => LastEnd::Timeout,
-        FailureKind::Auth | FailureKind::Unknown => LastEnd::Failed,
+        FailureKind::Auth | FailureKind::Unknown | FailureKind::ContextOverflow => LastEnd::Failed,
     }
 }
 
@@ -970,6 +972,20 @@ mod tests {
         let action = after_failure(FailureKind::Unknown, None, 1, NOW);
 
         assert_eq!(action, AfterFailure::SkipLane);
+    }
+
+    #[test]
+    fn a_context_overflow_retries_the_lane_once_then_skips_it() {
+        let first = after_failure(FailureKind::ContextOverflow, None, 0, NOW);
+        let second = after_failure(FailureKind::ContextOverflow, None, 1, NOW);
+
+        assert_eq!(first, AfterFailure::RetrySameLane);
+        assert_eq!(second, AfterFailure::SkipLane);
+    }
+
+    #[test]
+    fn a_context_overflow_ends_the_hand_over_as_failed() {
+        assert_eq!(last_end(FailureKind::ContextOverflow), LastEnd::Failed);
     }
 
     #[test]
