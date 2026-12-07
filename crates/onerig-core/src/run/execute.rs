@@ -220,7 +220,7 @@ impl Machine<'_> {
         let Some(run) = self.run_worker_job(name, prompt, resume)? else {
             return Ok(None);
         };
-        self.retry_if_session_lost(name, resumed, handover, run)
+        self.retry_cold(name, attempt, resumed, handover, run)
     }
 
     /// Starts an attempt and writes its hand-over; `None` when a git error
@@ -231,7 +231,7 @@ impl Machine<'_> {
         manual: bool,
     ) -> Result<Option<(u32, Handover)>, RunError> {
         let attempt = self.begin_attempt(name, manual);
-        let Some(handover) = self.handover_or_pause(attempt, manual)? else {
+        let Some(handover) = self.handover_or_pause(attempt, manual, false)? else {
             return Ok(None);
         };
         self.write_handover(attempt, &handover)?;
@@ -262,8 +262,9 @@ impl Machine<'_> {
         &mut self,
         attempt: u32,
         manual: bool,
+        show_steps: bool,
     ) -> Result<Option<Handover>, RunError> {
-        match self.worker_handover(attempt, manual) {
+        match self.worker_handover(attempt, manual, show_steps) {
             Ok(handover) => Ok(Some(handover)),
             Err(error) => {
                 self.pause(
@@ -307,16 +308,60 @@ impl Machine<'_> {
     fn retry_if_session_lost(
         &mut self,
         name: &str,
-        resume: bool,
         handover: &Handover,
         run: AttemptRun,
     ) -> Result<Option<AttemptRun>, RunError> {
-        if !resume || !self.session_was_lost(&run) {
+        if !self.session_was_lost(&run) {
             return Ok(Some(run));
         }
         self.state.session = None;
         self.save()?;
         self.run_worker_job(name, handover.text.clone(), None)
+    }
+
+    /// A resumed job that overflowed falls back once to a fresh session with a
+    /// rebuilt hand-over; every other resumed failure keeps the lost-session
+    /// retry.
+    fn retry_cold(
+        &mut self,
+        name: &str,
+        attempt: u32,
+        resumed: bool,
+        handover: &Handover,
+        run: AttemptRun,
+    ) -> Result<Option<AttemptRun>, RunError> {
+        if !resumed {
+            return Ok(Some(run));
+        }
+        if let Outcome::Failed {
+            kind: FailureKind::ContextOverflow,
+            message,
+            ..
+        } = &run.outcome
+        {
+            return self.fall_back_after_overflow(name, attempt, &run.text, message);
+        }
+        self.retry_if_session_lost(name, handover, run)
+    }
+
+    /// Keeps the resumed job's text as the last output, clears its session and
+    /// runs its rebuilt hand-over in a fresh session.
+    fn fall_back_after_overflow(
+        &mut self,
+        name: &str,
+        attempt: u32,
+        text: &str,
+        message: &str,
+    ) -> Result<Option<AttemptRun>, RunError> {
+        self.set_last_output(shown(text, message))?;
+        self.state.session = None;
+        self.save()?;
+        let Some(cold) = self.handover_or_pause(attempt, false, true)? else {
+            return Ok(None);
+        };
+        let archive = handover::write_cold(&self.log.dir, &self.state, attempt, &cold)?;
+        self.note_handover(archive);
+        self.run_worker_job(name, cold.text.clone(), None)
     }
 
     /// The session to continue: only after a review or a failed check, on the
@@ -486,6 +531,7 @@ impl Machine<'_> {
         &self,
         attempt: u32,
         tell_user: bool,
+        show_steps: bool,
     ) -> Result<Handover, GitError> {
         let state = &self.state;
         let (Some(_), Some(plan), Some(_), Some(_)) =
@@ -502,6 +548,7 @@ impl Machine<'_> {
             earlier: &self.earlier,
             attempt,
             tell_user,
+            show_steps,
         })
         .ok_or_else(|| GitError::Preflight("the run has no current task".into()))
     }
@@ -513,8 +560,12 @@ impl Machine<'_> {
         handover: &Handover,
     ) -> Result<(), RunError> {
         let archive = handover::write(&self.log.dir, &self.state, attempt, handover)?;
-        self.note(LogEntry::Policy(PolicyEvent::Handover { path: archive }));
+        self.note_handover(archive);
         Ok(())
+    }
+
+    fn note_handover(&mut self, path: PathBuf) {
+        self.note(LogEntry::Policy(PolicyEvent::Handover { path }));
     }
 
     fn pause_for_human(&mut self, lane: &str) -> Result<(), RunError> {

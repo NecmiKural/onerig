@@ -35,6 +35,9 @@ pub struct Input<'a> {
     pub earlier: &'a [String],
     pub attempt: u32,
     pub tell_user: bool,
+    /// Show the previous agent's steps although its last end alone would not,
+    /// as after a resumed job overflowed.
+    pub show_steps: bool,
 }
 
 /// `None` when the run has no current task (state.task_index not set or not in the plan).
@@ -55,6 +58,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
             last_output: &state.last_output_tail,
             full_output: full_output.as_deref(),
             steps: &state.last_steps,
+            show_steps: input.show_steps,
         });
     Some(prompt::worker_handover(&WorkerPrompt {
         run_id: &state.run_id,
@@ -204,12 +208,40 @@ pub fn write(
     attempt: u32,
     handover: &Handover,
 ) -> Result<PathBuf, StoreError> {
+    write_at(
+        state,
+        dir.handover_path(task_number(state), attempt),
+        handover,
+    )
+}
+
+/// As `write`, for the hand-over a fresh session gets after the resumed one
+/// overflowed: archived as `handover-<task>-<attempt>.cold.md`, so the
+/// attempt's own archive is kept.
+pub fn write_cold(
+    dir: &RunDir,
+    state: &State,
+    attempt: u32,
+    handover: &Handover,
+) -> Result<PathBuf, StoreError> {
+    write_at(
+        state,
+        dir.cold_handover_path(task_number(state), attempt),
+        handover,
+    )
+}
+
+/// The task the archive is named after; 0 before the first task.
+fn task_number(state: &State) -> usize {
+    state.task_index.unwrap_or(0)
+}
+
+fn write_at(state: &State, archive: PathBuf, handover: &Handover) -> Result<PathBuf, StoreError> {
     let folder = state.worktree.join(".onerig");
     refuse_non_directory(&folder)?;
     write_creating_parent(&folder.join("handover.md"), &handover.text)?;
     remove_tree_or_link(&folder.join("handover"))?;
     write_files(&folder, handover)?;
-    let archive = dir.handover_path(state.task_index.unwrap_or(0), attempt);
     write_creating_parent(&archive, &handover.text)?;
     Ok(archive)
 }
@@ -379,6 +411,42 @@ mod tests {
 
         assert_eq!(archive, case.dir.handover_path(1, 2));
         assert_eq!(std::fs::read_to_string(&archive).unwrap(), "the text\n");
+        assert_eq!(
+            std::fs::read_to_string(case.worktree.join(".onerig/handover.md")).unwrap(),
+            "the text\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.worktree.join(".onerig/handover/diff.patch")).unwrap(),
+            "+line\n"
+        );
+    }
+
+    #[test]
+    fn write_cold_keeps_the_attempts_archive_and_writes_the_worktree_files() {
+        let case = case();
+        write(
+            &case.dir,
+            &case.state,
+            2,
+            &handover("the resumed one\n", vec![]),
+        )
+        .unwrap();
+
+        let archive = write_cold(
+            &case.dir,
+            &case.state,
+            2,
+            &handover("the text\n", vec![("diff.patch", "+line\n".into())]),
+        )
+        .unwrap();
+
+        let index = case.state.task_index.unwrap();
+        assert_eq!(archive, case.dir.cold_handover_path(index, 2));
+        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "the text\n");
+        assert_eq!(
+            std::fs::read_to_string(case.dir.handover_path(index, 2)).unwrap(),
+            "the resumed one\n"
+        );
         assert_eq!(
             std::fs::read_to_string(case.worktree.join(".onerig/handover.md")).unwrap(),
             "the text\n"
@@ -659,6 +727,7 @@ mod tests {
             earlier: &[],
             attempt: 1,
             tell_user: false,
+            show_steps: false,
         });
 
         assert!(built.is_none());
@@ -697,6 +766,7 @@ mod tests {
             earlier: &[],
             attempt: 2,
             tell_user: false,
+            show_steps: false,
         })
         .unwrap();
 
@@ -717,6 +787,7 @@ mod tests {
             earlier: &[],
             attempt: 2,
             tell_user: false,
+            show_steps: false,
         })
         .unwrap()
     }

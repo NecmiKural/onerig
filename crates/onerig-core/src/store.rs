@@ -618,6 +618,13 @@ impl RunDir {
         self.archive_path(task_index, attempt, ".resumed")
     }
 
+    /// The hand-over a fresh session got after the resumed one overflowed,
+    /// beside the attempt's own: `handover-<task>-<attempt>.cold.md`.
+    pub fn cold_handover_path(&self, task_index: usize, attempt: u32) -> PathBuf {
+        self.handover_path(task_index, attempt)
+            .with_extension("cold.md")
+    }
+
     fn archive_path(&self, task_index: usize, attempt: u32, kind: &str) -> PathBuf {
         self.path
             .join(format!("handover-{task_index}-{attempt}{kind}.md"))
@@ -1283,6 +1290,11 @@ mod tests {
             dir.resumed_path(2, 3).file_name().unwrap(),
             "handover-2-3.resumed.md"
         );
+        assert_eq!(
+            dir.cold_handover_path(3, 2).file_name().unwrap(),
+            "handover-3-2.cold.md"
+        );
+        assert_eq!(dir.cold_handover_path(3, 2).parent(), Some(dir.path()));
         assert_eq!(dir.raw_log_path(7).file_name().unwrap(), "raw-7.log");
     }
 
