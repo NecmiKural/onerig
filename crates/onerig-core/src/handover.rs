@@ -1,6 +1,7 @@
 //! Building a hand-over from the run's state, and writing or clearing the
 //! notes it leaves in the worktree (design sections 3.6 and 4).
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::memory;
@@ -43,6 +44,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
     let task = input.plan.tasks.get(index.checked_sub(1)?)?;
     let full_output = full_output_record(input.dir, state);
     let check_log = check_record(input.dir, &state.issues);
+    let notes = read_notes(&state.worktree);
     let previous = state
         .last_end
         .zip(input.diff)
@@ -67,6 +69,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
         earlier: input.earlier,
         issues: &state.issues,
         check_log: check_log.as_deref(),
+        notes: notes.as_deref(),
         tell_user_to_resume: input.tell_user,
     }))
 }
@@ -135,6 +138,62 @@ fn check_record(dir: &RunDir, issues: &[Issue]) -> Option<String> {
 fn ends_with_tail(content: &str, tail: &str) -> bool {
     let kept = prompt::output_tail(content);
     kept == tail && kept.len() < content.len()
+}
+
+/// The most bytes of `.onerig/progress.md` a hand-over reads.
+const NOTES_READ_LIMIT: u64 = 8192;
+
+/// The worktree's `.onerig/progress.md` when it is a regular file, at most its
+/// last 8 KiB; `None` for a missing, empty, unreadable or special file, and
+/// when `.onerig` itself is not a real directory.
+fn read_notes(worktree: &Path) -> Option<String> {
+    let folder = worktree.join(".onerig");
+    if !is_real_directory(&folder) {
+        return None;
+    }
+    let path = folder.join("progress.md");
+    if !is_regular_file(&path) {
+        return None;
+    }
+    let bytes = read_last(&path, NOTES_READ_LIMIT)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Opens `path` for reading only when it is still a regular file once open:
+/// on Unix a link swapped in after the check is not followed and a FIFO does
+/// not block the open.
+fn open_regular(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+fn read_last(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut file = open_regular(path)?;
+    let len = file.metadata().ok()?.len();
+    if len > limit {
+        file.seek(SeekFrom::Start(len - limit)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Writes the archive `dir.handover_path(task index or 0, attempt)` (text only),
@@ -452,6 +511,107 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["keep.txt"]);
+    }
+
+    #[test]
+    fn read_notes_gives_the_text_of_a_small_file() {
+        let case = case();
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        std::fs::write(
+            case.worktree.join(".onerig/progress.md"),
+            "done: a\nnext: b\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_notes(&case.worktree).as_deref(),
+            Some("done: a\nnext: b\n")
+        );
+    }
+
+    #[test]
+    fn read_notes_is_none_for_a_missing_or_empty_file() {
+        let case = case();
+        assert_eq!(read_notes(&case.worktree), None);
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        std::fs::write(case.worktree.join(".onerig/progress.md"), "").unwrap();
+
+        assert_eq!(read_notes(&case.worktree), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_progress_md_is_neither_read_nor_waited_for() {
+        let case = case();
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        let fifo = case.worktree.join(".onerig/progress.md");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        assert_eq!(read_notes(&case.worktree), None);
+        assert_eq!(open_regular(&fifo).map(|_| ()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_opened_even_without_the_earlier_check() {
+        use std::os::unix::fs::symlink;
+
+        let case = case();
+        let target = case.worktree.join("notes.md");
+        std::fs::write(&target, "elsewhere\n").unwrap();
+        let link = case.worktree.join("link.md");
+        symlink(&target, &link).unwrap();
+
+        assert!(open_regular(&target).is_some());
+        assert!(open_regular(&link).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_at_progress_md_is_not_read() {
+        use std::os::unix::fs::symlink;
+
+        let case = case();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("notes.md"), "elsewhere\n").unwrap();
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        symlink(
+            outside.path().join("notes.md"),
+            case.worktree.join(".onerig/progress.md"),
+        )
+        .unwrap();
+
+        assert_eq!(read_notes(&case.worktree), None);
+    }
+
+    #[test]
+    fn a_notes_file_over_8_kib_gives_its_last_8_kib() {
+        let case = case();
+        let text: String = (0..2050).map(|i| format!("line {i:04}\n")).collect();
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        std::fs::write(case.worktree.join(".onerig/progress.md"), &text).unwrap();
+
+        let notes = read_notes(&case.worktree).unwrap();
+
+        assert_eq!(notes.len(), 8192);
+        assert!(text.ends_with(&notes), "{notes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_onerig_folder_gives_no_notes() {
+        use std::os::unix::fs::symlink;
+
+        let case = case();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("progress.md"), "elsewhere\n").unwrap();
+        symlink(outside.path(), case.worktree.join(".onerig")).unwrap();
+
+        assert_eq!(read_notes(&case.worktree), None);
     }
 
     #[test]
