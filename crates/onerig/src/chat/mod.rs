@@ -1099,7 +1099,7 @@ impl Tab {
         let run = runs
             .latest_resumable
             .as_deref()
-            .and_then(|id| crate::raw::prepare_run(&self.main_repo, id));
+            .and_then(|id| crate::raw::prepare_run(&self.main_repo, id, &self.config.memory));
         let session = self.session_id();
         let context = crate::raw::RawContext {
             config: &self.config,
@@ -1790,7 +1790,7 @@ mod tests {
         );
     }
     #[test]
-    fn planner_and_btw_read_memory_from_the_main_folder_and_workers_do_not() {
+    fn planner_and_btw_read_the_memory_text_and_workers_get_only_the_lessons() {
         let work = json!({
             "lane": "w1",
             "writes": [["note.txt", "work\n"]],
@@ -1854,10 +1854,13 @@ mod tests {
             assert!(prompt.contains("MARKER-PREAMBLE"), "{prompt}");
         }
         assert!(planners.iter().any(|prompt| prompt.contains("progress?")));
-        for role in ["worker", "reviewer"] {
-            for prompt in prompts(role) {
-                assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
-            }
+        for prompt in prompts("worker") {
+            assert!(prompt.contains("# Project lessons"), "{prompt}");
+            assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
+        }
+        for prompt in prompts("reviewer") {
+            assert!(!prompt.contains("# Project lessons"), "{prompt}");
+            assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
         }
     }
 }

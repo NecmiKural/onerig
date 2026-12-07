@@ -4,6 +4,7 @@
 use super::*;
 use crate::config::Routing;
 use crate::handover;
+use crate::memory::WorkerMemory;
 
 /// What one worker job call left behind.
 struct AttemptRun {
@@ -417,13 +418,11 @@ impl Machine<'_> {
         }))
     }
 
-    /// The memory's content hash in a plain folder; the shadow history leaves
-    /// `.onerig/` out, so only this check can see the worker change it.
+    /// The content hash of the main folder's memory, checked in every run
+    /// because workers read the memory; the shadow history leaves `.onerig/`
+    /// out, so it would never see a plain-folder change.
     fn memory_hash(&self) -> Option<u64> {
-        if self.state.shadow_branch.is_empty() {
-            return None;
-        }
-        std::fs::read(crate::memory::path(&self.state.worktree))
+        std::fs::read(crate::memory::path(&self.state.repo))
             .ok()
             .map(|bytes| crate::shadow::stable_hash(&bytes))
     }
@@ -432,7 +431,7 @@ impl Machine<'_> {
         if before == after {
             return;
         }
-        let message = "the worker changed .onerig/memory.md".to_string();
+        let message = crate::memory::WORKER_CHANGED.to_string();
         self.note(LogEntry::Policy(PolicyEvent::Memory { message }));
     }
 
@@ -546,6 +545,7 @@ impl Machine<'_> {
             plan,
             diff: diff.as_ref(),
             earlier: &self.earlier,
+            memory: self.memory.as_ref().map(WorkerMemory::part),
             attempt,
             tell_user,
             show_steps,

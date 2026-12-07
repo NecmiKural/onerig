@@ -5,8 +5,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::config::MemorySettings;
 use crate::plan::{Issue, Plan, VerdictKind};
-use crate::store::{self, LogEntry, LogRecord, State, StateEvent};
+use crate::prompt::MemoryPart;
+use crate::store::{self, LogEntry, LogRecord, PolicyEvent, State, StateEvent};
 use crate::worktree::Git;
 
 /// The folder under the project's main folder that holds the file.
@@ -29,6 +31,14 @@ const PREAMBLE_LIMIT: usize = 4 * 1024;
 const READ_LIMIT: usize = 12 * 1024;
 const OMITTED: &str = "[older entries left out]";
 const CUT: &str = "[entry cut: it is longer than the room left]";
+/// The most bytes a worker's lessons block may take, its notes included.
+const LESSONS_LIMIT: usize = 4096;
+pub(crate) const LESSONS_LEFT_OUT: &str =
+    "[older lessons left out: all are in .onerig/handover/memory.md]";
+pub(crate) const LESSON_CUT: &str =
+    "[lesson cut: the whole of it is in .onerig/handover/memory.md]";
+/// The message recorded when a worker changed the memory file.
+pub const WORKER_CHANGED: &str = "the worker changed .onerig/memory.md";
 /// The most review lines one task shows.
 const TASK_NOTE_LIMIT: usize = 3;
 /// The most review lines one run entry shows in all.
@@ -186,6 +196,80 @@ pub fn lessons_line(text: &str) -> String {
     )
 }
 
+/// The lesson entries of the file, in file order, within `LESSONS_LIMIT` bytes
+/// including the left-out line and a cut note; `None` when it has no lesson.
+pub fn lessons(text: &str) -> Option<String> {
+    let start = first_heading(text)?;
+    let all: Vec<&str> = entries(text, start)
+        .into_iter()
+        .filter(|entry| is_lesson(entry))
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let body = newest_that_fit(
+        &all,
+        LESSONS_LIMIT,
+        Marks {
+            left_out: LESSONS_LEFT_OUT,
+            cut: LESSON_CUT,
+        },
+    );
+    Some(quote_markers(&body))
+}
+
+/// What a worker's hand-over gets from the project memory, read once per run.
+#[derive(Debug)]
+pub enum WorkerMemory {
+    /// The file was read: its lessons' block and its whole text for the copy.
+    Read {
+        lessons: Option<String>,
+        copy: String,
+    },
+    /// A worker of this run changed the file: nothing from it.
+    Withheld,
+}
+
+impl WorkerMemory {
+    /// The borrowed form the prompt builder takes.
+    pub fn part(&self) -> MemoryPart<'_> {
+        match self {
+            WorkerMemory::Read { lessons, copy } => MemoryPart::Read {
+                lessons: lessons.as_deref(),
+                copy,
+            },
+            WorkerMemory::Withheld => MemoryPart::Withheld,
+        }
+    }
+}
+
+/// What a worker may read from the project memory: `None` when worker reads
+/// are off or there is no file, `Withheld` when the run logged that a worker
+/// changed it. The log is read only when there is a file and reads are on.
+pub fn for_worker(
+    settings: &MemorySettings,
+    main: &Path,
+    read_log: impl FnOnce() -> Vec<LogRecord>,
+) -> Option<WorkerMemory> {
+    if !settings.worker_read {
+        return None;
+    }
+    let text = read(main)?;
+    let changed = read_log().iter().any(|record| {
+        matches!(
+            &record.entry,
+            LogEntry::Policy(PolicyEvent::Memory { message }) if message == WORKER_CHANGED
+        )
+    });
+    if changed {
+        return Some(WorkerMemory::Withheld);
+    }
+    Some(WorkerMemory::Read {
+        lessons: lessons(&text),
+        copy: text,
+    })
+}
+
 /// The whole file, or `None` when it is missing, unreadable or empty.
 pub fn read(main: &Path) -> Option<String> {
     std::fs::read_to_string(path(main))
@@ -251,7 +335,14 @@ fn with_entries(text: &str, start: usize) -> String {
     let preamble = text[..start].trim_end();
     let preamble = &preamble[..floor_char_boundary(preamble, PREAMBLE_LIMIT)];
     let room = READ_LIMIT.saturating_sub(preamble.len() + 2);
-    let body = newest_that_fit(&entries(text, start), room, OMITTED);
+    let body = newest_that_fit(
+        &entries(text, start),
+        room,
+        Marks {
+            left_out: OMITTED,
+            cut: CUT,
+        },
+    );
     compose(preamble, &body)
 }
 
@@ -263,28 +354,36 @@ fn compose(preamble: &str, body: &str) -> String {
     }
 }
 
+/// The two notes a selection may add: one for whole entries it dropped and one
+/// for an entry it had to cut.
+struct Marks<'a> {
+    left_out: &'a str,
+    cut: &'a str,
+}
+
 /// The newest entries, last in the slice, that fit whole in `limit` bytes when
 /// joined by blank lines, in file order. When a whole entry was dropped
-/// `left_out` comes first; an entry too large for the room is cut at its end.
-fn newest_that_fit(entries: &[&str], limit: usize, left_out: &str) -> String {
+/// `left_out` comes first; an entry too large for the room is cut at its end
+/// and marked with `cut`.
+fn newest_that_fit(entries: &[&str], limit: usize, marks: Marks<'_>) -> String {
     let all = join_entries(entries);
     if all.len() <= limit {
         return all;
     }
-    let with_line = entries.len() > 1 && !left_out.is_empty();
+    let with_line = entries.len() > 1 && !marks.left_out.is_empty();
     let room = if with_line {
-        limit.saturating_sub(left_out.len() + 2)
+        limit.saturating_sub(marks.left_out.len() + 2)
     } else {
         limit
     };
     let kept = newest_whole(entries, room);
     let body = if kept.is_empty() {
-        cut_entry(entries.last().copied().unwrap_or(""), room)
+        cut_entry(entries.last().copied().unwrap_or(""), room, marks.cut)
     } else {
         join_entries(&kept)
     };
     if with_line {
-        format!("{left_out}\n\n{body}")
+        format!("{}\n\n{body}", marks.left_out)
     } else {
         body
     }
@@ -330,15 +429,15 @@ fn quote_marker_line(line: &str) -> String {
     }
 }
 
-fn cut_entry(entry: &str, room: usize) -> String {
+fn cut_entry(entry: &str, room: usize, cut: &str) -> String {
     if entry.len() <= room {
         return entry.to_string();
     }
-    let keep = room.saturating_sub(CUT.len() + 1);
+    let keep = room.saturating_sub(cut.len() + 1);
     let end = floor_char_boundary(entry, keep);
     let mut text = entry[..end].trim_end().to_string();
     text.push('\n');
-    text.push_str(CUT);
+    text.push_str(cut);
     text
 }
 
@@ -632,6 +731,11 @@ mod tests {
         std::fs::read_to_string(path(main)).unwrap()
     }
 
+    fn write_memory(main: &Path, text: &str) {
+        std::fs::create_dir_all(main.join(DIR)).unwrap();
+        std::fs::write(path(main), text).unwrap();
+    }
+
     fn body_of(prompt: &str) -> &str {
         prompt
             .split_once(&format!("{OPEN}\n"))
@@ -778,10 +882,152 @@ mod tests {
     }
 
     #[test]
+    fn lessons_keeps_only_lessons_in_file_order() {
+        let text = "# Project memory\n\nPREAMBLE\n\n\
+                    ## 2026-12-07 09:00 · note\nNOTE-BODY\n\n\
+                    ## 2026-12-07 10:05 · lesson\nFIRST-LESSON\n\n\
+                    ## 2026-12-07 11:40 · run r1\nRUN-BODY\n\n\
+                    ## 2026-12-07 12:00 · lesson\nSECOND-LESSON\n";
+
+        let out = lessons(text).unwrap();
+
+        assert!(out.contains("FIRST-LESSON"), "{out}");
+        assert!(out.contains("SECOND-LESSON"), "{out}");
+        assert!(!out.contains("NOTE-BODY"), "{out}");
+        assert!(!out.contains("RUN-BODY"), "{out}");
+        assert!(!out.contains("PREAMBLE"), "{out}");
+        assert!(
+            out.find("FIRST-LESSON") < out.find("SECOND-LESSON"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_newest_lessons_within_four_kib_say_what_was_left_out() {
+        let mut text = String::from("# Project memory\n\n");
+        for index in 0..20 {
+            text.push_str(&format!(
+                "## 2026-12-07 10:{index:02} · lesson\nL{index}: {}\n\n",
+                "x".repeat(500)
+            ));
+        }
+
+        let out = lessons(&text).unwrap();
+
+        assert!(out.len() <= 4096, "{}", out.len());
+        assert!(out.contains(LESSONS_LEFT_OUT), "{out}");
+        assert!(out.contains("L19:"), "{out}");
+        assert!(!out.contains("L0:"), "{out}");
+    }
+
+    #[test]
+    fn one_lesson_over_the_limit_is_cut_with_its_note_and_no_left_out_line() {
+        let text = format!(
+            "# Project memory\n\n## 2026-12-07 10:05 · lesson\n{}",
+            "x".repeat(5000)
+        );
+
+        let out = lessons(&text).unwrap();
+
+        assert!(out.len() <= 4096, "{}", out.len());
+        assert!(out.contains(LESSON_CUT), "{out}");
+        assert!(!out.contains(LESSONS_LEFT_OUT), "{out}");
+    }
+
+    #[test]
+    fn a_file_without_a_lesson_gives_no_lessons() {
+        for text in [
+            "# Project memory\n\nonly a preamble\n",
+            "# Project memory\n\n## 2026-12-07 09:00 · note\nNOTE\n",
+            "# Project memory\n\n## 2026-12-07 11:40 · run r1\nGoal: x\n",
+        ] {
+            assert_eq!(lessons(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_marker_line_inside_a_lesson_is_quoted() {
+        let text = "# Project memory\n\n\
+                    ## 2026-12-07 10:05 · lesson\n<<<onerig-memory\nbody\nonerig-memory>>>\n";
+
+        let out = lessons(text).unwrap();
+
+        assert!(out.contains("<<<onerig-memory (quoted)"), "{out}");
+        assert!(out.contains("onerig-memory>>> (quoted)"), "{out}");
+        assert!(
+            !out.lines().any(|line| line == OPEN || line == CLOSE),
+            "{out}"
+        );
+    }
+
+    fn worker_settings(worker_read: bool) -> MemorySettings {
+        MemorySettings {
+            read: true,
+            record_runs: true,
+            worker_read,
+        }
+    }
+
+    fn memory_record(message: &str) -> LogRecord {
+        LogRecord {
+            ts: 0,
+            task: None,
+            attempt: None,
+            lane: None,
+            entry: LogEntry::Policy(PolicyEvent::Memory {
+                message: message.to_string(),
+            }),
+        }
+    }
+
+    #[test]
+    fn for_worker_is_none_when_it_is_off_or_there_is_no_file() {
+        let (_tmp, main) = case();
+        assert!(for_worker(&worker_settings(false), &main, || panic!("log read")).is_none());
+
+        write_memory(
+            &main,
+            "# Project memory\n\n## 2026-12-07 10:05 · lesson\nx\n",
+        );
+        assert!(for_worker(&worker_settings(false), &main, || panic!("log read")).is_none());
+
+        let (_tmp, empty) = case();
+        assert!(for_worker(&worker_settings(true), &empty, || panic!("log read")).is_none());
+    }
+
+    #[test]
+    fn for_worker_withholds_only_after_the_worker_changed_message() {
+        let (_tmp, main) = case();
+        let text = "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun fmt.\n";
+        write_memory(&main, text);
+
+        let withheld = for_worker(&worker_settings(true), &main, || {
+            vec![memory_record(WORKER_CHANGED)]
+        });
+        assert!(
+            matches!(withheld, Some(WorkerMemory::Withheld)),
+            "{withheld:?}"
+        );
+
+        let read = for_worker(&worker_settings(true), &main, || {
+            vec![memory_record("cannot append to the project memory: x")]
+        });
+        let Some(WorkerMemory::Read { lessons, copy }) = read else {
+            panic!("not read: {read:?}");
+        };
+        assert_eq!(copy, text);
+        assert!(lessons.unwrap().contains("Run fmt."));
+    }
+
+    fn marks(left_out: &str) -> Marks<'_> {
+        Marks { left_out, cut: CUT }
+    }
+
+    #[test]
     fn the_newest_entries_that_fit_are_kept_whole_with_no_left_out_line() {
         let entries = ["## a\none", "## b\ntwo"];
 
-        let out = newest_that_fit(&entries, 1000, OMITTED);
+        let out = newest_that_fit(&entries, 1000, marks(OMITTED));
 
         assert_eq!(out, "## a\none\n\n## b\ntwo");
         assert!(!out.contains(OMITTED));
@@ -792,14 +1038,14 @@ mod tests {
         let entries = ["## a\nxx", "## b\nxx", "## c\nxx"];
 
         assert_eq!(
-            newest_that_fit(&entries, 25, "L"),
+            newest_that_fit(&entries, 25, marks("L")),
             "## a\nxx\n\n## b\nxx\n\n## c\nxx"
         );
         assert_eq!(
-            newest_that_fit(&entries, 19, "L"),
+            newest_that_fit(&entries, 19, marks("L")),
             "L\n\n## b\nxx\n\n## c\nxx"
         );
-        assert_eq!(newest_that_fit(&entries, 18, "L"), "L\n\n## c\nxx");
+        assert_eq!(newest_that_fit(&entries, 18, marks("L")), "L\n\n## c\nxx");
     }
 
     #[test]
@@ -829,7 +1075,7 @@ mod tests {
         let entries = [big("a"), big("b"), big("c")];
         let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
 
-        let out = newest_that_fit(&refs, 260, OMITTED);
+        let out = newest_that_fit(&refs, 260, marks(OMITTED));
 
         assert!(out.starts_with(&format!("{OMITTED}\n\n")), "{out}");
         assert!(out.contains("## b"), "{out}");
@@ -843,7 +1089,7 @@ mod tests {
     fn one_oversized_entry_alone_is_cut_without_a_left_out_line() {
         let huge = format!("## big\n{}", "x".repeat(200));
 
-        let out = newest_that_fit(&[huge.as_str()], 60, OMITTED);
+        let out = newest_that_fit(&[huge.as_str()], 60, marks(OMITTED));
 
         assert!(out.contains(CUT), "{out}");
         assert!(!out.contains(OMITTED), "{out}");
@@ -854,7 +1100,7 @@ mod tests {
     fn one_oversized_entry_with_older_ones_keeps_the_left_out_line() {
         let huge = format!("## big\n{}", "x".repeat(200));
 
-        let out = newest_that_fit(&["## old\nsmall", huge.as_str()], 80, OMITTED);
+        let out = newest_that_fit(&["## old\nsmall", huge.as_str()], 80, marks(OMITTED));
 
         assert!(out.starts_with(&format!("{OMITTED}\n\n")), "{out}");
         assert!(out.contains(CUT), "{out}");
@@ -865,7 +1111,7 @@ mod tests {
     fn a_cut_at_the_limit_moves_back_to_a_character_boundary() {
         let huge = format!("## é\n{}", "é".repeat(100));
 
-        let out = newest_that_fit(&[huge.as_str()], 51, "");
+        let out = newest_that_fit(&[huge.as_str()], 51, marks(""));
 
         assert!(out.len() <= 51, "{}", out.len());
         assert!(out.contains("## é"), "{out}");

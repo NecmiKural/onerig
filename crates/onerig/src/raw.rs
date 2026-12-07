@@ -13,7 +13,7 @@ use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
-use onerig_core::config::{Config, HarnessKind, Lane, RawHandover};
+use onerig_core::config::{Config, HarnessKind, Lane, MemorySettings, RawHandover};
 use onerig_core::handover;
 use onerig_core::plan::Plan;
 use onerig_core::shadow::{Shadow, ShadowError};
@@ -312,11 +312,11 @@ pub fn clear_kept_session(repo: &Path, run_id: &str) {
 }
 
 /// Builds the next worker attempt's hand-over and writes it as a job would.
-pub fn prepare_run(repo: &Path, run_id: &str) -> Option<RunContext> {
+pub fn prepare_run(repo: &Path, run_id: &str, memory: &MemorySettings) -> Option<RunContext> {
     let dir = RunDir::open(repo, run_id).ok()?;
     let state = dir.read_state().ok()?;
     let plan = dir.read_plan().ok();
-    let written = next_prompt(&dir, &state, plan.as_ref());
+    let written = next_prompt(&dir, &state, plan.as_ref(), memory);
     let (prompt, handover) = match written {
         Some((prompt, path)) => (Some(prompt), Some(path)),
         None => (None, None),
@@ -331,19 +331,27 @@ pub fn prepare_run(repo: &Path, run_id: &str) -> Option<RunContext> {
 
 /// The prompt of `state`'s next attempt, written to the run's archive and the
 /// worktree note; `None` when the run has no current task.
-fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(String, PathBuf)> {
+fn next_prompt(
+    dir: &RunDir,
+    state: &State,
+    plan: Option<&Plan>,
+    memory: &MemorySettings,
+) -> Option<(String, PathBuf)> {
     let index = state.task_index?;
     let plan = plan?;
     let attempt = state.attempt.unwrap_or(0) + 1;
     let git = Git::new();
     let diff = handover::diff_for(&git, state).ok().flatten();
     let earlier = handover::earlier_tasks(&git, state, plan, || dir.read_log().unwrap_or_default());
+    let memory =
+        onerig_core::memory::for_worker(memory, &state.repo, || dir.read_log().unwrap_or_default());
     let handover = handover::build(&handover::Input {
         dir,
         state,
         plan,
         diff: diff.as_ref(),
         earlier: &earlier,
+        memory: memory.as_ref().map(onerig_core::memory::WorkerMemory::part),
         attempt,
         tell_user: true,
         show_steps: false,
@@ -847,6 +855,14 @@ mod tests {
 
     fn config(text: &str) -> Config {
         config::parse(text, true).unwrap()
+    }
+
+    fn memory_settings(worker_read: bool) -> MemorySettings {
+        MemorySettings {
+            read: true,
+            record_runs: true,
+            worker_read,
+        }
     }
 
     const LANES: &str = r#"
@@ -1571,7 +1587,7 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1").unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
 
         let prompt = run.prompt.unwrap();
         assert!(prompt.contains("# onerig task"));
@@ -1583,6 +1599,65 @@ command = ["/bin/true"]
             prompt
         );
         assert_eq!(handover.file_name().unwrap(), "handover-1-2.md");
+    }
+
+    #[test]
+    fn the_next_hand_over_holds_the_lessons_and_writes_the_memory_copy() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let memory = "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n";
+        let memory_path = onerig_core::memory::path(&worktree);
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        std::fs::write(&memory_path, memory).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        dir.write_state(&state(&worktree)).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let prompt = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .prompt
+            .unwrap();
+
+        assert!(prompt.contains("# Project lessons"), "{prompt}");
+        assert!(prompt.contains("Run cargo fmt."), "{prompt}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join(".onerig/handover/memory.md")).unwrap(),
+            memory
+        );
+    }
+
+    #[test]
+    fn worker_read_false_leaves_the_memory_out_of_the_raw_hand_over() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let memory_path = onerig_core::memory::path(&worktree);
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &memory_path,
+            "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n",
+        )
+        .unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        dir.write_state(&state(&worktree)).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let prompt = prepare_run(repo, "r1", &memory_settings(false))
+            .unwrap()
+            .prompt
+            .unwrap();
+
+        assert!(!prompt.contains("# Project lessons"), "{prompt}");
+        assert!(!worktree.join(".onerig/handover/memory.md").exists());
     }
 
     #[test]
@@ -1605,7 +1680,7 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1").unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
 
         let prompt = run.prompt.unwrap();
         assert!(prompt.contains("# Earlier tasks of this run\n"), "{prompt}");
@@ -1653,7 +1728,10 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let prompt = prepare_run(repo, "r1").unwrap().prompt.unwrap();
+        let prompt = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .prompt
+            .unwrap();
 
         assert!(prompt.contains("+++ b/a.txt"), "{prompt}");
         assert!(
@@ -1677,7 +1755,7 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1").unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
 
         assert!(run.prompt.is_some());
         assert!(!worktree.join(".onerig/handover").exists());
@@ -1705,7 +1783,7 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1").unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
 
         assert_eq!(run.handover, Some(dir.handover_path(1, 1)));
     }
@@ -1734,7 +1812,7 @@ command = ["/bin/true"]
             plain_folder: false,
             session: None,
             handover: None,
-            run: prepare_run(repo, "r1"),
+            run: prepare_run(repo, "r1", &memory_settings(true)),
         };
 
         let plan = plan(Some("work"), &context).unwrap();
@@ -1767,7 +1845,7 @@ command = ["/bin/true"]
             plain_folder: false,
             session: None,
             handover: None,
-            run: prepare_run(repo, "r1"),
+            run: prepare_run(repo, "r1", &memory_settings(true)),
         };
         let plan = plan(Some("work"), &context).unwrap();
 
