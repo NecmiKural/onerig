@@ -576,6 +576,8 @@ struct Machine<'a> {
     job_had_output: bool,
     /// One line per earlier task of the run, updated when a task commits.
     earlier: Vec<String>,
+    /// The project memory as this run's process read it, once.
+    memory: Option<memory::WorkerMemory>,
     /// Where the quota store lives, `<data home>/onerig/quota.json`.
     data_home: PathBuf,
 }
@@ -605,6 +607,9 @@ impl<'a> Machine<'a> {
         folder_lock: Option<Lock>,
     ) -> Machine<'a> {
         let earlier = earlier_lines(&git, &state, plan.as_ref(), &dir);
+        let memory = memory::for_worker(&config.memory, &state.repo, || {
+            dir.read_log().unwrap_or_default()
+        });
         let mut machine = Machine {
             config,
             git,
@@ -626,6 +631,7 @@ impl<'a> Machine<'a> {
             job_steps: Vec::new(),
             job_had_output: false,
             earlier,
+            memory,
             data_home: env.data_home.to_path_buf(),
         };
         machine.log_probes();

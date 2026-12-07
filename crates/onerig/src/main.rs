@@ -474,19 +474,7 @@ fn run_raw(
     lane: Option<&str>,
     copass: bool,
 ) -> anyhow::Result<ExitCode> {
-    let git = Git::new();
-    let (repo, is_git) = git.workspace(cwd)?;
-    if is_git {
-        git.preflight(&repo)?;
-    }
-    let state = if is_git {
-        onerig_core::store::latest_run(&repo)?
-    } else {
-        onerig_core::store::latest_plain_run(&repo)?
-    };
-    let run = state
-        .as_ref()
-        .and_then(|state| raw::prepare_run(&repo, &state.run_id));
+    let (repo, is_git, run) = raw_run_of(config, cwd)?;
     let context = raw::RawContext {
         config,
         data_home: data,
@@ -503,6 +491,33 @@ fn run_raw(
     }
     let code = raw::run_attached(&session.plan)?;
     session.clear_kept_session();
+    print_raw_end(&session, code);
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+/// The workspace, whether it is a git repository, and its paused run's hand-over.
+fn raw_run_of(
+    config: &Config,
+    cwd: &Path,
+) -> anyhow::Result<(PathBuf, bool, Option<raw::RunContext>)> {
+    let git = Git::new();
+    let (repo, is_git) = git.workspace(cwd)?;
+    if is_git {
+        git.preflight(&repo)?;
+    }
+    let state = if is_git {
+        onerig_core::store::latest_run(&repo)?
+    } else {
+        onerig_core::store::latest_plain_run(&repo)?
+    };
+    let run = state
+        .as_ref()
+        .and_then(|state| raw::prepare_run(&repo, &state.run_id, &config.memory));
+    Ok((repo, is_git, run))
+}
+
+/// Prints where the raw session came back from and the files it changed.
+fn print_raw_end(session: &raw::RawRun, code: i32) {
     let changed = session.changed_files();
     match session.plan.handover {
         raw::Handover::Onerig => println!(
@@ -514,7 +529,6 @@ fn run_raw(
         }
     }
     changed.iter().for_each(|line| println!("  {line}"));
-    Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
 fn run_session(
@@ -1319,6 +1333,10 @@ model = "deepseek-flash"
         assert_eq!(code, ExitCode::from(3));
         let passed = std::fs::read_to_string(&marker).unwrap();
         assert!(passed.contains("no run is in progress"), "{passed}");
+
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let code = run_raw(&config, &cwd, data.path(), None, false).unwrap();
+        assert_eq!(code, ExitCode::from(0));
     }
 
     #[cfg(unix)]

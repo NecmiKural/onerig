@@ -26,13 +26,15 @@ pub struct Config {
     pub lanes: BTreeMap<String, Lane>,
 }
 
-/// What the project memory does (build step 16); both default on.
+/// What the project memory does (build step 16); all default on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemorySettings {
     /// Give the planner the memory's preamble and newest entries.
     pub read: bool,
     /// Append one entry when a run ends `done`.
     pub record_runs: bool,
+    /// Give workers the lessons and a copy of the memory.
+    pub worker_read: bool,
 }
 
 /// How the interactive screen behaves (design section 6.10).
@@ -381,6 +383,32 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
     let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
     let run = run_settings(&raw.run)?;
     let policy = policy_settings(&raw.policy)?;
+    let lanes_roles = lanes_roles_profiles(&raw, allow_fake)?;
+    let config = Config {
+        run,
+        policy,
+        ui: UiSettings {
+            mouse: raw.ui.mouse.unwrap_or(true),
+        },
+        memory: memory_settings(&raw.memory),
+        raw: raw_settings(&raw.raw)?,
+        roles: lanes_roles.roles,
+        profiles: lanes_roles.profiles,
+        lanes: lanes_roles.lanes,
+    };
+    check_profiles(&config)?;
+    Ok(config)
+}
+
+/// The lanes of a configuration, the roles, and the profiles over those lanes.
+struct LanesRoles {
+    lanes: BTreeMap<String, Lane>,
+    roles: Roles,
+    profiles: BTreeMap<String, Roles>,
+}
+
+/// Builds the lanes, the roles and the profiles checked against those lanes.
+fn lanes_roles_profiles(raw: &RawConfig, allow_fake: bool) -> Result<LanesRoles, ConfigError> {
     let lanes = raw
         .lanes
         .iter()
@@ -395,23 +423,22 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
             Ok((name.clone(), roles_from(raw, &lanes, &key)?))
         })
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
-    let config = Config {
-        run,
-        policy,
-        ui: UiSettings {
-            mouse: raw.ui.mouse.unwrap_or(true),
-        },
-        memory: MemorySettings {
-            read: raw.memory.read.unwrap_or(true),
-            record_runs: raw.memory.record_runs.unwrap_or(true),
-        },
-        raw: raw_settings(&raw.raw)?,
+    Ok(LanesRoles {
+        lanes,
         roles,
         profiles,
-        lanes,
-    };
-    check_profiles(&config)?;
-    Ok(config)
+    })
+}
+
+/// The memory settings, with worker reads following the planner's by default
+/// and the owner able to give workers the memory while the planner has none.
+fn memory_settings(raw: &RawMemory) -> MemorySettings {
+    let read = raw.read.unwrap_or(true);
+    MemorySettings {
+        read,
+        record_runs: raw.record_runs.unwrap_or(true),
+        worker_read: raw.worker_read.unwrap_or(read),
+    }
 }
 
 #[derive(Deserialize)]
@@ -462,6 +489,7 @@ struct RawUi {
 struct RawMemory {
     read: Option<bool>,
     record_runs: Option<bool>,
+    worker_read: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1391,10 +1419,15 @@ pub fn to_toml(config: &Config) -> String {
             routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
         },
         ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
-        memory: (!config.memory.read || !config.memory.record_runs).then_some(OutMemory {
-            read: (!config.memory.read).then_some(false),
-            record_runs: (!config.memory.record_runs).then_some(false),
-        }),
+        memory: (!config.memory.read
+            || !config.memory.record_runs
+            || config.memory.worker_read != config.memory.read)
+            .then_some(OutMemory {
+                read: (!config.memory.read).then_some(false),
+                record_runs: (!config.memory.record_runs).then_some(false),
+                worker_read: (config.memory.worker_read != config.memory.read)
+                    .then_some(config.memory.worker_read),
+            }),
         raw: (config.raw.handover != RawHandover::Onerig).then_some(OutRaw {
             handover: config.raw.handover,
         }),
@@ -1524,6 +1557,8 @@ struct OutMemory {
     read: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     record_runs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_read: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1804,7 +1839,48 @@ model = "deepseek-flash"
 
         assert!(config.memory.read);
         assert!(config.memory.record_runs);
+        assert!(config.memory.worker_read);
         assert!(!to_toml(&config).contains("[memory]"));
+    }
+
+    #[test]
+    fn worker_read_follows_read_unless_it_is_given() {
+        let alone = parse(BASE, false).unwrap();
+        assert!(alone.memory.worker_read);
+
+        let read_off = parse(&with("\n[memory]\nread = false"), false).unwrap();
+        assert!(!read_off.memory.read);
+        assert!(!read_off.memory.worker_read);
+
+        let workers_only =
+            parse(&with("\n[memory]\nread = false\nworker_read = true"), false).unwrap();
+        assert!(!workers_only.memory.read);
+        assert!(workers_only.memory.worker_read);
+    }
+
+    #[test]
+    fn worker_read_false_alone_writes_the_memory_section() {
+        let config = parse(&with("\n[memory]\nworker_read = false"), false).unwrap();
+
+        assert!(config.memory.read);
+        assert!(config.memory.record_runs);
+        assert!(!config.memory.worker_read);
+        let text = to_toml(&config);
+        assert!(text.contains("[memory]"), "{text}");
+        assert!(text.contains("worker_read = false"), "{text}");
+        assert!(!text.contains("\nread = false"), "{text}");
+        assert!(!text.contains("record_runs"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), config);
+    }
+
+    #[test]
+    fn worker_read_true_with_read_false_is_written() {
+        let config = parse(&with("\n[memory]\nread = false\nworker_read = true"), false).unwrap();
+
+        let text = to_toml(&config);
+        assert!(text.contains("read = false"), "{text}");
+        assert!(text.contains("worker_read = true"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), config);
     }
 
     #[test]

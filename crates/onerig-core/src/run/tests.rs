@@ -3308,7 +3308,7 @@ fn prompts_of(f: &Fixture, role: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_planner_reads_the_memory_from_the_main_folder_and_workers_do_not() {
+fn the_planner_and_workers_read_the_memory_and_reviewers_do_not() {
     let f = fixture(
         r#"["w1"]"#,
         5,
@@ -3323,31 +3323,40 @@ fn the_planner_reads_the_memory_from_the_main_folder_and_workers_do_not() {
     assert_eq!(planners.len(), 1);
     assert!(planners[0].contains("MARKER-PREAMBLE"), "{}", planners[0]);
     assert!(planners[0].contains("<<<onerig-memory"));
-    assert!(
-        !finished.state.worktree.join(".onerig/memory.md").exists(),
-        "the worktree should not carry the main folder's memory"
-    );
-    for role in ["worker", "reviewer"] {
+    for prompt in prompts_of(&f, "worker") {
+        assert!(prompt.contains("# Project lessons"), "{prompt}");
+        assert!(
+            prompt.contains("The owner has written no lessons for workers."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
+    }
+    for role in ["reviewer"] {
         for prompt in prompts_of(&f, role) {
             assert!(!prompt.contains("MARKER-PREAMBLE"), "{role}: {prompt}");
+            assert!(!prompt.contains("# Project lessons"), "{role}: {prompt}");
         }
     }
 }
 
 #[test]
-fn memory_read_false_gives_the_planner_no_memory() {
+fn memory_read_false_gives_the_planner_and_the_workers_no_memory() {
     let mut f = fixture(
         r#"["w1"]"#,
         5,
         vec![plan(1), work("w1", "a.txt"), approve()],
     );
     f.config.memory.read = false;
+    f.config.memory.worker_read = false;
     write_memory(&f.main, "# Project memory\n\nMARKER-PREAMBLE\n");
 
     assert_eq!(f.start().exit, Exit::Done);
 
     let planners = prompts_of(&f, "planner");
     assert!(!planners[0].contains("MARKER-PREAMBLE"), "{}", planners[0]);
+    for prompt in prompts_of(&f, "worker") {
+        assert!(!prompt.contains("# Project lessons"), "{prompt}");
+    }
 }
 
 #[test]
@@ -3520,6 +3529,228 @@ fn a_plain_folder_worker_that_edits_the_memory_is_reported() {
     );
     let text = std::fs::read_to_string(memory::path(&finished.state.repo)).unwrap();
     assert!(text.contains("worker wrote this"), "{text}");
+}
+
+#[test]
+fn a_worker_gets_the_lessons_and_the_copy_but_not_the_run_entries() {
+    let f = fixture(r#"["w1"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+    let memory_text = "# Project memory\n\nPREAMBLE\n\n\
+                       ## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n\n\
+                       ## 2026-12-07 11:40 · run r0\nGoal: old work\n";
+    write_memory(&f.main, memory_text);
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let jobs = f.worker_jobs();
+    let prompt = jobs[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("# Project lessons"), "{prompt}");
+    assert!(prompt.contains("Run cargo fmt."), "{prompt}");
+    assert!(!prompt.contains("Goal: old work"), "{prompt}");
+    let copy = finished.state.worktree.join(".onerig/handover/memory.md");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), memory_text);
+    assert!(
+        f.handover(&finished, 1, 2).contains("Run cargo fmt."),
+        "the next hand-over keeps the lessons"
+    );
+}
+
+#[test]
+fn worker_read_false_gives_the_workers_neither_the_part_nor_the_copy() {
+    let mut f = fixture(r#"["w1"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+    f.config.memory.worker_read = false;
+    write_memory(
+        &f.main,
+        "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n",
+    );
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let prompt = f.worker_jobs()[0]["prompt"].as_str().unwrap().to_string();
+    assert!(!prompt.contains("# Project lessons"), "{prompt}");
+    assert!(
+        !finished
+            .state
+            .worktree
+            .join(".onerig/handover/memory.md")
+            .exists()
+    );
+}
+
+#[test]
+fn no_memory_file_gives_the_workers_neither_the_part_nor_the_copy() {
+    let f = fixture(r#"["w1"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let prompt = f.worker_jobs()[0]["prompt"].as_str().unwrap().to_string();
+    assert!(!prompt.contains("# Project lessons"), "{prompt}");
+    assert!(
+        !finished
+            .state
+            .worktree
+            .join(".onerig/handover/memory.md")
+            .exists()
+    );
+}
+
+#[test]
+fn a_cold_retry_after_a_lost_session_keeps_the_lessons() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            fail("w1", "unknown"),
+            work_session("w1", "b.txt", "ses_two"),
+            approve(),
+        ],
+    );
+    write_memory(
+        &f.main,
+        "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n",
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    let cold = jobs[2]["prompt"].as_str().unwrap();
+    assert!(cold.contains("# Project lessons"), "{cold}");
+    assert!(cold.contains("Run cargo fmt."), "{cold}");
+}
+
+#[test]
+fn after_approval_the_memory_copy_is_gone_and_never_committed() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    write_memory(
+        &f.main,
+        "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n",
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let worktree = &finished.state.worktree;
+    assert!(!worktree.join(".onerig/handover/memory.md").exists());
+    assert!(!worktree.join(".onerig/handover").exists());
+    let shown = f.git.must(
+        &f.main,
+        &["show", "--name-only", "--format=", &finished.state.branch],
+    );
+    let names: Vec<&str> = shown.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(names, ["a.txt"]);
+}
+
+#[test]
+fn a_plain_folder_worker_that_writes_a_lesson_is_reported_and_later_hand_overs_keep_the_old_copy() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            json!({ "lane": "w1",
+                    "writes": [["a.txt", "content\n"],
+                               [".onerig/memory.md",
+                                "# Project memory\n\n## 2026-12-07 10:05 · lesson\nPLANTED LESSON\n"]],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            approve(),
+            fail("w1", "quota"),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(plain_dir.join(".onerig")).unwrap();
+    let memory_text = "# Project memory\n\n## 2026-12-07 09:00 · lesson\nORIGINAL LESSON\n";
+    std::fs::write(plain_dir.join(".onerig/memory.md"), memory_text).unwrap();
+
+    let (result, records) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.entry,
+            LogEntry::Policy(PolicyEvent::Memory { message })
+                if message == memory::WORKER_CHANGED
+        )),
+        "{records:?}"
+    );
+    let dir = RunDir::open(&finished.state.repo, &finished.run_id).unwrap();
+    let task2 = std::fs::read_to_string(dir.handover_path(2, 1)).unwrap();
+    assert!(!task2.contains("PLANTED LESSON"), "{task2}");
+    assert!(task2.contains("ORIGINAL LESSON"), "{task2}");
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join(".onerig/handover/memory.md")).unwrap(),
+        memory_text
+    );
+
+    let (result, _) = f.go_plain(Call::Resume(None), &plain_dir);
+    let second = result.unwrap();
+
+    let dir = RunDir::open(&second.state.repo, &second.run_id).unwrap();
+    let withheld = std::fs::read_to_string(dir.handover_path(2, 2)).unwrap();
+    assert!(
+        withheld.contains(
+            "Left out: a worker of this run changed .onerig/memory.md; the owner has been told."
+        ),
+        "{withheld}"
+    );
+    assert!(!withheld.contains("PLANTED LESSON"), "{withheld}");
+}
+
+#[test]
+fn a_git_run_worker_that_changes_the_main_memory_is_reported() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "hang": true,
+                    "writes": [["half.txt", "x\n"]] }),
+        ],
+    );
+    write_memory(
+        &f.main,
+        "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun cargo fmt.\n",
+    );
+    let main = f.main.clone();
+    let trigger = f
+        .data
+        .join("onerig/worktrees/shop")
+        .join(crate::store::run_id(NOW, 7))
+        .join("half.txt");
+    let stop = f.stop.clone();
+    let watcher = thread::spawn(move || {
+        while !trigger.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        write_memory(&main, "# Project memory\n\nworker wrote this\n");
+        stop.stop();
+    });
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    watcher.join().unwrap();
+
+    assert_eq!(paused(&result.unwrap()).reason, PauseReason::Interrupted);
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.entry,
+            LogEntry::Policy(PolicyEvent::Memory { message })
+                if message == memory::WORKER_CHANGED
+        )),
+        "{records:?}"
+    );
 }
 
 const INLINE_CUT: &str = "[cut at 16 KiB: the whole diff is in .onerig/handover/diff.patch]";
