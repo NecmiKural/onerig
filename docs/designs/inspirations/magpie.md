@@ -101,7 +101,9 @@ that speaks model APIs.
   Keychain) to find subscriptions: onerig never reads credential stores.
 - **Offering a Claude subscription as an API to other agents**: the same
   vendor-terms risk as the `agy` direct and M365 lanes, without an owner's
-  need.
+  need. (The owner asked for it on 2026-12-07, through the
+  official CLIs rather than their sign-ins: step 45,
+  `docs/designs/provider/concepts_brief.md`.)
 - **Daily usage reports** to the project: onerig sends nothing about its user.
 - **Masking secrets in prompts**: it needs to sit between agent and vendor; a
   gateway lane through magpie with masking on gives it.
