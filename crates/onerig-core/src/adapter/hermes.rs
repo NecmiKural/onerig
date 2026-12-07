@@ -216,17 +216,18 @@ fn result_events(result: &Value) -> Vec<HarnessEvent> {
         .collect()
 }
 
-/// Hermes's `input` counts the cache reads too, but `cost_micros` prices
-/// input and cache_read separately, so the cached tokens are moved out.
+/// Hermes's `input` is the whole prompt, cache reads and writes included,
+/// but `cost_micros` prices those separately, so they are moved out.
 fn result_usage(tokens: &Value) -> Option<HarnessEvent> {
     tokens.as_object()?;
     let input = tokens["input"].as_u64().unwrap_or(0);
     let cache_read = tokens["cache_read"].as_u64().unwrap_or(0);
+    let cache_write = tokens["cache_write"].as_u64().unwrap_or(0);
     Some(HarnessEvent::Usage(Usage {
-        input: input.saturating_sub(cache_read),
+        input: input.saturating_sub(cache_read.saturating_add(cache_write)),
         output: tokens["output"].as_u64().unwrap_or(0),
         cache_read,
-        cache_write: tokens["cache_write"].as_u64().unwrap_or(0),
+        cache_write,
         cost_micros: None,
     }))
 }
@@ -578,6 +579,23 @@ mod tests {
                 input: 0,
                 cache_read: 30,
                 ..Usage::default()
+            })]
+        );
+    }
+
+    #[test]
+    fn the_input_count_leaves_out_both_cache_reads_and_cache_writes() {
+        // Upstream's `input` is `session_prompt_tokens`: input + cache_read + cache_write.
+        assert_eq!(
+            hermes().parse(
+                r#"{"type":"result","tokens":{"input":100,"output":7,"cache_read":30,"cache_write":20}}"#
+            ),
+            [HarnessEvent::Usage(Usage {
+                input: 50,
+                output: 7,
+                cache_read: 30,
+                cache_write: 20,
+                cost_micros: None,
             })]
         );
     }
