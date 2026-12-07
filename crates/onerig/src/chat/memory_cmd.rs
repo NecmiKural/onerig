@@ -4,11 +4,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use onerig_core::memory;
+use onerig_core::memory::{self, EntryKind};
 
 use super::Tab;
 
-/// `/memory`: the file's path, size and last entry.
+/// `/memory`: the file's path, size, lesson count and last entry.
 pub(super) fn show(tab: &mut Tab) {
     let path = memory::path(&tab.main_repo);
     match std::fs::read_to_string(&path) {
@@ -18,6 +18,7 @@ pub(super) fn show(tab: &mut Tab) {
                 path.display(),
                 text.len()
             ));
+            tab.chat.push_system(&memory::lessons_line(&text));
             match memory::last_entry(&text) {
                 Some(entry) => {
                     tab.chat.push_system("last entry:");
@@ -37,16 +38,16 @@ pub(super) fn show(tab: &mut Tab) {
     }
 }
 
-/// `/memory add <text>`: one note entry of its own.
-pub(super) fn add(tab: &mut Tab, text: &str) {
+/// `/memory add <text>` or `/memory lesson <text>`: one entry of its own.
+pub(super) fn add(tab: &mut Tab, kind: EntryKind, text: &str) {
     let path = memory::path(&tab.main_repo);
-    match memory::append(&tab.main_repo, &memory::note_entry(text)) {
+    match memory::append(&tab.main_repo, &memory::entry(kind, text)) {
         Ok(()) => tab
             .chat
-            .push_system(&format!("note added to {}", path.display())),
+            .push_system(&format!("{} added to {}", kind.noun(), path.display())),
         Err(error) => tab
             .chat
-            .push_system(&format!("cannot add the note: {error}")),
+            .push_system(&format!("cannot add the {}: {error}", kind.noun())),
     }
 }
 

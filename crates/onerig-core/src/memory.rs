@@ -4,9 +4,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::plan::{Plan, VerdictKind};
+use crate::plan::{Issue, Plan, VerdictKind};
 use crate::store::{self, LogEntry, LogRecord, State, StateEvent};
 use crate::worktree::Git;
 
@@ -20,7 +19,8 @@ const HEADER: &str = "\
 
 Written by the owner and by onerig. Everything above the first `##` heading
 is the owner's preamble: lasting notes about this project. onerig appends
-entries below and never rewrites the file.
+entries below and never rewrites the file. Entries whose heading ends in
+\"· lesson\" (written with /memory lesson) also go to workers.
 ";
 
 /// The most bytes the preamble may take in a planner prompt.
@@ -29,6 +29,10 @@ const PREAMBLE_LIMIT: usize = 4 * 1024;
 const READ_LIMIT: usize = 12 * 1024;
 const OMITTED: &str = "[older entries left out]";
 const CUT: &str = "[entry cut: it is longer than the room left]";
+/// The most review lines one task shows.
+const TASK_NOTE_LIMIT: usize = 3;
+/// The most review lines one run entry shows in all.
+const RUN_NOTE_LIMIT: usize = 10;
 const OPEN: &str = "<<<onerig-memory";
 const CLOSE: &str = "onerig-memory>>>";
 const PROMPT_HEADER: &str = "\
@@ -120,19 +124,66 @@ fn ends_with_newline(path: &Path) -> Result<bool, MemoryError> {
     Ok(byte[0] == b'\n')
 }
 
-/// A note entry of its own: `## <local time> · note` and the owner's text.
-pub fn note_entry(text: &str) -> String {
+/// What an entry is for: the planner and the owner read notes, workers also
+/// get the lessons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Note,
+    Lesson,
+}
+
+impl EntryKind {
+    /// The word in the entry's heading and in the chat's messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            EntryKind::Note => "note",
+            EntryKind::Lesson => "lesson",
+        }
+    }
+}
+
+/// An entry of its own: `## <local time> · note` or `· lesson`, and the text.
+pub fn entry(kind: EntryKind, text: &str) -> String {
     format!(
-        "## {} · note\n{}",
-        store::local_time_text(now_ms()),
+        "## {} · {}\n{}",
+        store::local_time_text(crate::quota::now_ms()),
+        kind.noun(),
         text.trim_end_matches(['\n', '\r'])
     )
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+/// True when the entry's heading, without trailing white space, ends in
+/// ` · lesson`.
+pub fn is_lesson(entry: &str) -> bool {
+    entry
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '\t', '\r'])
+        .ends_with(" · lesson")
+}
+
+/// The number of lesson entries in the whole file and their bytes.
+pub fn lesson_count(text: &str) -> (usize, usize) {
+    let Some(start) = first_heading(text) else {
+        return (0, 0);
+    };
+    entries(text, start)
+        .into_iter()
+        .filter(|entry| is_lesson(entry))
+        .fold((0, 0), |(count, bytes), entry| {
+            (count + 1, bytes + entry.len())
+        })
+}
+
+/// `1 lesson goes to workers (B bytes)`, for `/memory`.
+pub fn lessons_line(text: &str) -> String {
+    let (count, bytes) = lesson_count(text);
+    let verb = if count == 1 { "goes" } else { "go" };
+    format!(
+        "{} {verb} to workers ({bytes} bytes)",
+        count_text(count, "lesson")
+    )
 }
 
 /// The whole file, or `None` when it is missing, unreadable or empty.
@@ -161,6 +212,7 @@ pub fn read_for_prompt(text: &str) -> Option<String> {
     if body.is_empty() {
         return None;
     }
+    let body = quote_markers(body);
     Some(format!("{PROMPT_HEADER}\n{OPEN}\n{body}\n{CLOSE}"))
 }
 
@@ -182,57 +234,100 @@ fn heading_starts(text: &str, start: usize) -> Vec<usize> {
     starts
 }
 
-fn with_entries(text: &str, start: usize) -> String {
+/// The entries of a file, each trimmed at its end.
+fn entries(text: &str, start: usize) -> Vec<&str> {
     let starts = heading_starts(text, start);
-    let mut preamble = text[..start].trim_end();
-    if preamble.len() > PREAMBLE_LIMIT {
-        preamble = &preamble[..floor_char_boundary(preamble, PREAMBLE_LIMIT)];
-    }
-    let entries: Vec<&str> = starts
+    starts
         .iter()
         .enumerate()
         .map(|(index, &at)| {
             let end = starts.get(index + 1).copied().unwrap_or(text.len());
             text[at..end].trim_end()
         })
-        .collect();
-    let all_len = preamble.len() + entries.iter().map(|entry| entry.len() + 2).sum::<usize>();
-    if all_len <= READ_LIMIT {
-        return compose(preamble, false, &entries, None);
-    }
-    let budget = READ_LIMIT.saturating_sub(preamble.len() + OMITTED.len() + 2);
-    let mut kept: Vec<&str> = Vec::new();
-    let mut used = 0usize;
-    let mut cut = None;
-    for entry in entries.iter().rev() {
-        if used + entry.len() + 2 <= budget {
-            used += entry.len() + 2;
-            kept.push(entry);
-        } else if kept.is_empty() {
-            cut = Some(cut_entry(entry, budget.saturating_sub(2)));
-            break;
-        } else {
-            break;
-        }
-    }
-    kept.reverse();
-    let omitted = kept.len() < entries.len();
-    compose(preamble, omitted, &kept, cut.as_deref())
+        .collect()
 }
 
-fn compose(preamble: &str, omitted: bool, entries: &[&str], cut: Option<&str>) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !preamble.is_empty() {
-        parts.push(preamble);
+fn with_entries(text: &str, start: usize) -> String {
+    let preamble = text[..start].trim_end();
+    let preamble = &preamble[..floor_char_boundary(preamble, PREAMBLE_LIMIT)];
+    let room = READ_LIMIT.saturating_sub(preamble.len() + 2);
+    let body = newest_that_fit(&entries(text, start), room, OMITTED);
+    compose(preamble, &body)
+}
+
+fn compose(preamble: &str, body: &str) -> String {
+    match (preamble.is_empty(), body.is_empty()) {
+        (true, _) => body.to_string(),
+        (false, true) => preamble.to_string(),
+        (false, false) => format!("{preamble}\n\n{body}"),
     }
-    if omitted {
-        parts.push(OMITTED);
+}
+
+/// The newest entries, last in the slice, that fit whole in `limit` bytes when
+/// joined by blank lines, in file order. When a whole entry was dropped
+/// `left_out` comes first; an entry too large for the room is cut at its end.
+fn newest_that_fit(entries: &[&str], limit: usize, left_out: &str) -> String {
+    let all = join_entries(entries);
+    if all.len() <= limit {
+        return all;
     }
-    parts.extend(entries.iter().copied());
-    if let Some(cut) = cut {
-        parts.push(cut);
+    let with_line = entries.len() > 1 && !left_out.is_empty();
+    let room = if with_line {
+        limit.saturating_sub(left_out.len() + 2)
+    } else {
+        limit
+    };
+    let kept = newest_whole(entries, room);
+    let body = if kept.is_empty() {
+        cut_entry(entries.last().copied().unwrap_or(""), room)
+    } else {
+        join_entries(&kept)
+    };
+    if with_line {
+        format!("{left_out}\n\n{body}")
+    } else {
+        body
     }
-    parts.join("\n\n")
+}
+
+fn join_entries(entries: &[&str]) -> String {
+    entries.join("\n\n")
+}
+
+/// The newest entries that fit whole in `room` bytes, in file order. Each
+/// entry is counted with the blank line before it, which the first has not,
+/// hence the room's two extra bytes.
+fn newest_whole<'a>(entries: &[&'a str], room: usize) -> Vec<&'a str> {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for entry in entries.iter().rev() {
+        used += entry.len() + 2;
+        if used > room + 2 {
+            break;
+        }
+        kept.push(*entry);
+    }
+    kept.reverse();
+    kept
+}
+
+/// Writes a line that is exactly a marker as `<marker> (quoted)`, so the file
+/// cannot close the block.
+pub(crate) fn quote_markers(text: &str) -> String {
+    text.split_inclusive('\n').map(quote_marker_line).collect()
+}
+
+fn quote_marker_line(line: &str) -> String {
+    let (content, newline) = match line.strip_suffix('\n') {
+        Some(content) => (content, "\n"),
+        None => (line, ""),
+    };
+    let marker = content.trim_end_matches([' ', '\t', '\r']);
+    if marker == OPEN || marker == CLOSE {
+        format!("{marker} (quoted){newline}")
+    } else {
+        line.to_string()
+    }
 }
 
 fn cut_entry(entry: &str, room: usize) -> String {
@@ -282,6 +377,7 @@ pub fn run_entry(git: &Git, state: &State, plan: &Plan, log: &[LogRecord], at_ms
         state.run_id,
         one_line(&state.goal)
     );
+    let mut shown = 0;
     for (index, task) in plan.tasks.iter().enumerate() {
         let number = index + 1;
         out.push('\n');
@@ -291,12 +387,74 @@ pub fn run_entry(git: &Git, state: &State, plan: &Plan, log: &[LogRecord], at_ms
             highest_attempt(log, number),
             revise_count(log, number),
         ));
+        append_notes(&mut out, &review_notes(log, number), &mut shown);
         if let Some((command, passed)) = last_check(log, number) {
             let word = if passed { "passed" } else { "failed" };
             out.push_str(&format!("\n- check: {command} {word}"));
         }
     }
     out
+}
+
+/// The issues of the reviews that asked for changes and the failed checks of
+/// one task, in log order, each ready with its two leading spaces.
+fn review_notes(log: &[LogRecord], task: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    for record in log.iter().filter(|record| record.task == Some(task)) {
+        match &record.entry {
+            LogEntry::State(StateEvent::Verdict {
+                verdict: VerdictKind::Revise,
+                issues,
+                ..
+            }) => notes.extend(issues.iter().map(revise_note)),
+            LogEntry::State(StateEvent::Check {
+                command,
+                passed: false,
+                exit_code,
+                ..
+            }) => notes.push(check_failed_note(command, *exit_code)),
+            _ => {}
+        }
+    }
+    notes
+}
+
+fn revise_note(issue: &Issue) -> String {
+    let note = one_line(&issue.note);
+    let file = one_line(&issue.file);
+    if file.is_empty() {
+        nested_note(&format!("revise: {note}"))
+    } else {
+        nested_note(&format!("revise: {file}: {note}"))
+    }
+}
+
+fn check_failed_note(command: &str, exit_code: Option<i32>) -> String {
+    let command = one_line(command);
+    let text = match exit_code {
+        Some(code) => format!("check failed: {command} (exited {code})"),
+        None => format!("check failed: {command} (timed out or exited without a code)"),
+    };
+    nested_note(&text)
+}
+
+/// One nested line, cut with the hand-over's step-line rule.
+fn nested_note(text: &str) -> String {
+    crate::prompt::cut_step(&format!("  - {text}"))
+}
+
+/// Appends the first notes that still fit, then one `(+N more)` line.
+fn append_notes(out: &mut String, notes: &[String], shown: &mut usize) {
+    let room = RUN_NOTE_LIMIT.saturating_sub(*shown).min(TASK_NOTE_LIMIT);
+    let take = notes.len().min(room);
+    for note in &notes[..take] {
+        out.push('\n');
+        out.push_str(note);
+    }
+    *shown += take;
+    if notes.len() > take {
+        out.push_str(&format!("\n  - (+{} more)", notes.len() - take));
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -557,13 +715,162 @@ mod tests {
     fn a_note_is_its_own_entry() {
         let (_tmp, main) = case();
 
-        let note = note_entry("buy milk");
+        let note = entry(EntryKind::Note, "buy milk");
         append(&main, &note).unwrap();
 
         assert!(note.starts_with("## "), "{note}");
         let rest = note.strip_prefix("## ").unwrap();
         assert!(rest.contains(" · note\nbuy milk"), "{note}");
         assert!(text_of(&main).ends_with(&format!("{note}\n")));
+    }
+
+    #[test]
+    fn an_entry_is_its_own_heading_for_both_kinds() {
+        let note = entry(EntryKind::Note, "buy milk\n");
+        let lesson = entry(EntryKind::Lesson, "run cargo fmt");
+
+        let heading = |text: &str| text.lines().next().unwrap().to_string();
+        assert!(heading(&note).ends_with(" · note"), "{note}");
+        assert!(note.ends_with("\nbuy milk"), "{note}");
+        assert!(heading(&lesson).ends_with(" · lesson"), "{lesson}");
+        assert!(lesson.ends_with("\nrun cargo fmt"), "{lesson}");
+    }
+
+    #[test]
+    fn only_a_heading_that_ends_in_the_lesson_word_counts() {
+        assert!(is_lesson("## 2026-12-07 10:05 · lesson"));
+        assert!(is_lesson("## 2026-12-07 10:05 · lesson   \nbody"));
+        assert!(is_lesson("## 2026-12-07 10:05 · lesson\r\nbody"));
+        assert!(!is_lesson("## 2026-12-07 10:05 · lessons"));
+        assert!(!is_lesson("## lesson: x"));
+        assert!(!is_lesson(
+            "## 2026-12-07 10:05 · note\na lesson in the body"
+        ));
+        assert!(!is_lesson(
+            "## 2026-12-07 11:40 · run 20261207-113000-0007\nGoal: x"
+        ));
+    }
+
+    #[test]
+    fn lessons_are_counted_among_notes_and_run_entries() {
+        let text = "# Project memory\n\nPREAMBLE\n\n\
+                    ## 2026-12-07 09:00 · note\nnote one\n\n\
+                    ## 2026-12-07 10:05 · lesson\nRun fmt.\n\n\
+                    ## 2026-12-07 11:40 · run r1\nGoal: x\n\n\
+                    ## 2026-12-07 12:00 · lesson\nSecond.\n";
+
+        let (count, bytes) = lesson_count(text);
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            bytes,
+            "## 2026-12-07 10:05 · lesson\nRun fmt.".len()
+                + "## 2026-12-07 12:00 · lesson\nSecond.".len()
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_heading_has_no_lessons() {
+        assert_eq!(
+            lesson_count("# Project memory\n\nonly a preamble\n"),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn the_newest_entries_that_fit_are_kept_whole_with_no_left_out_line() {
+        let entries = ["## a\none", "## b\ntwo"];
+
+        let out = newest_that_fit(&entries, 1000, OMITTED);
+
+        assert_eq!(out, "## a\none\n\n## b\ntwo");
+        assert!(!out.contains(OMITTED));
+    }
+
+    #[test]
+    fn whole_entries_fill_the_room_to_the_last_byte() {
+        let entries = ["## a\nxx", "## b\nxx", "## c\nxx"];
+
+        assert_eq!(
+            newest_that_fit(&entries, 25, "L"),
+            "## a\nxx\n\n## b\nxx\n\n## c\nxx"
+        );
+        assert_eq!(
+            newest_that_fit(&entries, 19, "L"),
+            "L\n\n## b\nxx\n\n## c\nxx"
+        );
+        assert_eq!(newest_that_fit(&entries, 18, "L"), "L\n\n## c\nxx");
+    }
+
+    #[test]
+    fn the_lessons_line_counts_lessons_and_their_bytes() {
+        let one = "# Project memory\n\n## 2026-12-07 10:05 · lesson\nRun fmt.\n";
+        let two = format!("{one}\n## 2026-12-07 10:06 · lesson\nAgain.\n");
+        let bytes = "## 2026-12-07 10:05 · lesson\nRun fmt.".len();
+
+        assert_eq!(
+            lessons_line("# Project memory\n"),
+            "0 lessons go to workers (0 bytes)"
+        );
+        assert_eq!(
+            lessons_line(one),
+            format!("1 lesson goes to workers ({bytes} bytes)")
+        );
+        assert!(
+            lessons_line(&two).starts_with("2 lessons go to workers ("),
+            "{}",
+            lessons_line(&two)
+        );
+    }
+
+    #[test]
+    fn older_entries_are_dropped_behind_a_left_out_line() {
+        let big = |name: &str| format!("## {name}\n{}", "x".repeat(100));
+        let entries = [big("a"), big("b"), big("c")];
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+
+        let out = newest_that_fit(&refs, 260, OMITTED);
+
+        assert!(out.starts_with(&format!("{OMITTED}\n\n")), "{out}");
+        assert!(out.contains("## b"), "{out}");
+        assert!(out.contains("## c"), "{out}");
+        assert!(!out.contains("## a"), "{out}");
+        assert!(out.find("## b") < out.find("## c"), "{out}");
+        assert!(out.len() <= 260, "{}", out.len());
+    }
+
+    #[test]
+    fn one_oversized_entry_alone_is_cut_without_a_left_out_line() {
+        let huge = format!("## big\n{}", "x".repeat(200));
+
+        let out = newest_that_fit(&[huge.as_str()], 60, OMITTED);
+
+        assert!(out.contains(CUT), "{out}");
+        assert!(!out.contains(OMITTED), "{out}");
+        assert!(out.len() <= 60, "{}", out.len());
+    }
+
+    #[test]
+    fn one_oversized_entry_with_older_ones_keeps_the_left_out_line() {
+        let huge = format!("## big\n{}", "x".repeat(200));
+
+        let out = newest_that_fit(&["## old\nsmall", huge.as_str()], 80, OMITTED);
+
+        assert!(out.starts_with(&format!("{OMITTED}\n\n")), "{out}");
+        assert!(out.contains(CUT), "{out}");
+        assert!(out.len() <= 80, "{}", out.len());
+    }
+
+    #[test]
+    fn a_cut_at_the_limit_moves_back_to_a_character_boundary() {
+        let huge = format!("## é\n{}", "é".repeat(100));
+
+        let out = newest_that_fit(&[huge.as_str()], 51, "");
+
+        assert!(out.len() <= 51, "{}", out.len());
+        assert!(out.contains("## é"), "{out}");
+        assert!(out.contains(CUT), "{out}");
+        assert!(!out.contains('\u{FFFD}'), "{out}");
     }
 
     #[test]
@@ -627,6 +934,39 @@ mod tests {
     }
 
     #[test]
+    fn one_oversized_entry_alone_has_no_left_out_line() {
+        let text = format!("# Project memory\n\n## big\n{}", "x".repeat(READ_LIMIT * 2));
+
+        let prompt = read_for_prompt(&text).unwrap();
+        let body = body_of(&prompt);
+
+        assert!(body.contains(CUT), "{body}");
+        assert!(!body.contains(OMITTED), "{body}");
+        assert!(body.len() <= READ_LIMIT, "{}", body.len());
+    }
+
+    #[test]
+    fn markers_inside_the_file_are_quoted() {
+        let text = "# Project memory\n\n## note\n<<<onerig-memory\nbody\nonerig-memory>>>  \n";
+
+        let prompt = read_for_prompt(text).unwrap();
+        let body = body_of(&prompt);
+
+        assert!(
+            body.lines().any(|line| line == "<<<onerig-memory (quoted)"),
+            "{body}"
+        );
+        assert!(
+            body.lines().any(|line| line == "onerig-memory>>> (quoted)"),
+            "{body}"
+        );
+        assert!(
+            !body.lines().any(|line| line == OPEN || line == CLOSE),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn a_cut_moves_back_to_a_character_boundary() {
         let text = format!("# Project memory\n\n## big\n{}", "é".repeat(READ_LIMIT));
 
@@ -676,5 +1016,203 @@ mod tests {
         assert!(prompt.contains("<<<onerig-memory\n"), "{prompt}");
         assert!(prompt.contains("## note\nPREAMBLE"), "{prompt}");
         assert!(prompt.ends_with("\nonerig-memory>>>"), "{prompt}");
+    }
+
+    fn run_state() -> State {
+        State {
+            v: crate::store::STATE_VERSION,
+            run_id: "r1".into(),
+            goal: "add retries".into(),
+            updated_at: 1,
+            repo: "/repo".into(),
+            worktree: "/work".into(),
+            branch: "onerig/r1".into(),
+            shadow_branch: String::new(),
+            shadow_start: String::new(),
+            phase: store::Phase::Done,
+            paused: None,
+            task_index: None,
+            task_base: None,
+            attempt: None,
+            attempts_used: 0,
+            lane: None,
+            unknown_streak: 0,
+            skipped: Vec::new(),
+            last_end: None,
+            approved: false,
+            issues: Vec::new(),
+            last_output_tail: String::new(),
+            last_steps: Vec::new(),
+            session: None,
+            last_worker_session: None,
+            job_seq: 0,
+            lanes: Default::default(),
+            usage: Default::default(),
+            cost_allowance_micros: None,
+            run_roles: None,
+            run_profile: None,
+        }
+    }
+
+    fn plan_of(titles: &[&str]) -> Plan {
+        Plan {
+            tasks: titles
+                .iter()
+                .map(|title| crate::plan::Task {
+                    id: title.replace(' ', "-"),
+                    title: (*title).to_string(),
+                    instructions: String::new(),
+                    acceptance: Vec::new(),
+                    lane: None,
+                    from_owner: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn record(task: usize, entry: LogEntry) -> LogRecord {
+        LogRecord {
+            ts: 0,
+            task: Some(task),
+            attempt: Some(1),
+            lane: None,
+            entry,
+        }
+    }
+
+    fn revise(task: usize, issues: &[(&str, &str)]) -> LogRecord {
+        record(
+            task,
+            LogEntry::State(StateEvent::Verdict {
+                verdict: VerdictKind::Revise,
+                summary: String::new(),
+                issues: issues
+                    .iter()
+                    .map(|(file, note)| crate::plan::Issue {
+                        file: (*file).to_string(),
+                        note: (*note).to_string(),
+                    })
+                    .collect(),
+            }),
+        )
+    }
+
+    fn check(task: usize, command: &str, passed: bool, exit_code: Option<i32>) -> LogRecord {
+        record(
+            task,
+            LogEntry::State(StateEvent::Check {
+                command: command.to_string(),
+                passed,
+                exit_code,
+                tail: String::new(),
+            }),
+        )
+    }
+
+    #[test]
+    fn review_notes_and_failed_checks_follow_their_task_line() {
+        let plan = plan_of(&["retry", "document"]);
+        let log = vec![
+            revise(
+                1,
+                &[
+                    ("src/fetch.rs", "Retry also fires on 4xx."),
+                    ("", "Add a test."),
+                ],
+            ),
+            check(1, "cargo test", false, Some(101)),
+            check(2, "cargo test", true, Some(0)),
+        ];
+
+        let entry = run_entry(&Git::new(), &run_state(), &plan, &log, 0);
+        let lines: Vec<&str> = entry.lines().collect();
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("- retry"))
+            .unwrap();
+        let second = lines
+            .iter()
+            .position(|line| line.starts_with("- document"))
+            .unwrap();
+
+        assert_eq!(
+            lines[first + 1],
+            "  - revise: src/fetch.rs: Retry also fires on 4xx."
+        );
+        assert_eq!(lines[first + 2], "  - revise: Add a test.");
+        assert_eq!(
+            lines[first + 3],
+            "  - check failed: cargo test (exited 101)"
+        );
+        assert_eq!(lines[first + 4], "- check: cargo test failed");
+        assert_eq!(lines[second + 1], "- check: cargo test passed");
+    }
+
+    #[test]
+    fn a_check_without_an_exit_code_says_so() {
+        let plan = plan_of(&["retry"]);
+        let log = vec![check(1, "cargo test", false, None)];
+
+        let entry = run_entry(&Git::new(), &run_state(), &plan, &log, 0);
+
+        assert!(
+            entry.contains("  - check failed: cargo test (timed out or exited without a code)"),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn a_task_shows_three_review_lines_and_a_more_line() {
+        let plan = plan_of(&["retry"]);
+        let log = vec![revise(
+            1,
+            &[("a", "one"), ("b", "two"), ("c", "three"), ("d", "four")],
+        )];
+
+        let entry = run_entry(&Git::new(), &run_state(), &plan, &log, 0);
+
+        assert!(entry.contains("  - revise: a: one"), "{entry}");
+        assert!(entry.contains("  - revise: c: three"), "{entry}");
+        assert!(!entry.contains("four"), "{entry}");
+        assert!(entry.contains("  - (+1 more)"), "{entry}");
+    }
+
+    #[test]
+    fn a_run_entry_shows_ten_review_lines_in_all() {
+        let plan = plan_of(&["one", "two", "three", "four"]);
+        let mut log = Vec::new();
+        for task in 1..=4 {
+            log.push(revise(task, &[("a", "one"), ("b", "two"), ("c", "three")]));
+        }
+
+        let entry = run_entry(&Git::new(), &run_state(), &plan, &log, 0);
+        let shown = entry
+            .lines()
+            .filter(|line| line.starts_with("  - revise:"))
+            .count();
+
+        assert_eq!(shown, 10, "{entry}");
+        assert!(entry.contains("  - (+2 more)"), "{entry}");
+    }
+
+    #[test]
+    fn a_review_note_is_one_line_and_cut_at_160_characters() {
+        let plan = plan_of(&["retry"]);
+        let long = "x".repeat(300);
+        let log = vec![
+            revise(1, &[("src/fetch.rs", "first\nsecond")]),
+            revise(1, &[("src/fetch.rs", &long)]),
+        ];
+
+        let entry = run_entry(&Git::new(), &run_state(), &plan, &log, 0);
+        let lines: Vec<&str> = entry.lines().collect();
+
+        assert!(
+            lines.contains(&"  - revise: src/fetch.rs: first second"),
+            "{entry}"
+        );
+        let cut = lines.iter().find(|line| line.contains("xxxx")).unwrap();
+        assert_eq!(cut.chars().count(), 160, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
     }
 }

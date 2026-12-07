@@ -551,7 +551,7 @@ impl Tab {
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }
             | CommandAction::Memory
-            | CommandAction::MemoryAdd(_)
+            | CommandAction::MemoryAdd { .. }
             | CommandAction::MemoryEdit
             | CommandAction::Remote(_) => {}
         }

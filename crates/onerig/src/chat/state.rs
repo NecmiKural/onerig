@@ -1,6 +1,7 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
 use onerig_core::config::{Config, HarnessKind};
+use onerig_core::memory::EntryKind;
 use onerig_core::runner::{HarnessEvent, Usage};
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTotals};
@@ -105,7 +106,7 @@ const SLASH_COMMANDS: [SlashCommand; 17] = [
     },
     SlashCommand {
         name: "/memory",
-        usage: "/memory [add <text>|edit]",
+        usage: "/memory [add <text>|lesson <text>|edit]",
         description: "show, add to or edit the project memory",
         takes_arg: false,
     },
@@ -199,7 +200,7 @@ pub enum CommandAction {
     Remote(RemoteAction),
     Raw { lane: Option<String>, copass: bool },
     Memory,
-    MemoryAdd(String),
+    MemoryAdd { kind: EntryKind, text: String },
     MemoryEdit,
 }
 
@@ -840,7 +841,8 @@ impl Chat {
         CommandAction::Raw { lane, copass }
     }
 
-    /// `/memory`, `/memory add <text>` and `/memory edit`.
+    /// `/memory`, `/memory add <text>`, `/memory lesson <text>` and
+    /// `/memory edit`.
     fn memory_line(&mut self, raw: &str) -> CommandAction {
         let rest = raw.strip_prefix("/memory").unwrap_or(raw).trim();
         if rest.is_empty() {
@@ -849,13 +851,18 @@ impl Chat {
         if rest == "edit" {
             return CommandAction::MemoryEdit;
         }
-        if let Some(text) = rest.strip_prefix("add ") {
-            let text = text.trim();
-            if !text.is_empty() {
-                return CommandAction::MemoryAdd(text.to_string());
+        for (word, kind) in [("add ", EntryKind::Note), ("lesson ", EntryKind::Lesson)] {
+            if let Some(text) = rest.strip_prefix(word) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    return CommandAction::MemoryAdd {
+                        kind,
+                        text: text.to_string(),
+                    };
+                }
             }
         }
-        self.push_system("usage: /memory [add <text>|edit]");
+        self.push_system("usage: /memory [add <text>|lesson <text>|edit]");
         CommandAction::None
     }
 
@@ -1758,13 +1765,29 @@ mod tests {
         assert_eq!(type_line(&mut chat, &cfg, "/memory"), CommandAction::Memory);
         assert_eq!(
             type_line(&mut chat, &cfg, "/memory add a note here"),
-            CommandAction::MemoryAdd("a note here".into())
+            CommandAction::MemoryAdd {
+                kind: EntryKind::Note,
+                text: "a note here".into()
+            }
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/memory lesson some text"),
+            CommandAction::MemoryAdd {
+                kind: EntryKind::Lesson,
+                text: "some text".into()
+            }
         );
         assert_eq!(
             type_line(&mut chat, &cfg, "/memory edit"),
             CommandAction::MemoryEdit
         );
-        for bad in ["/memory add", "/memory add   ", "/memory nope"] {
+        for bad in [
+            "/memory add",
+            "/memory add   ",
+            "/memory lesson",
+            "/memory lesson   ",
+            "/memory nope",
+        ] {
             assert_eq!(
                 type_line(&mut chat, &cfg, bad),
                 CommandAction::None,

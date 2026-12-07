@@ -711,7 +711,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// Keeps a line at `MAX_STEP_CHARS` characters, marking the cut with `…`.
-fn cut_step(line: &str) -> String {
+pub(crate) fn cut_step(line: &str) -> String {
     if line.chars().count() <= MAX_STEP_CHARS {
         return line.to_string();
     }

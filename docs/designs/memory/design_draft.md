@@ -98,8 +98,12 @@ its own, `## 2026-12-02 14:20 · note` and the text, or by editing the file
   reviewer would not see it. onerig hashes the file before and after each
   worker job in a plain folder and, when it changed, tells the owner
   (`the worker changed .onerig/memory.md`) and logs it.
-- The file holds no secret unless the owner writes one; onerig writes only
-  goals, task titles, file names and verdicts.
+- The file holds no secret unless the owner writes one; onerig writes
+  goals, task titles, file names, verdicts and the review notes and failed
+  check commands of a run (`docs/designs/context/memory_draft.md`
+  section 2.2). A review note can quote the diff, and so a secret the diff
+  holds; it is kept in the memory, given to later planners and copied into
+  worktrees.
 
 ## 6. Code
 

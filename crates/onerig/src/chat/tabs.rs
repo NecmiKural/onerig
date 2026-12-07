@@ -396,6 +396,18 @@ impl Screen {
                 Ok(false)
             }
             CommandAction::Update => Ok(self.update_from_screen(index)),
+            CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
+            CommandAction::Raw { lane, copass } => {
+                self.request_raw(index, lane, copass);
+                Ok(false)
+            }
+            other => self.config_action_on(index, other),
+        }
+    }
+
+    /// The configuration actions of one tab, or the rest passed further down.
+    fn config_action_on(&mut self, index: usize, action: CommandAction) -> anyhow::Result<bool> {
+        match action {
             CommandAction::SaveConfig(config, summary) => {
                 self.save_config_on(index, config, &summary);
                 Ok(false)
@@ -422,6 +434,13 @@ impl Screen {
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
+            other => self.profile_action_on(index, other),
+        }
+    }
+
+    /// The profile actions of one tab, or the rest passed further down.
+    fn profile_action_on(&mut self, index: usize, action: CommandAction) -> anyhow::Result<bool> {
+        match action {
             CommandAction::Profiles => {
                 config_cmd::profiles(&mut self.tabs[index], &self.base.config);
                 Ok(false)
@@ -436,17 +455,19 @@ impl Screen {
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
-            CommandAction::ToggleMouse => Ok(self.toggle_mouse()),
-            CommandAction::Raw { lane, copass } => {
-                self.request_raw(index, lane, copass);
-                Ok(false)
-            }
+            other => self.memory_action_on(index, other),
+        }
+    }
+
+    /// The memory actions of one tab, or the rest handled by the tab itself.
+    fn memory_action_on(&mut self, index: usize, action: CommandAction) -> anyhow::Result<bool> {
+        match action {
             CommandAction::Memory => {
                 super::memory_cmd::show(&mut self.tabs[index]);
                 Ok(false)
             }
-            CommandAction::MemoryAdd(text) => {
-                super::memory_cmd::add(&mut self.tabs[index], &text);
+            CommandAction::MemoryAdd { kind, text } => {
+                super::memory_cmd::add(&mut self.tabs[index], kind, &text);
                 Ok(false)
             }
             CommandAction::MemoryEdit => {
@@ -545,7 +566,7 @@ impl Screen {
             | CommandAction::Profiles
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_) => self.refuse_other_tab_work(index),
-            CommandAction::Memory | CommandAction::MemoryAdd(_) | CommandAction::MemoryEdit => {
+            CommandAction::Memory | CommandAction::MemoryAdd { .. } | CommandAction::MemoryEdit => {
                 self.refuse_memory_work(index)
             }
             CommandAction::Go | CommandAction::DirectLane { .. } => self.folder_in_use(index),
@@ -2703,13 +2724,14 @@ mod tests {
         );
 
         screen.tabs[1].chat.main_busy = None;
-        screen
+        let quit = screen
             .handle_action(CommandAction::Raw {
                 lane: None,
                 copass: false,
             })
             .unwrap();
 
+        assert!(!quit);
         assert!(screen.raw_pending.is_none());
         assert!(
             screen.tabs[0]
@@ -2742,7 +2764,10 @@ mod tests {
         assert!(lines.contains("not created yet"), "{lines}");
 
         screen
-            .handle_action(CommandAction::MemoryAdd("remember this".into()))
+            .handle_action(CommandAction::MemoryAdd {
+                kind: onerig_core::memory::EntryKind::Note,
+                text: "remember this".into(),
+            })
             .unwrap();
         let path = onerig_core::memory::path(&case.base.main_repo);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -2760,6 +2785,31 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_is_appended_and_counted_by_the_memory_command() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        screen
+            .handle_action(CommandAction::MemoryAdd {
+                kind: onerig_core::memory::EntryKind::Lesson,
+                text: "run cargo fmt".into(),
+            })
+            .unwrap();
+        let path = onerig_core::memory::path(&case.base.main_repo);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("## ") && line.trim_end().ends_with(" · lesson")),
+            "{text}"
+        );
+        assert!(text.contains("run cargo fmt"), "{text}");
+
+        screen.handle_action(CommandAction::Memory).unwrap();
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("1 lesson goes to workers ("), "{lines}");
+    }
+
+    #[test]
     fn memory_commands_are_refused_while_another_tab_works() {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
@@ -2769,7 +2819,10 @@ mod tests {
 
         screen.handle_action(CommandAction::Memory).unwrap();
         screen
-            .handle_action(CommandAction::MemoryAdd("not now".into()))
+            .handle_action(CommandAction::MemoryAdd {
+                kind: onerig_core::memory::EntryKind::Lesson,
+                text: "not now".into(),
+            })
             .unwrap();
         screen.handle_action(CommandAction::MemoryEdit).unwrap();
 
@@ -2782,6 +2835,27 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains("busy: tab 2 works")
+        );
+    }
+
+    #[test]
+    fn config_history_and_undo_answer_through_the_screen() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+
+        assert!(!screen.handle_action(CommandAction::ConfigHistory).unwrap());
+        let line = screen.tabs[0].chat.lines.last().unwrap();
+        assert_eq!(line, "onerig  no configuration revisions");
+
+        assert!(!screen.handle_action(CommandAction::ConfigUndo).unwrap());
+        let line = screen.tabs[0].chat.lines.last().unwrap();
+        assert_eq!(line, "onerig  nothing to undo");
+
+        assert!(!screen.handle_action(CommandAction::ConfigUndoYes).unwrap());
+        let line = screen.tabs[0].chat.lines.last().unwrap();
+        assert_eq!(
+            line,
+            "onerig  no configuration revision is waiting for approval"
         );
     }
 
