@@ -82,3 +82,21 @@ calls in core and no credentials held.
 3. **Build order:** Start with a design draft and Goldfish review for
    **37a + 37b** together (both touch `prompt.rs` and `run/execute.rs`), then
    **37c** (`memory.rs`), and leave context-window checks for **31c**?
+
+Answers (owner, 2026-12-07):
+
+1. When the full diff is written to `<worktree>/.onerig/handover/diff.patch`,
+   the inline diff in the prompt drops to 16 KiB (today 60 KiB).
+2. `[memory] worker_read` defaults to `true`. Workers get only lessons
+   inline (bounded to 2 to 4 KiB, between `<<<onerig-memory` and
+   `onerig-memory>>>`, labelled a record, not instructions). Older run
+   records are not inline, but a worker that needs them can read them on
+   demand: the prompt points to a copy it can reach from the worktree (for
+   example under `.onerig/handover/`, which sandboxed workers can read), not
+   to the main folder. Step 16's plain-folder tamper hash check stays.
+3. One design draft for 36, 37a and 37b together (they share `prompt.rs`
+   and `run/execute.rs`), built slice by slice; then a second draft for 37c
+   (`memory.rs`). Context-window checks stay in step 31c, not in this work.
+
+The drafts: `docs/designs/context/design_draft.md` (36, 37a, 37b) and
+`docs/designs/context/memory_draft.md` (37c).
