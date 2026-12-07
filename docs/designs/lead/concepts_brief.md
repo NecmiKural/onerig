@@ -27,6 +27,19 @@ direction for the design draft (`design_draft.md`, not written yet).
   usual rules of `docs/STATUS.md`, after steps 36 and 37 land, since the
   lead's hand-over leans on them.
 
+Answers to open questions 1 to 4 (owner, 2026-12-08):
+
+- **The lead delegates on its own, within the limits.** No approval before
+  worker quota is spent; past a per-message limit the lead asks the owner
+  through `ask_owner`. Every diff is still reviewed before it is committed.
+- **Second opinions use the reviewer chain**, preferring a vendor other
+  than the lead's. No `advisor` chain.
+- **One task at a time at first:** one worktree per session; several tasks
+  at once stays a later slice.
+- **The lead's shell is read-only git only:** an allowlist such as
+  `git log`, `git diff`, `git status`, `git show` and `git grep`. Tests run
+  through a worker and onerig's check (step 20), not in the lead.
+
 ## 2. What exists today (checked at `0bd3532`)
 
 - **The pipeline** (`docs/designs/chat/design_draft.md` sections 1 and 6):
@@ -131,13 +144,10 @@ direction for the design draft (`design_draft.md`, not written yet).
 
 ## 5. Open questions for the draft
 
-1. May the lead delegate without asking, or does the owner approve its
-   first plan (as `/go` does now) before worker quota is spent?
-2. A separate `advisor` chain for second opinions, or the reviewer chain?
-3. Several tasks at once, each in its own worktree, or one at a time until
-   later?
-4. Read-only shell commands for the lead (`git log`, running the tests),
-   or none?
+Questions 1 to 4 are answered in section 1: the lead delegates on its own
+within the limits, second opinions use the reviewer chain, one task at a
+time at first, and the lead's shell is read-only git only.
+
 5. The default limits: delegations per message, tokens or cost.
 6. Does the lead get the worker's whole diff, or the stat, the summary and
    the review (cheaper), reading files itself when it needs more?
