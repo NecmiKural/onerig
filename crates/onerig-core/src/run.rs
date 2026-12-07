@@ -7,19 +7,20 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config, Roles};
 use crate::halt::Halt;
+use crate::handover;
 use crate::memory;
 use crate::plan::{
     FormatError, Issue, PLAN_SCHEMA, Plan, Task, VERDICT_SCHEMA, Verdict, VerdictKind, parse_plan,
     parse_verdict,
 };
 use crate::policy::{self, AfterFailure, LaneView, Selected, Selection};
-use crate::prompt::{self, Previous, Step, WorkerPrompt};
+use crate::prompt::{self, Handover, Step};
 use crate::runner::{
     FailureKind, HarnessEvent, Job, Outcome, ProbeError, QuotaEvent, Role, Runner, Usage,
 };
 use crate::shadow::{MAX_BYTES, MAX_FILES, Shadow};
 use crate::store::{
-    LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
+    self, LaneMark, LastEnd, Lock, LockError, LogEntry, LogRecord, PauseReason, Paused, Phase,
     PolicyEvent, RunDir, STATE_VERSION, State, StateEvent, StoreError, TaskSession, WorkerSession,
     money,
 };
@@ -719,18 +720,19 @@ impl<'a> Machine<'a> {
     }
 
     fn known_cost_micros(&self) -> u64 {
-        self.state
-            .usage
-            .values()
-            .map(|usage| usage.cost_micros)
-            .fold(0, u64::saturating_add)
+        self.usage_sum(|usage| usage.cost_micros)
     }
 
     fn unpriced_jobs(&self) -> u64 {
+        self.usage_sum(|usage| usage.unpriced)
+    }
+
+    /// One figure of every role's and lane's usage, added up without overflow.
+    fn usage_sum(&self, figure: fn(&store::UsageTotals) -> u64) -> u64 {
         self.state
             .usage
             .values()
-            .map(|usage| usage.unpriced)
+            .map(figure)
             .fold(0, u64::saturating_add)
     }
 
@@ -833,6 +835,7 @@ impl<'a> Machine<'a> {
         state.last_worker_session = None;
         state.last_end = None;
         state.approved = false;
+        handover::clear(&self.state.worktree)?;
         self.set_phase(Phase::Executing);
         self.save()
     }
@@ -1135,8 +1138,8 @@ impl<'a> Machine<'a> {
     /// False when there is no task yet, or git cannot give the diff.
     fn write_pause_handover(&mut self) -> Result<bool, RunError> {
         let next = self.state.attempt.unwrap_or(0) + 1;
-        match self.worker_prompt(next, true) {
-            Ok(prompt) => self.write_handover(next, &prompt).map(|()| true),
+        match self.worker_handover(next, true) {
+            Ok(handover) => self.write_handover(next, &handover).map(|()| true),
             Err(_) => Ok(false),
         }
     }
@@ -1201,20 +1204,6 @@ fn exit_of(phase: Phase) -> Option<Exit> {
         Phase::Done => Some(Exit::Done),
         Phase::Failed => Some(Exit::Failed),
         Phase::Planning | Phase::Executing | Phase::Reviewing => None,
-    }
-}
-
-fn handover_note(worktree: &Path) -> PathBuf {
-    worktree.join(".onerig").join("handover.md")
-}
-
-fn remove_if_present(path: &Path) -> Result<(), StoreError> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::Io {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        }),
-        _ => Ok(()),
     }
 }
 

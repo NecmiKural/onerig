@@ -3121,3 +3121,150 @@ fn a_plain_folder_worker_that_edits_the_memory_is_reported() {
     let text = std::fs::read_to_string(memory::path(&finished.state.repo)).unwrap();
     assert!(text.contains("worker wrote this"), "{text}");
 }
+
+const INLINE_CUT: &str = "[cut at 16 KiB: the whole diff is in .onerig/handover/diff.patch]";
+
+#[test]
+fn a_cut_diff_is_kept_whole_in_the_handover_folder() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["big.txt", "line\n".repeat(4000)]],
+                    "outcome": { "type": "failed", "kind": "quota",
+                                 "message": "quota happened", "reset_at": null } }),
+        ],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    assert!(f.handover(&finished, 1, 2).contains(INLINE_CUT));
+    let patch = finished.state.worktree.join(".onerig/handover/diff.patch");
+    assert!(patch.exists(), "{}", patch.display());
+    let text = std::fs::read_to_string(&patch).unwrap();
+    let added = text.lines().filter(|line| *line == "+line").count();
+    assert_eq!(added, 4000);
+}
+
+#[test]
+fn a_later_handover_removes_a_record_the_earlier_one_wrote() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["big.txt", "line\n".repeat(4000)]],
+                    "outcome": { "type": "failed", "kind": "unknown",
+                                 "message": "unknown happened", "reset_at": null } }),
+            json!({ "lane": "w1",
+                    "writes": [["big.txt", "small\n"]],
+                    "outcome": { "type": "failed", "kind": "quota",
+                                 "message": "quota happened", "reset_at": null } }),
+        ],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    assert!(f.handover(&finished, 1, 2).contains(INLINE_CUT));
+    assert!(!f.handover(&finished, 1, 3).contains(INLINE_CUT));
+    let folder = finished.state.worktree.join(".onerig/handover");
+    assert!(!folder.join("diff.patch").exists());
+    assert!(!folder.exists());
+}
+
+#[test]
+fn handover_records_and_progress_notes_never_reach_the_commit_or_the_review() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["a.txt", "content\n"],
+                               [".onerig/progress.md", "notes\n"],
+                               [".onerig/handover/x.txt", "x\n"]],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let shown = f.git.must(
+        &f.main,
+        &["show", "--name-only", "--format=", &finished.state.branch],
+    );
+    let names: Vec<&str> = shown.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(names, ["a.txt"]);
+    let review = f
+        .jobs()
+        .into_iter()
+        .find(|job| job["role"] == "reviewer")
+        .unwrap();
+    assert!(!review["prompt"].as_str().unwrap().contains(".onerig"));
+    let worktree = &finished.state.worktree;
+    assert!(!worktree.join(".onerig/progress.md").exists());
+    assert!(!worktree.join(".onerig/handover").exists());
+    assert!(!worktree.join(".onerig/handover.md").exists());
+}
+
+#[test]
+fn a_plain_run_keeps_handover_records_out_of_its_shadow_commit() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["a.txt", "content\n"],
+                               [".onerig/progress.md", "notes\n"],
+                               [".onerig/handover/x.txt", "x\n"]],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, _) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+    let plain = crate::worktree::canonical(&plain_dir).unwrap();
+    let shadow = Shadow::open(&f.data, &plain).unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let shown = shadow.git.must(
+        &plain,
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            &finished.state.shadow_branch,
+        ],
+    );
+    let names: Vec<&str> = shown.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(names, ["a.txt"]);
+    assert!(!plain.join(".onerig/progress.md").exists());
+    assert!(!plain.join(".onerig/handover").exists());
+}
+
+#[test]
+fn a_new_task_starts_without_notes_left_in_a_plain_folder() {
+    let f = fixture(r#"["w1"]"#, 5, vec![plan(1), fail("w1", "quota")]);
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(plain_dir.join(".onerig")).unwrap();
+    std::fs::write(plain_dir.join(".onerig/progress.md"), "stale\n").unwrap();
+
+    let (result, _) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    assert!(!plain_dir.join(".onerig/progress.md").exists());
+}

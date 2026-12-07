@@ -10,6 +10,7 @@ pub mod fake;
 pub mod gateway;
 pub mod guard;
 pub mod halt;
+pub mod handover;
 pub mod harness;
 pub mod memory;
 pub mod plan;

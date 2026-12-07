@@ -3,6 +3,7 @@
 
 use super::check::CheckEnd;
 use super::*;
+use crate::handover;
 
 impl Machine<'_> {
     pub(super) fn review(&mut self) -> Result<(), RunError> {
@@ -138,7 +139,7 @@ impl Machine<'_> {
         };
         let Some(branch) = self.tracked_branch().map(str::to_string) else {
             self.state.approved = false;
-            remove_if_present(&handover_note(&self.state.worktree))?;
+            handover::clear(&self.state.worktree)?;
             return self.next_task();
         };
         let committed = self
@@ -161,7 +162,7 @@ impl Machine<'_> {
                     }));
                 }
                 self.state.approved = false;
-                remove_if_present(&handover_note(&self.state.worktree))?;
+                handover::clear(&self.state.worktree)?;
                 self.next_task()
             }
         }

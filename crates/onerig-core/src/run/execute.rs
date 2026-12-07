@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::config::Routing;
+use crate::handover;
 
 /// What one worker job call left behind.
 struct AttemptRun {
@@ -198,8 +199,8 @@ impl Machine<'_> {
             manual,
             routing,
         }));
-        let full_prompt = match self.worker_prompt(attempt, manual) {
-            Ok(prompt) => prompt,
+        let handover = match self.worker_handover(attempt, manual) {
+            Ok(handover) => handover,
             Err(error) => {
                 return self.pause(
                     PauseReason::GitError,
@@ -209,7 +210,7 @@ impl Machine<'_> {
                 );
             }
         };
-        self.write_handover(attempt, &full_prompt)?;
+        self.write_handover(attempt, &handover)?;
         if manual {
             return self.pause_for_human(&name);
         }
@@ -231,7 +232,7 @@ impl Machine<'_> {
                 }));
                 short
             }
-            None => full_prompt.clone(),
+            None => handover.text.clone(),
         };
         let Some(mut run) = self.run_worker_job(&name, prompt, resume.clone())? else {
             return Ok(());
@@ -241,7 +242,7 @@ impl Machine<'_> {
         if resume.is_some() && self.session_was_lost(&run) {
             self.state.session = None;
             self.save()?;
-            let Some(cold) = self.run_worker_job(&name, full_prompt, None)? else {
+            let Some(cold) = self.run_worker_job(&name, handover.text.clone(), None)? else {
                 return Ok(());
             };
             run = cold;
@@ -402,61 +403,35 @@ impl Machine<'_> {
         );
     }
 
-    pub(super) fn worker_prompt(&self, attempt: u32, tell_user: bool) -> Result<String, GitError> {
+    pub(super) fn worker_handover(
+        &self,
+        attempt: u32,
+        tell_user: bool,
+    ) -> Result<Handover, GitError> {
         let state = &self.state;
-        let (Some(task), Some(plan), Some(base), Some(index)) =
+        let (Some(_), Some(plan), Some(_), Some(_)) =
             (self.task(), &self.plan, &state.task_base, state.task_index)
         else {
             return Err(GitError::Preflight("the run has no current task".into()));
         };
-        let diff = match (state.last_end, self.tracked_branch()) {
-            (Some(_), Some(_)) => Some(self.git.task_diff(&state.worktree, base)?),
-            _ => None,
-        };
-        let previous = state
-            .last_end
-            .zip(diff.as_ref())
-            .map(|(reason, diff)| Previous {
-                reason,
-                diff_stat: &diff.stat,
-                diff: &diff.diff,
-                last_output: &state.last_output_tail,
-                steps: &state.last_steps,
-            });
-        Ok(prompt::worker_prompt(&WorkerPrompt {
-            run_id: &state.run_id,
-            goal: &state.goal,
-            task,
-            task_number: index,
-            task_total: plan.tasks.len(),
+        let diff = handover::diff_for(&self.git, state)?;
+        handover::build(&handover::Input {
+            state,
+            plan,
+            diff: diff.as_ref(),
             attempt,
-            worktree: &state.worktree,
-            branch: &state.branch,
-            previous,
-            issues: &state.issues,
-            tell_user_to_resume: tell_user,
-        }))
+            tell_user,
+        })
+        .ok_or_else(|| GitError::Preflight("the run has no current task".into()))
     }
 
-    /// The archive copy in the run directory and the note in the worktree.
-    pub(super) fn write_handover(&mut self, attempt: u32, prompt: &str) -> Result<(), RunError> {
-        let archive = self
-            .log
-            .dir
-            .handover_path(self.state.task_index.unwrap_or(0), attempt);
-        let note = handover_note(&self.state.worktree);
-        let write = |path: &Path| -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, prompt)
-        };
-        for path in [&archive, &note] {
-            write(path).map_err(|e| StoreError::Io {
-                path: path.clone(),
-                message: e.to_string(),
-            })?;
-        }
+    /// The archive copy in the run directory and the notes in the worktree.
+    pub(super) fn write_handover(
+        &mut self,
+        attempt: u32,
+        handover: &Handover,
+    ) -> Result<(), RunError> {
+        let archive = handover::write(&self.log.dir, &self.state, attempt, handover)?;
         self.note(LogEntry::Policy(PolicyEvent::Handover { path: archive }));
         Ok(())
     }
