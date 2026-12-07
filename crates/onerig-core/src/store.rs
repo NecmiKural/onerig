@@ -1,12 +1,13 @@
 //! What a run keeps on disk (design section 12): its state, its plan, its log
 //! and its lock, plus the run id and time formats.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -819,8 +820,82 @@ struct LockContent {
 /// Exclusive hold on a run, released by the kernel however the process ends.
 #[derive(Debug)]
 pub struct Lock {
-    file: File,
+    /// `None` only while `drop` closes it.
+    file: Option<File>,
     path: PathBuf,
+}
+
+/// The lock files this process itself holds. A record lock belongs to the
+/// process, so a second descriptor would take it again instead of reporting
+/// `Held`; this keeps one lock per path inside the process.
+fn held_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
+    static HELD: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Takes the file's exclusive lock without blocking. On Unix this is a POSIX
+/// record lock, not `flock`: a lock on an open file description is inherited
+/// by a forked or spawned child, so a lock dropped just before the child execs
+/// still looks held, and one tab reopening a session while another spawns a
+/// harness fails; a record lock belongs to the process and no child inherits
+/// it.
+fn lock_exclusively(file: &File) -> Result<(), std::fs::TryLockError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: all-zero is a valid `flock`; the type and origin are filled
+        // in here, and the range 0 to end of file is the whole file.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: `F_SETLK` reads the `flock` just filled in, takes no other
+        // pointer, and the descriptor stays open for the call.
+        match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } {
+            0 => Ok(()),
+            _ => refused_lock(std::io::Error::last_os_error()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.try_lock()
+    }
+}
+
+/// A refused record lock: another process holds the file.
+#[cfg(unix)]
+fn refused_lock(error: std::io::Error) -> Result<(), std::fs::TryLockError> {
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::EACCES) => Err(std::fs::TryLockError::WouldBlock),
+        _ => Err(std::fs::TryLockError::Error(error)),
+    }
+}
+
+/// The process group recorded in the lock file, if it holds one.
+fn read_lock_pgid(file: &mut File) -> Option<i32> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    serde_json::from_str::<LockContent>(&text).ok()?.pgid
+}
+
+/// Records this process and its running child's group in the lock file.
+fn write_lock_content(file: &mut File, path: &Path, pgid: Option<i32>) -> Result<(), LockError> {
+    let content = LockContent {
+        pid: std::process::id(),
+        pgid,
+    };
+    let text = serde_json::to_string(&content).unwrap_or_default();
+    let mut write = || -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
+    };
+    write().map_err(|e| LockError::Io {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })
 }
 
 impl Lock {
@@ -834,53 +909,60 @@ impl Lock {
             path: path.clone(),
             message: e.to_string(),
         };
-        let file = OpenOptions::new()
+        // Held across the checks below, so one path never gets two holders in
+        // this process.
+        let mut held = held_paths()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.contains(&path) {
+            return Err(LockError::Held { path });
+        }
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
             .map_err(lock_io)?;
-        if let Err(error) = file.try_lock() {
+        if let Err(error) = lock_exclusively(&file) {
             return Err(match error {
                 std::fs::TryLockError::WouldBlock => LockError::Held { path },
                 std::fs::TryLockError::Error(error) => lock_io(error),
             });
         }
-        let mut lock = Lock { file, path };
-        if let Some(pgid) = lock.previous_pgid().filter(|&pgid| group_exists(pgid)) {
-            return Err(LockError::OrphanGroup {
-                pgid,
-                path: lock.path,
-            });
+        if let Some(pgid) = read_lock_pgid(&mut file).filter(|&pgid| group_exists(pgid)) {
+            return Err(LockError::OrphanGroup { pgid, path });
         }
-        lock.set_pgid(None)?;
-        Ok(lock)
+        write_lock_content(&mut file, &path, None)?;
+        held.insert(path.clone());
+        Ok(Lock {
+            file: Some(file),
+            path,
+        })
     }
 
     /// Records the running child's process group, or `None` once it is reaped.
     pub fn set_pgid(&mut self, pgid: Option<i32>) -> Result<(), LockError> {
-        let content = LockContent {
-            pid: std::process::id(),
-            pgid,
+        let Some(file) = self.file.as_mut() else {
+            return Err(LockError::Io {
+                path: self.path.clone(),
+                message: "the lock file is closed".to_string(),
+            });
         };
-        let text = serde_json::to_string(&content).unwrap_or_default();
-        let mut write = || -> std::io::Result<()> {
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(text.as_bytes())?;
-            self.file.set_len(text.len() as u64)?;
-            self.file.sync_data()
-        };
-        write().map_err(|e| LockError::Io {
-            path: self.path.clone(),
-            message: e.to_string(),
-        })
+        write_lock_content(file, &self.path, pgid)
     }
+}
 
-    fn previous_pgid(&mut self) -> Option<i32> {
-        let mut text = String::new();
-        self.file.read_to_string(&mut text).ok()?;
-        serde_json::from_str::<LockContent>(&text).ok()?.pgid
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // The path leaves the table as the descriptor goes, under the same
+        // lock an acquire takes, so no acquire sees a path gone while its
+        // record lock is still held by this process.
+        let mut held = held_paths()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.remove(&self.path);
+        self.file.take();
     }
 }
 
@@ -1401,8 +1483,128 @@ mod tests {
         assert_eq!(latest_resumable(repo.path()).unwrap(), None);
     }
 
+    #[test]
+    fn the_latest_run_is_the_newest_readable_state() {
+        let repo = tempfile::tempdir().unwrap();
+        assert_eq!(latest_run(repo.path()).unwrap(), None);
+
+        for (id, phase) in [("r1", Phase::Done), ("r2", Phase::Paused)] {
+            RunDir::create(repo.path(), id)
+                .unwrap()
+                .write_state(&sample_state(id, phase))
+                .unwrap();
+        }
+        // Newer, but with no state to read: skipped.
+        RunDir::create(repo.path(), "r3").unwrap();
+
+        assert_eq!(latest_run(repo.path()).unwrap().unwrap().run_id, "r2");
+    }
+
     fn lock_content(dir: &RunDir) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("lock")).unwrap()).unwrap()
+    }
+
+    /// A descriptor copied into a child that survives `exec` (a child holds
+    /// one between fork and exec) must not keep a dropped lock held.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_holding_a_copy_of_the_lock_file_does_not_keep_the_lock() {
+        use std::os::fd::AsRawFd;
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(repo.path(), "r1").unwrap();
+        let lock = Lock::acquire(&dir).unwrap();
+
+        // `dup`, with close-on-exec cleared, is a copy the child keeps after
+        // `exec`: it holds the lock file open for as long as it runs.
+        // SAFETY: `dup` and `fcntl` only read and copy the open descriptor.
+        let inherited = unsafe { libc::dup(lock.file.as_ref().unwrap().as_raw_fd()) };
+        assert!(inherited >= 0);
+        // SAFETY: `inherited` is open here; 0 clears FD_CLOEXEC.
+        unsafe { libc::fcntl(inherited, libc::F_SETFD, 0) };
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("1")
+            .spawn()
+            .unwrap();
+
+        drop(lock);
+        let reacquired = Lock::acquire(&dir);
+
+        // SAFETY: the copy was made here and is not used again.
+        unsafe { libc::close(inherited) };
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            reacquired.is_ok(),
+            "a child's copy of the descriptor kept the lock: {:?}",
+            reacquired.err()
+        );
+    }
+
+    /// Another process holding the file is reported as held, not as an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_held_by_another_process_is_reported_held() {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(repo.path(), "r1").unwrap();
+        let path = dir.path().join("lock");
+        // Made before the fork, so the child only opens and locks it.
+        File::create(&path).unwrap();
+        let lock_path = CString::new(path.to_str().unwrap()).unwrap();
+        let (ready, mut notify) = UnixStream::pair().unwrap();
+        notify
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let ready_fd = ready.as_raw_fd();
+
+        // SAFETY: the child below only opens, locks, writes and exits through
+        // libc; it allocates nothing and touches no Rust state.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            // SAFETY: `lock_path` and `ready_fd` were made before the fork.
+            unsafe {
+                let fd = libc::open(lock_path.as_ptr(), libc::O_RDWR);
+                if fd >= 0 {
+                    // SAFETY: all-zero is a valid `flock` for a write lock on
+                    // the whole file.
+                    let mut lock: libc::flock = std::mem::zeroed();
+                    lock.l_type = libc::F_WRLCK as _;
+                    lock.l_whence = libc::SEEK_SET as _;
+                    if libc::fcntl(fd, libc::F_SETLK, &lock) == 0 {
+                        let byte = [1u8];
+                        libc::write(ready_fd, byte.as_ptr().cast(), 1);
+                        libc::pause();
+                    }
+                }
+                libc::_exit(1);
+            }
+        }
+
+        let mut byte = [0u8; 1];
+        Read::read_exact(&mut notify, &mut byte).expect("the holder never reported its lock");
+        let attempt = Lock::acquire_file(path.clone());
+        assert!(
+            matches!(attempt, Err(LockError::Held { .. })),
+            "{:?}",
+            attempt.map(|_| ())
+        );
+
+        // SAFETY: `child` is this test's own child and has not been reaped.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            Lock::acquire_file(path).is_ok(),
+            "the lock outlived the holder"
+        );
     }
 
     #[test]

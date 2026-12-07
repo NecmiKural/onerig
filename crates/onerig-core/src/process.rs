@@ -3,7 +3,7 @@
 //! group, streams its output, and kills the whole group when a limit is hit,
 //! the stop flag is set, or the child is done.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -207,28 +207,74 @@ fn signal_group(pgid: i32, signal: i32) {
 /// npm installs `claude` and `codex` as `.cmd` files, which `Command::new`
 /// does not find by name; Unix resolves them through the shell itself.
 #[cfg(windows)]
-fn resolve_program(program: &Path) -> PathBuf {
-    which(program).unwrap_or_else(|| program.to_path_buf())
+fn resolve_program(spawn: &Spawn, _cwd: &Path) -> PathBuf {
+    which(&spawn.program).unwrap_or_else(|| spawn.program.clone())
 }
 
+/// The program as the child will find it, made absolute. std hands a spawn to
+/// `posix_spawn` only when the program is a path and the child's environment
+/// sets no `PATH` of its own; otherwise it forks, and the forked child then
+/// holds every open descriptor of this process (another tab's session lock,
+/// for one) until it execs. A `/` in the program leaves it as written.
 #[cfg(not(windows))]
-fn resolve_program(program: &Path) -> PathBuf {
-    program.to_path_buf()
+fn resolve_program(spawn: &Spawn, cwd: &Path) -> PathBuf {
+    if spawn.program.components().count() > 1 {
+        return spawn.program.clone();
+    }
+    child_path(spawn).map_or_else(
+        || spawn.program.clone(),
+        |path| which_on(&spawn.program, &path, cwd).unwrap_or_else(|| spawn.program.clone()),
+    )
 }
 
-/// The first file named `program` on `PATH`: a bare name is searched with
-/// `PATHEXT` extensions on Windows and as it is elsewhere. An absolute or
+/// The `PATH` the child will see: the last one the spawn sets (a later
+/// `env_set` entry wins), or else this process's own.
+#[cfg(not(windows))]
+fn child_path(spawn: &Spawn) -> Option<OsString> {
+    spawn
+        .env_set
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| OsString::from(value.as_str()))
+        .or_else(|| std::env::var_os("PATH"))
+}
+
+/// The first runnable file named `program` on `PATH`: a bare name is searched
+/// with `PATHEXT` extensions on Windows and as it is elsewhere. An absolute or
 /// multi-component path is taken as it is, and `None` means no file was found.
 pub fn which(program: &Path) -> Option<PathBuf> {
     if program.components().count() > 1 {
         return program.is_file().then(|| program.to_path_buf());
     }
     let path = std::env::var_os("PATH")?;
-    which_on(program, &path)
+    which_on(program, &path, &std::env::current_dir().unwrap_or_default())
+}
+
+/// `path` made absolute against `base`, so a spawn never receives a relative
+/// program (macOS falls back to fork for one).
+#[cfg(not(windows))]
+fn absolute(base: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+/// Whether `candidate` is a regular file with an execute bit, as `execvp`
+/// needs; a directory or a plain file with the same name is not run.
+#[cfg(not(windows))]
+fn is_executable_file(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    candidate
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(windows)]
-fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
+fn which_on(program: &Path, path: &OsStr, _base: &Path) -> Option<PathBuf> {
     if program.extension().is_some() {
         return std::env::split_paths(path)
             .map(|dir| dir.join(program))
@@ -239,10 +285,10 @@ fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn which_on(program: &Path, path: &OsStr) -> Option<PathBuf> {
+fn which_on(program: &Path, path: &OsStr, base: &Path) -> Option<PathBuf> {
     std::env::split_paths(path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+        .map(|dir| absolute(base, dir.join(program)))
+        .find(|candidate| is_executable_file(candidate))
 }
 
 /// The search behind `which` on Windows, free of the environment, with the
@@ -300,7 +346,7 @@ struct Job {
 
 impl Job {
     fn start(spawn: &Spawn, cwd: &Path) -> Result<Job, String> {
-        let mut command = Command::new(resolve_program(&spawn.program));
+        let mut command = Command::new(resolve_program(spawn, cwd));
         command
             .args(&spawn.args)
             .current_dir(cwd)
@@ -574,6 +620,168 @@ mod tests {
         let seen = drive_here(&spawn, ROOMY);
 
         assert_eq!(seen.lines, ["a", "", "b"]);
+    }
+
+    /// A file a shell can run, with its execute bits set.
+    fn executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A `PATH` value made of `dirs`, in order.
+    fn path_of(dirs: &[&Path]) -> String {
+        std::env::join_paths(dirs)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn a_bare_program_resolves_to_the_first_executable_in_the_child_path_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        executable(&first.join("tool"));
+        executable(&second.join("tool"));
+        let spawn = Spawn {
+            program: PathBuf::from("tool"),
+            env_set: vec![("PATH".into(), path_of(&[&first, &second]))],
+            ..Spawn::default()
+        };
+
+        assert_eq!(resolve_program(&spawn, dir.path()), first.join("tool"));
+    }
+
+    #[test]
+    fn a_directory_and_a_file_without_execute_bits_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two, three) = (
+            dir.path().join("one"),
+            dir.path().join("two"),
+            dir.path().join("three"),
+        );
+        for path in [&one, &two, &three] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(one.join("tool")).unwrap();
+        std::fs::write(two.join("tool"), "").unwrap();
+        executable(&three.join("tool"));
+        let spawn = Spawn {
+            program: PathBuf::from("tool"),
+            env_set: vec![("PATH".into(), path_of(&[&one, &two, &three]))],
+            ..Spawn::default()
+        };
+
+        assert_eq!(resolve_program(&spawn, dir.path()), three.join("tool"));
+    }
+
+    #[test]
+    fn a_missing_program_is_left_bare_for_the_same_spawn_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn = Spawn {
+            program: PathBuf::from("onerig-no-such-tool"),
+            env_set: vec![("PATH".into(), path_of(&[dir.path()]))],
+            ..Spawn::default()
+        };
+
+        assert_eq!(
+            resolve_program(&spawn, dir.path()),
+            PathBuf::from("onerig-no-such-tool")
+        );
+
+        let seen = drive(&spawn, dir.path(), ROOMY, &Halt::new());
+
+        let Ended::SpawnFailed(message) = seen.ended else {
+            panic!("expected a spawn failure, got {:?}", seen.ended);
+        };
+        assert!(
+            message.starts_with("cannot start onerig-no-such-tool: "),
+            "{message}"
+        );
+    }
+
+    /// The return value of `resolve_program` is exactly what `Command::new`
+    /// receives; it must be absolute, or std forks.
+    #[test]
+    fn an_overridden_child_path_gives_std_an_absolute_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("tool"));
+        let spawn = Spawn {
+            program: PathBuf::from("tool"),
+            env_set: vec![("PATH".into(), path_of(&[&bin]))],
+            ..Spawn::default()
+        };
+
+        let resolved = resolve_program(&spawn, dir.path());
+
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert_eq!(resolved, bin.join("tool"));
+    }
+
+    #[test]
+    fn a_relative_path_entry_is_resolved_against_the_childs_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        executable(&dir.path().join("tool"));
+        let spawn = Spawn {
+            program: PathBuf::from("tool"),
+            env_set: vec![("PATH".into(), ".".into())],
+            ..Spawn::default()
+        };
+
+        let resolved = resolve_program(&spawn, dir.path());
+
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert_eq!(resolved, dir.path().join("tool"));
+    }
+
+    #[test]
+    fn a_program_with_a_separator_is_left_as_it_is() {
+        let absolute = Spawn {
+            program: PathBuf::from("/bin/sh"),
+            ..Spawn::default()
+        };
+        let relative = Spawn {
+            program: PathBuf::from("./tool"),
+            ..Spawn::default()
+        };
+
+        assert_eq!(
+            resolve_program(&absolute, Path::new(".")),
+            PathBuf::from("/bin/sh")
+        );
+        assert_eq!(
+            resolve_program(&relative, Path::new("/somewhere")),
+            PathBuf::from("./tool")
+        );
+    }
+
+    #[test]
+    fn a_program_found_only_on_the_overridden_child_path_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tool"), "#!/bin/sh\necho from-child-path\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(bin.join("tool"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let spawn = Spawn {
+            program: PathBuf::from("tool"),
+            env_set: vec![("PATH".into(), path_of(&[&bin]))],
+            ..Spawn::default()
+        };
+
+        let seen = drive(&spawn, dir.path(), ROOMY, &Halt::new());
+
+        assert_eq!(exited(seen.ended).stdout, ["from-child-path"]);
     }
 
     #[test]
