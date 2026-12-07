@@ -331,7 +331,7 @@ pub(crate) fn files_text(files: &[String]) -> String {
 }
 
 /// `1 attempt`, `2 attempts`: the count and the noun, plural unless one.
-fn count_text(count: usize, noun: &str) -> String {
+pub(crate) fn count_text(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")
     } else {
