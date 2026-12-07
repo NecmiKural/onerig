@@ -346,6 +346,7 @@ fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(Stri
         earlier: &earlier,
         attempt,
         tell_user: true,
+        show_steps: false,
     })?;
     let archive = dir.handover_path(index, attempt);
     let _ = handover::write(dir, state, attempt, &handover);
@@ -1613,6 +1614,52 @@ command = ["/bin/true"]
             .find(|line| line.starts_with("- 1 (t1)"))
             .expect("the first task's line");
         assert_eq!(line, "- 1 (t1) Do it");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn the_next_hand_over_after_a_review_shows_no_steps_of_the_reviewed_attempt() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        git(&worktree, &["init", "-q"]);
+        std::fs::write(worktree.join("a.txt"), "one\n").unwrap();
+        git(&worktree, &["add", "-A"]);
+        git(&worktree, &["commit", "-q", "-m", "base"]);
+        let base = git(&worktree, &["rev-parse", "HEAD"]);
+        std::fs::write(worktree.join("a.txt"), "two\n").unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut state = state(&worktree);
+        state.task_base = Some(base);
+        state.last_end = Some(onerig_core::store::LastEnd::Revise);
+        state.last_steps = vec![onerig_core::prompt::Step {
+            name: "Edit".into(),
+            detail: "a.txt".into(),
+        }];
+        dir.write_state(&state).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let prompt = prepare_run(repo, "r1").unwrap().prompt.unwrap();
+
+        assert!(prompt.contains("+++ b/a.txt"), "{prompt}");
+        assert!(
+            !prompt.contains("# Steps the previous agent took"),
+            "{prompt}"
+        );
     }
 
     #[test]

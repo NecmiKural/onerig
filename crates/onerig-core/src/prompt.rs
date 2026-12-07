@@ -74,6 +74,9 @@ pub struct Previous<'a> {
     /// The whole text when it is longer than `last_output`, the stored tail.
     pub full_output: Option<&'a str>,
     pub steps: &'a [Step],
+    /// Show the previous agent's steps although its last end alone would not,
+    /// as after a resumed job overflowed.
+    pub show_steps: bool,
 }
 
 /// One tool call or blocked command of an attempt, as the harness named it.
@@ -587,7 +590,7 @@ fn add_changes(parts: &mut Parts, previous: &Previous<'_>) {
 }
 
 fn add_steps(parts: &mut Parts, previous: &Previous<'_>, worktree: &Path) {
-    if !shows_steps(previous.reason) || previous.steps.is_empty() {
+    if previous.steps.is_empty() || !(previous.show_steps || shows_steps(previous.reason)) {
         return;
     }
     let fields = steps_fields(previous.steps, worktree);
@@ -1250,6 +1253,7 @@ onerig-progress>>>
                 last_output,
                 full_output: None,
                 steps,
+                show_steps: false,
             }),
             ..first_attempt(task)
         }
@@ -1345,6 +1349,7 @@ onerig-progress>>>
                 last_output: "I added the loop.\n",
                 full_output: None,
                 steps: &steps,
+                show_steps: false,
             }),
             earlier: &earlier,
             issues: &issues,
@@ -1402,6 +1407,20 @@ onerig-progress>>>
                 "{reason:?}"
             );
         }
+    }
+
+    #[test]
+    fn show_steps_shows_them_although_the_reason_alone_would_not() {
+        let task = task();
+        let steps = [step("Edit", "c.txt")];
+
+        let hidden = worker_prompt(&with_previous(&steps, LastEnd::Revise, "out", &task));
+        assert!(!hidden.contains("# Steps the previous agent took"));
+
+        let mut input = with_previous(&steps, LastEnd::Revise, "out", &task);
+        input.previous.as_mut().unwrap().show_steps = true;
+        let shown = worker_prompt(&input);
+        assert!(shown.contains("# Steps the previous agent took"), "{shown}");
     }
 
     #[test]
@@ -1829,6 +1848,7 @@ onerig-progress>>>
                 last_output: "  \n",
                 full_output: None,
                 steps: &[],
+                show_steps: false,
             }),
             ..first_attempt(&task)
         };
@@ -2018,6 +2038,7 @@ Never included: other agents' reasoning and raw tool results.";
                 last_output: "",
                 full_output: None,
                 steps: &[],
+                show_steps: false,
             }),
             ..first_attempt(task)
         }
@@ -2131,6 +2152,7 @@ Never included: other agents' reasoning and raw tool results.";
                 last_output: "tail\n",
                 full_output: Some(&full),
                 steps: &[],
+                show_steps: false,
             }),
             ..first_attempt(&task)
         };
@@ -2159,6 +2181,7 @@ Never included: other agents' reasoning and raw tool results.";
                 last_output: "tail\n",
                 full_output: None,
                 steps: &[],
+                show_steps: false,
             }),
             ..first_attempt(&task)
         };
@@ -2369,6 +2392,7 @@ Never included: other agents' reasoning and raw tool results.";
                     last_output: &self.last_output,
                     full_output: self.full_output.as_deref(),
                     steps: &self.steps,
+                    show_steps: false,
                 }),
                 earlier: &self.earlier,
                 notes: self.notes.as_deref(),
@@ -2447,6 +2471,7 @@ Never included: other agents' reasoning and raw tool results.";
                 last_output: "done\n",
                 full_output: None,
                 steps: &steps,
+                show_steps: false,
             }),
             earlier: &earlier,
             notes: Some("a note\n"),

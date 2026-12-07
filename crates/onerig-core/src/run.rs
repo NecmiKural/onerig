@@ -1149,7 +1149,7 @@ impl<'a> Machine<'a> {
     /// False when there is no task yet, or git cannot give the diff.
     fn write_pause_handover(&mut self) -> Result<bool, RunError> {
         let next = self.state.attempt.unwrap_or(0) + 1;
-        match self.worker_handover(next, true) {
+        match self.worker_handover(next, true, false) {
             Ok(handover) => self.write_handover(next, &handover).map(|()| true),
             Err(_) => Ok(false),
         }

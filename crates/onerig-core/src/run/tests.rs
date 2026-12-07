@@ -286,6 +286,13 @@ fn events_then_fail(lane: &str, events: Vec<Value>, kind: &str) -> Value {
                          "message": format!("{kind} happened"), "reset_at": null } })
 }
 
+/// A failing job that also writes a file, so the next hand-over has a diff.
+fn writes_then_fail(lane: &str, file: &str, events: Vec<Value>, kind: &str) -> Value {
+    let mut job = events_then_fail(lane, events, kind);
+    job["writes"] = json!([[file, "content\n"]]);
+    job
+}
+
 fn approve() -> Value {
     approve_on("review")
 }
@@ -816,6 +823,193 @@ fn a_resumed_job_is_retried_cold_only_once() {
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[1]["resume"], "ses_one");
     assert_eq!(jobs[2]["resume"], Value::Null);
+}
+
+#[test]
+fn a_resumed_job_that_overflows_falls_back_to_a_fresh_session_in_the_same_attempt() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            writes_then_fail(
+                "w1",
+                "c.txt",
+                vec![
+                    json!({ "type": "text", "text": "Halfway through." }),
+                    tool("Edit", "c.txt"),
+                ],
+                "context_overflow",
+            ),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    // The fallback runs inside the attempt it fell back from.
+    assert_eq!(finished.state.attempts_used, 2);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[2]["resume"], Value::Null);
+    let cold = jobs[2]["prompt"].as_str().unwrap();
+    assert!(cold.starts_with("# onerig task\n"), "{cold}");
+    assert!(cold.contains("+++ b/c.txt"), "{cold}");
+    assert!(cold.contains("Edit c.txt"), "{cold}");
+    assert!(cold.contains("Halfway through."), "{cold}");
+    // A harness runs it, not a person: nothing tells anyone to resume.
+    assert!(!cold.contains("onerig resume"), "{cold}");
+
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    let cold_path = dir.cold_handover_path(1, 2);
+    assert_eq!(std::fs::read_to_string(&cold_path).unwrap(), cold);
+    assert!(dir.handover_path(1, 2).exists());
+
+    let handovers: Vec<PathBuf> = records
+        .iter()
+        .filter(|record| record.attempt == Some(2))
+        .filter_map(|record| match &record.entry {
+            LogEntry::Policy(PolicyEvent::Handover { path }) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(handovers.len(), 2);
+    assert_eq!(handovers[1], cold_path);
+}
+
+#[test]
+fn the_pause_hand_over_after_a_review_shows_no_steps_of_the_reviewed_attempt() {
+    let f = fixture(
+        r#"["w1"]"#,
+        1,
+        vec![
+            plan(1),
+            json!({ "lane": "w1", "writes": [["a.txt", "content\n"]],
+                    "events": [tool("Edit", "a.txt")],
+                    "outcome": { "type": "done", "text": "done", "structured": null } }),
+            revise("Use b."),
+        ],
+    );
+
+    let (result, _records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    let text = std::fs::read_to_string(dir.handover_path(1, 2)).unwrap();
+    assert!(text.contains("+++ b/a.txt"), "{text}");
+    assert!(!text.contains("# Steps the previous agent took"), "{text}");
+}
+
+#[test]
+fn a_second_overflow_after_the_fallback_is_an_ordinary_failure() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "text", "text": "Halfway." })],
+                "context_overflow",
+            ),
+            fail("w1", "context_overflow"),
+            fail("w1", "context_overflow"),
+            work("w2", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    let lanes: Vec<(&str, Value)> = jobs
+        .iter()
+        .map(|job| (job["lane"].as_str().unwrap(), job["resume"].clone()))
+        .collect();
+    assert_eq!(
+        lanes,
+        vec![
+            ("w1", Value::Null),
+            ("w1", json!("ses_one")),
+            ("w1", Value::Null),
+            ("w1", Value::Null),
+            ("w2", Value::Null),
+        ]
+    );
+}
+
+#[test]
+fn the_cold_job_after_an_overflow_is_not_retried_as_a_lost_session() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "text", "text": "Halfway." })],
+                "context_overflow",
+            ),
+            fail("w1", "unknown"),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.attempts_used, 3);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 4);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+    assert_eq!(jobs[2]["resume"], Value::Null);
+    // The next job is attempt 3's ordinary retry, not a second fallback.
+    assert_eq!(jobs[3]["resume"], Value::Null);
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    assert!(dir.cold_handover_path(1, 2).exists());
+    assert!(dir.handover_path(1, 3).exists());
+}
+
+#[test]
+fn an_overflow_on_a_cold_first_attempt_does_not_fall_back() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            fail("w1", "context_overflow"),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["resume"], Value::Null);
+    assert_eq!(jobs[1]["resume"], Value::Null);
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    let cold: Vec<PathBuf> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".cold.md"))
+        .collect();
+    assert!(cold.is_empty(), "{cold:?}");
 }
 
 /// A resumed job that failed after saying or doing something knew its
