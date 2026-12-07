@@ -61,3 +61,27 @@ buttons, the offers, the session map, the per-tab outbound.
    does (Discord reports the move as `CHANNEL_UPDATE` with a new
    `parent_id`); its session stays on disk and `/resume` can give it a new
    channel.
+
+## Voice (owner's idea, 2026-12-07)
+
+The owner would like to talk to a session by voice in Discord, each session
+with its own voice channel, while seeing what the agent does. What Hermes
+Agent and OpenClaw do, what the platforms allow and what fits onerig are in
+`docs/designs/inspirations/voice.md`; the direction from it:
+
+10. **A voice channel beside each session's text channel**, same name, under
+    the private category (its permission overwrites keep it private). The
+    bot joins when the owner enters and leaves when the owner goes; it hears
+    only the owner, writes the transcript into the session's text channel,
+    and handles the speech like a typed message there, so commands, offers
+    and approvals work the same. Replies are spoken only as short summaries;
+    plans, diffs and code stay text. Plain speech-to-text and text-to-speech
+    first; a realtime voice model is a later, separate choice.
+11. **No screen sharing from the bot**: Discord has no Go Live for bots,
+    and the selfbot route is against its terms. The bot posts the link of
+    onerig's web page (step 26b) in the voice channel's chat instead, so the
+    owner watches there while talking.
+12. **Open**: speech-to-text through a configured command or a provider key;
+    spoken replies or text only; Discord voice (UDP, Opus, DAVE encryption)
+    in the main binary, behind a cargo feature, or in a companion binary
+    (`voice.md` sections 4 and 5).
