@@ -3304,6 +3304,7 @@ fn a_plain_folder_worker_that_edits_the_memory_is_reported() {
 
 const INLINE_CUT: &str = "[cut at 16 KiB: the whole diff is in .onerig/handover/diff.patch]";
 const OUTPUT_CUT: &str = "[cut at 4 KiB: the whole output is in .onerig/handover/output.txt]";
+#[cfg(unix)]
 const CHECK_CUT: &str = "[cut at 4 KiB: the whole check output is in .onerig/handover/check.txt]";
 
 #[test]
