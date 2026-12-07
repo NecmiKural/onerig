@@ -310,14 +310,14 @@ fn task_line(title: &str, files: &[String], attempts: u32, revises: usize) -> St
         line.push_str(": ");
         line.push_str(&files);
     }
-    line.push_str(&format!("; {}", attempts_text(attempts)));
+    line.push_str(&format!("; {}", count_text(attempts as usize, "attempt")));
     if revises > 0 {
-        line.push_str(&format!(", {}", revises_text(revises)));
+        line.push_str(&format!(", {}", count_text(revises, "revise")));
     }
     line
 }
 
-fn files_text(files: &[String]) -> String {
+pub(crate) fn files_text(files: &[String]) -> String {
     let mut text = files
         .iter()
         .take(5)
@@ -330,19 +330,12 @@ fn files_text(files: &[String]) -> String {
     text
 }
 
-fn attempts_text(attempts: u32) -> String {
-    if attempts == 1 {
-        "1 attempt".to_string()
+/// `1 attempt`, `2 attempts`: the count and the noun, plural unless one.
+fn count_text(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
     } else {
-        format!("{attempts} attempts")
-    }
-}
-
-fn revises_text(revises: usize) -> String {
-    if revises == 1 {
-        "1 revise".to_string()
-    } else {
-        format!("{revises} revises")
+        format!("{count} {noun}s")
     }
 }
 
@@ -383,7 +376,12 @@ fn last_check(log: &[LogRecord], task: usize) -> Option<(&str, bool)> {
         })
 }
 
-fn task_files(git: &Git, state: &State, plan: &Plan, log: &[LogRecord]) -> Vec<Vec<String>> {
+pub(crate) fn task_files(
+    git: &Git,
+    state: &State,
+    plan: &Plan,
+    log: &[LogRecord],
+) -> Vec<Vec<String>> {
     if state.shadow_branch.is_empty() {
         return (1..=plan.tasks.len())
             .map(|task| {
@@ -407,7 +405,7 @@ fn commit_for_task(log: &[LogRecord], task: usize) -> Option<String> {
         })
 }
 
-fn changed_files(
+pub(crate) fn changed_files(
     git: &Git,
     folder: &Path,
     hash: &str,
@@ -458,6 +456,13 @@ fn plain_files(git: &Git, state: &State, plan: &Plan) -> Vec<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_of_one_is_singular_and_any_other_plural() {
+        assert_eq!(count_text(1, "attempt"), "1 attempt");
+        assert_eq!(count_text(2, "attempt"), "2 attempts");
+        assert_eq!(count_text(0, "revise"), "0 revises");
+    }
 
     fn case() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

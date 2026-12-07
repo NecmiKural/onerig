@@ -337,11 +337,13 @@ fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(Stri
     let attempt = state.attempt.unwrap_or(0) + 1;
     let git = Git::new();
     let diff = handover::diff_for(&git, state).ok().flatten();
+    let earlier = handover::earlier_tasks(&git, state, plan, || dir.read_log().unwrap_or_default());
     let handover = handover::build(&handover::Input {
         dir,
         state,
         plan,
         diff: diff.as_ref(),
+        earlier: &earlier,
         attempt,
         tell_user: true,
     })?;
@@ -1580,6 +1582,37 @@ command = ["/bin/true"]
             prompt
         );
         assert_eq!(handover.file_name().unwrap(), "handover-1-2.md");
+    }
+
+    #[test]
+    fn the_next_hand_over_lists_the_earlier_tasks_from_the_log() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut state = state(&worktree);
+        state.task_index = Some(2);
+        dir.write_state(&state).unwrap();
+        let second = Task {
+            id: "t2".into(),
+            title: "Do it twice".into(),
+            ..task()
+        };
+        dir.write_plan(&Plan {
+            tasks: vec![task(), second],
+        })
+        .unwrap();
+
+        let run = prepare_run(repo, "r1").unwrap();
+
+        let prompt = run.prompt.unwrap();
+        assert!(prompt.contains("# Earlier tasks of this run\n"), "{prompt}");
+        let line = prompt
+            .lines()
+            .find(|line| line.starts_with("- 1 (t1)"))
+            .expect("the first task's line");
+        assert_eq!(line, "- 1 (t1) Do it");
     }
 
     #[test]

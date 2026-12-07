@@ -134,12 +134,18 @@ impl Machine<'_> {
     }
 
     fn commit(&mut self) -> Result<(), RunError> {
-        let (Some(task), Some(base)) = (self.task().cloned(), self.state.task_base.clone()) else {
+        let current = (
+            self.task().cloned(),
+            self.state.task_base.clone(),
+            self.state.task_index,
+        );
+        let (Some(task), Some(base), Some(number)) = current else {
             return self.fail("the run has no current task to commit".to_string());
         };
         let Some(branch) = self.tracked_branch().map(str::to_string) else {
             self.state.approved = false;
             handover::clear(&self.state.worktree)?;
+            self.record_commit(&task, number, None);
             return self.next_task();
         };
         let committed = self
@@ -152,20 +158,40 @@ impl Machine<'_> {
                 error.to_string(),
                 None,
             ),
-            Ok(committed) => {
-                if !self.state.branch.is_empty()
-                    && let Committed::Commit(hash) = committed
-                {
-                    self.note(LogEntry::State(StateEvent::Commit {
-                        hash,
-                        title: task.title,
-                    }));
-                }
-                self.state.approved = false;
-                handover::clear(&self.state.worktree)?;
-                self.next_task()
-            }
+            Ok(committed) => self.after_commit(&task, number, committed),
         }
+    }
+
+    /// Notes the task commit (in a repository), clears the hand-over and
+    /// moves on to the next task.
+    fn after_commit(
+        &mut self,
+        task: &Task,
+        number: usize,
+        committed: Committed,
+    ) -> Result<(), RunError> {
+        let hash = match committed {
+            Committed::Commit(hash) => Some(hash),
+            Committed::Nothing => None,
+        };
+        if !self.state.branch.is_empty()
+            && let Some(hash) = &hash
+        {
+            self.note(LogEntry::State(StateEvent::Commit {
+                hash: hash.clone(),
+                title: task.title.clone(),
+            }));
+        }
+        self.state.approved = false;
+        handover::clear(&self.state.worktree)?;
+        self.record_commit(task, number, hash.as_deref());
+        self.next_task()
+    }
+
+    /// Adds the committed task's line to the run's earlier tasks.
+    fn record_commit(&mut self, task: &Task, number: usize, committed: Option<&str>) {
+        let line = handover::committed_task_line(&self.git, &self.state, number, task, committed);
+        self.earlier.push(line);
     }
 
     fn next_task(&mut self) -> Result<(), RunError> {

@@ -568,8 +568,19 @@ struct Machine<'a> {
     job_steps: Vec<Step>,
     /// Whether the last job reported any text or tool event.
     job_had_output: bool,
+    /// One line per earlier task of the run, updated when a task commits.
+    earlier: Vec<String>,
     /// Where the quota store lives, `<data home>/onerig/quota.json`.
     data_home: PathBuf,
+}
+
+/// The run's earlier tasks, read once from the log when the machine starts or
+/// resumes; none before the second task or without a plan.
+fn earlier_lines(git: &Git, state: &State, plan: Option<&Plan>, dir: &RunDir) -> Vec<String> {
+    let Some(plan) = plan else {
+        return Vec::new();
+    };
+    handover::earlier_tasks(git, state, plan, || dir.read_log().unwrap_or_default())
 }
 
 impl<'a> Machine<'a> {
@@ -587,6 +598,7 @@ impl<'a> Machine<'a> {
         git: Git,
         folder_lock: Option<Lock>,
     ) -> Machine<'a> {
+        let earlier = earlier_lines(&git, &state, plan.as_ref(), &dir);
         let mut machine = Machine {
             config,
             git,
@@ -607,6 +619,7 @@ impl<'a> Machine<'a> {
             job_text: String::new(),
             job_steps: Vec::new(),
             job_had_output: false,
+            earlier,
             data_home: env.data_home.to_path_buf(),
         };
         machine.log_probes();
