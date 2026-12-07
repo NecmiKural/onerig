@@ -312,21 +312,29 @@ pub fn clear_kept_session(repo: &Path, run_id: &str) {
 }
 
 /// Builds the next worker attempt's hand-over and writes it as a job would.
-pub fn prepare_run(repo: &Path, run_id: &str, memory: &MemorySettings) -> Option<RunContext> {
-    let dir = RunDir::open(repo, run_id).ok()?;
-    let state = dir.read_state().ok()?;
+pub fn prepare_run(
+    repo: &Path,
+    run_id: &str,
+    memory: &MemorySettings,
+) -> Result<Option<RunContext>, StoreError> {
+    let Some(dir) = RunDir::open(repo, run_id).ok() else {
+        return Ok(None);
+    };
+    let Ok(state) = dir.read_state() else {
+        return Ok(None);
+    };
     let plan = dir.read_plan().ok();
-    let written = next_prompt(&dir, &state, plan.as_ref(), memory);
+    let written = next_prompt(&dir, &state, plan.as_ref(), memory)?;
     let (prompt, handover) = match written {
         Some((prompt, path)) => (Some(prompt), Some(path)),
         None => (None, None),
     };
-    Some(RunContext {
+    Ok(Some(RunContext {
         state,
         prompt,
         handover,
         tasks: plan.as_ref().map_or(0, |plan| plan.tasks.len()),
-    })
+    }))
 }
 
 /// The prompt of `state`'s next attempt, written to the run's archive and the
@@ -336,16 +344,20 @@ fn next_prompt(
     state: &State,
     plan: Option<&Plan>,
     memory: &MemorySettings,
-) -> Option<(String, PathBuf)> {
-    let index = state.task_index?;
-    let plan = plan?;
+) -> Result<Option<(String, PathBuf)>, StoreError> {
+    let Some(index) = state.task_index else {
+        return Ok(None);
+    };
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
     let attempt = state.attempt.unwrap_or(0) + 1;
     let git = Git::new();
     let diff = handover::diff_for(&git, state).ok().flatten();
     let earlier = handover::earlier_tasks(&git, state, plan, || dir.read_log().unwrap_or_default());
     let memory =
         onerig_core::memory::for_worker(memory, &state.repo, || dir.read_log().unwrap_or_default());
-    let handover = handover::build(&handover::Input {
+    let Some(handover) = handover::build(&handover::Input {
         dir,
         state,
         plan,
@@ -355,10 +367,12 @@ fn next_prompt(
         attempt,
         tell_user: true,
         show_steps: false,
-    })?;
+    }) else {
+        return Ok(None);
+    };
     let archive = dir.handover_path(index, attempt);
-    let _ = handover::write(dir, state, attempt, &handover);
-    Some((handover.text, archive))
+    handover::write(dir, state, attempt, &handover)?;
+    Ok(Some((handover.text, archive)))
 }
 
 /// Spawns the planned command attached to this terminal, in this process
@@ -1587,7 +1601,9 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .unwrap();
 
         let prompt = run.prompt.unwrap();
         assert!(prompt.contains("# onerig task"));
@@ -1599,6 +1615,25 @@ command = ["/bin/true"]
             prompt
         );
         assert_eq!(handover.file_name().unwrap(), "handover-1-2.md");
+    }
+
+    #[test]
+    fn a_plain_file_at_the_onerig_folder_makes_prepare_run_fail() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".onerig"), "not a directory\n").unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        dir.write_state(&state(&worktree)).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let error = prepare_run(repo, "r1", &memory_settings(true)).unwrap_err();
+
+        assert!(error.to_string().contains("not a directory"), "{error}");
     }
 
     #[test]
@@ -1619,6 +1654,7 @@ command = ["/bin/true"]
         .unwrap();
 
         let prompt = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
             .unwrap()
             .prompt
             .unwrap();
@@ -1653,6 +1689,7 @@ command = ["/bin/true"]
 
         let prompt = prepare_run(repo, "r1", &memory_settings(false))
             .unwrap()
+            .unwrap()
             .prompt
             .unwrap();
 
@@ -1680,7 +1717,9 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .unwrap();
 
         let prompt = run.prompt.unwrap();
         assert!(prompt.contains("# Earlier tasks of this run\n"), "{prompt}");
@@ -1730,6 +1769,7 @@ command = ["/bin/true"]
 
         let prompt = prepare_run(repo, "r1", &memory_settings(true))
             .unwrap()
+            .unwrap()
             .prompt
             .unwrap();
 
@@ -1755,7 +1795,9 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .unwrap();
 
         assert!(run.prompt.is_some());
         assert!(!worktree.join(".onerig/handover").exists());
@@ -1783,7 +1825,9 @@ command = ["/bin/true"]
         })
         .unwrap();
 
-        let run = prepare_run(repo, "r1", &memory_settings(true)).unwrap();
+        let run = prepare_run(repo, "r1", &memory_settings(true))
+            .unwrap()
+            .unwrap();
 
         assert_eq!(run.handover, Some(dir.handover_path(1, 1)));
     }
@@ -1812,7 +1856,7 @@ command = ["/bin/true"]
             plain_folder: false,
             session: None,
             handover: None,
-            run: prepare_run(repo, "r1", &memory_settings(true)),
+            run: prepare_run(repo, "r1", &memory_settings(true)).unwrap(),
         };
 
         let plan = plan(Some("work"), &context).unwrap();
@@ -1845,7 +1889,7 @@ command = ["/bin/true"]
             plain_folder: false,
             session: None,
             handover: None,
-            run: prepare_run(repo, "r1", &memory_settings(true)),
+            run: prepare_run(repo, "r1", &memory_settings(true)).unwrap(),
         };
         let plan = plan(Some("work"), &context).unwrap();
 

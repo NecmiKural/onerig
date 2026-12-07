@@ -133,7 +133,10 @@ impl Machine<'_> {
         self.revise(issues, LastEnd::Check)
     }
 
+    /// The hand-over is cleared first: a failing clear stops the run before
+    /// anything is committed.
     fn commit(&mut self) -> Result<(), RunError> {
+        handover::clear(&self.state.worktree)?;
         let current = (
             self.task().cloned(),
             self.state.task_base.clone(),
@@ -144,7 +147,6 @@ impl Machine<'_> {
         };
         let Some(branch) = self.tracked_branch().map(str::to_string) else {
             self.state.approved = false;
-            handover::clear(&self.state.worktree)?;
             self.record_commit(&task, number, None);
             return self.next_task();
         };
@@ -162,8 +164,8 @@ impl Machine<'_> {
         }
     }
 
-    /// Notes the task commit (in a repository), clears the hand-over and
-    /// moves on to the next task.
+    /// Notes the task commit (in a repository) and moves on to the next task;
+    /// the hand-over was cleared before the commit.
     fn after_commit(
         &mut self,
         task: &Task,
@@ -183,7 +185,6 @@ impl Machine<'_> {
             }));
         }
         self.state.approved = false;
-        handover::clear(&self.state.worktree)?;
         self.record_commit(task, number, hash.as_deref());
         self.next_task()
     }

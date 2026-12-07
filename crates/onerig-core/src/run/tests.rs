@@ -2103,7 +2103,10 @@ fn a_failed_commit_keeps_the_approval_and_resume_only_commits() {
     assert_eq!(paused(&first).reason, PauseReason::GitError);
     assert!(first.state.approved);
     std::fs::remove_file(&hook).unwrap();
-    std::fs::remove_file(first.state.worktree.join(".onerig/handover.md")).unwrap();
+    assert!(
+        !first.state.worktree.join(".onerig/handover.md").exists(),
+        "the hand-over is cleared before the commit"
+    );
 
     let second = f.resume();
     assert_eq!(second.exit, Exit::Done);

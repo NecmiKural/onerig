@@ -1099,7 +1099,10 @@ impl Tab {
         let run = runs
             .latest_resumable
             .as_deref()
-            .and_then(|id| crate::raw::prepare_run(&self.main_repo, id, &self.config.memory));
+            .map(|id| crate::raw::prepare_run(&self.main_repo, id, &self.config.memory))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
         let session = self.session_id();
         let context = crate::raw::RawContext {
             config: &self.config,

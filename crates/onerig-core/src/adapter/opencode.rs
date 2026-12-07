@@ -93,14 +93,20 @@ const OVERFLOW_PHRASES: &[&[&str]] = &[
 ];
 
 /// OpenCode 2.4.1's `Un` list, but for its two throttling prefixes (shared,
-/// in `overflow.rs`): a message that matches one of these is not an overflow
-/// although an overflow phrase is in it.
+/// in `overflow.rs`), plus five onerig adds because a daily token or spend
+/// limit must stay Quota: a message that matches one of these is not an
+/// overflow although an overflow phrase is in it.
 const NON_OVERFLOW_PHRASES: &[&[&str]] = &[
     &["rate limit"],
     &["too many requests"],
     &["max_tokens must be less than"],
     &["max tokens must be less than"],
     &["too many tokens", "please wait"],
+    &["quota"],
+    &["billing"],
+    &["insufficient"],
+    &["credit"],
+    &["budget"],
 ];
 
 /// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
@@ -1038,6 +1044,44 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_daily_token_or_spend_limit_is_not_a_context_overflow() {
+        let adapter = opencode();
+        let daily = error_line(
+            "provider.invalid-request",
+            "Daily token limit exceeded, check your quota",
+        );
+        let spend = error_line(
+            "provider.invalid-request",
+            "This request exceeds the limit of 5 dollars budget",
+        );
+
+        for message in [daily, spend] {
+            let outcome = adapter.outcome(&job(Role::Worker, None), &out(&message, Some(1)));
+            assert!(
+                !matches!(
+                    &outcome,
+                    Outcome::Failed {
+                        kind: FailureKind::ContextOverflow,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+        let overflow = adapter.outcome(&job(Role::Worker, None), &out(OVERFLOW, Some(1)));
+        assert!(
+            matches!(
+                overflow,
+                Outcome::Failed {
+                    kind: FailureKind::ContextOverflow,
+                    ..
+                }
+            ),
+            "{overflow:?}"
+        );
     }
 
     #[test]

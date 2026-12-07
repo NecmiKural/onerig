@@ -58,8 +58,17 @@ const OVERFLOW_PHRASES: &[&[&str]] = &[
 ];
 
 /// pi's `NON_OVERFLOW_PATTERNS` (0.73.1), but for its two throttling
-/// prefixes (shared, in `overflow.rs`); they win over the list above.
-const NON_OVERFLOW_PHRASES: &[&[&str]] = &[&["rate limit"], &["too many requests"]];
+/// prefixes (shared, in `overflow.rs`), plus five onerig adds because a daily
+/// token or spend limit must stay Quota; they win over the list above.
+const NON_OVERFLOW_PHRASES: &[&[&str]] = &[
+    &["rate limit"],
+    &["too many requests"],
+    &["quota"],
+    &["billing"],
+    &["insufficient"],
+    &["credit"],
+    &["budget"],
+];
 
 const PROVIDER: &str = "onerig";
 const TOOLS: &str = "read,grep,find,ls,edit,write";
@@ -780,6 +789,43 @@ mod tests {
             ),
             "{not_an_error:?}"
         );
+    }
+
+    #[test]
+    fn a_daily_token_or_spend_limit_is_not_a_context_overflow() {
+        let daily = [assistant_end(
+            "error",
+            Some("Daily token limit exceeded, check your quota"),
+        )];
+        let spend = [assistant_end(
+            "error",
+            Some("This request exceeds the limit of 5 dollars budget"),
+        )];
+        let overflow = [assistant_end(
+            "error",
+            Some("prompt is too long: 213429 tokens > 200000 maximum"),
+        )];
+
+        for message in [daily, spend] {
+            let outcome = pi().outcome(&job(), &out(&message, Some(1)));
+            assert!(
+                !matches!(
+                    &outcome,
+                    Outcome::Failed {
+                        kind: FailureKind::ContextOverflow,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+        assert!(matches!(
+            pi().outcome(&job(), &out(&overflow, Some(1))),
+            Outcome::Failed {
+                kind: FailureKind::ContextOverflow,
+                ..
+            }
+        ));
     }
 
     #[test]

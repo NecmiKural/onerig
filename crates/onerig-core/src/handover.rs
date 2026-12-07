@@ -168,21 +168,6 @@ fn read_notes(worktree: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Opens `path` for reading only when it is still a regular file once open:
-/// on Unix a link swapped in after the check is not followed and a FIFO does
-/// not block the open.
-fn open_regular(path: &Path) -> Option<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
-}
-
 fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
@@ -192,7 +177,9 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 fn read_last(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let mut file = open_regular(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let mut file = crate::nofollow::open_regular(path, &mut options).ok()?;
     let len = file.metadata().ok()?.len();
     if len > limit {
         file.seek(SeekFrom::Start(len - limit)).ok()?;
@@ -241,20 +228,32 @@ fn task_number(state: &State) -> usize {
 fn write_at(state: &State, archive: PathBuf, handover: &Handover) -> Result<PathBuf, StoreError> {
     let folder = state.worktree.join(".onerig");
     refuse_non_directory(&folder)?;
-    write_creating_parent(&folder.join("handover.md"), &handover.text)?;
-    remove_tree_or_link(&folder.join("handover"))?;
+    std::fs::create_dir_all(&folder).map_err(|e| io_error(&folder, e))?;
+    let note = folder.join("handover.md");
+    crate::nofollow::replace_file(&note, handover.text.as_bytes())
+        .map_err(|e| io_error(&note, e))?;
+    let records = folder.join("handover");
+    crate::nofollow::remove_any(&records).map_err(|e| io_error(&records, e))?;
     write_files(&folder, handover)?;
-    write_creating_parent(&archive, &handover.text)?;
+    // A plain-folder run's worker can reach the run directory too.
+    if let Some(parent) = archive.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    }
+    crate::nofollow::replace_file(&archive, handover.text.as_bytes())
+        .map_err(|e| io_error(&archive, e))?;
     Ok(archive)
 }
 
-/// Removes `.onerig/handover.md`, `.onerig/handover/` and `.onerig/progress.md`.
+/// Removes `.onerig/handover.md`, `.onerig/handover/` and `.onerig/progress.md`,
+/// including a directory or a link left at any of them.
 pub fn clear(worktree: &Path) -> Result<(), StoreError> {
     let folder = worktree.join(".onerig");
     refuse_non_directory(&folder)?;
-    remove_file_if_present(&folder.join("handover.md"))?;
-    remove_tree_or_link(&folder.join("handover"))?;
-    remove_file_if_present(&folder.join("progress.md"))
+    for name in ["handover.md", "handover", "progress.md"] {
+        let path = folder.join(name);
+        crate::nofollow::remove_any(&path).map_err(|e| io_error(&path, e))?;
+    }
+    Ok(())
 }
 
 /// An error for anything at `path` other than a real directory, so a
@@ -283,16 +282,9 @@ fn write_files(folder: &Path, handover: &Handover) -> Result<(), StoreError> {
     std::fs::create_dir_all(&records).map_err(|e| io_error(&records, e))?;
     for (name, content) in &handover.files {
         let path = records.join(name);
-        std::fs::write(&path, content).map_err(|e| io_error(&path, e))?;
+        crate::nofollow::replace_file(&path, content.as_bytes()).map_err(|e| io_error(&path, e))?;
     }
     Ok(())
-}
-
-fn write_creating_parent(path: &Path, text: &str) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
-    }
-    std::fs::write(path, text).map_err(|e| io_error(path, e))
 }
 
 /// Keeps a record in the run directory while `keep` is set and `text` is
@@ -308,18 +300,6 @@ pub(crate) fn keep_record(path: &Path, text: &str, keep: bool) -> Result<(), Sto
 pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(path, e)),
-    }
-}
-
-/// Removes a directory, a file or a symbolic link without following a link.
-fn remove_tree_or_link(path: &Path) -> Result<(), StoreError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            std::fs::remove_dir_all(path).map_err(|e| io_error(path, e))
-        }
-        Ok(_) => std::fs::remove_file(path).map_err(|e| io_error(path, e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(path, e)),
     }
@@ -540,6 +520,79 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_at_the_handover_note_is_replaced_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let case = case();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("keep.md");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::fs::create_dir_all(case.worktree.join(".onerig")).unwrap();
+        symlink(&target, case.worktree.join(".onerig/handover.md")).unwrap();
+
+        write(&case.dir, &case.state, 1, &handover("text\n", Vec::new())).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        let metadata =
+            std::fs::symlink_metadata(case.worktree.join(".onerig/handover.md")).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(case.worktree.join(".onerig/handover.md")).unwrap(),
+            "text\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_at_the_archive_is_replaced_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let case = case();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("keep.md");
+        std::fs::write(&target, "keep\n").unwrap();
+        let archive = case.dir.handover_path(1, 1);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        symlink(&target, &archive).unwrap();
+
+        let written = write(&case.dir, &case.state, 1, &handover("text\n", Vec::new())).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        let metadata = std::fs::symlink_metadata(&archive).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "text\n");
+        assert_eq!(written, archive);
+    }
+
+    #[test]
+    fn a_directory_at_the_handover_note_is_replaced_with_the_note() {
+        let case = case();
+        std::fs::create_dir_all(case.worktree.join(".onerig/handover.md")).unwrap();
+        std::fs::write(case.worktree.join(".onerig/handover.md/old.txt"), "old\n").unwrap();
+
+        write(&case.dir, &case.state, 1, &handover("text\n", Vec::new())).unwrap();
+
+        let note = case.worktree.join(".onerig/handover.md");
+        assert!(std::fs::symlink_metadata(&note).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "text\n");
+    }
+
+    #[test]
+    fn clear_removes_a_directory_at_the_note_or_the_progress_file() {
+        let case = case();
+        std::fs::create_dir_all(case.worktree.join(".onerig/handover.md")).unwrap();
+        std::fs::write(case.worktree.join(".onerig/handover.md/x.txt"), "x\n").unwrap();
+        std::fs::create_dir_all(case.worktree.join(".onerig/progress.md")).unwrap();
+        std::fs::write(case.worktree.join(".onerig/progress.md/y.txt"), "y\n").unwrap();
+
+        clear(&case.worktree).unwrap();
+
+        assert!(!case.worktree.join(".onerig/handover.md").exists());
+        assert!(!case.worktree.join(".onerig/progress.md").exists());
+    }
+
     #[test]
     fn clear_removes_the_note_the_folder_and_the_progress_file() {
         let case = case();
@@ -622,7 +675,7 @@ mod tests {
         assert!(made.success());
 
         assert_eq!(read_notes(&case.worktree), None);
-        assert_eq!(open_regular(&fifo).map(|_| ()), None);
+        assert_eq!(read_last(&fifo, NOTES_READ_LIMIT), None);
     }
 
     #[cfg(unix)]
@@ -636,8 +689,8 @@ mod tests {
         let link = case.worktree.join("link.md");
         symlink(&target, &link).unwrap();
 
-        assert!(open_regular(&target).is_some());
-        assert!(open_regular(&link).is_none());
+        assert!(read_last(&target, NOTES_READ_LIMIT).is_some());
+        assert!(read_last(&link, NOTES_READ_LIMIT).is_none());
     }
 
     #[cfg(unix)]

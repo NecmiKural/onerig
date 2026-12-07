@@ -422,9 +422,12 @@ impl Machine<'_> {
     /// because workers read the memory; the shadow history leaves `.onerig/`
     /// out, so it would never see a plain-folder change.
     fn memory_hash(&self) -> Option<u64> {
-        std::fs::read(crate::memory::path(&self.state.repo))
-            .ok()
-            .map(|bytes| crate::shadow::stable_hash(&bytes))
+        crate::nofollow::read_regular(
+            &crate::memory::path(&self.state.repo),
+            crate::memory::MEMORY_READ_LIMIT,
+        )
+        .ok()
+        .map(|bytes| crate::shadow::stable_hash(&bytes))
     }
 
     fn note_memory_change(&mut self, before: Option<u64>, after: Option<u64>) {

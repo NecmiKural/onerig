@@ -11,7 +11,7 @@ use super::Tab;
 /// `/memory`: the file's path, size, lesson count and last entry.
 pub(super) fn show(tab: &mut Tab) {
     let path = memory::path(&tab.main_repo);
-    match std::fs::read_to_string(&path) {
+    match memory::read_text(&tab.main_repo) {
         Ok(text) => {
             tab.chat.push_system(&format!(
                 "memory: {} ({} bytes)",

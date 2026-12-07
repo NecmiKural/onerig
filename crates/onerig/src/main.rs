@@ -512,7 +512,10 @@ fn raw_run_of(
     };
     let run = state
         .as_ref()
-        .and_then(|state| raw::prepare_run(&repo, &state.run_id, &config.memory));
+        .map(|state| raw::prepare_run(&repo, &state.run_id, &config.memory))
+        .transpose()
+        .context("could not write the hand-over for /raw")?
+        .flatten();
     Ok((repo, is_git, run))
 }
 

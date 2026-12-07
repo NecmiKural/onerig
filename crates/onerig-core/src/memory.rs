@@ -45,6 +45,9 @@ const TASK_NOTE_LIMIT: usize = 3;
 const RUN_NOTE_LIMIT: usize = 10;
 const OPEN: &str = "<<<onerig-memory";
 const CLOSE: &str = "onerig-memory>>>";
+/// The most bytes of the memory file onerig reads: a worker's huge file at
+/// this path must not be read whole.
+pub(crate) const MEMORY_READ_LIMIT: u64 = 4 * 1024 * 1024;
 const PROMPT_HEADER: &str = "\
 # Project memory
 From .onerig/memory.md in this project, written by the owner and by
@@ -72,7 +75,9 @@ pub fn path(main: &Path) -> PathBuf {
 pub fn ensure(main: &Path) -> Result<PathBuf, MemoryError> {
     let path = path(main);
     create_parent(&path)?;
-    match OpenOptions::new().append(true).create_new(true).open(&path) {
+    let mut options = OpenOptions::new();
+    options.append(true).create_new(true);
+    match crate::nofollow::open_regular(&path, &mut options) {
         Ok(mut file) => write_bytes(&path, &mut file, HEADER.as_bytes())?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(io_error(&path, error)),
@@ -91,18 +96,25 @@ pub fn append(main: &Path, entry: &str) -> Result<(), MemoryError> {
     let path = path(main);
     create_parent(&path)?;
     let body = format!("{entry}\n");
-    match OpenOptions::new().append(true).create_new(true).open(&path) {
+    let mut create = OpenOptions::new();
+    create.append(true).create_new(true);
+    match crate::nofollow::open_regular(&path, &mut create) {
         Ok(mut file) => write_bytes(&path, &mut file, format!("{HEADER}{body}").as_bytes()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let prefix = if ends_with_newline(&path)? { "" } else { "\n" };
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .map_err(|error| io_error(&path, error))?;
-            write_bytes(&path, &mut file, format!("{prefix}{body}").as_bytes())
+            append_to_existing(&path, &body)
         }
         Err(error) => Err(io_error(&path, error)),
     }
+}
+
+/// Appends `body` to the existing file, with a line break first when needed.
+fn append_to_existing(path: &Path, body: &str) -> Result<(), MemoryError> {
+    let prefix = if ends_with_newline(path)? { "" } else { "\n" };
+    let mut options = OpenOptions::new();
+    options.append(true);
+    let mut file =
+        crate::nofollow::open_regular(path, &mut options).map_err(|error| io_error(path, error))?;
+    write_bytes(path, &mut file, format!("{prefix}{body}").as_bytes())
 }
 
 fn create_parent(path: &Path) -> Result<(), MemoryError> {
@@ -118,7 +130,10 @@ fn write_bytes(path: &Path, file: &mut File, bytes: &[u8]) -> Result<(), MemoryE
 
 /// An empty file needs no leading line break either.
 fn ends_with_newline(path: &Path) -> Result<bool, MemoryError> {
-    let mut file = File::open(path).map_err(|error| io_error(path, error))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut file =
+        crate::nofollow::open_regular(path, &mut options).map_err(|error| io_error(path, error))?;
     let len = file
         .metadata()
         .map_err(|error| io_error(path, error))?
@@ -270,11 +285,22 @@ pub fn for_worker(
     })
 }
 
-/// The whole file, or `None` when it is missing, unreadable or empty.
+/// The memory file of `main` as text; a link or FIFO at its path, a file over
+/// the limit or invalid UTF-8 is an error naming the path.
+pub fn read_text(main: &Path) -> std::io::Result<String> {
+    let path = path(main);
+    let bytes = crate::nofollow::read_regular(&path, MEMORY_READ_LIMIT)?;
+    String::from_utf8(bytes).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not UTF-8: {error}", path.display()),
+        )
+    })
+}
+
+/// The whole file, or `None` when it is missing, unreadable, special or empty.
 pub fn read(main: &Path) -> Option<String> {
-    std::fs::read_to_string(path(main))
-        .ok()
-        .filter(|text| !text.trim().is_empty())
+    read_text(main).ok().filter(|text| !text.trim().is_empty())
 }
 
 /// The memory part of a planner prompt, read from the project's main folder.
@@ -813,6 +839,49 @@ mod tests {
         append(&main, "  \n\n").unwrap();
 
         assert!(!path(&main).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_at_memory_md_is_never_followed() {
+        use std::os::unix::fs::symlink;
+
+        let (_tmp, main) = case();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.md");
+        std::fs::write(&target, "outside\n").unwrap();
+        std::fs::create_dir_all(main.join(DIR)).unwrap();
+        symlink(&target, path(&main)).unwrap();
+
+        assert_eq!(read(&main), None);
+        assert!(append(&main, "## one\nbody").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_memory_md_makes_read_none_without_waiting() {
+        let (_tmp, main) = case();
+        std::fs::create_dir_all(main.join(DIR)).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(path(&main))
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        assert_eq!(read(&main), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_memory_file_over_the_limit_is_not_read() {
+        let (_tmp, main) = case();
+        std::fs::create_dir_all(main.join(DIR)).unwrap();
+        let file = File::create(path(&main)).unwrap();
+        file.set_len(MEMORY_READ_LIMIT + 1).unwrap();
+        drop(file);
+
+        assert_eq!(read(&main), None);
     }
 
     #[test]
