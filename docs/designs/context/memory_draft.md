@@ -199,7 +199,7 @@ nothing: onerig never reads it back.
   while the reviewer works there and it may read it. That is accepted: the
   copy holds only what the owner and onerig wrote.
 - The copy makes `Handover.files` non-empty, so the header's last line
-  names `.onerig/handover/` whenever a memory file exists (design_draft
+  names `.onerig/` whenever a memory file exists (design_draft
   section 4.6). `# Left out of this hand-over` names the memory only when
   a lesson was cut or dropped.
 
