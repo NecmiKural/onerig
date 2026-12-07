@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::plan::{Issue, Plan};
+use crate::memory;
+use crate::plan::{Issue, Plan, Task};
 use crate::prompt::{self, Handover, Previous, WorkerPrompt};
-use crate::store::{RunDir, State, StoreError, io_error};
+use crate::store::{LogRecord, RunDir, State, StoreError, io_error};
 use crate::worktree::{Git, GitError, TaskDiff};
 
 /// The task diff for the next hand-over: `None` on a first attempt or when the
@@ -30,6 +31,7 @@ pub struct Input<'a> {
     pub state: &'a State,
     pub plan: &'a Plan,
     pub diff: Option<&'a TaskDiff>,
+    pub earlier: &'a [String],
     pub attempt: u32,
     pub tell_user: bool,
 }
@@ -62,10 +64,52 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
         worktree: &state.worktree,
         branch: &state.branch,
         previous,
+        earlier: input.earlier,
         issues: &state.issues,
         check_log: check_log.as_deref(),
         tell_user_to_resume: input.tell_user,
     }))
+}
+
+/// One line for each task before `state.task_index`, built from the log's
+/// commit records; an unknown task shows no files. The log is read only when
+/// there is an earlier task.
+pub fn earlier_tasks(
+    git: &Git,
+    state: &State,
+    plan: &Plan,
+    read_log: impl FnOnce() -> Vec<LogRecord>,
+) -> Vec<String> {
+    let index = match state.task_index {
+        Some(index) if index > 1 => index,
+        _ => return Vec::new(),
+    };
+    let files = memory::task_files(git, state, plan, &read_log());
+    plan.tasks
+        .iter()
+        .take(index - 1)
+        .enumerate()
+        .map(|(position, task)| {
+            let unknown: &[String] = &[];
+            let task_files = files.get(position).map_or(unknown, Vec::as_slice);
+            prompt::earlier_task_line(position + 1, task, task_files)
+        })
+        .collect()
+}
+
+/// The line for a task just committed; `committed` is its commit hash, or
+/// `None` when the task made no commit.
+pub fn committed_task_line(
+    git: &Git,
+    state: &State,
+    number: usize,
+    task: &Task,
+    committed: Option<&str>,
+) -> String {
+    let files = committed
+        .and_then(|hash| memory::changed_files(git, &state.repo, hash).ok())
+        .unwrap_or_default();
+    prompt::earlier_task_line(number, task, &files)
 }
 
 /// The whole previous output, only when the file ends with the stored tail and
@@ -452,6 +496,7 @@ mod tests {
             state: &case.state,
             plan: &plan,
             diff: None,
+            earlier: &[],
             attempt: 1,
             tell_user: false,
         });
@@ -489,6 +534,7 @@ mod tests {
             state: &state,
             plan: &one_task_plan(),
             diff: Some(&diff),
+            earlier: &[],
             attempt: 2,
             tell_user: false,
         })
@@ -508,6 +554,7 @@ mod tests {
             state,
             plan: &one_task_plan(),
             diff: Some(&diff),
+            earlier: &[],
             attempt: 2,
             tell_user: false,
         })
@@ -542,6 +589,39 @@ mod tests {
 
         assert!(!built.text.contains("check.txt"), "{}", built.text);
         assert!(built.files.is_empty(), "{:?}", built.files);
+    }
+
+    #[test]
+    fn earlier_tasks_list_only_the_tasks_before_the_current_one() {
+        let case = case();
+        let task = |n: usize| crate::plan::Task {
+            id: format!("t{n}"),
+            title: format!("Task {n}"),
+            ..one_task_plan().tasks[0].clone()
+        };
+        let plan = Plan {
+            tasks: vec![task(1), task(2), task(3)],
+        };
+        let mut state = case.state.clone();
+        state.task_index = Some(2);
+
+        let lines = earlier_tasks(&Git::new(), &state, &plan, Vec::new);
+
+        assert_eq!(lines, ["- 1 (t1) Task 1"]);
+    }
+
+    #[test]
+    fn earlier_tasks_read_no_log_before_the_second_task() {
+        let case = case();
+        let plan = one_task_plan();
+        let mut state = case.state.clone();
+        for index in [None, Some(1)] {
+            state.task_index = index;
+
+            let lines = earlier_tasks(&Git::new(), &state, &plan, || panic!("log read"));
+
+            assert!(lines.is_empty());
+        }
     }
 
     #[test]

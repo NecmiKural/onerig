@@ -499,6 +499,7 @@ impl Machine<'_> {
             state,
             plan,
             diff: diff.as_ref(),
+            earlier: &self.earlier,
             attempt,
             tell_user,
         })

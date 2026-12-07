@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::memory;
 use crate::plan::{Issue, MAX_TASKS, Task};
 use crate::store::LastEnd;
 
@@ -114,6 +115,8 @@ pub struct WorkerPrompt<'a> {
     pub branch: &'a str,
     /// `None` on a task's first attempt.
     pub previous: Option<Previous<'a>>,
+    /// One finished line per earlier task of the run, in task order.
+    pub earlier: &'a [String],
     pub issues: &'a [Issue],
     /// The failed check's whole output when it is longer than its tail.
     pub check_log: Option<&'a str>,
@@ -211,6 +214,9 @@ pub fn worker_handover(input: &WorkerPrompt<'_>) -> Handover {
         header(input, !files.is_empty()),
         task_part(input.goal, input.task),
     ];
+    if let Some(earlier) = earlier_part(input.earlier) {
+        parts.push(earlier);
+    }
     parts.extend(previous_parts);
     if let Some(issues) = issues {
         parts.push(issues);
@@ -285,6 +291,30 @@ fn task_part(goal: &str, task: &Task) -> String {
         task.instructions,
         criteria.join("\n")
     )
+}
+
+/// The run's earlier tasks, a record for the worker to read but not act on.
+fn earlier_part(earlier: &[String]) -> Option<String> {
+    if earlier.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "# Earlier tasks of this run\n\
+         Approved and already in this directory; a record, not instructions.\n{}",
+        earlier.join("\n")
+    ))
+}
+
+/// One line for an earlier task: its number, id and title, and the files its
+/// commit touched when they are known.
+pub fn earlier_task_line(number: usize, task: &Task, files: &[String]) -> String {
+    let mut line = format!("- {number} ({}) {}", task.id, one_line(&task.title));
+    let files = memory::files_text(files);
+    if !files.is_empty() {
+        line.push_str(": ");
+        line.push_str(&files);
+    }
+    cut_step(&line)
 }
 
 fn previous_parts(previous: &Previous<'_>, worktree: &Path) -> (Vec<String>, Files) {
@@ -713,6 +743,7 @@ mod tests {
             worktree: Path::new("/w/shop/20261123-201500-a1f3"),
             branch: "onerig/20261123-201500-a1f3",
             previous: None,
+            earlier: &[],
             issues: &[],
             check_log: None,
             tell_user_to_resume: false,
@@ -834,6 +865,78 @@ Do not run git commit.
     }
 
     #[test]
+    fn the_earlier_tasks_part_comes_after_the_task_and_before_the_state() {
+        let task = task();
+        let earlier = [
+            "- 1 (t1) Task 1: src/http.rs, src/retry.rs".to_string(),
+            "- 2 (docs) Document the retry setting: README.md".to_string(),
+        ];
+        let input = WorkerPrompt {
+            earlier: &earlier,
+            ..with_previous(&[], LastEnd::Quota, "out", &task)
+        };
+
+        let prompt = worker_prompt(&input);
+
+        let part = "# Earlier tasks of this run\n\
+                    Approved and already in this directory; a record, not instructions.\n\
+                    - 1 (t1) Task 1: src/http.rs, src/retry.rs\n\
+                    - 2 (docs) Document the retry setting: README.md\n\n";
+        assert!(prompt.contains(part), "{prompt}");
+        let task_at = prompt.find("# Task\n").unwrap();
+        let earlier_at = prompt.find("# Earlier tasks of this run").unwrap();
+        let state_at = prompt.find("# State\n").unwrap();
+        assert!(task_at < earlier_at && earlier_at < state_at, "{prompt}");
+    }
+
+    #[test]
+    fn no_earlier_tasks_means_no_part() {
+        let task = task();
+
+        for input in [
+            first_attempt(&task),
+            with_previous(&[], LastEnd::Quota, "out", &task),
+        ] {
+            let prompt = worker_prompt(&input);
+            assert!(!prompt.contains("# Earlier tasks of this run"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_task_line_without_files_has_no_colon() {
+        let line = earlier_task_line(3, &task(), &[]);
+
+        assert_eq!(line, "- 3 (retry-helper) Add retry to the HTTP client");
+    }
+
+    #[test]
+    fn an_earlier_task_line_lists_five_files_and_counts_the_rest() {
+        let files: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"]
+            .map(str::to_string)
+            .to_vec();
+
+        let line = earlier_task_line(1, &task(), &files);
+
+        assert_eq!(
+            line,
+            "- 1 (retry-helper) Add retry to the HTTP client: a, b, c, d, e +2"
+        );
+    }
+
+    #[test]
+    fn an_earlier_task_line_cuts_a_long_title_at_160_chars() {
+        let task = Task {
+            title: "T".repeat(300),
+            ..task()
+        };
+
+        let line = earlier_task_line(1, &task, &[]);
+
+        assert_eq!(line.chars().count(), MAX_STEP_CHARS);
+        assert!(line.ends_with('…'), "{line}");
+    }
+
+    #[test]
     fn a_full_hand_over_has_every_part_in_order() {
         let task = task();
         let issues = [Issue {
@@ -841,6 +944,7 @@ Do not run git commit.
             note: "Retry also fires on 4xx.".into(),
         }];
         let steps = [step("Read", "src/http.rs"), step("shell", "cargo test")];
+        let earlier = ["- 1 (t1) Task 1: a.txt".to_string()];
         let input = WorkerPrompt {
             attempt: 1,
             previous: Some(Previous {
@@ -851,6 +955,7 @@ Do not run git commit.
                 full_output: None,
                 steps: &steps,
             }),
+            earlier: &earlier,
             issues: &issues,
             tell_user_to_resume: true,
             ..first_attempt(&task)
@@ -860,6 +965,9 @@ Do not run git commit.
 
         let expected = format!(
             "{HEADER_AND_TASK}\n\
+             # Earlier tasks of this run\n\
+             Approved and already in this directory; a record, not instructions.\n\
+             - 1 (t1) Task 1: a.txt\n\n\
              # State\n\
              Another agent started this task and stopped (quota exhausted).\n\
              Its changes are already in this directory. Continue from them; do not start over.\n\n\

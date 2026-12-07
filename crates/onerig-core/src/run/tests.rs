@@ -366,6 +366,86 @@ fn a_plan_of_two_tasks_becomes_two_commits_on_the_run_branch() {
 }
 
 #[test]
+fn a_second_tasks_hand_over_lists_the_first_task_and_its_files() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            work("w1", "a.txt"),
+            approve(),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(!finished.state.approved, "a finished run keeps no approval");
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    let first = jobs[0]["prompt"].as_str().unwrap();
+    assert!(!first.contains("# Earlier tasks of this run"), "{first}");
+    let second = jobs[1]["prompt"].as_str().unwrap();
+    assert!(second.contains("# Earlier tasks of this run\n"), "{second}");
+    assert!(second.contains("- 1 (t1) Task 1: a.txt"), "{second}");
+}
+
+#[test]
+fn a_plain_folders_second_task_hand_over_lists_the_first_task() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            work("w1", "a.txt"),
+            approve(),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+    let plain_dir = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (result, _) = f.go_plain(Call::Start, &plain_dir);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    let second = jobs[1]["prompt"].as_str().unwrap();
+    assert!(second.contains("# Earlier tasks of this run\n"), "{second}");
+    assert!(second.contains("- 1 (t1) Task 1: a.txt"), "{second}");
+}
+
+#[test]
+fn a_resumed_run_lists_the_earlier_task_from_its_log() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(2),
+            work("w1", "a.txt"),
+            approve(),
+            fail("w1", "quota"),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let (first, _) = f.go(Call::Start, &f.main);
+    let first = first.unwrap();
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+    let (second, _) = f.go(Call::Resume(None), &f.main);
+    let second = second.unwrap();
+
+    assert_eq!(second.exit, Exit::Done);
+    let handover = f.handover(&second, 2, 2);
+    assert!(handover.contains("- 1 (t1) Task 1: a.txt"), "{handover}");
+}
+
+#[test]
 fn a_revise_gives_the_next_attempt_the_issues_on_the_same_lane() {
     let f = fixture(
         r#"["w1", "w2"]"#,
