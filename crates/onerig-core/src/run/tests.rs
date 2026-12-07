@@ -3414,6 +3414,46 @@ fn a_later_handover_removes_a_record_the_earlier_one_wrote() {
 }
 
 #[test]
+fn a_notes_file_from_a_quota_stop_reaches_the_next_workers_hand_over() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            json!({ "lane": "w1",
+                    "writes": [["a.txt", "content\n"],
+                               [".onerig/progress.md", "done: a.txt\nnext: b.txt\n"]],
+                    "outcome": { "type": "failed", "kind": "quota",
+                                 "message": "quota happened", "reset_at": null } }),
+            work("w2", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let jobs = f.worker_jobs();
+    assert_eq!(jobs.len(), 2);
+    let second = jobs[1]["prompt"].as_str().unwrap();
+    assert!(
+        second.contains("# Notes the previous agent left"),
+        "{second}"
+    );
+    assert!(second.contains("done: a.txt\nnext: b.txt"), "{second}");
+    assert!(
+        !finished.state.worktree.join(".onerig/progress.md").exists(),
+        "the notes are cleared on approval"
+    );
+    let shown = f.git.must(
+        &f.main,
+        &["show", "--name-only", "--format=", &finished.state.branch],
+    );
+    let names: Vec<&str> = shown.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(names, ["a.txt", "b.txt"]);
+}
+
+#[test]
 fn handover_records_and_progress_notes_never_reach_the_commit_or_the_review() {
     let f = fixture(
         r#"["w1"]"#,
