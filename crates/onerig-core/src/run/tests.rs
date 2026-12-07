@@ -738,6 +738,49 @@ fn a_resumed_job_is_retried_cold_only_once() {
     assert_eq!(jobs[2]["resume"], Value::Null);
 }
 
+/// A resumed job that failed after saying or doing something knew its
+/// session: the failure uses the attempt and nothing is retried cold.
+fn resumed_job_with_events_then_failing(events: Vec<Value>) -> Vec<Value> {
+    let f = fixture(
+        r#"["w1"]"#,
+        2,
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            revise("Use b."),
+            events_then_fail("w1", events, "unknown"),
+            // Only a wrong cold retry would reach these two.
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let (result, _records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(
+        paused(&result.unwrap()).reason,
+        PauseReason::AttemptsExhausted
+    );
+    f.worker_jobs()
+}
+
+#[test]
+fn a_resumed_job_that_wrote_text_before_failing_is_not_retried_cold() {
+    let jobs =
+        resumed_job_with_events_then_failing(vec![json!({ "type": "text", "text": "Looking." })]);
+
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+}
+
+#[test]
+fn a_resumed_job_that_used_a_tool_before_failing_is_not_retried_cold() {
+    let jobs = resumed_job_with_events_then_failing(vec![tool("Read", "a.txt")]);
+
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1]["resume"], "ses_one");
+}
+
 #[test]
 fn quota_on_the_first_worker_moves_the_task_to_the_next_lane() {
     let f = fixture(
@@ -1664,9 +1707,9 @@ fn a_failing_check_note_carries_the_command_output() {
 #[test]
 fn a_check_that_runs_past_the_job_timeout_is_recorded_as_timed_out() {
     let command = if cfg!(windows) {
-        "ping -n 6 127.0.0.1 > NUL"
+        "echo before-timeout & ping -n 6 127.0.0.1 > NUL"
     } else {
-        "sleep 5"
+        "echo before-timeout && sleep 5"
     };
     let f = fixture_with_timeout(
         r#"["w1"]"#,
@@ -1686,6 +1729,63 @@ fn a_check_that_runs_past_the_job_timeout_is_recorded_as_timed_out() {
     );
     let handover = f.handover(&finished, 1, 2);
     assert!(handover.contains("timed out after 1s"), "{handover}");
+    assert!(handover.contains("before-timeout"), "{handover}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_long_failing_check_keeps_its_tail_and_its_whole_output() {
+    let command = "i=0; while [ $i -lt 2000 ]; do echo line-$i-xxxx; i=$((i+1)); done; exit 1";
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        2,
+        Some(command),
+        vec![
+            plan(1),
+            work_session("w1", "a.txt", "ses_one"),
+            work_session("w1", "b.txt", "ses_two"),
+        ],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::AttemptsExhausted);
+    let handover = f.handover(&finished, 1, 2);
+    assert!(handover.contains(CHECK_CUT), "{handover}");
+    assert!(handover.contains("line-1999-xxxx"), "{handover}");
+    let record = finished.state.worktree.join(".onerig/handover/check.txt");
+    let whole = std::fs::read_to_string(&record).unwrap();
+    assert!(whole.contains("line-0-xxxx"), "{whole}");
+    assert!(whole.contains("line-1999-xxxx"), "{whole}");
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    assert!(dir.last_check_path().exists());
+    let jobs = f.worker_jobs();
+    let short = jobs[1]["prompt"].as_str().unwrap();
+    assert!(
+        short.contains("The whole check output is in .onerig/handover/check.txt."),
+        "{short}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_passing_check_after_a_failed_one_leaves_no_last_check_record() {
+    let command = "if [ -f b.txt ]; then exit 0; else i=0; \
+                   while [ $i -lt 2000 ]; do echo line-$i-xxxx; i=$((i+1)); done; exit 1; fi";
+    let f = fixture_with_check(
+        r#"["w1"]"#,
+        3,
+        Some(command),
+        vec![plan(1), work("w1", "a.txt"), work("w1", "b.txt"), approve()],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+    assert!(!dir.last_check_path().exists());
 }
 
 #[test]
@@ -3123,6 +3223,8 @@ fn a_plain_folder_worker_that_edits_the_memory_is_reported() {
 }
 
 const INLINE_CUT: &str = "[cut at 16 KiB: the whole diff is in .onerig/handover/diff.patch]";
+const OUTPUT_CUT: &str = "[cut at 4 KiB: the whole output is in .onerig/handover/output.txt]";
+const CHECK_CUT: &str = "[cut at 4 KiB: the whole check output is in .onerig/handover/check.txt]";
 
 #[test]
 fn a_cut_diff_is_kept_whole_in_the_handover_folder() {
@@ -3148,6 +3250,58 @@ fn a_cut_diff_is_kept_whole_in_the_handover_folder() {
     let text = std::fs::read_to_string(&patch).unwrap();
     let added = text.lines().filter(|line| *line == "+line").count();
     assert_eq!(added, 4000);
+}
+
+#[test]
+fn a_long_worker_text_is_kept_whole_in_the_handover_folder() {
+    let text = "word ".repeat(2048);
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "text", "text": text.clone() })],
+                "quota",
+            ),
+        ],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let handover = f.handover(&finished, 1, 2);
+    assert!(handover.contains(OUTPUT_CUT), "{handover}");
+    let output = finished.state.worktree.join(".onerig/handover/output.txt");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), text);
+}
+
+#[test]
+fn a_harness_blocked_event_appears_under_blocked_commands() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan(1),
+            events_then_fail(
+                "w1",
+                vec![json!({ "type": "blocked", "command": "git push" })],
+                "quota",
+            ),
+        ],
+    );
+
+    let (result, _) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    let handover = f.handover(&finished, 1, 2);
+    assert!(
+        handover.contains("Blocked commands:\n- git push"),
+        "{handover}"
+    );
 }
 
 #[test]

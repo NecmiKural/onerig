@@ -835,6 +835,8 @@ impl<'a> Machine<'a> {
         state.last_worker_session = None;
         state.last_end = None;
         state.approved = false;
+        handover::remove_file_if_present(&self.log.dir.last_output_path())?;
+        handover::remove_file_if_present(&self.log.dir.last_check_path())?;
         handover::clear(&self.state.worktree)?;
         self.set_phase(Phase::Executing);
         self.save()
@@ -989,12 +991,7 @@ impl<'a> Machine<'a> {
             persist,
         };
         let (task, attempt) = (self.state.task_index, self.state.attempt);
-        let mut texts: Vec<String> = Vec::new();
-        let mut steps: Vec<Step> = Vec::new();
-        let mut session = None;
-        let mut had_output = false;
-        let mut usage = Usage::default();
-        let mut quotas: Vec<QuotaEvent> = Vec::new();
+        let mut events = JobEvents::default();
         let previous = job.resume.as_deref().and_then(|id| {
             self.state
                 .session
@@ -1014,25 +1011,7 @@ impl<'a> Machine<'a> {
             },
             &mut |event| {
                 let is_usage = matches!(&event, HarnessEvent::Usage(_));
-                match &event {
-                    HarnessEvent::Text { text } => {
-                        had_output = true;
-                        texts.push(text.clone());
-                    }
-                    HarnessEvent::Tool { name, detail } => {
-                        had_output = true;
-                        steps.push(Step {
-                            name: name.clone(),
-                            detail: detail.clone(),
-                        });
-                    }
-                    HarnessEvent::Session { id } if role == Role::Worker => {
-                        session = Some(id.clone());
-                    }
-                    HarnessEvent::Usage(reported) => usage.add(*reported),
-                    HarnessEvent::Quota(reported) => quotas.push(reported.clone()),
-                    _ => {}
-                }
+                events.take(&event, role == Role::Worker);
                 // Usage is counted from the `JobUsage` entry, not event by event.
                 if !is_usage {
                     log.record(task, attempt, Some(lane), LogEntry::Harness(event));
@@ -1040,12 +1019,33 @@ impl<'a> Machine<'a> {
             },
         );
         let _ = self.lock.set_pgid(None);
-        self.record_quota(lane, &quotas);
-        self.record_job_usage(lane, role, usage, previous)?;
-        let text = texts.join("\n");
+        self.record_quota(lane, &events.quotas);
+        self.record_job_usage(lane, role, events.usage, previous)?;
+        let text = events.texts.join("\n");
         self.job_text = text.clone();
-        self.job_steps = steps;
-        self.job_had_output = had_output;
+        self.job_steps = events.steps;
+        self.job_had_output = events.had_output;
+        self.keep_session(lane, events.session, events.usage, previous)?;
+        if self.stop.is_set() {
+            return Ok(None);
+        }
+        self.log.record(
+            task,
+            attempt,
+            Some(lane),
+            LogEntry::Outcome(outcome.clone()),
+        );
+        Ok(Some((outcome, text)))
+    }
+
+    /// Stores the session a job reported, or its usage when it was resumed.
+    fn keep_session(
+        &mut self,
+        lane: &str,
+        session: Option<String>,
+        usage: Usage,
+        previous: Option<Usage>,
+    ) -> Result<(), RunError> {
         if let Some(id) = session {
             let account = self
                 .config
@@ -1073,16 +1073,7 @@ impl<'a> Machine<'a> {
             stored.usage = usage;
             self.save()?;
         }
-        if self.stop.is_set() {
-            return Ok(None);
-        }
-        self.log.record(
-            task,
-            attempt,
-            Some(lane),
-            LogEntry::Outcome(outcome.clone()),
-        );
-        Ok(Some((outcome, text)))
+        Ok(())
     }
 
     // ---- ending
@@ -1158,6 +1149,44 @@ impl<'a> Machine<'a> {
             let message = format!("cannot append to the project memory: {error}");
             self.note(LogEntry::Policy(PolicyEvent::Memory { message }));
         }
+    }
+}
+
+/// What one job's events leave for the run.
+#[derive(Default)]
+struct JobEvents {
+    texts: Vec<String>,
+    steps: Vec<Step>,
+    session: Option<String>,
+    had_output: bool,
+    usage: Usage,
+    quotas: Vec<QuotaEvent>,
+}
+
+impl JobEvents {
+    /// Keeps what one event adds to the job's record.
+    fn take(&mut self, event: &HarnessEvent, worker: bool) {
+        match event {
+            HarnessEvent::Text { text } => {
+                self.had_output = true;
+                self.texts.push(text.clone());
+            }
+            HarnessEvent::Tool { name, detail } => self.step(name, detail),
+            HarnessEvent::Blocked { command } => self.step("blocked", command),
+            HarnessEvent::Session { id } if worker => self.session = Some(id.clone()),
+            HarnessEvent::Usage(reported) => self.usage.add(*reported),
+            HarnessEvent::Quota(reported) => self.quotas.push(reported.clone()),
+            _ => {}
+        }
+    }
+
+    /// Records one tool call or blocked command.
+    fn step(&mut self, name: &str, detail: &str) {
+        self.had_output = true;
+        self.steps.push(Step {
+            name: name.to_string(),
+            detail: detail.to_string(),
+        });
     }
 }
 
