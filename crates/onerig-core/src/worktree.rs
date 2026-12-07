@@ -281,7 +281,26 @@ impl Git {
                 )));
             }
         }
-        Ok(())
+        self.refuse_tracked_handover_paths(main)
+    }
+
+    fn refuse_tracked_handover_paths(&self, main: &Path) -> Result<(), GitError> {
+        let listed = self.run(
+            main,
+            &[
+                "ls-files",
+                "--",
+                ".onerig/handover.md",
+                ".onerig/handover",
+                ".onerig/progress.md",
+            ],
+        )?;
+        match listed.lines().find(|line| !line.is_empty()) {
+            Some(path) => Err(GitError::Preflight(format!(
+                "the repository tracks {path}, which onerig writes and removes for its hand-over; stop tracking it and try again"
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn is_dirty(&self, main: &Path) -> Result<bool, GitError> {
@@ -552,6 +571,38 @@ mod tests {
     #[test]
     fn a_ready_repository_passes_preflight() {
         let repo = repo();
+
+        assert_eq!(repo.git.preflight(&repo.main), Ok(()));
+    }
+
+    #[test]
+    fn preflight_refuses_a_repository_that_tracks_a_hand_over_path() {
+        for path in [".onerig/progress.md", ".onerig/handover/x.txt"] {
+            let repo = repo();
+            let file = repo.main.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "tracked\n").unwrap();
+            repo.git(&repo.main, &["add", path]);
+            repo.git(&repo.main, &["commit", "-q", "-m", "track hand-over file"]);
+
+            let result = repo.git.preflight(&repo.main);
+
+            assert!(
+                matches!(result, Err(GitError::Preflight(ref message)) if message.contains(path)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_allows_other_tracked_files_under_onerig() {
+        let repo = repo();
+        let path = ".onerig/config.toml";
+        let file = repo.main.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "setting = true\n").unwrap();
+        repo.git(&repo.main, &["add", path]);
+        repo.git(&repo.main, &["commit", "-q", "-m", "track config"]);
 
         assert_eq!(repo.git.preflight(&repo.main), Ok(()));
     }

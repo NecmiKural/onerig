@@ -14,8 +14,8 @@ use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
 use onerig_core::config::{Config, HarnessKind, Lane, RawHandover};
+use onerig_core::handover;
 use onerig_core::plan::Plan;
-use onerig_core::prompt::{self, Previous, WorkerPrompt};
 use onerig_core::shadow::{Shadow, ShadowError};
 use onerig_core::store::{Lock, LockError, RunDir, State, StoreError};
 use onerig_core::worktree::Git;
@@ -334,50 +334,19 @@ pub fn prepare_run(repo: &Path, run_id: &str) -> Option<RunContext> {
 fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(String, PathBuf)> {
     let index = state.task_index?;
     let plan = plan?;
-    let task = plan.tasks.get(index.checked_sub(1)?)?;
     let attempt = state.attempt.unwrap_or(0) + 1;
     let git = Git::new();
-    let diff = state
-        .task_base
-        .as_deref()
-        .filter(|_| state.last_end.is_some())
-        .and_then(|base| git.task_diff(&state.worktree, base).ok());
-    let previous = state
-        .last_end
-        .zip(diff.as_ref())
-        .map(|(reason, diff)| Previous {
-            reason,
-            diff_stat: &diff.stat,
-            diff: &diff.diff,
-            last_output: &state.last_output_tail,
-            steps: &state.last_steps,
-        });
-    let text = prompt::worker_prompt(&WorkerPrompt {
-        run_id: &state.run_id,
-        goal: &state.goal,
-        task,
-        task_number: index,
-        task_total: plan.tasks.len(),
+    let diff = handover::diff_for(&git, state).ok().flatten();
+    let handover = handover::build(&handover::Input {
+        state,
+        plan,
+        diff: diff.as_ref(),
         attempt,
-        worktree: &state.worktree,
-        branch: &state.branch,
-        previous,
-        issues: &state.issues,
-        tell_user_to_resume: true,
-    });
+        tell_user: true,
+    })?;
     let archive = dir.handover_path(index, attempt);
-    write_handover(&archive, &state.worktree, &text);
-    Some((text, archive))
-}
-
-fn write_handover(archive: &Path, worktree: &Path, text: &str) {
-    let note = worktree.join(".onerig").join("handover.md");
-    for path in [archive, &note] {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, text);
-    }
+    let _ = handover::write(dir, state, attempt, &handover);
+    Some((handover.text, archive))
 }
 
 /// Spawns the planned command attached to this terminal, in this process
@@ -1610,6 +1579,31 @@ command = ["/bin/true"]
             prompt
         );
         assert_eq!(handover.file_name().unwrap(), "handover-1-2.md");
+    }
+
+    #[test]
+    fn the_next_hand_over_clears_records_it_does_not_name() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(worktree.join(".onerig/handover")).unwrap();
+        std::fs::write(worktree.join(".onerig/handover/diff.patch"), "stale\n").unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        dir.write_state(&state(&worktree)).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let run = prepare_run(repo, "r1").unwrap();
+
+        assert!(run.prompt.is_some());
+        assert!(!worktree.join(".onerig/handover").exists());
+        let note = std::fs::read_to_string(worktree.join(".onerig/handover.md")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(run.handover.unwrap()).unwrap(),
+            note
+        );
     }
 
     #[test]

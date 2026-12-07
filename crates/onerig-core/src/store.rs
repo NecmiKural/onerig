@@ -610,14 +610,17 @@ impl RunDir {
     }
 
     pub fn handover_path(&self, task_index: usize, attempt: u32) -> PathBuf {
-        self.path
-            .join(format!("handover-{task_index}-{attempt}.md"))
+        self.archive_path(task_index, attempt, "")
     }
 
     /// The short prompt a resumed worker got, archived beside its hand-over.
     pub fn resumed_path(&self, task_index: usize, attempt: u32) -> PathBuf {
+        self.archive_path(task_index, attempt, ".resumed")
+    }
+
+    fn archive_path(&self, task_index: usize, attempt: u32, kind: &str) -> PathBuf {
         self.path
-            .join(format!("handover-{task_index}-{attempt}.resumed.md"))
+            .join(format!("handover-{task_index}-{attempt}{kind}.md"))
     }
 
     pub fn raw_log_path(&self, job_seq: u64) -> PathBuf {
