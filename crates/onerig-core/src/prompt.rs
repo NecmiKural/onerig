@@ -465,15 +465,17 @@ fn fits(parts: &Parts) -> bool {
 enum Trimmable {
     Earlier,
     Output,
+    Lessons,
     Groups,
     Notes,
 }
 
-/// The fixed trimming order of design section 3.4 (step 4, 37c's lessons,
-/// comes with 37c).
-const DROP_ORDER: [Trimmable; 4] = [
+/// The fixed trimming order of design section 3.4: 37c's lessons block goes
+/// after the last output and before the step groups, its label lines kept.
+const DROP_ORDER: [Trimmable; 5] = [
     Trimmable::Earlier,
     Trimmable::Output,
+    Trimmable::Lessons,
     Trimmable::Groups,
     Trimmable::Notes,
 ];
@@ -517,11 +519,16 @@ fn trim_diff(parts: &mut Parts) {
 }
 
 /// Drops a part whole, keeping its record in its file; dropped notes are
-/// named as `.onerig/progress.md` instead.
+/// named as `.onerig/progress.md` instead, and a dropped lessons block keeps
+/// its label lines and is named as `.onerig/handover/memory.md`.
 fn drop_part(parts: &mut Parts, part: Trimmable) {
     let (text, record, name) = match part {
         Trimmable::Earlier => (&mut parts.earlier, &mut parts.earlier_record, "earlier.md"),
         Trimmable::Output => (&mut parts.output, &mut parts.output_record, "output.txt"),
+        Trimmable::Lessons => {
+            parts.memory_left_out = parts.memory_block.take().is_some();
+            return;
+        }
         Trimmable::Groups => (&mut parts.groups, &mut parts.steps_record, "steps.txt"),
         Trimmable::Notes => {
             parts.notes_dropped = parts.notes.take().is_some();
@@ -2582,6 +2589,7 @@ Never included: other agents' reasoning and raw tool results.";
         last_output: String,
         full_output: Option<String>,
         notes: Option<String>,
+        lessons: String,
         issues: Vec<Issue>,
     }
 
@@ -2622,6 +2630,7 @@ Never included: other agents' reasoning and raw tool results.";
                 last_output,
                 full_output,
                 notes: (notes > 0).then(|| "n".repeat(notes)),
+                lessons: big_lessons(),
                 issues: vec![Issue {
                     file: "src/http.rs".into(),
                     note: "Retry also fires on 4xx.".into(),
@@ -2632,6 +2641,10 @@ Never included: other agents' reasoning and raw tool results.";
         fn prompt<'a>(&'a self, task: &'a Task) -> WorkerPrompt<'a> {
             WorkerPrompt {
                 goal: &self.goal,
+                memory: Some(MemoryPart::Read {
+                    lessons: Some(&self.lessons),
+                    copy: "the project memory\n",
+                }),
                 previous: Some(Previous {
                     reason: LastEnd::Quota,
                     diff_stat: &self.stat,
@@ -2647,6 +2660,14 @@ Never included: other agents' reasoning and raw tool results.";
                 ..first_attempt(task)
             }
         }
+    }
+
+    /// Eight lessons of about 500 bytes each, under the 4 KiB block limit.
+    fn big_lessons() -> String {
+        (0..8)
+            .map(|i| format!("## 2026-12-07 10:0{i} · lesson\n{}", "l".repeat(470)))
+            .collect::<Vec<String>>()
+            .join("\n\n")
     }
 
     fn big_steps(count: usize) -> Vec<Step> {
@@ -2843,6 +2864,7 @@ Never included: other agents' reasoning and raw tool results.";
                 handover
                     .text
                     .contains("# Last output of the previous agent"),
+                handover.text.contains("<<<onerig-memory"),
                 handover.text.contains("Files edited:"),
                 handover.text.contains("# Notes the previous agent left"),
             ];
@@ -2857,9 +2879,24 @@ Never included: other agents' reasoning and raw tool results.";
                 assert!(kept_file(&handover, "output.txt"));
             }
             if !present[2] {
-                assert!(kept_file(&handover, "steps.txt"));
+                assert!(handover.text.contains("# Project lessons"), "goal {goal}");
+                assert!(
+                    handover
+                        .text
+                        .contains(".onerig/handover/memory.md; read it only if you need it."),
+                    "goal {goal}"
+                );
+                assert!(
+                    handover
+                        .text
+                        .contains("- the project's lessons: .onerig/handover/memory.md"),
+                    "goal {goal}"
+                );
             }
             if !present[3] {
+                assert!(kept_file(&handover, "steps.txt"));
+            }
+            if !present[4] {
                 assert!(
                     handover
                         .text
@@ -2867,7 +2904,7 @@ Never included: other agents' reasoning and raw tool results.";
                 );
             }
             if handover.text.contains(OVER_BUDGET) {
-                assert_eq!(present, [false; 4], "goal {goal}");
+                assert_eq!(present, [false; 5], "goal {goal}");
             }
             check_budget(&handover);
         }
@@ -2900,10 +2937,109 @@ Never included: other agents' reasoning and raw tool results.";
         );
         assert!(!handover.text.contains("Files edited:"));
         assert!(!handover.text.contains("# Notes the previous agent left"));
-        for name in ["diff.patch", "earlier.md", "output.txt", "steps.txt"] {
+        assert!(!handover.text.contains("<<<onerig-memory"));
+        assert!(
+            handover.text.contains("# Project lessons"),
+            "{}",
+            handover.text
+        );
+        assert!(
+            handover
+                .text
+                .contains("- the project's lessons: .onerig/handover/memory.md"),
+            "{}",
+            handover.text
+        );
+        for name in [
+            "diff.patch",
+            "earlier.md",
+            "output.txt",
+            "steps.txt",
+            "memory.md",
+        ] {
             assert!(kept_file(&handover, name), "{name}");
         }
         check_file_names(&handover);
+    }
+
+    #[test]
+    fn the_lessons_block_goes_after_the_last_output_and_before_the_step_groups() {
+        let task = task();
+        // The goal at which the output's drop still leaves the hand-over over
+        // the budget, and dropping the lessons block makes it fit.
+        let input = BigInput::capped(13_500);
+        assert_eq!(input.goal.len(), 13_500);
+        let handover = worker_handover(&input.prompt(&task));
+
+        assert!(!handover.text.contains(OVER_BUDGET), "{}", handover.text);
+
+        assert!(!handover.text.contains("# Earlier tasks of this run"));
+        assert!(
+            !handover
+                .text
+                .contains("# Last output of the previous agent")
+        );
+        assert!(
+            !handover.text.contains("<<<onerig-memory"),
+            "{}",
+            handover.text
+        );
+        assert!(
+            handover.text.contains("# Project lessons"),
+            "{}",
+            handover.text
+        );
+        assert!(handover.text.contains("Files edited:"), "{}", handover.text);
+        assert!(
+            handover.text.contains("# Notes the previous agent left"),
+            "{}",
+            handover.text
+        );
+        assert!(kept_file(&handover, "memory.md"));
+        let earlier_at = handover.text.find("- the run's earlier tasks").unwrap();
+        let output_at = handover
+            .text
+            .find("- the previous agent's whole output")
+            .unwrap();
+        let lessons_at = handover.text.find("- the project's lessons").unwrap();
+        assert!(
+            output_at < earlier_at && earlier_at < lessons_at,
+            "{}",
+            handover.text
+        );
+        check_budget(&handover);
+    }
+
+    #[test]
+    fn no_memory_is_trimmed_as_before_the_lessons_step() {
+        let task = task();
+        let input = BigInput::capped(40 * 1024);
+        let none = WorkerPrompt {
+            memory: None,
+            ..input.prompt(&task)
+        };
+        let withheld = WorkerPrompt {
+            memory: Some(MemoryPart::Withheld),
+            ..input.prompt(&task)
+        };
+
+        let none = worker_handover(&none);
+        assert!(!none.text.contains("# Project lessons"), "{}", none.text);
+        assert!(!kept_file(&none, "memory.md"));
+        assert!(
+            !none.text.contains("- the project's lessons"),
+            "{}",
+            none.text
+        );
+
+        let withheld = worker_handover(&withheld);
+        assert!(
+            withheld
+                .text
+                .contains("Left out: a worker of this run changed"),
+            "{}",
+            withheld.text
+        );
     }
 
     #[test]
