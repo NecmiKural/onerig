@@ -935,6 +935,21 @@ mod tests {
     }
 
     #[test]
+    fn a_context_overflow_text_from_codex_stays_unknown_until_a_capture_shows_it() {
+        let text = json!({ "type": "turn.failed", "error": { "message":
+            "context window exceeded" } })
+        .to_string();
+
+        let outcome = codex().outcome(&job(), &output(&text, Some(1)));
+
+        assert!(
+            matches!(&outcome, Outcome::Failed { kind: FailureKind::Unknown, message, .. }
+            if message == "context window exceeded"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
     fn a_run_that_never_finished_its_turn_reports_its_exit_and_stderr() {
         let mut ended = output("{\"type\":\"turn.started\"}", Some(2));
         ended.stderr_tail = "panic\n".into();

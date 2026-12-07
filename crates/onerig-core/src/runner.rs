@@ -141,6 +141,9 @@ pub enum FailureKind {
     Auth,
     /// The driver killed the job.
     Timeout,
+    /// The harness said the conversation no longer fits the model's context
+    /// window.
+    ContextOverflow,
     /// Anything else, including a result the adapter does not recognise.
     Unknown,
 }

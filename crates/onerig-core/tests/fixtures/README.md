@@ -111,3 +111,13 @@ One file is still hand-written: `hermes/error.jsonl`, a provider refusal
 429), in the shape of the captured `bad-model.jsonl` but LF-terminated.
 No capture stands for an HTTP 429, so it is the only fixture that pins a
 quota failure.
+
+## Context overflow: hand-written
+
+No capture shows a context overflow; the signs come from the harnesses'
+own shipped code (`docs/designs/context/design_draft.md` section 6.2).
+Two files are therefore not captures: `claude/overflow.jsonl` is
+hand-written from the capture `claude/gateway-group-out.jsonl` (only the
+result line's `result`, `terminal_reason` and `api_error_status` changed),
+and `opencode/overflow.jsonl` from the capture `opencode/error.jsonl` (only
+the error's `type` and `message` changed).

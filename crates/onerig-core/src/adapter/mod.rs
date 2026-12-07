@@ -185,6 +185,7 @@ pub mod codex;
 pub mod command;
 pub mod hermes;
 pub mod opencode;
+pub(crate) mod overflow;
 pub mod pi;
 
 /// The variable that points `harness` at an account folder (step 13).

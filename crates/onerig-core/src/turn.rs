@@ -347,8 +347,9 @@ fn evaluate_outcome(outcome: Outcome, strip_proposal: bool) -> Result<TurnAnswer
             message,
             reset_at,
         } => Err(TurnRetry::Fatal(format_quota(&message, reset_at))),
+        // The same prompt would overflow again, so an overflow ends the turn.
         Outcome::Failed {
-            kind: FailureKind::Auth,
+            kind: FailureKind::Auth | FailureKind::ContextOverflow,
             message,
             ..
         } => Err(TurnRetry::Fatal(message)),
@@ -718,6 +719,44 @@ mod tests {
         assert_eq!(auth, TurnResult::Failed("not logged in".into()));
         assert_eq!(stopped, TurnResult::Stopped);
         assert_eq!(seq, 3);
+    }
+
+    #[test]
+    fn an_overflowing_turn_ends_with_its_message_and_no_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = Scripted {
+            outcomes: VecDeque::from([Outcome::Failed {
+                kind: FailureKind::ContextOverflow,
+                message: "prompt is too long".into(),
+                reset_at: None,
+            }]),
+            prompts: Vec::new(),
+            raw_logs: Vec::new(),
+        };
+        let stop = Halt::new();
+        let mut seq = 1;
+
+        let res = run_turn(
+            &cfg(),
+            &mut runner,
+            &stop,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            &mut seq,
+            &TurnPrompt {
+                messages: &[],
+                waiting: None,
+                active_run: None,
+                memory: None,
+                retry_error: None,
+            },
+            &mut |_| {},
+        );
+
+        assert_eq!(res, TurnResult::Failed("prompt is too long".into()));
+        assert_eq!(runner.raw_logs.len(), 1);
+        assert_eq!(seq, 2);
     }
 
     #[test]
