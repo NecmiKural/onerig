@@ -627,6 +627,16 @@ impl RunDir {
         self.path.join(format!("raw-{job_seq}.log"))
     }
 
+    /// The previous attempt's whole text, kept beside the state's tail.
+    pub fn last_output_path(&self) -> PathBuf {
+        self.path.join("last-output.txt")
+    }
+
+    /// The failed check's whole output, kept beside its issue note.
+    pub fn last_check_path(&self) -> PathBuf {
+        self.path().join("last-check.txt")
+    }
+
     fn state_path(&self) -> PathBuf {
         self.path.join("state.json")
     }

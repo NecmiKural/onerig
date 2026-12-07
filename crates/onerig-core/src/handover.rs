@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::plan::Plan;
+use crate::plan::{Issue, Plan};
 use crate::prompt::{self, Handover, Previous, WorkerPrompt};
 use crate::store::{RunDir, State, StoreError, io_error};
 use crate::worktree::{Git, GitError, TaskDiff};
@@ -26,6 +26,7 @@ fn tracks_branch(state: &State) -> bool {
 
 /// What `build` needs from the run for one hand-over.
 pub struct Input<'a> {
+    pub dir: &'a RunDir,
     pub state: &'a State,
     pub plan: &'a Plan,
     pub diff: Option<&'a TaskDiff>,
@@ -38,6 +39,8 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
     let state = input.state;
     let index = state.task_index?;
     let task = input.plan.tasks.get(index.checked_sub(1)?)?;
+    let full_output = full_output_record(input.dir, state);
+    let check_log = check_record(input.dir, &state.issues);
     let previous = state
         .last_end
         .zip(input.diff)
@@ -46,6 +49,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
             diff_stat: &diff.stat,
             diff: &diff.diff,
             last_output: &state.last_output_tail,
+            full_output: full_output.as_deref(),
             steps: &state.last_steps,
         });
     Some(prompt::worker_handover(&WorkerPrompt {
@@ -59,8 +63,34 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
         branch: &state.branch,
         previous,
         issues: &state.issues,
+        check_log: check_log.as_deref(),
         tell_user_to_resume: input.tell_user,
     }))
+}
+
+/// The whole previous output, only when the file ends with the stored tail and
+/// is longer than it.
+fn full_output_record(dir: &RunDir, state: &State) -> Option<String> {
+    let content = std::fs::read_to_string(dir.last_output_path()).ok()?;
+    ends_with_tail(&content, &state.last_output_tail).then_some(content)
+}
+
+/// The whole check output, only when a stored issue note ends with its tail.
+fn check_record(dir: &RunDir, issues: &[Issue]) -> Option<String> {
+    let content = std::fs::read_to_string(dir.last_check_path()).ok()?;
+    let tail = prompt::output_tail(&content);
+    if tail.len() >= content.len() {
+        return None;
+    }
+    issues
+        .iter()
+        .any(|issue| issue.note.ends_with(tail))
+        .then_some(content)
+}
+
+fn ends_with_tail(content: &str, tail: &str) -> bool {
+    let kept = prompt::output_tail(content);
+    kept == tail && kept.len() < content.len()
 }
 
 /// Writes the archive `dir.handover_path(task index or 0, attempt)` (text only),
@@ -72,7 +102,7 @@ pub fn write(
     handover: &Handover,
 ) -> Result<PathBuf, StoreError> {
     let folder = state.worktree.join(".onerig");
-    prepare_dir(&folder)?;
+    refuse_non_directory(&folder)?;
     write_creating_parent(&folder.join("handover.md"), &handover.text)?;
     remove_tree_or_link(&folder.join("handover"))?;
     write_files(&folder, handover)?;
@@ -84,32 +114,19 @@ pub fn write(
 /// Removes `.onerig/handover.md`, `.onerig/handover/` and `.onerig/progress.md`.
 pub fn clear(worktree: &Path) -> Result<(), StoreError> {
     let folder = worktree.join(".onerig");
-    if existing_dir(&folder)? {
-        remove_notes(&folder)?;
-    }
-    Ok(())
-}
-
-fn remove_notes(folder: &Path) -> Result<(), StoreError> {
+    refuse_non_directory(&folder)?;
     remove_file_if_present(&folder.join("handover.md"))?;
     remove_tree_or_link(&folder.join("handover"))?;
     remove_file_if_present(&folder.join("progress.md"))
 }
 
-fn prepare_dir(folder: &Path) -> Result<(), StoreError> {
-    if existing_dir(folder)? {
-        return Ok(());
-    }
-    std::fs::create_dir(folder).map_err(|e| io_error(folder, e))
-}
-
-/// `true` for a real directory, `false` when missing, an error for anything
-/// else so a symbolic link is never followed.
-fn existing_dir(path: &Path) -> Result<bool, StoreError> {
+/// An error for anything at `path` other than a real directory, so a
+/// symbolic link is never followed; a missing path is fine.
+fn refuse_non_directory(path: &Path) -> Result<(), StoreError> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(not_directory(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(path, e)),
     }
 }
@@ -141,7 +158,17 @@ fn write_creating_parent(path: &Path, text: &str) -> Result<(), StoreError> {
     std::fs::write(path, text).map_err(|e| io_error(path, e))
 }
 
-fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
+/// Keeps a record in the run directory while `keep` is set and `text` is
+/// longer than its 4096-byte tail; otherwise removes the record if present.
+pub(crate) fn keep_record(path: &Path, text: &str, keep: bool) -> Result<(), StoreError> {
+    if keep && prompt::output_tail(text).len() < text.len() {
+        std::fs::write(path, prompt::record_tail(text)).map_err(|e| io_error(path, e))
+    } else {
+        remove_file_if_present(path)
+    }
+}
+
+pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -257,6 +284,18 @@ mod tests {
             std::fs::read_to_string(case.worktree.join(".onerig/handover/diff.patch")).unwrap(),
             "+line\n"
         );
+    }
+
+    #[test]
+    fn write_without_a_task_archives_under_task_zero() {
+        let case = case();
+        let mut state = case.state.clone();
+        state.task_index = None;
+
+        let archive = write(&case.dir, &state, 3, &handover("text\n", Vec::new())).unwrap();
+
+        assert_eq!(archive, case.dir.handover_path(0, 3));
+        assert!(archive.exists());
     }
 
     #[test]
@@ -405,11 +444,12 @@ mod tests {
 
     #[test]
     fn build_returns_none_without_a_current_task() {
-        let state = state(Path::new("/w"));
+        let case = case();
         let plan = Plan { tasks: Vec::new() };
 
         let built = build(&Input {
-            state: &state,
+            dir: &case.dir,
+            state: &case.state,
             plan: &plan,
             diff: None,
             attempt: 1,
@@ -417,5 +457,107 @@ mod tests {
         });
 
         assert!(built.is_none());
+    }
+
+    fn one_task_plan() -> Plan {
+        Plan {
+            tasks: vec![crate::plan::Task {
+                id: "t1".into(),
+                title: "Task 1".into(),
+                instructions: "Do it.".into(),
+                acceptance: vec!["Done".into()],
+                lane: None,
+                from_owner: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn build_ignores_a_last_output_that_does_not_end_with_the_stored_tail() {
+        let case = case();
+        let mut state = case.state.clone();
+        state.last_end = Some(LastEnd::Quota);
+        state.last_output_tail = "the stored tail".into();
+        std::fs::write(case.dir.last_output_path(), "a different end\n").unwrap();
+        let diff = crate::worktree::TaskDiff {
+            stat: String::new(),
+            diff: String::new(),
+        };
+
+        let built = build(&Input {
+            dir: &case.dir,
+            state: &state,
+            plan: &one_task_plan(),
+            diff: Some(&diff),
+            attempt: 2,
+            tell_user: false,
+        })
+        .unwrap();
+
+        assert!(!built.text.contains("the whole output"), "{}", built.text);
+        assert!(built.files.is_empty(), "{:?}", built.files);
+    }
+
+    fn build_after_quota(case: &Case, state: &State) -> Handover {
+        let diff = crate::worktree::TaskDiff {
+            stat: String::new(),
+            diff: String::new(),
+        };
+        build(&Input {
+            dir: &case.dir,
+            state,
+            plan: &one_task_plan(),
+            diff: Some(&diff),
+            attempt: 2,
+            tell_user: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn build_ignores_a_last_output_no_longer_than_its_tail() {
+        let case = case();
+        let mut state = case.state.clone();
+        state.last_end = Some(LastEnd::Quota);
+        state.last_output_tail = "the whole short output\n".into();
+        std::fs::write(case.dir.last_output_path(), "the whole short output\n").unwrap();
+
+        let built = build_after_quota(&case, &state);
+
+        assert!(!built.text.contains("the whole output"), "{}", built.text);
+        assert!(built.files.is_empty(), "{:?}", built.files);
+    }
+
+    #[test]
+    fn build_ignores_a_last_check_no_longer_than_its_tail() {
+        let case = case();
+        let mut state = case.state.clone();
+        state.issues = vec![Issue {
+            file: "(check)".into(),
+            note: "make test exited 1: short output\n".into(),
+        }];
+        std::fs::write(case.dir.last_check_path(), "short output\n").unwrap();
+
+        let built = build_after_quota(&case, &state);
+
+        assert!(!built.text.contains("check.txt"), "{}", built.text);
+        assert!(built.files.is_empty(), "{:?}", built.files);
+    }
+
+    #[test]
+    fn keep_record_writes_only_a_kept_text_longer_than_its_tail() {
+        let case = case();
+        let path = case.dir.last_output_path();
+        let long = "x".repeat(4097);
+
+        keep_record(&path, &long, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
+
+        keep_record(&path, &"y".repeat(4096), true).unwrap();
+        assert!(!path.exists());
+
+        keep_record(&path, &long, true).unwrap();
+        keep_record(&path, &long, false).unwrap();
+        assert!(!path.exists());
     }
 }

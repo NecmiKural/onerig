@@ -185,69 +185,138 @@ impl Machine<'_> {
         if !manual && !self.brake(Phase::Executing)? {
             return Ok(());
         }
-        if self.state.lane.as_deref() != Some(name.as_str()) {
+        let Some((attempt, handover)) = self.prepare_attempt(&name, manual)? else {
+            return Ok(());
+        };
+        if manual {
+            return self.pause_for_human(&name);
+        }
+        match self.run_attempt(&name, attempt, &handover)? {
+            Some(run) => self.after_worker(&name, run.outcome, &run.text),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs the worker, resuming its session when one is kept; `None` when the
+    /// run paused or was stopped.
+    fn run_attempt(
+        &mut self,
+        name: &str,
+        attempt: u32,
+        handover: &Handover,
+    ) -> Result<Option<AttemptRun>, RunError> {
+        let resume = self.session_to_resume(name);
+        let prompt = match &resume {
+            Some(id) => {
+                let check_file = has_file(handover, "check.txt");
+                match self.resumed_job_prompt(name, id, attempt, check_file)? {
+                    Some(prompt) => prompt,
+                    None => return Ok(None),
+                }
+            }
+            None => handover.text.clone(),
+        };
+        let resumed = resume.is_some();
+        let Some(run) = self.run_worker_job(name, prompt, resume)? else {
+            return Ok(None);
+        };
+        self.retry_if_session_lost(name, resumed, handover, run)
+    }
+
+    /// Starts an attempt and writes its hand-over; `None` when a git error
+    /// paused the run.
+    fn prepare_attempt(
+        &mut self,
+        name: &str,
+        manual: bool,
+    ) -> Result<Option<(u32, Handover)>, RunError> {
+        let attempt = self.begin_attempt(name, manual);
+        let Some(handover) = self.handover_or_pause(attempt, manual)? else {
+            return Ok(None);
+        };
+        self.write_handover(attempt, &handover)?;
+        Ok(Some((attempt, handover)))
+    }
+
+    /// Marks the start of an attempt and returns its number.
+    fn begin_attempt(&mut self, name: &str, manual: bool) -> u32 {
+        if self.state.lane.as_deref() != Some(name) {
             self.state.unknown_streak = 0;
         }
-        self.state.lane = Some(name.clone());
+        self.state.lane = Some(name.to_string());
         let attempt = self.state.attempt.unwrap_or(0) + 1;
         self.state.attempt = Some(attempt);
         self.state.attempts_used += 1;
         let routing =
             (self.config.policy.routing != Routing::Order).then_some(self.config.policy.routing);
         self.note(LogEntry::Policy(PolicyEvent::LaneSelected {
-            lane: name.clone(),
+            lane: name.to_string(),
             manual,
             routing,
         }));
-        let handover = match self.worker_handover(attempt, manual) {
-            Ok(handover) => handover,
+        attempt
+    }
+
+    /// The hand-over for the attempt; a git error pauses the run.
+    fn handover_or_pause(
+        &mut self,
+        attempt: u32,
+        manual: bool,
+    ) -> Result<Option<Handover>, RunError> {
+        match self.worker_handover(attempt, manual) {
+            Ok(handover) => Ok(Some(handover)),
             Err(error) => {
-                return self.pause(
+                self.pause(
                     PauseReason::GitError,
                     Phase::Executing,
                     error.to_string(),
                     None,
-                );
+                )?;
+                Ok(None)
             }
-        };
-        self.write_handover(attempt, &handover)?;
-        if manual {
-            return self.pause_for_human(&name);
         }
-        let resume = self.session_to_resume(&name);
-        let prompt = match &resume {
-            Some(id) => {
-                let Some(short) = self.short_prompt(attempt) else {
-                    return self.pause(
-                        PauseReason::GitError,
-                        Phase::Executing,
-                        "the run has no current task".to_string(),
-                        None,
-                    );
-                };
-                self.archive_short_prompt(attempt, &short)?;
-                self.note(LogEntry::Policy(PolicyEvent::Resumed {
-                    lane: name.clone(),
-                    session: id.clone(),
-                }));
-                short
-            }
-            None => handover.text.clone(),
+    }
+
+    /// The short prompt that resumes `id`, kept beside the full hand-over.
+    fn resumed_job_prompt(
+        &mut self,
+        name: &str,
+        id: &str,
+        attempt: u32,
+        check_file: bool,
+    ) -> Result<Option<String>, RunError> {
+        let Some(short) = self.short_prompt(attempt, check_file) else {
+            self.pause(
+                PauseReason::GitError,
+                Phase::Executing,
+                "the run has no current task".to_string(),
+                None,
+            )?;
+            return Ok(None);
         };
-        let Some(mut run) = self.run_worker_job(&name, prompt, resume.clone())? else {
-            return Ok(());
-        };
-        // A session the harness no longer knows fails before it says anything;
-        // clear it and try the same attempt once more cold.
-        if resume.is_some() && self.session_was_lost(&run) {
-            self.state.session = None;
-            self.save()?;
-            let Some(cold) = self.run_worker_job(&name, handover.text.clone(), None)? else {
-                return Ok(());
-            };
-            run = cold;
+        self.archive_short_prompt(attempt, &short)?;
+        self.note(LogEntry::Policy(PolicyEvent::Resumed {
+            lane: name.to_string(),
+            session: id.to_string(),
+        }));
+        Ok(Some(short))
+    }
+
+    /// A session the harness no longer knows fails before it says anything;
+    /// clear it and try the same attempt once more cold.
+    fn retry_if_session_lost(
+        &mut self,
+        name: &str,
+        resume: bool,
+        handover: &Handover,
+        run: AttemptRun,
+    ) -> Result<Option<AttemptRun>, RunError> {
+        if !resume || !self.session_was_lost(&run) {
+            return Ok(Some(run));
         }
-        self.after_worker(&name, run.outcome, &run.text)
+        self.state.session = None;
+        self.save()?;
+        self.run_worker_job(name, handover.text.clone(), None)
     }
 
     /// The session to continue: only after a review or a failed check, on the
@@ -323,7 +392,7 @@ impl Machine<'_> {
     }
 
     /// The short prompt of section 3e.3; the full hand-over is in the file it names.
-    fn short_prompt(&self, attempt: u32) -> Option<String> {
+    fn short_prompt(&self, attempt: u32, check_file: bool) -> Option<String> {
         let (task, plan, index) = (self.task()?, self.plan.as_ref()?, self.state.task_index?);
         let handover = self.log.dir.handover_path(index, attempt);
         Some(prompt::resumed_prompt(&prompt::ResumedPrompt {
@@ -335,6 +404,7 @@ impl Machine<'_> {
             attempt,
             handover: &handover,
             issues: &self.state.issues,
+            check_file,
         }))
     }
 
@@ -363,9 +433,18 @@ impl Machine<'_> {
             self.state.last_steps = steps;
         }
         if stopped && !self.job_text.trim().is_empty() {
-            self.state.last_output_tail = prompt::output_tail(&self.job_text).to_string();
+            let text = self.job_text.clone();
+            self.set_last_output(&text)?;
         }
         self.save()
+    }
+
+    /// Sets the stored 4096-byte tail and keeps the whole text in the run
+    /// directory when it is longer, before the state that goes with it.
+    fn set_last_output(&mut self, text: &str) -> Result<(), RunError> {
+        self.state.last_output_tail = prompt::output_tail(text).to_string();
+        handover::keep_record(&self.log.dir.last_output_path(), text, true)?;
+        Ok(())
     }
 
     /// Each line the worker guard wrote becomes a blocked record; the file is
@@ -416,6 +495,7 @@ impl Machine<'_> {
         };
         let diff = handover::diff_for(&self.git, state)?;
         handover::build(&handover::Input {
+            dir: &self.log.dir,
             state,
             plan,
             diff: diff.as_ref(),
@@ -453,12 +533,8 @@ impl Machine<'_> {
             Outcome::Done {
                 text: final_text, ..
             } => {
-                let shown = if text.is_empty() {
-                    final_text.as_str()
-                } else {
-                    text
-                };
-                self.state.last_output_tail = prompt::output_tail(shown).to_string();
+                let chosen = shown(text, final_text.as_str());
+                self.set_last_output(chosen)?;
                 self.state.unknown_streak = 0;
                 self.set_phase(Phase::Reviewing);
                 self.save()
@@ -472,12 +548,8 @@ impl Machine<'_> {
                 // did; the reason alone already goes into the hand-over.
                 let keeps_earlier = text.is_empty() && !self.state.last_output_tail.is_empty();
                 if !keeps_earlier {
-                    let shown = if text.is_empty() {
-                        message.as_str()
-                    } else {
-                        text
-                    };
-                    self.state.last_output_tail = prompt::output_tail(shown).to_string();
+                    let chosen = shown(text, message.as_str());
+                    self.set_last_output(chosen)?;
                 }
                 self.state.last_end = Some(policy::last_end(kind));
                 self.after_failure(lane, kind, reset_at, message)
@@ -515,4 +587,14 @@ impl Machine<'_> {
         }
         self.save()
     }
+}
+
+/// Whether a hand-over names a record under `.onerig/handover/`.
+fn has_file(handover: &Handover, name: &str) -> bool {
+    handover.files.iter().any(|(file, _)| *file == name)
+}
+
+/// The text an outcome shows: its own when it said something, else the fallback.
+fn shown<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.is_empty() { fallback } else { text }
 }

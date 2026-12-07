@@ -338,6 +338,7 @@ fn next_prompt(dir: &RunDir, state: &State, plan: Option<&Plan>) -> Option<(Stri
     let git = Git::new();
     let diff = handover::diff_for(&git, state).ok().flatten();
     let handover = handover::build(&handover::Input {
+        dir,
         state,
         plan,
         diff: diff.as_ref(),
@@ -1589,7 +1590,8 @@ command = ["/bin/true"]
         std::fs::create_dir_all(worktree.join(".onerig/handover")).unwrap();
         std::fs::write(worktree.join(".onerig/handover/diff.patch"), "stale\n").unwrap();
         let dir = RunDir::create(repo, "r1").unwrap();
-        dir.write_state(&state(&worktree)).unwrap();
+        let state = state(&worktree);
+        dir.write_state(&state).unwrap();
         dir.write_plan(&Plan {
             tasks: vec![task()],
         })
@@ -1600,10 +1602,32 @@ command = ["/bin/true"]
         assert!(run.prompt.is_some());
         assert!(!worktree.join(".onerig/handover").exists());
         let note = std::fs::read_to_string(worktree.join(".onerig/handover.md")).unwrap();
+        let resume = format!("tell the user to run: onerig resume {}", state.run_id);
+        assert!(note.contains(&resume), "{note}");
         assert_eq!(
             std::fs::read_to_string(run.handover.unwrap()).unwrap(),
             note
         );
+    }
+
+    #[test]
+    fn a_task_with_no_attempt_yet_hands_over_attempt_one() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = data.path();
+        let worktree = repo.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dir = RunDir::create(repo, "r1").unwrap();
+        let mut state = state(&worktree);
+        state.attempt = None;
+        dir.write_state(&state).unwrap();
+        dir.write_plan(&Plan {
+            tasks: vec![task()],
+        })
+        .unwrap();
+
+        let run = prepare_run(repo, "r1").unwrap();
+
+        assert_eq!(run.handover, Some(dir.handover_path(1, 1)));
     }
 
     #[test]

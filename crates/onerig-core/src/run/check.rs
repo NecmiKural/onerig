@@ -3,6 +3,7 @@
 
 use crate::adapter::{Output, Spawn};
 use crate::config::format_duration;
+use crate::handover;
 use crate::process::{self, Ended, Limits};
 use crate::prompt;
 
@@ -57,10 +58,11 @@ impl Machine<'_> {
     }
 
     fn record_exit(&mut self, command: &str, output: Output) -> Result<Option<CheckEnd>, RunError> {
-        let tail = check_tail(&output);
+        let text = check_text(&output);
+        let tail = prompt::output_tail(&text).to_string();
         let passed = output.exit_code == Some(0);
         let note = exit_note(command, output.exit_code, &tail);
-        self.save_check(command, passed, output.exit_code, tail)?;
+        self.save_check(command, passed, output.exit_code, tail, &text)?;
         Ok(Some(CheckEnd { passed, note }))
     }
 
@@ -69,12 +71,13 @@ impl Machine<'_> {
         command: &str,
         output: Output,
     ) -> Result<Option<CheckEnd>, RunError> {
-        let tail = check_tail(&output);
+        let text = check_text(&output);
+        let tail = prompt::output_tail(&text).to_string();
         let note = format!(
-            "{command} timed out after {}",
+            "{command} timed out after {}: {tail}",
             format_duration(self.config.run.job_timeout)
         );
-        self.save_check(command, false, None, tail)?;
+        self.save_check(command, false, None, tail, &text)?;
         Ok(Some(CheckEnd {
             passed: false,
             note,
@@ -87,6 +90,7 @@ impl Machine<'_> {
         passed: bool,
         exit_code: Option<i32>,
         tail: String,
+        text: &str,
     ) -> Result<(), RunError> {
         self.note(LogEntry::State(StateEvent::Check {
             command: command.to_string(),
@@ -94,14 +98,14 @@ impl Machine<'_> {
             exit_code,
             tail,
         }));
+        handover::keep_record(&self.log.dir.last_check_path(), text, !passed)?;
         self.save()
     }
 }
 
-/// The last 4 KB of stdout and the stderr tail, as one text.
-fn check_tail(output: &Output) -> String {
-    let combined = format!("{}\n{}", output.stdout.join("\n"), output.stderr_tail);
-    prompt::output_tail(&combined).to_string()
+/// The stdout lines and the stderr tail, as one text.
+fn check_text(output: &Output) -> String {
+    format!("{}\n{}", output.stdout.join("\n"), output.stderr_tail)
 }
 
 fn exit_note(command: &str, exit_code: Option<i32>, tail: &str) -> String {

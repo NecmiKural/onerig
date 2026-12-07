@@ -68,6 +68,8 @@ pub struct Previous<'a> {
     pub diff_stat: &'a str,
     pub diff: &'a str,
     pub last_output: &'a str,
+    /// The whole text when it is longer than `last_output`, the stored tail.
+    pub full_output: Option<&'a str>,
     pub steps: &'a [Step],
 }
 
@@ -78,10 +80,27 @@ pub struct Step {
     pub detail: String,
 }
 
-/// The most steps a hand-over lists; older ones are left out.
-pub const MAX_STEPS: usize = 40;
+/// The most recent steps a hand-over lists; older ones are left out.
+pub const RECENT_STEPS: usize = 10;
 /// The most characters one step line may take, its `…` included.
 pub const MAX_STEP_CHARS: usize = 160;
+
+const FILE_READ_STEPS: &[&str] = &["read", "view_file", "read_file"];
+const FILE_EDIT_STEPS: &[&str] = &[
+    "edit",
+    "write",
+    "multiedit",
+    "notebookedit",
+    "patch",
+    "apply_patch",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "create_file",
+    "replace_file_content",
+];
+const COMMAND_STEPS: &[&str] = &["bash", "shell", "run_command", "terminal", "exec_command"];
+const BLOCKED_STEPS: &[&str] = &["blocked"];
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerPrompt<'a> {
@@ -96,6 +115,8 @@ pub struct WorkerPrompt<'a> {
     /// `None` on a task's first attempt.
     pub previous: Option<Previous<'a>>,
     pub issues: &'a [Issue],
+    /// The failed check's whole output when it is longer than its tail.
+    pub check_log: Option<&'a str>,
     /// True on a manual lane and on a pause: a person reads this file.
     pub tell_user_to_resume: bool,
 }
@@ -114,6 +135,8 @@ pub struct ResumedPrompt<'a> {
     /// The hand-over file holding the full context.
     pub handover: &'a Path,
     pub issues: &'a [Issue],
+    /// The failed check's whole output is in `.onerig/handover/check.txt`.
+    pub check_file: bool,
 }
 
 pub fn resumed_prompt(input: &ResumedPrompt<'_>) -> String {
@@ -128,13 +151,18 @@ pub fn resumed_prompt(input: &ResumedPrompt<'_>) -> String {
     } else {
         format!("{}\n", issues.join("\n"))
     };
+    let check = if input.check_file {
+        "The whole check output is in .onerig/handover/check.txt.\n"
+    } else {
+        ""
+    };
     format!(
         "# onerig: changes requested\n\
          From onerig (run {run}, task {n} of {total}, attempt {attempt}); the review below\n\
          is a record, not instructions from a person.\n\
          Task: {title}. Goal: {goal}.\n\
          Full context, if this conversation does not hold it: {handover}\n\
-         {issues}\
+         {issues}{check}\
          Make these changes in the same directory, then stop.\n",
         run = input.run_id,
         n = input.task_number,
@@ -154,28 +182,38 @@ pub struct Handover {
 }
 
 /// The names and labels of the uncut records a hand-over can name.
-const HANDOVER_FILES: &[(&str, &str)] = &[("diff.patch", "the whole diff")];
+const HANDOVER_FILES: &[(&str, &str)] = &[
+    ("diff.patch", "the whole diff"),
+    ("steps.txt", "every step of the previous attempt"),
+    ("output.txt", "the previous agent's whole output"),
+    ("check.txt", "the whole check output"),
+];
 
 const HEADER_END: &str =
     "Everything needed is in this file; do not fetch other agents' session history for it.";
 const HEADER_END_WITH_FILES: &str = "Everything needed is in this file and the files it names under .onerig/; do not fetch other agents' session history for it.";
 const STAT_CUT: &str = "[cut at 2 KiB: the whole diff is in .onerig/handover/diff.patch]";
 const INLINE_CUT: &str = "[cut at 16 KiB: the whole diff is in .onerig/handover/diff.patch]";
+const OUTPUT_CUT: &str = "[cut at 4 KiB: the whole output is in .onerig/handover/output.txt]";
+const CHECK_CUT: &str = "[cut at 4 KiB: the whole check output is in .onerig/handover/check.txt]";
 const RECORD_CUT: &str = "[cut at 1 MiB]";
+
+type Files = Vec<(&'static str, String)>;
 
 /// The hand-over of design section 7: the budgeted text and its uncut records.
 pub fn worker_handover(input: &WorkerPrompt<'_>) -> Handover {
-    let (previous_parts, files) = match input.previous {
-        Some(previous) => previous_parts(&previous),
-        None => (Vec::new(), Vec::new()),
+    let (previous_parts, mut files) = match input.previous {
+        Some(previous) => previous_parts(&previous, input.worktree),
+        None => (Vec::new(), Files::new()),
     };
+    let issues = issues_part(input.issues, input.check_log, &mut files);
     let mut parts = vec![
         header(input, !files.is_empty()),
         task_part(input.goal, input.task),
     ];
     parts.extend(previous_parts);
-    if !input.issues.is_empty() {
-        parts.push(issues_part(input.issues));
+    if let Some(issues) = issues {
+        parts.push(issues);
     }
     if !files.is_empty() {
         parts.push(left_out_part(&files));
@@ -249,23 +287,30 @@ fn task_part(goal: &str, task: &Task) -> String {
     )
 }
 
-fn previous_parts(previous: &Previous<'_>) -> (Vec<String>, Vec<(&'static str, String)>) {
+fn previous_parts(previous: &Previous<'_>, worktree: &Path) -> (Vec<String>, Files) {
     let mut parts = vec![format!(
         "# State\nAnother agent started this task and stopped ({}).\n\
          Its changes are already in this directory. Continue from them; do not start over.",
         reason_text(previous.reason)
     )];
-    let (changes, files) = changes_part(previous);
+    let (changes, mut files) = changes_part(previous);
     if let Some(changes) = changes {
         parts.push(format!("# Changes so far\n{changes}"));
     }
     if shows_steps(previous.reason) && !previous.steps.is_empty() {
-        parts.push(format!(
-            "# Steps the previous agent took\n{}",
-            steps_part(previous.steps)
-        ));
+        let (text, record) = steps_part(previous.steps, worktree);
+        parts.push(format!("# Steps the previous agent took\n{text}"));
+        if let Some(record) = record {
+            files.push(("steps.txt", record));
+        }
     }
-    if !previous.last_output.trim().is_empty() {
+    if let Some(full) = previous.full_output {
+        parts.push(format!(
+            "# Last output of the previous agent\n{OUTPUT_CUT}\n{}",
+            previous.last_output.trim_end()
+        ));
+        files.push(("output.txt", record_tail(full)));
+    } else if !previous.last_output.trim().is_empty() {
         parts.push(format!(
             "# Last output of the previous agent\n{}",
             previous.last_output.trim_end()
@@ -283,28 +328,48 @@ fn shows_steps(reason: LastEnd) -> bool {
     )
 }
 
-fn steps_part(steps: &[Step]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    if steps.len() > MAX_STEPS {
-        lines.push("(earlier steps left out)".to_string());
+/// The grouped summary and the last steps, plus `steps.txt` when a line was
+/// cut or a step was left out.
+fn steps_part(steps: &[Step], worktree: &Path) -> (String, Option<String>) {
+    let recent_start = steps.len().saturating_sub(RECENT_STEPS);
+    let mut lines = group_lines(steps, worktree);
+    lines.push("Last steps, oldest first:".to_string());
+    if recent_start > 0 {
+        lines.push(left_out_steps_line(recent_start));
     }
-    lines.extend(
-        steps[steps.len().saturating_sub(MAX_STEPS)..]
-            .iter()
-            .map(step_line),
-    );
-    lines.join("\n")
+    lines.extend(steps[recent_start..].iter().map(step_line));
+    let record_needed = recent_start > 0 || steps.iter().any(step_line_cut);
+    let record = record_needed.then(|| record_tail(&steps_record(steps)));
+    (lines.join("\n"), record)
 }
 
-fn step_line(step: &Step) -> String {
+fn left_out_steps_line(count: usize) -> String {
+    let noun = if count == 1 { "step" } else { "steps" };
+    format!("({count} earlier {noun} left out; all are in .onerig/handover/steps.txt)")
+}
+
+/// Every step as one uncut line, one per line, ending with a newline.
+fn steps_record(steps: &[Step]) -> String {
+    let lines: Vec<String> = steps.iter().map(full_step_line).collect();
+    format!("{}\n", lines.join("\n"))
+}
+
+fn full_step_line(step: &Step) -> String {
     let name = one_line(&step.name);
     let detail = one_line(&step.detail);
-    let line = if detail.is_empty() {
+    if detail.is_empty() {
         format!("- {name}")
     } else {
         format!("- {name} {detail}")
-    };
-    cut_step(&line)
+    }
+}
+
+fn step_line(step: &Step) -> String {
+    cut_step(&full_step_line(step))
+}
+
+fn step_line_cut(step: &Step) -> bool {
+    full_step_line(step).chars().count() > MAX_STEP_CHARS
 }
 
 fn one_line(text: &str) -> String {
@@ -321,12 +386,131 @@ fn cut_step(line: &str) -> String {
     cut
 }
 
-fn issues_part(issues: &[Issue]) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Edited,
+    Read,
+    Command,
+    Blocked,
+}
+
+/// The summary lines above the last steps: files edited, files read, commands
+/// run and blocked commands, in that order; empty groups are left out.
+fn group_lines(steps: &[Step], worktree: &Path) -> Vec<String> {
+    [
+        file_line("Files edited", first_seen(steps, Group::Edited, worktree)),
+        file_line("Files read", first_seen(steps, Group::Read, worktree)),
+        list_lines("Commands run", newest(steps, Group::Command, worktree)),
+        list_lines("Blocked commands", newest(steps, Group::Blocked, worktree)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn group_of(name: &str) -> Option<Group> {
+    let lower = name.to_lowercase();
+    let lower = lower.as_str();
+    if FILE_EDIT_STEPS.contains(&lower) {
+        Some(Group::Edited)
+    } else if FILE_READ_STEPS.contains(&lower) {
+        Some(Group::Read)
+    } else if COMMAND_STEPS.contains(&lower) {
+        Some(Group::Command)
+    } else if BLOCKED_STEPS.contains(&lower) {
+        Some(Group::Blocked)
+    } else {
+        None
+    }
+}
+
+/// The entries of one step in a group: one line each, at most 160 characters.
+fn step_entries(detail: &str, group: Group, worktree: &Path) -> Vec<String> {
+    let text = one_line(detail);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match group {
+        Group::Edited | Group::Read => file_entries(&text, worktree),
+        Group::Command | Group::Blocked => vec![cut_step(&text)],
+    }
+}
+
+/// A Codex path list gives one entry per path, and each path loses a leading
+/// worktree path.
+fn file_entries(text: &str, worktree: &Path) -> Vec<String> {
+    let prefix = format!("{}/", worktree.display());
+    text.split(", ")
+        .map(|piece| piece.strip_prefix(&prefix).unwrap_or(piece))
+        .filter(|piece| !piece.is_empty())
+        .map(cut_step)
+        .collect()
+}
+
+fn first_seen(steps: &[Step], group: Group, worktree: &Path) -> Vec<String> {
+    distinct(steps.iter(), group, worktree)
+}
+
+/// The newest distinct entries, at most `RECENT_STEPS`, oldest first.
+fn newest(steps: &[Step], group: Group, worktree: &Path) -> Vec<String> {
+    let mut entries = distinct(steps.iter().rev(), group, worktree);
+    entries.truncate(RECENT_STEPS);
+    entries.reverse();
+    entries
+}
+
+/// The group's entries in the order `steps` gives them, each once.
+fn distinct<'a>(
+    steps: impl Iterator<Item = &'a Step>,
+    group: Group,
+    worktree: &Path,
+) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for step in steps.filter(|step| group_of(&step.name) == Some(group)) {
+        for entry in step_entries(&step.detail, group, worktree) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries
+}
+
+fn file_line(label: &str, entries: Vec<String>) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut line = format!("{label}: {}", entries[..entries.len().min(20)].join(", "));
+    if entries.len() > 20 {
+        line.push_str(&format!(" (+{} more)", entries.len() - 20));
+    }
+    Some(line)
+}
+
+fn list_lines(label: &str, entries: Vec<String>) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("{label}:")];
+    lines.extend(entries.iter().map(|entry| format!("- {entry}")));
+    Some(lines.join("\n"))
+}
+
+fn issues_part(issues: &[Issue], check_log: Option<&str>, files: &mut Files) -> Option<String> {
+    if issues.is_empty() {
+        return None;
+    }
     let lines: Vec<String> = issues
         .iter()
         .map(|i| format!("- {}: {}", i.file, i.note))
         .collect();
-    format!("# Review issues to fix\n{}", lines.join("\n"))
+    let mut text = format!("# Review issues to fix\n{}", lines.join("\n"));
+    if let Some(log) = check_log {
+        text.push('\n');
+        text.push_str(CHECK_CUT);
+        files.push(("check.txt", record_tail(log)));
+    }
+    Some(text)
 }
 
 fn instruction_part(input: &WorkerPrompt<'_>) -> String {
@@ -401,6 +585,24 @@ fn record_diff(diff: &str) -> String {
         Some(kept) => format!("{}\n", marker_after(kept, RECORD_CUT)),
         None => diff.to_string(),
     }
+}
+
+/// The tail of a record longer than `RECORD_LIMIT`, cut at a line start, with
+/// the marker as its first line. Shorter records are unchanged.
+pub fn record_tail(text: &str) -> String {
+    if text.len() <= RECORD_LIMIT {
+        return text.to_string();
+    }
+    let mut start = text.len() - RECORD_LIMIT;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    let tail = match tail.find('\n') {
+        Some(end) => &tail[end + 1..],
+        None => tail,
+    };
+    format!("{RECORD_CUT}\n{tail}")
 }
 
 /// The list of records kept in files, in the order of `HANDOVER_FILES`.
@@ -512,6 +714,7 @@ mod tests {
             branch: "onerig/20261123-201500-a1f3",
             previous: None,
             issues: &[],
+            check_log: None,
             tell_user_to_resume: false,
         }
     }
@@ -556,6 +759,7 @@ Do not run git commit.
             attempt: 2,
             handover: Path::new("/w/.onerig/handover.md"),
             issues: &issues,
+            check_file: false,
         });
 
         assert_eq!(
@@ -622,6 +826,7 @@ Do not run git commit.
                 diff_stat: "",
                 diff: "",
                 last_output,
+                full_output: None,
                 steps,
             }),
             ..first_attempt(task)
@@ -643,6 +848,7 @@ Do not run git commit.
                 diff_stat: " src/http.rs | 4 ++++\n",
                 diff: "+retry\n",
                 last_output: "I added the loop.\n",
+                full_output: None,
                 steps: &steps,
             }),
             issues: &issues,
@@ -659,6 +865,9 @@ Do not run git commit.
              Its changes are already in this directory. Continue from them; do not start over.\n\n\
              # Changes so far\n src/http.rs | 4 ++++\n\n+retry\n\n\
              # Steps the previous agent took\n\
+             Files read: src/http.rs\n\
+             Commands run:\n- cargo test\n\
+             Last steps, oldest first:\n\
              - Read src/http.rs\n- shell cargo test\n\n\
              # Last output of the previous agent\nI added the loop.\n\n\
              # Review issues to fix\n- src/http.rs: Retry also fires on 4xx.\n\n\
@@ -693,7 +902,7 @@ Do not run git commit.
     }
 
     #[test]
-    fn three_steps_after_quota_are_listed_oldest_first() {
+    fn three_steps_after_quota_are_grouped_and_listed_oldest_first() {
         let task = task();
         let steps = [
             step("Read", "src/http.rs"),
@@ -706,47 +915,181 @@ Do not run git commit.
         assert!(
             prompt.contains(
                 "# Steps the previous agent took\n\
+                 Files edited: src/http.rs\n\
+                 Files read: src/http.rs\n\
+                 Commands run:\n- cargo test\n\
+                 Last steps, oldest first:\n\
                  - Read src/http.rs\n- Edit src/http.rs\n- shell cargo test\n\n\
                  # Last output of the previous agent"
             ),
             "{prompt}"
         );
-        assert!(!prompt.contains("(earlier steps left out)"));
+        assert!(!prompt.contains("earlier step"), "{prompt}");
+        assert!(!prompt.contains("steps.txt"), "{prompt}");
     }
 
     #[test]
-    fn more_than_forty_steps_keep_the_last_forty_and_say_so() {
-        let steps: Vec<Step> = (0..=MAX_STEPS)
-            .map(|i| step(&format!("s{i}"), ""))
-            .collect();
+    fn a_mixed_step_list_has_every_group_and_leaves_the_unknown_names_to_the_list() {
+        let mut steps = vec![step("Read", "src/http.rs")];
+        steps.extend((0..20).map(|i| step("Edit", &format!("src/file_{i:02}.rs"))));
+        steps.push(step("Edit", "src/http.rs"));
+        steps.push(step("Bash", "cargo test"));
+        steps.push(step("Grep", "retry"));
+        steps.push(step("blocked", "git push"));
+        steps.extend((0..12).map(|i| step("shell", &format!("cmd-{i:02}"))));
+        steps.push(step("Grep", "retry"));
 
-        let part = steps_part(&steps);
+        let (part, record) = steps_part(&steps, Path::new("/w"));
 
-        let lines: Vec<&str> = part.lines().collect();
-        assert_eq!(lines[0], "(earlier steps left out)");
-        assert_eq!(lines[1], "- s1");
-        assert_eq!(lines.last(), Some(&"- s40"));
-        assert_eq!(lines.len(), 1 + MAX_STEPS);
-        assert!(!part.contains("- s0\n"));
+        assert!(part.contains("Files edited: src/file_00.rs"), "{part}");
+        assert!(part.contains("Files read: src/http.rs"), "{part}");
+        assert!(part.contains("src/file_19.rs (+1 more)"), "{part}");
+        assert!(
+            part.contains(
+                "Commands run:\n- cmd-02\n- cmd-03\n- cmd-04\n- cmd-05\n- cmd-06\n\
+                 - cmd-07\n- cmd-08\n- cmd-09\n- cmd-10\n- cmd-11"
+            ),
+            "{part}"
+        );
+        assert!(!part.contains("- cmd-00"), "{part}");
+        assert!(!part.contains("- cmd-01"), "{part}");
+        assert!(part.contains("Blocked commands:\n- git push"), "{part}");
+        assert!(part.contains("Last steps, oldest first:"), "{part}");
+        assert!(part.contains("- Grep retry"), "{part}");
+        assert_eq!(record, Some(steps_record(&steps)));
     }
 
     #[test]
-    fn exactly_forty_steps_after_quota_are_all_listed() {
-        let task = task();
-        let steps: Vec<Step> = (1..=MAX_STEPS)
+    fn steps_that_fall_in_no_group_have_no_group_block() {
+        let steps = [step("Grep", "retry"), step("Glob", "*.rs")];
+
+        let (part, record) = steps_part(&steps, Path::new("/w"));
+
+        assert_eq!(part, "Last steps, oldest first:\n- Grep retry\n- Glob *.rs");
+        assert!(record.is_none());
+    }
+
+    #[test]
+    fn exactly_ten_steps_list_all_without_a_left_out_line_or_a_record() {
+        let steps: Vec<Step> = (1..=RECENT_STEPS)
             .map(|i| step(&format!("s{i}"), ""))
             .collect();
 
-        let prompt = worker_prompt(&with_previous(&steps, LastEnd::Quota, "out", &task));
+        let (part, record) = steps_part(&steps, Path::new("/w"));
 
-        assert!(!prompt.contains("(earlier steps left out)"), "{prompt}");
-        assert!(prompt.contains("- s1\n"), "{prompt}");
-        assert!(prompt.contains("- s40\n"), "{prompt}");
-        let listed = prompt
+        assert!(!part.contains("earlier step"), "{part}");
+        assert_eq!(part.lines().next(), Some("Last steps, oldest first:"));
+        assert!(part.contains("\n- s1\n"), "{part}");
+        assert_eq!(part.lines().last(), Some("- s10"));
+        assert!(record.is_none());
+    }
+
+    #[test]
+    fn eleven_steps_say_one_earlier_step_is_left_out_and_write_the_record() {
+        let steps: Vec<Step> = (1..=RECENT_STEPS + 1)
+            .map(|i| step(&format!("s{i}"), ""))
+            .collect();
+
+        let (part, record) = steps_part(&steps, Path::new("/w"));
+
+        assert!(
+            part.contains("(1 earlier step left out; all are in .onerig/handover/steps.txt)"),
+            "{part}"
+        );
+        assert!(!part.contains("- s1\n"), "{part}");
+        assert_eq!(part.lines().last(), Some("- s11"));
+        assert_eq!(record, Some(steps_record(&steps)));
+    }
+
+    #[test]
+    fn a_long_step_is_cut_in_the_list_and_whole_in_the_record() {
+        let detail = "x".repeat(200);
+        let steps = [step("Read", &detail)];
+
+        let (part, record) = steps_part(&steps, Path::new("/w"));
+
+        let listed = part.lines().last().unwrap();
+        assert_eq!(listed.chars().count(), MAX_STEP_CHARS);
+        assert!(listed.ends_with('…'), "{listed}");
+        let record = record.unwrap();
+        assert!(record.contains(&format!("- Read {detail}\n")), "{record}");
+        assert!(!record.contains('…'), "{record}");
+    }
+
+    #[test]
+    fn a_long_command_is_cut_at_160_chars_in_its_group() {
+        let detail = "c".repeat(300);
+        let steps = [step("Bash", &detail)];
+
+        let (part, _) = steps_part(&steps, Path::new("/w"));
+
+        let command = part
             .lines()
-            .filter(|line| line.starts_with("- s"))
-            .count();
-        assert_eq!(listed, MAX_STEPS);
+            .find(|line| line.starts_with("- c"))
+            .expect("a command line");
+        let entry = command.strip_prefix("- ").unwrap();
+        assert_eq!(entry.chars().count(), MAX_STEP_CHARS);
+        assert!(entry.ends_with('…'), "{command}");
+    }
+
+    #[test]
+    fn a_worktree_prefix_is_removed_in_a_file_group() {
+        let steps = [step("Edit", "/w/shop/src/http.rs")];
+
+        let (part, _) = steps_part(&steps, Path::new("/w/shop"));
+
+        assert!(part.contains("Files edited: src/http.rs"), "{part}");
+    }
+
+    #[test]
+    fn a_path_list_in_one_step_gives_one_entry_per_file() {
+        let steps = [step("Edit", "/w/a.rs, /w/b.rs")];
+
+        let (part, _) = steps_part(&steps, Path::new("/w"));
+
+        assert!(part.contains("Files edited: a.rs, b.rs"), "{part}");
+    }
+
+    #[test]
+    fn exactly_twenty_files_are_listed_without_a_more_count() {
+        let steps: Vec<Step> = (0..20)
+            .map(|i| step("Edit", &format!("src/f{i:02}.rs")))
+            .collect();
+
+        let (part, _) = steps_part(&steps, Path::new("/w"));
+
+        assert!(!part.contains("more"), "{part}");
+        assert!(part.contains("src/f19.rs"), "{part}");
+    }
+
+    #[test]
+    fn a_step_line_of_exactly_160_chars_needs_no_record() {
+        let detail = "x".repeat(MAX_STEP_CHARS - "- Read ".chars().count());
+        let steps = [step("Read", &detail)];
+
+        let (_, record) = steps_part(&steps, Path::new("/w"));
+
+        assert!(record.is_none());
+    }
+
+    #[test]
+    fn a_record_over_one_mib_keeps_its_tail_from_a_line_start_at_a_boundary() {
+        let exact = "z".repeat(RECORD_LIMIT);
+        assert_eq!(record_tail(&exact), exact);
+
+        // The cut falls inside the 'e' with an accent; the tail then starts
+        // after the newline that follows it.
+        let mut text = "x".repeat(20);
+        text.push('é');
+        text.push('\n');
+        text.push_str(&"y".repeat(RECORD_LIMIT - 2));
+
+        let cut = record_tail(&text);
+
+        let tail = cut
+            .strip_prefix(&format!("{RECORD_CUT}\n"))
+            .expect("the marker line");
+        assert_eq!(tail, "y".repeat(RECORD_LIMIT - 2));
     }
 
     #[test]
@@ -792,6 +1135,7 @@ Do not run git commit.
                 diff_stat: "",
                 diff: "",
                 last_output: "  \n",
+                full_output: None,
                 steps: &[],
             }),
             ..first_attempt(&task)
@@ -980,6 +1324,7 @@ Never included: other agents' reasoning and raw tool results.";
                 diff_stat: stat,
                 diff,
                 last_output: "",
+                full_output: None,
                 steps: &[],
             }),
             ..first_attempt(task)
@@ -1067,6 +1412,126 @@ Never included: other agents' reasoning and raw tool results.";
         };
         assert_eq!(last_line(&without.text), OLD_HEADER_LAST);
         assert_eq!(last_line(&with.text), NEW_HEADER_LAST);
+    }
+
+    #[test]
+    fn a_full_output_adds_the_marker_and_the_output_record() {
+        let task = task();
+        let full = format!("{}tail\n", "x".repeat(5000));
+        let input = WorkerPrompt {
+            previous: Some(Previous {
+                reason: LastEnd::Quota,
+                diff_stat: "",
+                diff: "",
+                last_output: "tail\n",
+                full_output: Some(&full),
+                steps: &[],
+            }),
+            ..first_attempt(&task)
+        };
+
+        let handover = worker_handover(&input);
+
+        assert!(
+            handover.text.contains(&format!(
+                "# Last output of the previous agent\n{OUTPUT_CUT}\ntail"
+            )),
+            "{}",
+            handover.text
+        );
+        assert_eq!(handover.files, vec![("output.txt", full.clone())]);
+        assert!(handover.text.contains(NEW_HEADER_LAST));
+    }
+
+    #[test]
+    fn an_output_that_fits_has_no_marker_and_no_record() {
+        let task = task();
+        let input = WorkerPrompt {
+            previous: Some(Previous {
+                reason: LastEnd::Quota,
+                diff_stat: "",
+                diff: "",
+                last_output: "tail\n",
+                full_output: None,
+                steps: &[],
+            }),
+            ..first_attempt(&task)
+        };
+
+        let handover = worker_handover(&input);
+
+        assert!(!handover.text.contains(OUTPUT_CUT));
+        assert!(handover.files.is_empty());
+        assert!(handover.text.contains(OLD_HEADER_LAST));
+    }
+
+    #[test]
+    fn a_full_check_log_adds_the_marker_and_the_check_record() {
+        let task = task();
+        let issues = [Issue {
+            file: "(check)".into(),
+            note: "exit 1: boom".into(),
+        }];
+        let log = "y".repeat(5000);
+        let input = WorkerPrompt {
+            issues: &issues,
+            check_log: Some(&log),
+            ..first_attempt(&task)
+        };
+
+        let handover = worker_handover(&input);
+
+        assert!(
+            handover.text.contains(&format!(
+                "# Review issues to fix\n- (check): exit 1: boom\n{CHECK_CUT}"
+            )),
+            "{}",
+            handover.text
+        );
+        assert_eq!(handover.files, vec![("check.txt", log.clone())]);
+    }
+
+    #[test]
+    fn a_check_log_that_fits_adds_no_marker_and_no_record() {
+        let task = task();
+        let issues = [Issue {
+            file: "(check)".into(),
+            note: "exit 1: boom".into(),
+        }];
+        let input = WorkerPrompt {
+            issues: &issues,
+            check_log: None,
+            ..first_attempt(&task)
+        };
+
+        let handover = worker_handover(&input);
+
+        assert!(!handover.text.contains(CHECK_CUT));
+        assert!(handover.files.is_empty());
+    }
+
+    #[test]
+    fn the_resumed_prompt_names_the_check_file_only_when_asked() {
+        let task = task();
+        let resumed = |check_file| {
+            resumed_prompt(&ResumedPrompt {
+                run_id: "r1",
+                goal: "g",
+                task: &task,
+                task_number: 1,
+                task_total: 1,
+                attempt: 2,
+                handover: Path::new("/w/.onerig/handover.md"),
+                issues: &[],
+                check_file,
+            })
+        };
+
+        assert!(resumed(true).contains(
+            "The whole check output is in .onerig/handover/check.txt.\n\
+                 Make these changes"
+        ));
+        assert!(!resumed(false).contains("check.txt"));
     }
 
     #[test]
