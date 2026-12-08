@@ -1562,9 +1562,11 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let ready_fd = ready.as_raw_fd();
+        // SAFETY: sysconf only reads a limit; it runs before the fork.
+        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as i32;
 
-        // SAFETY: the child below only opens, locks, writes and exits through
-        // libc; it allocates nothing and touches no Rust state.
+        // SAFETY: the child below only opens, locks, writes, closes and exits
+        // through libc; it allocates nothing and touches no Rust state.
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
@@ -1580,6 +1582,14 @@ mod tests {
                     if libc::fcntl(fd, libc::F_SETLK, &lock) == 0 {
                         let byte = [1u8];
                         libc::write(ready_fd, byte.as_ptr().cast(), 1);
+                        // The fork copied every descriptor of the test process,
+                        // other tests' sockets and locks too; holding them while
+                        // paused would make those tests see a live holder.
+                        for other in 3..max_fd {
+                            if other != fd {
+                                libc::close(other);
+                            }
+                        }
                         libc::pause();
                     }
                 }
