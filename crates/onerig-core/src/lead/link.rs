@@ -356,7 +356,7 @@ pub struct Listener {
 #[cfg(unix)]
 type ListenerInner = UnixListener;
 #[cfg(not(unix))]
-type ListenerInner = TcpListener;
+type ListenerInner = std::net::TcpListener;
 
 impl Listener {
     /// Binds the link for a session and writes its endpoint file.
