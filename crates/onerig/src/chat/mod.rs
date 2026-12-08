@@ -1454,7 +1454,8 @@ mod tests {
 
     fn wait_idle(tab: &mut Tab) {
         let start = std::time::Instant::now();
-        while tab.works() && start.elapsed() < Duration::from_secs(10) {
+        // A direct-lane run with its review takes over 10s on a busy Windows runner.
+        while tab.works() && start.elapsed() < Duration::from_secs(60) {
             tab.drain_bg();
             thread::sleep(Duration::from_millis(10));
         }
