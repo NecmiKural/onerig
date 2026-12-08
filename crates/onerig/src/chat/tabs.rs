@@ -2593,11 +2593,15 @@ mod tests {
         );
     }
 
-    fn profile() -> onerig_core::config::Roles {
-        onerig_core::config::Roles {
-            planner: vec!["plan".into()],
-            reviewer: vec!["w1".into()],
-            worker: vec!["w1".into()],
+    fn profile() -> onerig_core::config::Profile {
+        onerig_core::config::Profile {
+            roles: onerig_core::config::Roles {
+                planner: vec!["plan".into()],
+                reviewer: vec!["w1".into()],
+                worker: vec!["w1".into()],
+                lead: vec!["plan".into()],
+            },
+            mode: None,
         }
     }
 
@@ -2616,9 +2620,9 @@ mod tests {
                 .unwrap()
         );
 
-        assert_eq!(screen.tabs[0].config.roles, profile());
-        assert_eq!(screen.tabs[1].config.roles, profile());
-        assert_eq!(screen.base.config.roles, profile());
+        assert_eq!(screen.tabs[0].config.roles, profile().roles);
+        assert_eq!(screen.tabs[1].config.roles, profile().roles);
+        assert_eq!(screen.base.config.roles, profile().roles);
         let revisions = onerig_core::config_history::list(&data, &path).unwrap();
         assert_eq!(revisions[0].summary, "profile cheap");
     }
@@ -2637,9 +2641,9 @@ mod tests {
         );
 
         for tab in &screen.tabs {
-            assert_eq!(tab.config.profiles["best"], roles);
+            assert_eq!(tab.config.profiles["best"].roles, roles);
         }
-        assert_eq!(screen.base.config.profiles["best"], roles);
+        assert_eq!(screen.base.config.profiles["best"].roles, roles);
     }
 
     #[test]

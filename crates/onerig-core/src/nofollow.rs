@@ -81,6 +81,7 @@ fn too_large(limit: u64) -> io::Error {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn read_options() -> OpenOptions {
         let mut options = OpenOptions::new();
         options.read(true);

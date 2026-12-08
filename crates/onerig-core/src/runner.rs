@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// The chat session's deciding agent (step 46); it runs jobs with an MCP
+    /// server and never changes files itself.
+    Lead,
     Planner,
     Worker,
     Reviewer,

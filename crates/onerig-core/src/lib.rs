@@ -12,6 +12,8 @@ pub mod guard;
 pub mod halt;
 pub mod handover;
 pub mod harness;
+pub mod lead;
+pub mod mcp;
 pub mod memory;
 mod nofollow;
 pub mod plan;

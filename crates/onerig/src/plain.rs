@@ -70,6 +70,7 @@ fn job_who(record: &LogRecord, lane: &str, role: Role) -> String {
         Role::Planner => "planner",
         Role::Worker => "worker",
         Role::Reviewer => "reviewer",
+        Role::Lead => "lead",
     };
     format!("{task}{attempt}{lane} {role}")
 }

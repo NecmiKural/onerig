@@ -4,8 +4,8 @@
 use serde_json::Value;
 
 use super::{
-    Adapter, Output, Spawn, add_account_env, exit_message, first_string, json_lines, role_prompt,
-    usd_micros,
+    Adapter, Output, Spawn, add_account_env, exit_message, first_string, json_lines, lane_fields,
+    probe_with, role_prompt, usd_micros,
 };
 use crate::config::{Effort, HarnessKind, Lane};
 use crate::runner::{
@@ -88,6 +88,31 @@ fn tool_args(role: Role) -> Vec<&'static str> {
             "Grep",
             "Bash",
         ],
+        // The lead reads, searches and runs five read-only git commands; its
+        // changes go through onerig's MCP tools (step 46).
+        Role::Lead => vec![
+            "--tools",
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "WebSearch",
+            "WebFetch",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "mcp__onerig__delegate",
+            "mcp__onerig__wait",
+            "mcp__onerig__ask_owner",
+            "Bash(git log:*)",
+            "Bash(git diff:*)",
+            "Bash(git status:*)",
+            "Bash(git show:*)",
+            "Bash(git grep:*)",
+        ],
     }
 }
 
@@ -95,6 +120,11 @@ fn disallowed_args(role: Role) -> Vec<&'static str> {
     let mut values = vec!["--disallowedTools", "AskUserQuestion", "Agent"];
     if role == Role::Worker {
         values.extend(WORKER_DISALLOWED);
+    }
+    if role == Role::Lead {
+        // A lead asks the owner through onerig's `ask_owner`, and delegates
+        // through onerig rather than through a subagent.
+        values.push("Task");
     }
     values
 }
@@ -117,16 +147,16 @@ pub struct Claude {
 impl Claude {
     /// `data_home` is onerig's data directory; an account's login goes below it.
     pub fn new(lane: &Lane, data_home: &Path) -> Claude {
+        let (bin, model, base_url, gateway_key, account_home) =
+            lane_fields(HarnessKind::Claude, lane, data_home);
         Claude {
-            bin: lane.bin.clone(),
-            model: lane.model.clone().unwrap_or_default(),
+            bin,
+            model,
             effort: lane.effort,
             ultracode: lane.ultracode,
-            base_url: lane.base_url.clone(),
-            gateway_key: crate::gateway::lane_key(lane, data_home),
-            account_home: lane.account.as_deref().map(|account| {
-                crate::config::account_home(data_home, HarnessKind::Claude, account)
-            }),
+            base_url,
+            gateway_key,
+            account_home,
         }
     }
 
@@ -163,11 +193,11 @@ impl Claude {
 
 impl Adapter for Claude {
     fn probe_spawns(&self) -> Vec<Spawn> {
-        let version = self.command(&["--version"]);
-        if self.base_url.is_some() {
-            return vec![version];
-        }
-        vec![version, self.command(&["auth", "status", "--json"])]
+        probe_with(
+            |args| self.command(args),
+            self.base_url.is_some(),
+            &["auth", "status", "--json"],
+        )
     }
 
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
@@ -207,9 +237,17 @@ impl Adapter for Claude {
         } else {
             self.effort.as_str()
         };
-        let mut args = vec![
-            "-p",
-            "--safe-mode",
+        // A lead job must load MCP servers, which `--safe-mode` disables; it
+        // passes `--restricted` instead, which keeps settings-file hooks out.
+        let mcp_path = job.run_dir.join("mcp-client.json");
+        let mcp_path = mcp_path.to_string_lossy();
+        let mut args = vec!["-p"];
+        args.push(if job.role == Role::Lead {
+            "--restricted"
+        } else {
+            "--safe-mode"
+        });
+        args.extend([
             "--model",
             &self.model,
             "--effort",
@@ -217,7 +255,7 @@ impl Adapter for Claude {
             "--output-format",
             "stream-json",
             "--verbose",
-        ];
+        ]);
         if let Some(schema) = job.schema {
             args.extend(["--json-schema", schema]);
         }
@@ -226,12 +264,18 @@ impl Adapter for Claude {
             None => STANDALONE_NOTE.to_string(),
         };
         args.extend(["--permission-mode", "dontAsk"]);
-        if !(job.role == Role::Worker && job.persist) {
+        // Only a worker or a lead may keep a session; every other role is
+        // pinned fresh even if a caller passes `persist`.
+        if !(job.persist && matches!(job.role, Role::Worker | Role::Lead)) {
             args.push("--no-session-persistence");
         }
         args.extend(["--append-system-prompt", &system_note]);
         args.extend(tool_args(job.role));
         args.extend(disallowed_args(job.role));
+        if job.role == Role::Lead {
+            // Only onerig's own server; the file is written by `lead::turn`.
+            args.extend(["--mcp-config", &mcp_path, "--strict-mcp-config"]);
+        }
         if let Some(id) = job.resume.as_deref() {
             args.extend(["--resume", id]);
         }
@@ -802,6 +846,53 @@ mod tests {
 
     fn usage_event(event: &HarnessEvent) -> bool {
         matches!(event, HarnessEvent::Usage(_))
+    }
+
+    #[test]
+    fn a_lead_gets_the_read_only_tools_the_mcp_server_and_its_session() {
+        let spawn = claude().spawn(&job_with(Role::Lead, None, Some("ses_1"), true));
+        let args = spawn.args.join(" ");
+        assert!(args.starts_with("-p --restricted "), "{args}");
+        assert!(!args.contains("--safe-mode"), "{args}");
+        assert!(!args.contains("--no-session-persistence"), "{args}");
+        assert!(args.contains("--mcp-config "), "{args}");
+        assert!(args.contains("mcp-client.json"), "{args}");
+        assert!(args.contains("--strict-mcp-config"), "{args}");
+        let tools = [
+            "--tools",
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "WebSearch",
+            "WebFetch",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "mcp__onerig__delegate",
+            "mcp__onerig__wait",
+            "mcp__onerig__ask_owner",
+        ]
+        .join(" ");
+        assert!(args.contains(&tools), "{args}");
+        for pattern in [
+            "Bash(git log:*)",
+            "Bash(git diff:*)",
+            "Bash(git status:*)",
+            "Bash(git show:*)",
+            "Bash(git grep:*)",
+        ] {
+            assert!(args.contains(pattern), "{pattern} missing: {args}");
+        }
+        assert!(
+            args.contains("--disallowedTools AskUserQuestion Agent Task"),
+            "{args}"
+        );
+        assert!(args.ends_with("--resume ses_1"), "{args}");
+        assert!(!args.contains("--json-schema"), "{args}");
     }
 
     #[test]

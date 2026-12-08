@@ -71,12 +71,12 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
         }
         lines.push(line);
     }
-    for (name, roles) in &config.profiles {
+    for (name, profile) in &config.profiles {
         lines.push(format!(
             "  profile {name}: planner {}, reviewer {}, worker {}",
-            roles.planner.join(", "),
-            roles.reviewer.join(", "),
-            roles.worker.join(", ")
+            profile.roles.planner.join(", "),
+            profile.roles.reviewer.join(", "),
+            profile.roles.worker.join(", ")
         ));
     }
     if let Some(command) = &config.run.check {

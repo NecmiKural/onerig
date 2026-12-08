@@ -6,6 +6,7 @@ mod doctor;
 mod gateway_cmd;
 mod harness_update;
 mod lanes;
+mod mcp_cmd;
 mod plain;
 mod raw;
 mod remote;
@@ -83,6 +84,14 @@ enum Command {
         /// Let copass build the hand-over from the worker's own session.
         #[arg(long)]
         copass: bool,
+    },
+    /// Serve onerig's tools to a lead harness over stdio (step 46). Hidden: a
+    /// harness starts it, not a person.
+    #[command(hide = true)]
+    Mcp {
+        /// The chat session whose screen answers the calls.
+        #[arg(long = "session", value_name = "ID")]
+        session: String,
     },
     /// Run onerig-gateway with these arguments (serve, check, status).
     #[command(disable_help_flag = true)]
@@ -289,6 +298,9 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     if let Some(Command::Gateway { args }) = &cli.command {
         return Ok(Some(gateway_cmd::command(args)));
     }
+    if let Some(Command::Mcp { session }) = &cli.command {
+        return Ok(Some(mcp_cmd::command(session)));
+    }
     Ok(None)
 }
 
@@ -309,8 +321,12 @@ fn dispatch_command(
     let plain_wanted = match command {
         Command::Run { options, .. } | Command::Resume { options, .. } => options.plain,
         Command::Doctor => true,
-        Command::Login { .. } | Command::Undo | Command::Raw { .. } | Command::Gateway { .. } => {
-            unreachable!("login, undo, raw and gateway are answered before a run starts")
+        Command::Login { .. }
+        | Command::Undo
+        | Command::Raw { .. }
+        | Command::Gateway { .. }
+        | Command::Mcp { .. } => {
+            unreachable!("login, undo, raw, gateway and mcp are answered before a run starts")
         }
     };
     let session = Session {
@@ -619,8 +635,11 @@ fn dispatch<'a>(
         | Command::Login { .. }
         | Command::Undo
         | Command::Raw { .. }
-        | Command::Gateway { .. } => {
-            unreachable!("doctor, login, undo, raw and gateway are answered before a run starts")
+        | Command::Gateway { .. }
+        | Command::Mcp { .. } => {
+            unreachable!(
+                "doctor, login, undo, raw, gateway and mcp are answered before a run starts"
+            )
         }
     }
 }
@@ -1146,6 +1165,16 @@ model = "deepseek-flash"
         .unwrap_err();
 
         assert!(error.to_string().contains(&local.display().to_string()));
+    }
+
+    #[test]
+    fn mcp_takes_its_own_session_and_stays_out_of_help() {
+        let cli = Cli::try_parse_from(["onerig", "mcp", "--session", "s1"]).unwrap();
+        assert!(cli.sessions.is_empty());
+        assert!(matches!(cli.command, Some(Command::Mcp { session }) if session == "s1"));
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("mcp"), "{help}");
+        assert!(!help.contains("--session <ID>"), "{help}");
     }
 
     #[test]

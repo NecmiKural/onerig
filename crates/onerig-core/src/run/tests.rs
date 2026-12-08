@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{self, Config, HarnessKind};
+use crate::config::{self, Config, HarnessKind, Profile};
 use crate::fake::FakeRunner;
 use crate::halt::Halt;
 
@@ -2475,6 +2475,55 @@ fn approved(tasks: usize) -> Plan {
 }
 
 #[test]
+fn a_delegated_task_is_reviewed_on_another_model() {
+    let mut f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt"), approve()]);
+    f.config.roles.reviewer = vec!["w1".into(), "review".into()];
+    f.config.run.review_other_model = true;
+    let new = NewRun {
+        goal: "the goal",
+        plan: Some(approved(1)),
+        base: None,
+    };
+
+    let finished = f.start_with(new);
+
+    assert_eq!(finished.exit, Exit::Done);
+    // The worker's own lane was skipped for review; the other lane approved.
+    let reviewer_lanes: Vec<String> = f
+        .jobs()
+        .iter()
+        .filter(|job| job["role"] == "reviewer")
+        .map(|job| job["lane"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(reviewer_lanes, ["review"]);
+}
+
+#[test]
+fn a_delegated_task_with_no_other_reviewer_model_pauses() {
+    let mut f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt"), approve()]);
+    f.config.roles.reviewer = vec!["w1".into()];
+    f.config.run.review_other_model = true;
+    let new = NewRun {
+        goal: "the goal",
+        plan: Some(approved(1)),
+        base: None,
+    };
+
+    let (result, _) = f.go(Call::StartWith(new), &f.main);
+    let finished = result.unwrap();
+
+    let paused = paused(&finished);
+    assert_eq!(paused.reason, PauseReason::NoLane);
+    assert!(
+        paused
+            .message
+            .contains("no reviewer lane on a model other than w1"),
+        "{}",
+        paused.message
+    );
+}
+
+#[test]
 fn an_approved_plan_skips_planning_and_is_written_like_a_planned_one() {
     let f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt"), approve()]);
     let new = NewRun {
@@ -3198,11 +3247,15 @@ fn the_brake_is_not_checked_between_a_lost_session_and_its_cold_retry() {
 
 // ---- step 22: runs with a profile
 
-fn chains(planner: &str, reviewer: &str, worker: &str) -> Roles {
-    Roles {
-        planner: vec![planner.into()],
-        reviewer: vec![reviewer.into()],
-        worker: vec![worker.into()],
+fn chains(planner: &str, reviewer: &str, worker: &str) -> Profile {
+    Profile {
+        roles: Roles {
+            planner: vec![planner.into()],
+            reviewer: vec![reviewer.into()],
+            worker: vec![worker.into()],
+            lead: vec![planner.into()],
+        },
+        mode: None,
     }
 }
 
@@ -3226,7 +3279,7 @@ fn a_profile_run_uses_its_chains_and_leaves_the_configuration_file_alone() {
     assert_eq!(finished.state.run_profile.as_deref(), Some("cheap"));
     assert_eq!(
         finished.state.run_roles.as_ref(),
-        Some(&f.config.profiles["cheap"])
+        Some(&f.config.profiles["cheap"].roles)
     );
     assert_eq!(f.worker_jobs()[0]["lane"], "w1");
     assert_eq!(std::fs::read(&path).unwrap(), before);

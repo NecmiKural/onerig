@@ -1,0 +1,334 @@
+//! The lead's turn (design section 4): one job on the first usable lane of
+//! `roles.lead`, with the MCP server configuration the harness starts.
+//!
+//! It is a separate function from `turn::run_turn` on purpose: that one is the
+//! planner's, with its schema, its role and its fresh session.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::config::Config;
+use crate::halt::Halt;
+use crate::runner::{HarnessEvent, Job, Outcome, Role, Runner, Usage};
+
+use super::{LeadTools, turn_prompt};
+
+/// `<session dir>/lead.json`: the harness session the next message resumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadSession {
+    pub v: u32,
+    pub lane: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub tokens: u64,
+}
+
+impl LeadSession {
+    pub fn read(session_dir: &Path) -> Option<LeadSession> {
+        let text = std::fs::read_to_string(session_dir.join("lead.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn write(&self, session_dir: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string(self).unwrap_or_default();
+        crate::store::write_text_atomically(&session_dir.join("lead.json"), &text)
+    }
+
+    /// Whether a job on `lane` may resume this session.
+    pub fn usable_on(&self, lane: &str, account: Option<&str>) -> bool {
+        self.lane == lane && self.account.as_deref() == account && self.session.is_some()
+    }
+}
+
+/// What one lead turn produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadAnswer {
+    pub lane: String,
+    pub text: String,
+    pub session: Option<String>,
+    pub usage: Usage,
+}
+
+/// Everything one lead turn needs from the screen.
+pub struct LeadTurn<'a> {
+    pub config: &'a Config,
+    pub runner: &'a mut dyn Runner,
+    pub stop: &'a Halt,
+    pub cwd: &'a Path,
+    pub session_dir: &'a Path,
+    /// The `onerig` binary the MCP server is started from.
+    pub exe: &'a Path,
+    /// The chat session id, for `onerig mcp --session`.
+    pub session_id: &'a str,
+    /// The resume state from `lead.json`, when the session has one.
+    pub saved: Option<LeadSession>,
+    pub owner_message: &'a str,
+    pub tools: &'a LeadTools,
+    /// The conversation tail, on a session's first lead turn.
+    pub conversation: Option<&'a str>,
+}
+
+/// Writes the MCP client configuration the harness reads. Claude takes either
+/// a path or a JSON string; the path keeps the argv short and the JSON in a
+/// file an implementer can read.
+pub fn write_mcp_config(session_dir: &Path, exe: &Path, session_id: &str) -> std::io::Result<()> {
+    let config = json!({
+        "mcpServers": {
+            "onerig": {
+                "command": exe.to_string_lossy(),
+                "args": ["mcp", "--session", session_id],
+                "env": {}
+            }
+        }
+    });
+    crate::store::write_text_atomically(&session_dir.join("mcp-client.json"), &config.to_string())
+}
+
+/// Runs one lead turn: the lanes of `roles.lead` in order, a job each, until
+/// one answers. A lane change starts a fresh session.
+pub fn run_turn(
+    turn: &mut LeadTurn<'_>,
+    on_event: &mut dyn FnMut(HarnessEvent),
+) -> Result<LeadAnswer, String> {
+    write_mcp_config(turn.session_dir, turn.exe, turn.session_id)
+        .map_err(|e| format!("cannot write the MCP configuration: {e}"))?;
+    let limits = super::LeadLimits::of(turn.config);
+    let prompt = turn_prompt(
+        turn.owner_message,
+        &turn.tools.prompt_tasks(),
+        limits,
+        turn.tools.lead_tokens(),
+        turn.conversation,
+    );
+    let mut last = "no lane in roles.lead can lead".to_string();
+    for lane in &turn.config.roles.lead {
+        if turn.stop.is_set() {
+            return Err("stopped".to_string());
+        }
+        let Some(config_lane) = turn.config.lanes.get(lane) else {
+            continue;
+        };
+        let resume = turn
+            .saved
+            .as_ref()
+            .filter(|saved| saved.usable_on(lane, config_lane.account.as_deref()))
+            .and_then(|saved| saved.session.clone());
+        let seq = raw_seq(turn.session_dir);
+        let job = Job {
+            role: Role::Lead,
+            prompt: prompt.clone(),
+            cwd: turn.cwd.to_path_buf(),
+            run_dir: turn.session_dir.to_path_buf(),
+            raw_log: turn.session_dir.join(format!("raw-lead-{seq}.log")),
+            schema: None,
+            resume,
+            persist: true,
+        };
+        let mut usage = Usage::default();
+        let mut session = None;
+        let mut collect = |event: HarnessEvent| {
+            match &event {
+                HarnessEvent::Usage(reported) => usage.add(*reported),
+                HarnessEvent::Session { id } => session = Some(id.clone()),
+                _ => {}
+            }
+            on_event(event);
+        };
+        let outcome = turn.runner.run(lane, &job, &mut |_| {}, &mut collect);
+        drop(collect);
+        if turn.stop.is_set() {
+            return Err("stopped".to_string());
+        }
+        match outcome {
+            Outcome::Done { text, .. } => {
+                return Ok(LeadAnswer {
+                    lane: lane.clone(),
+                    text,
+                    session,
+                    usage,
+                });
+            }
+            Outcome::Failed { message, .. } => last = message,
+        }
+    }
+    Err(last)
+}
+
+/// The next `raw-lead-<n>.log` number in the session directory.
+fn raw_seq(session_dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(session_dir) else {
+        return 1;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix("raw-lead-")
+                .and_then(|rest| rest.strip_suffix(".log"))
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// `LeadLimits` from the configuration, in one place for the turn and the
+/// screen.
+impl super::LeadLimits {
+    pub fn of(config: &Config) -> super::LeadLimits {
+        super::LeadLimits {
+            delegations: config.lead.delegations,
+            token_cap: config.lead.token_cap,
+            ask_seconds: config.lead.ask_seconds,
+        }
+    }
+}
+
+/// The lead job's idle limit: long enough for an `ask_owner` answer.
+pub fn idle_limit(config: &Config) -> std::time::Duration {
+    let ask = std::time::Duration::from_secs(config.lead.ask_seconds + 60);
+    config.run.idle_timeout.max(ask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeRunner, jobs_file};
+    use crate::lead::LeadLimits;
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+
+    fn script(dir: &Path, steps: Vec<serde_json::Value>) -> PathBuf {
+        let path = dir.join("script.json");
+        std::fs::write(&path, json!({ "steps": steps }).to_string()).unwrap();
+        path
+    }
+
+    fn tools(dir: &Path) -> LeadTools {
+        let (tx, _rx) = channel();
+        LeadTools::new(
+            dir,
+            LeadLimits {
+                delegations: 2,
+                token_cap: None,
+                ask_seconds: 60,
+            },
+            0,
+            tx,
+        )
+    }
+
+    /// A configuration whose lead chain is the planner chain's `first` lane.
+    fn fake_config(script: &Path, lanes: &[&str]) -> Config {
+        let mut text = String::from(
+            "[roles]\nplanner = [\"first\"]\nreviewer = [\"first\"]\nworker = [\"first\"]\n\n",
+        );
+        for lane in lanes {
+            text.push_str(&format!(
+                "[lanes.{lane}]\nharness = \"fake\"\nscript = '{}'\n\n",
+                script.display()
+            ));
+        }
+        crate::config::parse(&text, true).unwrap()
+    }
+
+    #[test]
+    fn a_done_answer_carries_its_text_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = script(
+            dir.path(),
+            vec![json!({
+                "lane": "first",
+                "session": "ses_1",
+                "usage": { "input": 10, "output": 5, "cache_read": 0, "cache_write": 0 },
+                "outcome": { "type": "done", "text": "Here is the plan.", "structured": null }
+            })],
+        );
+        let config = fake_config(&script, &["first"]);
+        assert_eq!(config.roles.lead, vec!["first".to_string()]);
+        let stop = Halt::new();
+        let mut runner = FakeRunner::new(&script, stop.clone()).unwrap();
+        let tools = tools(dir.path());
+        let mut lead = LeadTurn {
+            config: &config,
+            runner: &mut runner,
+            stop: &stop,
+            cwd: dir.path(),
+            session_dir: dir.path(),
+            exe: Path::new("/nonexistent/onerig"),
+            session_id: "s1",
+            saved: None,
+            owner_message: "Plan it",
+            tools: &tools,
+            conversation: None,
+        };
+        let mut events = Vec::new();
+        let answer = run_turn(&mut lead, &mut |e| events.push(e)).unwrap();
+        assert_eq!(answer.text, "Here is the plan.");
+        assert_eq!(answer.session.as_deref(), Some("ses_1"));
+        assert_eq!(answer.usage.output, 5);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::Session { .. }))
+        );
+        let jobs = std::fs::read_to_string(jobs_file(&script)).unwrap();
+        assert!(jobs.contains("\"role\":\"lead\""), "{jobs}");
+        let client = std::fs::read_to_string(dir.path().join("mcp-client.json")).unwrap();
+        assert!(client.contains("\"--session\""), "{client}");
+    }
+
+    #[test]
+    fn a_failed_lane_moves_on_and_the_next_one_starts_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = script(
+            dir.path(),
+            vec![
+                json!({ "lane": "first", "session": "ses_1",
+                        "outcome": { "type": "failed", "kind": "quota",
+                                     "message": "out", "reset_at": null } }),
+                json!({ "lane": "second",
+                        "outcome": { "type": "done", "text": "Second here.", "structured": null } }),
+            ],
+        );
+        let mut config = fake_config(&script, &["first", "second"]);
+        config.roles.lead = vec!["first".into(), "second".into()];
+        let stop = Halt::new();
+        let mut runner = FakeRunner::new(&script, stop.clone()).unwrap();
+        let tools = tools(dir.path());
+        let mut lead = LeadTurn {
+            config: &config,
+            runner: &mut runner,
+            stop: &stop,
+            cwd: dir.path(),
+            session_dir: dir.path(),
+            exe: Path::new("/nonexistent/onerig"),
+            session_id: "s1",
+            saved: Some(LeadSession {
+                v: 1,
+                lane: "first".into(),
+                account: None,
+                session: Some("ses_old".into()),
+                tokens: 0,
+            }),
+            owner_message: "Go",
+            tools: &tools,
+            conversation: None,
+        };
+        let answer = run_turn(&mut lead, &mut |_| {}).unwrap();
+        assert_eq!(answer.lane, "second");
+        assert_eq!(answer.session, None);
+        let jobs = std::fs::read_to_string(jobs_file(&script)).unwrap();
+        let lines: Vec<&str> = jobs.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"resume\":\"ses_old\""), "{}", lines[0]);
+        assert!(lines[1].contains("\"resume\":null"), "{}", lines[1]);
+    }
+}

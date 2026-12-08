@@ -258,6 +258,10 @@ pub enum TranscriptEntry {
         run: String,
         #[serde(default)]
         from_owner: bool,
+        /// The run was a task the lead delegated (step 46): it counts for the
+        /// session's base branch and the planner's tree, never for `/go`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lead: bool,
     },
     System {
         text: String,
@@ -328,7 +332,7 @@ pub fn session_runs(repo: &Path, records: &[TranscriptRecord]) -> SessionRuns {
         latest_resumable: None,
     };
     for record in records {
-        let TranscriptEntry::Run { run, .. } = &record.entry else {
+        let TranscriptEntry::Run { run, lead, .. } = &record.entry else {
             continue;
         };
         let Ok(state) = RunDir::open(repo, run).and_then(|d| d.read_state()) else {
@@ -341,7 +345,8 @@ pub fn session_runs(repo: &Path, records: &[TranscriptRecord]) -> SessionRuns {
             } else {
                 repo.to_path_buf()
             };
-        } else if state.phase != Phase::Failed {
+        } else if state.phase != Phase::Failed && !lead {
+            // A delegated task is the lead's to resume, not `/go`'s.
             result.latest_resumable = Some(run.clone());
         }
     }
@@ -396,6 +401,7 @@ mod tests {
                 entry: TranscriptEntry::Run {
                     run: "r1".into(),
                     from_owner: false,
+                    lead: false,
                 },
             },
             TranscriptRecord {
@@ -584,6 +590,7 @@ mod tests {
                 entry: TranscriptEntry::Run {
                     run: "r1".into(),
                     from_owner: true,
+                    lead: false,
                 },
             },
             TranscriptRecord {
@@ -622,6 +629,7 @@ mod tests {
                 entry: TranscriptEntry::Run {
                     run: "r2".into(),
                     from_owner: false,
+                    lead: false,
                 },
             },
         ];
@@ -633,6 +641,7 @@ mod tests {
                 entry: TranscriptEntry::Run {
                     run: "r1".into(),
                     from_owner: false,
+                    lead: false,
                 },
             },
             TranscriptRecord {
@@ -640,6 +649,7 @@ mod tests {
                 entry: TranscriptEntry::Run {
                     run: "r2".into(),
                     from_owner: false,
+                    lead: false,
                 },
             },
         ];
@@ -647,6 +657,22 @@ mod tests {
         assert_eq!(runs.latest_done_branch.as_deref(), Some("onerig/r1"));
         assert_eq!(runs.planner_cwd, wt);
         assert_eq!(runs.latest_resumable.as_deref(), Some("r2"));
+
+        // A delegated task is the lead's to resume, never `/go`'s (step 46).
+        let lead_runs = [
+            all_runs[0].clone(),
+            TranscriptRecord {
+                ts: 5,
+                entry: TranscriptEntry::Run {
+                    run: "r2".into(),
+                    from_owner: false,
+                    lead: true,
+                },
+            },
+        ];
+        let leads = session_runs(repo.path(), &lead_runs);
+        assert_eq!(leads.latest_resumable, None);
+        assert_eq!(leads.latest_done_branch.as_deref(), Some("onerig/r1"));
     }
     #[test]
     fn remote_commands_stay_out_of_the_planner_conversation_but_remote_questions_do_not() {

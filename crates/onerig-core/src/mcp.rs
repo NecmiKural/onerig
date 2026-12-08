@@ -1,0 +1,591 @@
+//! Model Context Protocol (MCP) over stdio: newline-delimited JSON-RPC 2.0,
+//! the three lead tools and a dispatcher that is a pure function of the
+//! request so it can be tested without a process.
+//!
+//! The protocol surface is the one in `docs/designs/lead/design_draft.md`
+//! sections 6.2 and 8. No MCP crate is used: the servers that exist bring
+//! an async runtime, and this workspace has none.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{Value, json};
+
+/// Protocol versions this server understands.
+const KNOWN_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+/// Version answered when the client names an unknown one.
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Longest line accepted on stdin. A longer line is a framing error.
+const MAX_LINE_BYTES: usize = 256 * 1024;
+
+/// JSON-RPC error codes used by this module.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+const DELEGATE_DESCRIPTION: &str = "Give one task to a worker in the session's worktree. \
+Returns a task id at once; the task is queued behind any running one. \
+Every diff is reviewed by another model before onerig commits it.";
+
+const WAIT_DESCRIPTION: &str = "Wait until every named task is committed, failed, paused or \
+stopped, or the time is up. Returns each task's state, the worker's summary, git diff --stat, \
+its branch, the check's result and the review's verdict and issues.";
+
+const ASK_DESCRIPTION: &str = "Ask the owner a question; the turn waits for the answer. \
+Use it for decisions that are the owner's and when a limit stops you.";
+
+/// What answers a `tools/call`. The MCP process forwards to the link; the
+/// tests use a plain struct.
+pub trait ToolBackend {
+    /// Run one tool. An `Err` is a refusal and becomes `isError: true` with
+    /// the message as text.
+    fn call(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value, String>;
+}
+
+/// One tool as `tools/list` publishes it.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: serde_json::Value,
+}
+
+/// The tools of design section 8, as this slice implements them.
+///
+/// `wait_max` is the harness's per-call budget and `ask_max` the owner's
+/// answer budget; both are published so a lead does not ask for more time
+/// than its harness allows.
+pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "delegate",
+            description: DELEGATE_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "One line, at most 100 characters."
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "What to change, the files or paths you found, and what to leave alone."
+                    },
+                    "acceptance": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "How a reviewer can tell it is done."
+                    },
+                    "lane": {
+                        "type": "string",
+                        "description": "Optional worker lane from status(); omit to let onerig choose."
+                    }
+                },
+                "required": ["title", "instructions", "acceptance"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "wait",
+            description: WAIT_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": wait_max,
+                        "default": 30
+                    }
+                },
+                "required": ["task_ids"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "ask_owner",
+            description: ASK_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "One question, with the choice you would make and why."
+                    },
+                    "choices": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 4,
+                        "description": "Optional short answers; the owner may still type anything."
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 900,
+                        "default": ask_max
+                    }
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+/// Answer one message, or `None` when it is a notification.
+pub fn dispatch(
+    request: &serde_json::Value,
+    backend: &dyn ToolBackend,
+    tools: &[Tool],
+) -> Option<serde_json::Value> {
+    let Some(object) = request.as_object() else {
+        return Some(invalid_request());
+    };
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return Some(invalid_request());
+    };
+    let id = match request_id(object) {
+        Ok(id) => id?,
+        Err(()) => return Some(invalid_request()),
+    };
+    method_result(method, &id, object.get("params"), backend, tools)
+}
+
+/// The request's id: an error for a non-scalar, `None` for a notification.
+fn request_id(object: &serde_json::Map<String, Value>) -> Result<Option<Value>, ()> {
+    match object.get("id") {
+        None => Ok(None),
+        Some(id) if id.is_string() || id.is_number() => Ok(Some(id.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+fn invalid_request() -> Value {
+    error_response(&Value::Null, INVALID_REQUEST, "invalid request")
+}
+
+/// Route one method. `None` means the request was a notification.
+fn method_result(
+    method: &str,
+    id: &Value,
+    params: Option<&Value>,
+    backend: &dyn ToolBackend,
+    tools: &[Tool],
+) -> Option<Value> {
+    match method {
+        "initialize" => Some(ok_response(id, initialize_result(params))),
+        "ping" => Some(ok_response(id, json!({}))),
+        "tools/list" => Some(ok_response(id, tools_list_result(tools))),
+        "tools/call" => Some(dispatch_call(id, params, backend, tools)),
+        other if other.starts_with("notifications/") => None,
+        other => Some(error_response(
+            id,
+            METHOD_NOT_FOUND,
+            &format!("method not found: {other}"),
+        )),
+    }
+}
+
+fn initialize_result(params: Option<&Value>) -> Value {
+    let asked = params
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str);
+    let version = match asked {
+        Some(version) if KNOWN_PROTOCOL_VERSIONS.contains(&version) => version,
+        _ => DEFAULT_PROTOCOL_VERSION,
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "onerig", "version": env!("CARGO_PKG_VERSION") }
+    })
+}
+
+fn tools_list_result(tools: &[Tool]) -> Value {
+    let listed: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.schema,
+            })
+        })
+        .collect();
+    json!({ "tools": listed })
+}
+
+fn dispatch_call(
+    id: &Value,
+    params: Option<&Value>,
+    backend: &dyn ToolBackend,
+    tools: &[Tool],
+) -> Value {
+    let Some(params) = params.and_then(Value::as_object) else {
+        return error_response(id, INVALID_PARAMS, "invalid params: expected an object");
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return error_response(id, INVALID_PARAMS, "invalid params: missing tool name");
+    };
+    if !tools.iter().any(|tool| tool.name == name) {
+        return error_response(id, INVALID_PARAMS, &format!("unknown tool: {name}"));
+    }
+    let arguments = match params.get("arguments") {
+        None => json!({}),
+        Some(arguments) if arguments.is_object() => arguments.clone(),
+        Some(_) => {
+            return error_response(
+                id,
+                INVALID_PARAMS,
+                "invalid params: arguments must be an object",
+            );
+        }
+    };
+
+    match backend.call(name, &arguments) {
+        Ok(value) => ok_response(id, call_result(&value.to_string(), false)),
+        Err(message) => ok_response(id, call_result(&message, true)),
+    }
+}
+
+fn call_result(text: &str, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+fn ok_response(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error_response(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+/// Serve MCP over stdio until the reader ends.
+///
+/// One JSON-RPC message per line; a blank line is skipped. A line over
+/// [`MAX_LINE_BYTES`] gets `-32700` and ends the loop. Nothing but
+/// responses is written, and each one is flushed.
+pub fn serve_stdio(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    backend: &dyn ToolBackend,
+    tools: &[Tool],
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let text = match std::str::from_utf8(&line) {
+            Ok(text) => text.trim_end_matches(['\r', '\n']),
+            Err(_) => {
+                write_message(&mut writer, &parse_error("parse error"))?;
+                continue;
+            }
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if text.len() > MAX_LINE_BYTES {
+            write_message(&mut writer, &parse_error("parse error: line too long"))?;
+            return Ok(());
+        }
+        let response = match serde_json::from_str::<Value>(text) {
+            Ok(request) => dispatch(&request, backend, tools),
+            Err(_) => Some(parse_error("parse error")),
+        };
+        if let Some(response) = response {
+            write_message(&mut writer, &response)?;
+        }
+    }
+}
+
+fn parse_error(message: &str) -> Value {
+    error_response(&Value::Null, PARSE_ERROR, message)
+}
+
+fn write_message(writer: &mut impl Write, message: &Value) -> std::io::Result<()> {
+    let text = serde_json::to_string(message).unwrap_or_else(|_| {
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"serialization failed\"}}".to_string()
+    });
+    writer.write_all(text.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct TestBackend;
+
+    impl ToolBackend for TestBackend {
+        fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
+            match name {
+                "delegate" => Ok(json!({ "task_id": "t1", "state": "queued", "args": args })),
+                "wait" => Err("task t9 is unknown".to_string()),
+                other => Err(format!("unexpected tool: {other}")),
+            }
+        }
+    }
+
+    fn catalog() -> Vec<Tool> {
+        tools(120, 300)
+    }
+
+    fn request(method: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method })
+    }
+
+    fn serve(input: &str) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output, &TestBackend, &catalog()).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn initialize_echoes_each_known_version() {
+        for version in KNOWN_PROTOCOL_VERSIONS {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": version },
+            });
+            let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+            let result = &response["result"];
+            assert_eq!(result["protocolVersion"], json!(version));
+            assert_eq!(result["capabilities"], json!({ "tools": {} }));
+            assert_eq!(result["serverInfo"]["name"], json!("onerig"));
+            assert_eq!(
+                result["serverInfo"]["version"],
+                json!(env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_falls_back_on_unknown_version() {
+        let cases = [
+            json!({ "protocolVersion": "1999-01-01" }),
+            json!({}),
+            json!({ "protocolVersion": 7 }),
+        ];
+        for params in cases {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": params,
+            });
+            let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+            assert_eq!(
+                response["result"]["protocolVersion"],
+                json!(DEFAULT_PROTOCOL_VERSION)
+            );
+        }
+    }
+
+    #[test]
+    fn notifications_get_no_answer() {
+        for method in ["notifications/initialized", "notifications/cancelled"] {
+            let request = json!({ "jsonrpc": "2.0", "method": method });
+            assert!(dispatch(&request, &TestBackend, &catalog()).is_none());
+        }
+    }
+
+    #[test]
+    fn tools_list_publishes_the_three_tools() {
+        let tools = catalog();
+        let response = dispatch(&request("tools/list"), &TestBackend, &tools).unwrap();
+        let listed = response["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = listed
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["delegate", "wait", "ask_owner"]);
+        for tool in listed {
+            assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            assert!(tool["description"].as_str().is_some_and(|t| !t.is_empty()));
+        }
+    }
+
+    #[test]
+    fn wait_maximum_follows_the_argument() {
+        for maximum in [45_u64, 120, 600] {
+            let tools = tools(maximum, 300);
+            let seconds = &tools[1].schema["properties"]["seconds"];
+            assert_eq!(seconds["maximum"], json!(maximum));
+            assert_eq!(seconds["default"], json!(30));
+            assert_eq!(seconds["minimum"], json!(1));
+        }
+        let tools = tools(120, 900);
+        let ask = &tools[2].schema["properties"]["seconds"];
+        assert_eq!(ask["default"], json!(900));
+        assert_eq!(ask["minimum"], json!(10));
+        assert_eq!(ask["maximum"], json!(900));
+        assert_eq!(
+            tools[2].schema["properties"]["choices"]["maxItems"],
+            json!(4)
+        );
+    }
+
+    #[test]
+    fn tools_call_returns_text_on_success() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "delegate", "arguments": { "title": "Add retry" } },
+        });
+        let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+        assert_eq!(response["id"], json!(7));
+        let result = &response["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["content"][0]["type"], json!("text"));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["task_id"], json!("t1"));
+        assert_eq!(payload["args"]["title"], json!("Add retry"));
+    }
+
+    #[test]
+    fn tools_call_defaults_arguments_to_an_empty_object() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "delegate" },
+        });
+        let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["args"], json!({}));
+    }
+
+    #[test]
+    fn tools_call_turns_a_refusal_into_an_error_result() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "wait", "arguments": { "task_ids": ["t9"] } },
+        });
+        let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(result["content"][0]["text"], json!("task t9 is unknown"));
+        assert!(result.get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn unknown_tool_is_invalid_params() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "second_opinion" },
+        });
+        let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
+        assert_eq!(response["error"]["code"], json!(INVALID_PARAMS));
+        assert_eq!(response["id"], json!(3));
+    }
+
+    #[test]
+    fn unknown_method_is_method_not_found() {
+        let response = dispatch(&request("resources/list"), &TestBackend, &catalog()).unwrap();
+        assert_eq!(response["error"]["code"], json!(METHOD_NOT_FOUND));
+        assert_eq!(response["id"], json!(1));
+    }
+
+    #[test]
+    fn malformed_requests_are_invalid_request() {
+        let cases = [
+            json!([1, 2, 3]),
+            json!("ping"),
+            json!({ "jsonrpc": "2.0", "id": 1 }),
+            json!({ "jsonrpc": "2.0", "id": true, "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": 5 }),
+        ];
+        for case in cases {
+            let response = dispatch(&case, &TestBackend, &catalog()).unwrap();
+            assert_eq!(response["error"]["code"], json!(INVALID_REQUEST), "{case}");
+            assert_eq!(response["id"], Value::Null, "{case}");
+        }
+    }
+
+    #[test]
+    fn ping_answers_an_empty_object() {
+        let response = dispatch(&request("ping"), &TestBackend, &catalog()).unwrap();
+        assert_eq!(response["result"], json!({}));
+    }
+
+    #[test]
+    fn serve_stdio_writes_one_line_per_request() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"two\",\"method\":\"tools/list\"}\n",
+        );
+        let responses = serve(input);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], json!(1));
+        assert_eq!(responses[0]["result"], json!({}));
+        assert_eq!(responses[1]["id"], json!("two"));
+        assert_eq!(
+            responses[1]["result"]["tools"].as_array().map(Vec::len),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn serve_stdio_answers_a_bad_line_with_a_parse_error() {
+        let input = "{\"jsonrpc\":\"2.0\",\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let responses = serve(input);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], json!(PARSE_ERROR));
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(responses[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn serve_stdio_stops_on_an_overlong_line() {
+        let input = format!(
+            "{}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n",
+            "x".repeat(MAX_LINE_BYTES + 1)
+        );
+        let responses = serve(&input);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["error"]["code"], json!(PARSE_ERROR));
+    }
+
+    #[test]
+    fn serve_stdio_returns_at_end_of_input() {
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(""), &mut output, &TestBackend, &catalog()).unwrap();
+        assert!(output.is_empty());
+    }
+}

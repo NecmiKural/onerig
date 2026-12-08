@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::config::HarnessKind;
+use crate::config::{HarnessKind, Lane};
 use crate::prompt::{PLANNER_ROLE, REVIEWER_ROLE};
 use crate::runner::{
     FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role,
@@ -14,6 +14,7 @@ use crate::runner::{
 
 pub(crate) fn role_prompt(role: Role) -> Option<&'static str> {
     match role {
+        Role::Lead => Some(crate::lead::LEAD_ROLE),
         Role::Planner => Some(PLANNER_ROLE),
         Role::Reviewer => Some(REVIEWER_ROLE),
         Role::Worker => None,
@@ -252,6 +253,36 @@ pub fn extract_json_object(text: &str) -> Option<serde_json::Value> {
             .ok()
             .filter(serde_json::Value::is_object)
     })
+}
+
+/// The fields every lane-backed adapter takes from a lane, in one place.
+pub(crate) fn lane_fields(
+    kind: HarnessKind,
+    lane: &Lane,
+    data_home: &Path,
+) -> (String, String, Option<String>, String, Option<PathBuf>) {
+    (
+        lane.bin.clone(),
+        lane.model.clone().unwrap_or_default(),
+        lane.base_url.clone(),
+        crate::gateway::lane_key(lane, data_home),
+        lane.account
+            .as_deref()
+            .map(|account| crate::config::account_home(data_home, kind, account)),
+    )
+}
+
+/// The version probe, plus the harness's own probe unless a base URL is set.
+pub(crate) fn probe_with(
+    command: impl Fn(&[&str]) -> Spawn,
+    has_base_url: bool,
+    extra: &[&str],
+) -> Vec<Spawn> {
+    let version = command(&["--version"]);
+    if has_base_url {
+        return vec![version];
+    }
+    vec![version, command(extra)]
 }
 
 #[cfg(test)]

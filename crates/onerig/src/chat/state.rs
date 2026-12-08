@@ -174,7 +174,10 @@ pub enum CommandAction {
     None,
     SendPlanner(String),
     Go,
-    DirectLane { lane: String, text: String },
+    DirectLane {
+        lane: String,
+        text: String,
+    },
     Btw(String),
     OpenModelPicker,
     SaveConfig(Config, String),
@@ -198,10 +201,20 @@ pub enum CommandAction {
     Title(Option<String>),
     ToggleMouse,
     Remote(RemoteAction),
-    Raw { lane: Option<String>, copass: bool },
+    Raw {
+        lane: Option<String>,
+        copass: bool,
+    },
     Memory,
-    MemoryAdd { kind: EntryKind, text: String },
+    MemoryAdd {
+        kind: EntryKind,
+        text: String,
+    },
     MemoryEdit,
+    /// The owner's text while the lead waits in `ask_owner`.
+    AnswerQuestion(String),
+    /// Esc while a question waits: the lead goes on without an answer.
+    DeclineQuestion,
 }
 
 #[derive(Debug)]
@@ -230,6 +243,9 @@ pub struct Chat {
     /// Counts lines pushed since the screen started, so a remote command can
     /// collect only the lines its own handling pushed.
     pub push_count: u64,
+    /// The lead's open `ask_owner` question: the next submitted text answers
+    /// it even while the tab is busy (step 46).
+    pub pending_question: Option<(String, Vec<String>)>,
 }
 
 impl Chat {
@@ -256,6 +272,7 @@ impl Chat {
             has_session_models: false,
             session_usage: UsageTotals::default(),
             push_count: 0,
+            pending_question: None,
         };
         chat.refresh_config(config);
         chat
@@ -570,6 +587,16 @@ impl Chat {
         if let Some(action) = self.handle_shortcut_key(key) {
             return action;
         }
+        if key.code == KeyCode::Esc {
+            if self.pending_question.is_some() {
+                return CommandAction::DeclineQuestion;
+            }
+            // Esc stops the lead's turn when nothing else wants it (step 46).
+            if self.input.is_empty() {
+                return CommandAction::StopMain;
+            }
+            return CommandAction::None;
+        }
         match key.code {
             KeyCode::Enter => self.submit(config),
             _ => {
@@ -755,6 +782,9 @@ impl Chat {
         }
         if raw == "/quit" {
             return (CommandAction::Quit, true);
+        }
+        if self.pending_question.is_some() {
+            return (CommandAction::AnswerQuestion(raw.to_string()), true);
         }
         if let Some(parsed) = tab_command(raw) {
             return match parsed {
