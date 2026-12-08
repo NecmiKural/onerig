@@ -4,6 +4,8 @@
 //! the stop flag is set, or the child is done.
 
 use std::ffi::OsStr;
+#[cfg(not(windows))]
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;

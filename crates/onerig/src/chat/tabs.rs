@@ -3054,6 +3054,7 @@ mod tests {
         tab.append_record(TranscriptEntry::Run {
             run: run_id.into(),
             from_owner: false,
+            lead: false,
         });
         let mut screen = Screen::new(base.clone(), vec![tab]);
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
@@ -3148,6 +3149,7 @@ mod tests {
         tab.append_record(TranscriptEntry::Run {
             run: run_id.into(),
             from_owner: false,
+            lead: false,
         });
         let mut screen = Screen::new(base.clone(), vec![tab]);
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
