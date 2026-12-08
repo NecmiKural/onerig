@@ -113,34 +113,9 @@ pub fn run_turn(
         let Some(config_lane) = turn.config.lanes.get(lane) else {
             continue;
         };
-        let resume = turn
-            .saved
-            .as_ref()
-            .filter(|saved| saved.usable_on(lane, config_lane.account.as_deref()))
-            .and_then(|saved| saved.session.clone());
-        let seq = raw_seq(turn.session_dir);
-        let job = Job {
-            role: Role::Lead,
-            prompt: prompt.clone(),
-            cwd: turn.cwd.to_path_buf(),
-            run_dir: turn.session_dir.to_path_buf(),
-            raw_log: turn.session_dir.join(format!("raw-lead-{seq}.log")),
-            schema: None,
-            resume,
-            persist: true,
-        };
-        let mut usage = Usage::default();
-        let mut session = None;
-        let mut collect = |event: HarnessEvent| {
-            match &event {
-                HarnessEvent::Usage(reported) => usage.add(*reported),
-                HarnessEvent::Session { id } => session = Some(id.clone()),
-                _ => {}
-            }
-            on_event(event);
-        };
-        let outcome = turn.runner.run(lane, &job, &mut |_| {}, &mut collect);
-        drop(collect);
+        let resume = saved_session(turn.saved.as_ref(), lane, config_lane.account.as_deref());
+        let job = lead_job(turn, prompt.clone(), resume);
+        let (outcome, usage, session) = run_lane(turn, lane, job, on_event);
         if turn.stop.is_set() {
             return Err("stopped".to_string());
         }
@@ -157,6 +132,51 @@ pub fn run_turn(
         }
     }
     Err(last)
+}
+
+/// The session a lane may resume: only the same lane and account, with a
+/// session id saved.
+fn saved_session(saved: Option<&LeadSession>, lane: &str, account: Option<&str>) -> Option<String> {
+    saved
+        .filter(|saved| saved.usable_on(lane, account))
+        .and_then(|saved| saved.session.clone())
+}
+
+fn lead_job(turn: &LeadTurn<'_>, prompt: String, resume: Option<String>) -> Job {
+    let seq = raw_seq(turn.session_dir);
+    Job {
+        role: Role::Lead,
+        prompt,
+        cwd: turn.cwd.to_path_buf(),
+        run_dir: turn.session_dir.to_path_buf(),
+        raw_log: turn.session_dir.join(format!("raw-lead-{seq}.log")),
+        schema: None,
+        resume,
+        persist: true,
+    }
+}
+
+/// Runs one lane's job and returns its outcome with the usage and session the
+/// harness reported.
+fn run_lane(
+    turn: &mut LeadTurn<'_>,
+    lane: &str,
+    job: Job,
+    on_event: &mut dyn FnMut(HarnessEvent),
+) -> (Outcome, Usage, Option<String>) {
+    let mut usage = Usage::default();
+    let mut session = None;
+    let mut collect = |event: HarnessEvent| {
+        match &event {
+            HarnessEvent::Usage(reported) => usage.add(*reported),
+            HarnessEvent::Session { id } => session = Some(id.clone()),
+            _ => {}
+        }
+        on_event(event);
+    };
+    let outcome = turn.runner.run(lane, &job, &mut |_| {}, &mut collect);
+    drop(collect);
+    (outcome, usage, session)
 }
 
 /// The next `raw-lead-<n>.log` number in the session directory.
@@ -283,6 +303,135 @@ mod tests {
         assert!(jobs.contains("\"role\":\"lead\""), "{jobs}");
         let client = std::fs::read_to_string(dir.path().join("mcp-client.json")).unwrap();
         assert!(client.contains("\"--session\""), "{client}");
+    }
+
+    #[test]
+    fn a_saved_session_resumes_only_on_the_same_lane_and_account() {
+        let saved = LeadSession {
+            v: 1,
+            lane: "first".into(),
+            account: Some("work".into()),
+            session: Some("ses_1".into()),
+            tokens: 0,
+        };
+        assert_eq!(
+            saved_session(Some(&saved), "first", Some("work")).as_deref(),
+            Some("ses_1")
+        );
+        assert_eq!(saved_session(Some(&saved), "second", Some("work")), None);
+        assert_eq!(saved_session(Some(&saved), "first", Some("home")), None);
+        assert_eq!(saved_session(Some(&saved), "first", None), None);
+        assert_eq!(saved_session(None, "first", Some("work")), None);
+
+        let cold = LeadSession {
+            session: None,
+            ..saved
+        };
+        assert_eq!(saved_session(Some(&cold), "first", Some("work")), None);
+    }
+
+    #[test]
+    fn a_stop_before_the_first_lane_ends_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = script(
+            dir.path(),
+            vec![json!({ "lane": "first",
+                         "outcome": { "type": "done", "text": "unused", "structured": null } })],
+        );
+        let config = fake_config(&script, &["first"]);
+        let stop = Halt::new();
+        stop.stop();
+        let mut runner = FakeRunner::new(&script, stop.clone()).unwrap();
+        let tools = tools(dir.path());
+        let mut lead = LeadTurn {
+            config: &config,
+            runner: &mut runner,
+            stop: &stop,
+            cwd: dir.path(),
+            session_dir: dir.path(),
+            exe: Path::new("/nonexistent/onerig"),
+            session_id: "s1",
+            saved: None,
+            owner_message: "Go",
+            tools: &tools,
+            conversation: None,
+        };
+
+        let error = run_turn(&mut lead, &mut |_| {}).unwrap_err();
+
+        assert_eq!(error, "stopped");
+    }
+
+    #[test]
+    fn a_stop_while_a_lane_runs_ends_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = script(
+            dir.path(),
+            vec![json!({
+                "lane": "first",
+                "events": [{ "type": "started", "model": null }],
+                "outcome": { "type": "done", "text": "too late", "structured": null }
+            })],
+        );
+        let config = fake_config(&script, &["first"]);
+        let stop = Halt::new();
+        let mut runner = FakeRunner::new(&script, stop.clone()).unwrap();
+        let tools = tools(dir.path());
+        let mut lead = LeadTurn {
+            config: &config,
+            runner: &mut runner,
+            stop: &stop,
+            cwd: dir.path(),
+            session_dir: dir.path(),
+            exe: Path::new("/nonexistent/onerig"),
+            session_id: "s1",
+            saved: None,
+            owner_message: "Go",
+            tools: &tools,
+            conversation: None,
+        };
+        let stop_in_event = stop.clone();
+
+        let error = run_turn(&mut lead, &mut |event| {
+            if matches!(event, HarnessEvent::Started { .. }) {
+                stop_in_event.stop();
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(error, "stopped");
+    }
+
+    #[test]
+    fn a_lead_chain_entry_without_a_lane_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = script(
+            dir.path(),
+            vec![json!({ "lane": "first",
+                         "outcome": { "type": "done", "text": "unused", "structured": null } })],
+        );
+        let mut config = fake_config(&script, &["first"]);
+        config.roles.lead = vec![String::from("missing")];
+        let stop = Halt::new();
+        let mut runner = FakeRunner::new(&script, stop.clone()).unwrap();
+        let tools = tools(dir.path());
+        let mut lead = LeadTurn {
+            config: &config,
+            runner: &mut runner,
+            stop: &stop,
+            cwd: dir.path(),
+            session_dir: dir.path(),
+            exe: Path::new("/nonexistent/onerig"),
+            session_id: "s1",
+            saved: None,
+            owner_message: "Go",
+            tools: &tools,
+            conversation: None,
+        };
+
+        let error = run_turn(&mut lead, &mut |_| {}).unwrap_err();
+
+        assert_eq!(error, "no lane in roles.lead can lead");
     }
 
     #[test]

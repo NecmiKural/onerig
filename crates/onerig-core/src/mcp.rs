@@ -291,27 +291,49 @@ pub fn serve_stdio(
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        let text = match std::str::from_utf8(&line) {
-            Ok(text) => text.trim_end_matches(['\r', '\n']),
-            Err(_) => {
-                write_message(&mut writer, &parse_error("parse error"))?;
-                continue;
-            }
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        if text.len() > MAX_LINE_BYTES {
-            write_message(&mut writer, &parse_error("parse error: line too long"))?;
+        if handle_line(&line, &mut writer, backend, tools)? {
             return Ok(());
         }
-        let response = match serde_json::from_str::<Value>(text) {
-            Ok(request) => dispatch(&request, backend, tools),
-            Err(_) => Some(parse_error("parse error")),
-        };
-        if let Some(response) = response {
-            write_message(&mut writer, &response)?;
-        }
+    }
+}
+
+/// Answers one input line; `true` means the stream is done, which an overlong
+/// line makes so.
+fn handle_line(
+    line: &[u8],
+    writer: &mut impl Write,
+    backend: &dyn ToolBackend,
+    tools: &[Tool],
+) -> std::io::Result<bool> {
+    let Some(text) = line_text(line) else {
+        write_message(writer, &parse_error("parse error"))?;
+        return Ok(false);
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    if text.len() > MAX_LINE_BYTES {
+        write_message(writer, &parse_error("parse error: line too long"))?;
+        return Ok(true);
+    }
+    if let Some(response) = answer(text, backend, tools) {
+        write_message(writer, &response)?;
+    }
+    Ok(false)
+}
+
+/// One line as text without its line ending; `None` is not UTF-8.
+fn line_text(line: &[u8]) -> Option<&str> {
+    std::str::from_utf8(line)
+        .ok()
+        .map(|text| text.trim_end_matches(['\r', '\n']))
+}
+
+/// The response to one line, or `None` for a notification.
+fn answer(text: &str, backend: &dyn ToolBackend, tools: &[Tool]) -> Option<Value> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(request) => dispatch(&request, backend, tools),
+        Err(_) => Some(parse_error("parse error")),
     }
 }
 
@@ -587,5 +609,21 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(""), &mut output, &TestBackend, &catalog()).unwrap();
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn serve_stdio_answers_an_invalid_utf8_line_with_a_parse_error() {
+        let mut output = Vec::new();
+        serve_stdio(
+            Cursor::new(vec![0xff, b'\n']),
+            &mut output,
+            &TestBackend,
+            &catalog(),
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let response: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(response["error"]["code"], json!(PARSE_ERROR));
+        assert_eq!(response["id"], Value::Null);
     }
 }

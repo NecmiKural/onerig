@@ -475,42 +475,46 @@ fn lanes_roles_profiles(raw: &RawConfig, allow_fake: bool) -> Result<LanesRoles,
     let profiles = raw
         .profiles
         .iter()
-        .map(|(name, raw)| {
-            let key = format!("profiles.{name}");
-            let roles = roles_from(
-                &raw.planner,
-                &raw.reviewer,
-                &raw.worker,
-                raw.lead.as_deref(),
-                &lanes,
-                &key,
-            )?;
-            Ok((
-                name.clone(),
-                Profile {
-                    roles,
-                    mode: match raw.mode.as_deref() {
-                        None => None,
-                        Some(text) => Some(match text {
-                            "lead" => WorkMode::Lead,
-                            "pipeline" => WorkMode::Pipeline,
-                            other => {
-                                return Err(invalid(
-                                    format!("profiles.{name}.mode"),
-                                    format!("{other} is not a mode; use \"lead\" or \"pipeline\""),
-                                ));
-                            }
-                        }),
-                    },
-                },
-            ))
-        })
+        .map(|(name, profile)| Ok((name.clone(), profile_from(name, profile, &lanes)?)))
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
     Ok(LanesRoles {
         lanes,
         roles,
         profiles,
     })
+}
+
+/// One profile's roles and mode, checked against the lanes.
+fn profile_from(
+    name: &str,
+    raw: &RawProfile,
+    lanes: &BTreeMap<String, Lane>,
+) -> Result<Profile, ConfigError> {
+    let key = format!("profiles.{name}");
+    let roles = roles_from(
+        &raw.planner,
+        &raw.reviewer,
+        &raw.worker,
+        raw.lead.as_deref(),
+        lanes,
+        &key,
+    )?;
+    Ok(Profile {
+        roles,
+        mode: profile_mode(name, raw.mode.as_deref())?,
+    })
+}
+
+fn profile_mode(name: &str, text: Option<&str>) -> Result<Option<WorkMode>, ConfigError> {
+    match text {
+        None => Ok(None),
+        Some("lead") => Ok(Some(WorkMode::Lead)),
+        Some("pipeline") => Ok(Some(WorkMode::Pipeline)),
+        Some(other) => Err(invalid(
+            format!("profiles.{name}.mode"),
+            format!("{other} is not a mode; use \"lead\" or \"pipeline\""),
+        )),
+    }
 }
 
 /// The memory settings, with worker reads following the planner's by default
@@ -3879,6 +3883,36 @@ harness = \"codex\"",
         let written = to_toml(&config);
         assert!(written.contains("mode = \"pipeline\""), "{written}");
         assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn a_profile_mode_may_be_lead() {
+        let config = parse(
+            &with_profile(
+                "mode = \"lead\"
+planner = [\"plan\"]
+reviewer = [\"review\"]
+worker = [\"deepseek\"]
+",
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.profiles["cheap"].mode, Some(WorkMode::Lead));
+    }
+
+    #[test]
+    fn an_unknown_profile_mode_is_refused_with_its_key() {
+        let text = with_profile(
+            "mode = \"auto\"
+planner = [\"plan\"]
+reviewer = [\"review\"]
+worker = [\"deepseek\"]
+",
+        );
+        assert_eq!(invalid_key(&text), "profiles.cheap.mode");
+        let error = parse(&text, false).unwrap_err();
+        assert!(error.to_string().contains("not a mode"), "{error}");
     }
 
     #[test]

@@ -174,6 +174,156 @@ fn a_task_left_in_flight_by_a_dead_screen_is_stopped_at_start() {
 }
 
 #[test]
+fn delegate_refuses_arguments_it_cannot_use() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(None);
+    let refuse = |args: Value| tools.call("delegate", &args).unwrap_err();
+
+    assert!(
+        refuse(json!({"title": "", "instructions": "x", "acceptance": ["y"]}))
+            .contains("1 to 100 characters")
+    );
+    assert!(
+        refuse(json!({"title": "x".repeat(101), "instructions": "x", "acceptance": ["y"]}))
+            .contains("1 to 100 characters")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "  ", "acceptance": ["y"]}))
+            .contains("worker instructions")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "x", "acceptance": []}))
+            .contains("at least one acceptance")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "x", "acceptance": [" "]}))
+            .contains("at least one acceptance")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "x", "acceptance": ["y"], "lane": 7}))
+            .contains("lane must be a lane name")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "x", "acceptance": ["y"], "lane": "  "}))
+            .contains("lane must be a lane name")
+    );
+    assert!(
+        refuse(json!({"title": 7, "instructions": "x", "acceptance": ["y"]}))
+            .contains("title must be a string")
+    );
+    assert!(
+        refuse(json!({"title": "T", "instructions": "x", "acceptance": [7]}))
+            .contains("acceptance must be a list of strings")
+    );
+
+    let queued = tools
+        .call(
+            "delegate",
+            &json!({
+                "title": "One",
+                "instructions": "x",
+                "acceptance": ["y"],
+                "lane": "work"
+            }),
+        )
+        .unwrap();
+    assert_eq!(queued["task_id"], "t1");
+    assert_eq!(rx.recv().unwrap().lane.as_deref(), Some("work"));
+}
+
+#[test]
+fn delegate_refuses_a_stopped_screen_a_full_cap_and_a_gone_runner() {
+    let (_dir, live, _rx) = tools(limits());
+    live.begin_message(None);
+    live.stop();
+    let stopped = delegate(&live, "One").unwrap_err();
+    assert!(stopped.contains("stopping"), "{stopped}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = channel();
+    let capped = LeadTools::new(
+        dir.path(),
+        LeadLimits {
+            delegations: 2,
+            token_cap: Some(0),
+            ask_seconds: 60,
+        },
+        0,
+        tx,
+    );
+    capped.begin_message(None);
+    let full = delegate(&capped, "One").unwrap_err();
+    assert!(full.contains("token cap"), "{full}");
+
+    let (_dir, gone, rx) = tools(limits());
+    gone.begin_message(None);
+    drop(rx);
+    let lost = delegate(&gone, "One").unwrap_err();
+    assert!(lost.contains("runner is gone"), "{lost}");
+}
+
+#[test]
+fn ask_owner_refuses_arguments_and_a_second_question() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+    let refuse = |args: Value| tools.call("ask_owner", &args).unwrap_err();
+
+    assert!(refuse(json!({"question": "  "})).contains("give a question"));
+    assert!(
+        refuse(json!({"question": "Q", "choices": ["a", "b", "c", "d", "e"]}))
+            .contains("at most four choices")
+    );
+    assert!(
+        refuse(json!({"question": "Q", "choices": [7]}))
+            .contains("choices must be a list of strings")
+    );
+
+    let asked = {
+        let tools = Arc::clone(&tools);
+        thread::spawn(move || {
+            tools
+                .call("ask_owner", &json!({ "question": "First?" }))
+                .unwrap()
+        })
+    };
+    loop {
+        if tools.open_question().is_some() {
+            break;
+        }
+        thread::yield_now();
+    }
+    let busy = refuse(json!({"question": "Second?"}));
+    assert!(busy.contains("already waiting"), "{busy}");
+    assert!(tools.decline());
+    let answer = asked.join().unwrap();
+    assert_eq!(answer["declined"], true);
+
+    tools.stop();
+    let declined = tools
+        .call("ask_owner", &json!({ "question": "Third?" }))
+        .unwrap();
+    assert_eq!(declined["answered"], false);
+    assert_eq!(declined["declined"], true);
+}
+
+#[test]
+fn waiting_for_an_answer_returns_when_the_deadline_has_passed() {
+    let (_dir, tools, _rx) = tools(limits());
+    let mut inner = tools.lock();
+    inner.question = Some(Question {
+        text: String::from("Q"),
+        choices: Vec::new(),
+        answer: None,
+        declined: false,
+    });
+
+    let inner = tools.wait_for_answer(inner, Instant::now());
+
+    assert!(inner.question.as_ref().is_some_and(|q| !q.declined));
+    assert!(inner.question.as_ref().is_some_and(|q| q.answer.is_none()));
+}
+
+#[test]
 fn the_prompt_names_the_message_and_the_task_table() {
     let prompt = turn_prompt(
         "Make it faster",
@@ -186,4 +336,75 @@ fn the_prompt_names_the_message_and_the_task_table() {
     assert!(prompt.contains("# Owner message\nMake it faster"));
     assert!(prompt.contains("t1  committed  Speed"));
     assert!(prompt.contains("delegations allowed: 2"));
+}
+
+fn task(state: TaskState) -> TaskRecord {
+    let mut task = TaskRecord::new(String::from("t1"), String::from("A title"));
+    task.state = state;
+    task
+}
+
+#[test]
+fn a_task_line_names_the_state_and_its_detail() {
+    assert_eq!(task(TaskState::Queued).line(), "t1  queued  A title");
+    assert_eq!(task(TaskState::Running).line(), "t1  running  A title");
+    assert_eq!(task(TaskState::Stopped).line(), "t1  stopped  A title");
+    assert_eq!(
+        task(TaskState::Failed).line(),
+        "t1  failed  A title  (failed)"
+    );
+
+    let mut committed = task(TaskState::Committed);
+    committed.review = Some(ReviewInfo {
+        verdict: String::from("approve"),
+        summary: String::new(),
+        issues: Vec::new(),
+    });
+    assert_eq!(
+        committed.line(),
+        "t1  committed  A title  (review: approve)"
+    );
+    assert_eq!(
+        task(TaskState::Committed).line(),
+        "t1  committed  A title",
+        "a committed task with no review says nothing more"
+    );
+
+    let mut paused = task(TaskState::Paused);
+    paused.paused = Some(PausedInfo {
+        reason: String::from("quota"),
+        message: String::new(),
+    });
+    assert_eq!(paused.line(), "t1  paused  A title  (paused: quota)");
+    assert_eq!(
+        task(TaskState::Paused).line(),
+        "t1  paused  A title",
+        "a paused task with no reason says nothing more"
+    );
+}
+
+#[test]
+fn a_tool_call_line_names_the_tool_and_its_argument() {
+    assert_eq!(
+        describe_call("delegate", &json!({ "title": "Add retry" })),
+        "lead → delegate  \"Add retry\" · queued"
+    );
+    assert_eq!(
+        describe_call("delegate", &json!({})),
+        "lead → delegate  \"\" · queued"
+    );
+    assert_eq!(
+        describe_call("wait", &json!({ "task_ids": ["t1", 7, "t2"] })),
+        "lead → wait      t1, t2"
+    );
+    assert_eq!(describe_call("wait", &json!({})), "lead → wait      ");
+    assert_eq!(
+        describe_call("ask_owner", &json!({ "question": "Go?" })),
+        "lead → ask_owner \"Go?\" — waiting"
+    );
+    assert_eq!(
+        describe_call("ask_owner", &json!({})),
+        "lead → ask_owner \"\" — waiting"
+    );
+    assert_eq!(describe_call("status", &json!({})), "lead → status");
 }
