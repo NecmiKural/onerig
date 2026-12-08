@@ -1383,6 +1383,7 @@ mod tests {
     use super::*;
     use crate::chat::render::View;
     use crate::chat::tabs::Screen;
+    use onerig_core::lead::Client;
     use onerig_core::plan::{Plan, Task};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1429,9 +1430,11 @@ mod tests {
     }
 
     struct Harness {
-        _tmp: tempfile::TempDir,
-        base: TabBase,
+        // Declared first so it drops first: a stopping lead host wakes its
+        // listener through the session folder, which `_tmp` removes.
         tab: Tab,
+        base: TabBase,
+        _tmp: tempfile::TempDir,
     }
 
     fn make_harness(steps: Vec<serde_json::Value>, resume: bool, session_id: &str) -> Harness {
@@ -1454,6 +1457,19 @@ mod tests {
         while tab.works() && start.elapsed() < Duration::from_secs(10) {
             tab.drain_bg();
             thread::sleep(Duration::from_millis(10));
+        }
+        tab.drain_bg();
+        assert!(tab.chat.main_busy.is_none(), "main action never finished");
+        assert!(!tab.chat.side_busy, "side action never finished");
+    }
+
+    /// Waits without sleeping: joins whichever turn thread ran, then drains.
+    fn join_turns(tab: &mut Tab) {
+        if let Some(handle) = tab.main_thread.take() {
+            handle.join().unwrap();
+        }
+        if let Some(handle) = tab.side_thread.take() {
+            handle.join().unwrap();
         }
         tab.drain_bg();
         assert!(tab.chat.main_busy.is_none(), "main action never finished");
@@ -1960,18 +1976,34 @@ mod tests {
         h.tab
             .handle_action(CommandAction::SendPlanner("hello".into()))
             .unwrap();
-        wait_idle(&mut h.tab);
+        join_turns(&mut h.tab);
         let joined = h.tab.chat.lines.join("\n");
         assert!(
             joined.contains("no lane in roles.lead can lead"),
             "{joined}"
         );
         assert!(joined.contains("alpha answer"), "{joined}");
+        assert_eq!(
+            h.tab.transcript.first().unwrap().entry,
+            TranscriptEntry::Owner {
+                text: "hello".into(),
+                btw: false,
+                remote: false,
+            }
+        );
+        assert_eq!(
+            h.tab.transcript.last().unwrap().entry,
+            TranscriptEntry::Planner {
+                text: "alpha answer".into(),
+                plan: None,
+                btw: false,
+            }
+        );
 
         h.tab
             .handle_action(CommandAction::SendPlanner("again".into()))
             .unwrap();
-        wait_idle(&mut h.tab);
+        join_turns(&mut h.tab);
         let joined = h.tab.chat.lines.join("\n");
         assert_eq!(
             joined.matches("no lane in roles.lead can lead").count(),
@@ -1991,10 +2023,148 @@ mod tests {
         h.tab
             .handle_action(CommandAction::SendPlanner("hello".into()))
             .unwrap();
-        wait_idle(&mut h.tab);
+        join_turns(&mut h.tab);
 
         let joined = h.tab.chat.lines.join("\n");
         assert!(joined.contains("alpha answer"), "{joined}");
         assert!(!h.tab.session.path().join("mcp.json").exists());
+        assert_eq!(
+            h.tab.transcript.first().unwrap().entry,
+            TranscriptEntry::Owner {
+                text: "hello".into(),
+                btw: false,
+                remote: false,
+            }
+        );
+        assert_eq!(
+            h.tab.transcript.last().unwrap().entry,
+            TranscriptEntry::Planner {
+                text: "alpha answer".into(),
+                plan: None,
+                btw: false,
+            }
+        );
+    }
+
+    #[test]
+    fn go_in_lead_mode_leaves_resuming_to_the_lead() {
+        let mut lead = make_lead_harness(vec![]);
+        lead.tab.handle_action(CommandAction::Go).unwrap();
+        let joined = lead.tab.chat.lines.join("\n");
+        assert!(
+            joined.contains("the lead's tasks are resumed by the lead"),
+            "{joined}"
+        );
+
+        let mut pipeline = make_harness(vec![], false, "go2");
+        pipeline.tab.handle_action(CommandAction::Go).unwrap();
+        let joined = pipeline.tab.chat.lines.join("\n");
+        assert!(joined.contains("no waiting plan or paused run"), "{joined}");
+        assert!(!joined.contains("resumed by the lead"), "{joined}");
+    }
+
+    #[test]
+    fn a_failed_config_revision_keeps_the_old_config() {
+        let mut h = make_harness(vec![], false, "cfg1");
+        std::fs::create_dir_all(&h.tab.data_home).unwrap();
+        let blocked = h.tab.data_home.join("onerig");
+        let _ = std::fs::remove_dir_all(&blocked);
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        let mut updated = h.tab.config.clone();
+        updated.run.max_attempts = 9;
+
+        assert!(!h.tab.apply_new_config(updated, "max_attempts=9"));
+        assert!(
+            h.tab
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("cannot keep a config revision"),
+            "{:?}",
+            h.tab.chat.lines
+        );
+        assert_ne!(
+            config::load(&h.tab.config_path, true)
+                .unwrap()
+                .run
+                .max_attempts,
+            9
+        );
+    }
+
+    #[test]
+    fn an_unwritable_config_path_is_reported() {
+        let mut h = make_harness(vec![], false, "cfg2");
+        let blocked = h.tab.data_home.join("blocked-config");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::copy(&h.tab.config_path, blocked.join("config.toml")).unwrap();
+        // `config::save` writes `config.toml.tmp` first; a directory there
+        // makes that write fail without touching the readable configuration.
+        std::fs::create_dir_all(blocked.join("config.toml.tmp")).unwrap();
+        h.tab.config_path = blocked.join("config.toml");
+        let mut updated = h.tab.config.clone();
+        updated.run.max_attempts = 9;
+
+        assert!(!h.tab.apply_new_config(updated, "max_attempts=9"));
+        assert!(
+            h.tab
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("cannot save config"),
+            "{:?}",
+            h.tab.chat.lines
+        );
+    }
+
+    #[test]
+    fn draining_a_host_event_reports_the_change() {
+        let mut h = make_lead_harness(vec![json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "ready", "structured": null }
+        })]);
+        h.tab.start_lead_turn("hello".into());
+        h.tab.main_thread.take().unwrap().join().unwrap();
+        // Drain the turn's own message first, so only a host event remains.
+        h.tab.drain_bg();
+        let client = Client::connect(h.tab.session.path()).unwrap();
+
+        let _ = client.call("status", &json!({}), Duration::from_secs(10));
+
+        assert!(h.tab.drain_bg());
+        assert!(
+            h.tab
+                .chat
+                .lines
+                .iter()
+                .any(|line| line.contains("lead → status")),
+            "{:?}",
+            h.tab.chat.lines
+        );
+        h.tab.close();
+    }
+
+    #[test]
+    fn a_btw_turn_without_lanes_clears_the_busy_flag() {
+        let mut h = make_harness(vec![], false, "btw1");
+        h.tab.config.lanes.get_mut("plan").unwrap().harness = HarnessKind::Hermes;
+
+        h.tab
+            .handle_action(CommandAction::Btw("why?".into()))
+            .unwrap();
+
+        assert!(!h.tab.chat.side_busy);
+        assert!(
+            h.tab
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("cannot build runner for /btw"),
+            "{:?}",
+            h.tab.chat.lines
+        );
     }
 }

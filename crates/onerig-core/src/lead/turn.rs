@@ -224,6 +224,7 @@ mod tests {
     use crate::lead::LeadLimits;
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     fn script(dir: &Path, steps: Vec<serde_json::Value>) -> PathBuf {
         let path = dir.join("script.json");
@@ -301,6 +302,8 @@ mod tests {
         );
         let jobs = std::fs::read_to_string(jobs_file(&script)).unwrap();
         assert!(jobs.contains("\"role\":\"lead\""), "{jobs}");
+        // The screen keeps the session id the harness reports, so persist is on.
+        assert!(jobs.contains("\"persist\":true"), "{jobs}");
         let client = std::fs::read_to_string(dir.path().join("mcp-client.json")).unwrap();
         assert!(client.contains("\"--session\""), "{client}");
     }
@@ -478,6 +481,38 @@ mod tests {
         let lines: Vec<&str> = jobs.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"resume\":\"ses_old\""), "{}", lines[0]);
+        assert!(lines[0].contains("\"persist\":true"), "{}", lines[0]);
         assert!(lines[1].contains("\"resume\":null"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn the_raw_log_number_starts_at_one_without_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(raw_seq(&dir.path().join("missing")), 1);
+    }
+
+    #[test]
+    fn the_raw_log_number_follows_the_highest_saved_log() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(raw_seq(dir.path()), 1);
+        std::fs::write(dir.path().join("raw-lead-3.log"), "").unwrap();
+        std::fs::write(dir.path().join("raw-lead-9.log"), "").unwrap();
+        std::fs::write(dir.path().join("other.log"), "").unwrap();
+
+        assert_eq!(raw_seq(dir.path()), 10);
+    }
+
+    #[test]
+    fn the_idle_limit_waits_longer_than_the_owner_may_take_to_answer() {
+        let config = crate::config::parse(
+            "[run]\nidle_timeout = \"60s\"\n[lead]\nask_seconds = 300\n\n\
+             [roles]\nplanner = [\"p\"]\nreviewer = [\"p\"]\nworker = [\"p\"]\n\n\
+             [lanes.p]\nharness = \"claude\"\nmodel = \"opus\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(idle_limit(&config), Duration::from_secs(360));
     }
 }

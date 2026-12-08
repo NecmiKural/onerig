@@ -2011,6 +2011,15 @@ model = "deepseek-flash"
     }
 
     #[test]
+    fn the_lead_token_cap_counts_only_positive_values() {
+        let zero = parse(&with("\n[lead]\ntoken_cap = 0"), false).unwrap();
+        assert_eq!(zero.lead.token_cap, None);
+
+        let one = parse(&with("\n[lead]\ntoken_cap = 1"), false).unwrap();
+        assert_eq!(one.lead.token_cap, Some(1));
+    }
+
+    #[test]
     fn to_toml_writes_resume_sessions_only_when_it_is_off() {
         let config = parse(EXAMPLE, false).unwrap();
         assert!(!to_toml(&config).contains("resume_sessions"));
@@ -3394,6 +3403,15 @@ script = "s.json"
     }
 
     #[test]
+    fn a_gateway_port_needs_at_least_one_digit() {
+        for url in ["http://127.0.0.1:abc", "http://localhost:/v1"] {
+            let text = claude_gateway(url);
+
+            assert_eq!(invalid_key(&text), "lanes.plan.base_url", "{url}");
+        }
+    }
+
+    #[test]
     fn a_pi_lane_may_still_point_at_a_remote_proxy() {
         let remote = with_pi("").replace("http://127.0.0.1:4143/v1", "https://m365.example/v1");
 
@@ -3798,6 +3816,48 @@ mode = \"auto\"
             matches!(&error, ConfigError::Invalid { key, .. } if key == "run.mode"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn to_toml_writes_the_mode_only_when_it_is_not_lead() {
+        let lead = parse(BASE, false).unwrap();
+        assert!(!to_toml(&lead).contains("mode ="), "lead is the default");
+
+        let mut pipeline = lead.clone();
+        pipeline.run.mode = WorkMode::Pipeline;
+        let text = to_toml(&pipeline);
+        assert!(text.contains("mode = \"pipeline\""), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), pipeline);
+    }
+
+    #[test]
+    fn to_toml_writes_the_other_model_review_only_when_it_is_on() {
+        let off = parse(BASE, false).unwrap();
+        assert!(
+            !to_toml(&off).contains("review_other_model"),
+            "{}",
+            to_toml(&off)
+        );
+
+        let on = parse(&with("\n[run]\nreview_other_model = true"), false).unwrap();
+        let text = to_toml(&on);
+        assert!(text.contains("review_other_model = true"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), on);
+    }
+
+    #[test]
+    fn to_toml_writes_the_lead_section_only_when_it_differs_from_the_default() {
+        let default = parse(BASE, false).unwrap();
+        assert!(!to_toml(&default).contains("[lead]"));
+
+        let custom = parse(
+            &with("\n[lead]\ndelegations = 3\ntoken_cap = 1000\nask_seconds = 60"),
+            false,
+        )
+        .unwrap();
+        let text = to_toml(&custom);
+        assert!(text.contains("[lead]"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), custom);
     }
 
     #[test]

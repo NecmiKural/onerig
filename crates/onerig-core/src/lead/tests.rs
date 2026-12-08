@@ -408,3 +408,239 @@ fn a_tool_call_line_names_the_tool_and_its_argument() {
     );
     assert_eq!(describe_call("status", &json!({})), "lead → status");
 }
+
+fn inner_with(limits: LeadLimits) -> Inner {
+    let (queue, _gone) = channel();
+    Inner {
+        limits,
+        session_tokens: 0,
+        message_tokens: 0,
+        used_delegations: 0,
+        base: None,
+        next: 1,
+        tasks: std::collections::BTreeMap::new(),
+        question: None,
+        stopping: false,
+        queue,
+    }
+}
+
+fn open_question(declined: bool, answer: Option<&str>) -> Question {
+    Question {
+        text: String::from("Q"),
+        choices: Vec::new(),
+        answer: answer.map(str::to_string),
+        declined,
+    }
+}
+
+#[test]
+fn wait_seconds_uses_its_default_and_its_bounds() {
+    let limits = limits();
+
+    assert_eq!(limits.wait_seconds(None), 30);
+    assert_eq!(limits.wait_seconds(Some(0)), 1);
+    assert_eq!(
+        limits.wait_seconds(Some(MAX_WAIT_SECONDS + 1)),
+        MAX_WAIT_SECONDS
+    );
+}
+
+#[test]
+fn a_missing_question_reads_as_declined() {
+    let question = Question::declined();
+
+    assert!(question.declined);
+    assert!(question.text.is_empty());
+    assert!(question.answer.is_none());
+}
+
+#[test]
+fn a_task_that_is_not_in_the_table_counts_as_terminal() {
+    let mut inner = inner_with(limits());
+    inner
+        .tasks
+        .insert(String::from("t1"), task(TaskState::Running));
+
+    assert!(inner.terminal(&[String::from("t9")]));
+    assert!(!inner.terminal(&[String::from("t1")]));
+    assert!(!inner.terminal(&[String::from("t1"), String::from("t9")]));
+}
+
+#[test]
+fn the_token_cap_counts_the_session_and_the_message_together() {
+    let mut inner = inner_with(LeadLimits {
+        delegations: 2,
+        token_cap: Some(10),
+        ask_seconds: 60,
+    });
+    inner.session_tokens = 6;
+    inner.message_tokens = 4;
+
+    assert!(inner.over_cap());
+    inner.message_tokens = 3;
+    assert!(!inner.over_cap());
+}
+
+#[test]
+fn a_saved_next_of_zero_starts_again_at_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tasks.json"),
+        json!({ "v": 1, "next": 0, "tasks": [] }).to_string(),
+    )
+    .unwrap();
+    let (tx, _rx) = channel();
+    let tools = LeadTools::new(dir.path(), limits(), 0, tx);
+    tools.begin_message(None);
+
+    let queued = delegate(&tools, "One").unwrap();
+
+    assert_eq!(queued["task_id"], "t1");
+}
+
+#[test]
+fn stopping_or_declining_marks_the_open_question_declined() {
+    let stop: fn(&LeadTools) = |tools| tools.stop();
+    let decline: fn(&LeadTools) = |tools| assert!(tools.decline());
+    for act in [stop, decline] {
+        let (_dir, tools, _rx) = tools(limits());
+        tools.lock().question = Some(open_question(false, None));
+
+        act(&tools);
+
+        assert!(tools.lock().question.as_ref().is_some_and(|q| q.declined));
+    }
+}
+
+#[test]
+fn only_an_unanswered_and_undeclined_question_is_open() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.lock().question = Some(open_question(false, None));
+    assert!(tools.open_question().is_some());
+
+    tools.lock().question = Some(open_question(false, Some("yes")));
+    assert!(tools.open_question().is_none());
+
+    tools.lock().question = Some(open_question(true, None));
+    assert!(tools.open_question().is_none());
+}
+
+#[test]
+fn answering_or_declining_without_a_question_does_nothing() {
+    let (_dir, tools, _rx) = tools(limits());
+
+    assert!(!tools.answer("yes"));
+    assert!(!tools.decline());
+}
+
+#[test]
+fn a_finished_task_that_did_not_commit_does_not_become_the_next_base() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(Some(String::from("main")));
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("main"));
+    tools.finish(
+        &id,
+        TaskOutcome {
+            state: TaskState::Failed,
+            run_task: String::new(),
+            run: String::new(),
+            branch: String::from("onerig/failed"),
+            commit: None,
+            summary: String::new(),
+            diffstat: String::new(),
+            check: None,
+            review: None,
+            paused: None,
+            message: None,
+            tokens: 0,
+        },
+    );
+
+    delegate(&tools, "Two").unwrap();
+
+    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("main"));
+}
+
+#[test]
+fn wait_names_only_the_tasks_it_does_not_know() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(None);
+    delegate(&tools, "One").unwrap();
+    let _ = rx.recv().unwrap();
+
+    let error = tools
+        .call("wait", &json!({ "task_ids": ["t1", "t9"] }))
+        .unwrap_err();
+
+    assert!(error.contains("t9"), "{error}");
+    assert!(!error.contains("t1"), "{error}");
+}
+
+#[test]
+fn the_prompt_stops_at_the_task_line_limit() {
+    let (_dir, tools, _rx) = tools(limits());
+    let mut inner = tools.lock();
+    for index in 1..=PROMPT_TASK_LINES {
+        inner.tasks.insert(
+            format!("t{index}"),
+            TaskRecord::new(format!("t{index}"), String::from("A title")),
+        );
+    }
+    drop(inner);
+
+    let lines = tools.prompt_tasks();
+
+    assert_eq!(lines.len(), PROMPT_TASK_LINES);
+    assert!(!lines.iter().any(|line| line.contains("older tasks")));
+
+    let mut inner = tools.lock();
+    inner.tasks.insert(
+        String::from("t99"),
+        TaskRecord::new(String::from("t99"), String::from("A title")),
+    );
+    drop(inner);
+    let lines = tools.prompt_tasks();
+    assert_eq!(lines.len(), PROMPT_TASK_LINES + 1);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("… and 1 older tasks")
+    );
+}
+
+#[test]
+fn only_a_waiting_question_blocks_another_one() {
+    let mut inner = inner_with(limits());
+    inner.question = Some(open_question(false, None));
+    assert!(another_question_waiting(&inner));
+
+    inner.question = Some(open_question(false, Some("yes")));
+    assert!(!another_question_waiting(&inner));
+
+    inner.question = Some(open_question(true, None));
+    assert!(!another_question_waiting(&inner));
+}
+
+#[test]
+fn an_answer_is_reported_only_when_the_question_was_not_declined() {
+    assert_eq!(
+        question_answer(open_question(false, Some("yes")), false),
+        json!({ "answered": true, "answer": "yes" })
+    );
+    assert_eq!(
+        question_answer(open_question(true, Some("yes")), false),
+        declined_answer()
+    );
+    assert_eq!(
+        question_answer(open_question(false, None), false),
+        declined_answer()
+    );
+    assert_eq!(
+        question_answer(open_question(false, Some("yes")), true),
+        declined_answer()
+    );
+}

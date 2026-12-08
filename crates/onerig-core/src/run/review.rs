@@ -243,7 +243,12 @@ impl Machine<'_> {
 
 /// Two lanes that would review with the worker's own model. A test-only
 /// `fake` lane carries no model, so its lane name stands in for one.
-fn same_model(name: &str, lane: &config::Lane, worker: &str, worker_lane: &config::Lane) -> bool {
+pub(super) fn same_model(
+    name: &str,
+    lane: &config::Lane,
+    worker: &str,
+    worker_lane: &config::Lane,
+) -> bool {
     if lane.harness == crate::config::HarnessKind::Fake
         || worker_lane.harness == crate::config::HarnessKind::Fake
     {
