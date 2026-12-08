@@ -2523,6 +2523,96 @@ fn a_delegated_task_with_no_other_reviewer_model_pauses() {
     );
 }
 
+fn claude_lane(model: &str) -> crate::config::Lane {
+    let text = format!(
+        "[roles]\nplanner = [\"p\"]\nreviewer = [\"p\"]\nworker = [\"p\"]\n\n\
+         [lanes.p]\nharness = \"claude\"\nmodel = \"{model}\"\n"
+    );
+    config::parse(&text, true).unwrap().lanes["p"].clone()
+}
+
+#[test]
+fn same_model_compares_a_real_lanes_harness_and_model() {
+    let opus = claude_lane("opus");
+
+    assert!(super::review::same_model("review", &opus, "w1", &opus));
+    assert!(!super::review::same_model(
+        "review",
+        &claude_lane("sonnet"),
+        "w1",
+        &opus
+    ));
+    let mut codex = claude_lane("opus");
+    codex.harness = HarnessKind::Codex;
+    assert!(!super::review::same_model("review", &codex, "w1", &opus));
+
+    let mut fake = claude_lane("opus");
+    fake.harness = HarnessKind::Fake;
+    fake.model = None;
+    assert!(super::review::same_model("w1", &fake, "w1", &fake));
+    assert!(!super::review::same_model("review", &fake, "w1", &fake));
+}
+
+#[test]
+fn a_reviewer_on_the_workers_claude_model_is_skipped_and_the_task_pauses() {
+    let mut f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt")]);
+    f.config.roles.reviewer = vec!["review".into()];
+    f.config.run.review_other_model = true;
+    let review = f.config.lanes.get_mut("review").unwrap();
+    review.harness = HarnessKind::Claude;
+    review.model = Some("opus".into());
+    let new = NewRun {
+        goal: "the goal",
+        plan: Some(approved(1)),
+        base: None,
+    };
+
+    let finished = f.start_with(new);
+
+    // The worker's lane w1 runs claude/opus too, so the only reviewer is the
+    // worker's own model and the task must not be reviewed or committed.
+    let paused = paused(&finished);
+    assert_eq!(paused.reason, PauseReason::NoLane);
+    assert!(
+        paused
+            .message
+            .contains("no reviewer lane on a model other than w1"),
+        "{}",
+        paused.message
+    );
+}
+
+#[test]
+fn a_reviewer_on_another_model_or_harness_is_kept() {
+    for (harness, model) in [
+        (HarnessKind::Claude, "sonnet"),
+        (HarnessKind::Codex, "opus"),
+    ] {
+        let mut f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt"), approve()]);
+        f.config.roles.reviewer = vec!["review".into()];
+        f.config.run.review_other_model = true;
+        let review = f.config.lanes.get_mut("review").unwrap();
+        review.harness = harness;
+        review.model = Some(model.into());
+        let new = NewRun {
+            goal: "the goal",
+            plan: Some(approved(1)),
+            base: None,
+        };
+
+        let finished = f.start_with(new);
+
+        assert_eq!(finished.exit, Exit::Done, "{model}");
+        let reviewer_lanes: Vec<String> = f
+            .jobs()
+            .iter()
+            .filter(|job| job["role"] == "reviewer")
+            .map(|job| job["lane"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(reviewer_lanes, ["review"], "{model}");
+    }
+}
+
 #[test]
 fn an_approved_plan_skips_planning_and_is_written_like_a_planned_one() {
     let f = fixture(r#"["w1"]"#, 5, vec![work("w1", "a.txt"), approve()]);

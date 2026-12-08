@@ -626,4 +626,55 @@ mod tests {
         assert_eq!(response["error"]["code"], json!(PARSE_ERROR));
         assert_eq!(response["id"], Value::Null);
     }
+
+    #[test]
+    fn an_invalid_utf8_line_does_not_end_the_stream() {
+        let mut input = vec![0xff, b'\n'];
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        let mut output = Vec::new();
+
+        serve_stdio(Cursor::new(input), &mut output, &TestBackend, &catalog()).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let responses: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        assert_eq!(responses[0]["error"]["code"], json!(PARSE_ERROR));
+        assert_eq!(responses[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_answered() {
+        let head = r#"{"jsonrpc":"2.0","id":1,"method":"ping","pad":""#;
+        let tail = r#""}"#;
+        let padding = MAX_LINE_BYTES - head.len() - tail.len();
+        let line = format!("{head}{}{tail}", "x".repeat(padding));
+        assert_eq!(line.len(), MAX_LINE_BYTES);
+        let input = format!("{line}\n");
+
+        let responses = serve(&input);
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["result"], json!({}));
+    }
+
+    #[test]
+    fn the_tool_schemas_stay_strict_at_the_fields_that_matter() {
+        let tools = catalog();
+
+        assert_eq!(
+            tools[0].schema["properties"]["acceptance"]["minItems"],
+            json!(1)
+        );
+        for tool in &tools {
+            assert_eq!(
+                tool.schema["additionalProperties"],
+                json!(false),
+                "{} must refuse unknown arguments",
+                tool.name
+            );
+        }
+    }
 }

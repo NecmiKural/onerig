@@ -333,3 +333,116 @@ fn a_tcp_endpoint_with_a_port_needs_no_socket_checks() {
 
     assert!(Client::connect(dir.path()).is_ok());
 }
+
+#[test]
+fn token_eq_notices_a_difference_in_the_first_byte() {
+    let token = "a".repeat(64);
+    let tampered = format!("b{}", &token[1..]);
+
+    assert_eq!(tampered.len(), token.len());
+    assert!(!token_eq(&token, &tampered));
+}
+
+#[test]
+fn parse_request_accepts_a_line_of_exactly_the_limit() {
+    let line = " ".repeat(MAX_LINE);
+
+    let error = parse_request(&line).unwrap_err();
+
+    assert!(!matches!(error, LinkError::TooLarge { .. }), "{error}");
+    assert!(error.to_string().contains("not JSON"), "{error}");
+}
+
+/// A `Conn` over the reading half of a local socket pair.
+#[cfg(unix)]
+fn conn_over(bytes: Vec<u8>) -> Conn {
+    use std::os::unix::net::UnixStream;
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        let _ = writer.write_all(&bytes);
+    });
+    Conn::new(Stream::Unix(reader))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_of_exactly_the_limit_is_read() {
+    let mut content = "x".repeat(MAX_LINE).into_bytes();
+    content.push(b'\n');
+
+    let mut conn = conn_over(content);
+
+    assert_eq!(conn.read_line().unwrap().len(), MAX_LINE);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_one_byte_over_the_limit_is_too_large() {
+    let mut content = "x".repeat(MAX_LINE + 1).into_bytes();
+    content.push(b'\n');
+
+    let mut conn = conn_over(content);
+
+    assert!(matches!(
+        conn.read_line(),
+        Err(LinkError::TooLarge { limit: MAX_LINE })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_link_before_a_line_is_closed() {
+    use std::os::unix::net::UnixStream;
+    let (writer, reader) = UnixStream::pair().unwrap();
+    drop(writer);
+    let mut conn = Conn::new(Stream::Unix(reader));
+
+    assert!(matches!(conn.read_line(), Err(LinkError::Closed)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_line_loses_one_line_ending() {
+    let mut content = b"abc\n".to_vec();
+    content.extend_from_slice(b"def");
+    let mut conn = conn_over(content.clone());
+
+    assert_eq!(conn.read_line().unwrap(), "abc");
+    // The second line has no newline: end of input is not an ending to strip.
+    assert_eq!(conn.read_line().unwrap(), "def");
+}
+
+#[test]
+fn a_tcp_link_is_listening_only_while_its_listener_answers() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(dir.path(), port);
+    let endpoint = Endpoint::read(dir.path()).unwrap();
+
+    assert!(endpoint.listening());
+    drop(listener);
+    assert!(!endpoint.listening());
+
+    let dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(dir.path(), 43117);
+    assert!(!Endpoint::read(dir.path()).unwrap().listening());
+}
+
+#[test]
+fn wake_connects_to_the_tcp_port_of_the_endpoint() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(dir.path(), port);
+    let (accepted, saw_connection) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = accepted.send(());
+        drop(stream);
+    });
+
+    wake(dir.path()).unwrap();
+    saw_connection.recv().unwrap();
+    server.join().unwrap();
+}

@@ -490,3 +490,6 @@ fn cut(text: &str, limit: usize) -> String {
     }
     format!("{}…", &text[..end])
 }
+
+#[cfg(test)]
+mod tests;

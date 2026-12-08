@@ -91,3 +91,39 @@ fn choices_arg(args: &Value) -> Result<Vec<String>, String> {
         Some(_) => strings_arg(args, "choices"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_question_may_have_exactly_four_choices() {
+        let args = json!({ "question": "Pick one", "choices": ["a", "b", "c", "d"] });
+
+        let (_, choices) = question_args(&args).unwrap();
+
+        assert_eq!(choices, ["a", "b", "c", "d"]);
+        let too_many = json!({ "question": "Pick one", "choices": ["a", "b", "c", "d", "e"] });
+        assert!(question_args(&too_many).is_err());
+    }
+
+    #[test]
+    fn a_title_may_have_exactly_one_hundred_characters() {
+        let title = "é".repeat(100);
+        let args = json!({ "title": title, "instructions": "x", "acceptance": ["y"] });
+
+        let delegation = delegation(&args).unwrap();
+
+        assert_eq!(delegation.title.chars().count(), 100);
+        let too_long =
+            json!({ "title": "é".repeat(101), "instructions": "x", "acceptance": ["y"] });
+        assert!(delegation_refused(&too_long));
+    }
+
+    fn delegation_refused(args: &Value) -> bool {
+        delegation(args)
+            .err()
+            .is_some_and(|error| error.contains("1 to 100 characters"))
+    }
+}
