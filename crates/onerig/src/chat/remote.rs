@@ -1602,8 +1602,12 @@ impl Screen {
         let choices: Vec<(String, String)> = config
             .profiles
             .iter()
-            .map(|(name, roles)| {
-                let marker = if *roles == config.roles { " *" } else { "" };
+            .map(|(name, profile)| {
+                let marker = if profile.roles == config.roles {
+                    " *"
+                } else {
+                    ""
+                };
                 (format!("{name}{marker}"), format!("/profile {name}"))
             })
             .collect();
@@ -2280,11 +2284,15 @@ mod tests {
     }
 
     /// A profile whose chains differ from the fixture's `[roles]`.
-    fn cheap_profile() -> onerig_core::config::Roles {
-        onerig_core::config::Roles {
-            planner: vec!["plan".into()],
-            reviewer: vec!["w1".into()],
-            worker: vec!["w1".into()],
+    fn cheap_profile() -> onerig_core::config::Profile {
+        onerig_core::config::Profile {
+            roles: onerig_core::config::Roles {
+                planner: vec!["plan".into()],
+                reviewer: vec!["w1".into()],
+                worker: vec!["w1".into()],
+                lead: vec!["plan".into()],
+            },
+            mode: None,
         }
     }
 
@@ -2999,7 +3007,13 @@ mod tests {
     fn a_bare_profile_offers_the_profiles_and_marks_the_current_one() {
         let mut case = fixture(vec![]);
         let best = case.base.config.roles.clone();
-        case.base.config.profiles.insert("best".into(), best);
+        case.base.config.profiles.insert(
+            "best".into(),
+            onerig_core::config::Profile {
+                roles: best,
+                mode: None,
+            },
+        );
         case.base
             .config
             .profiles
@@ -3048,9 +3062,9 @@ mod tests {
         screen.drain_all();
 
         for tab in &screen.tabs {
-            assert_eq!(tab.config.roles, cheap);
+            assert_eq!(tab.config.roles, cheap.roles);
         }
-        assert_eq!(screen.base.config.roles, cheap);
+        assert_eq!(screen.base.config.roles, cheap.roles);
         let revisions = onerig_core::config_history::list(&data, &path).unwrap();
         assert_eq!(revisions[0].summary, "profile cheap");
         let lines = screen.tabs[0].chat.lines.join("\n");
@@ -3089,7 +3103,7 @@ mod tests {
             })
         );
         for tab in &screen.tabs {
-            assert_eq!(tab.config.roles, cheap);
+            assert_eq!(tab.config.roles, cheap.roles);
         }
         let lines = screen.tabs[0].chat.lines.join("\n");
         assert!(lines.contains("you (remote): /profile cheap"), "{lines}");

@@ -39,7 +39,16 @@ impl Machine<'_> {
     }
 
     fn ask_reviewer(&mut self, prompt: &str) -> Result<(), RunError> {
-        let lanes = self.roles().reviewer.clone();
+        let lanes = self.review_lanes();
+        if lanes.is_empty() {
+            let worker = self.state.lane.clone().unwrap_or_default();
+            return self.pause(
+                PauseReason::NoLane,
+                Phase::Reviewing,
+                format!("no reviewer lane on a model other than {worker}"),
+                None,
+            );
+        }
         match self.ask(
             &lanes,
             Role::Reviewer,
@@ -59,6 +68,28 @@ impl Machine<'_> {
             ),
             Asked::Stopped => Ok(()),
         }
+    }
+
+    /// The reviewer chain, minus the worker's own model when the run asks for
+    /// another one (a delegated task, step 46).
+    fn review_lanes(&self) -> Vec<String> {
+        let reviewer = self.roles().reviewer.clone();
+        if !self.config.run.review_other_model {
+            return reviewer;
+        }
+        let Some(worker) = self.state.lane.as_deref() else {
+            return reviewer;
+        };
+        let Some(worker_lane) = self.config.lanes.get(worker) else {
+            return reviewer;
+        };
+        reviewer
+            .into_iter()
+            .filter(|name| match self.config.lanes.get(name) {
+                Some(lane) => !same_model(name, lane, worker, worker_lane),
+                None => true,
+            })
+            .collect()
     }
 
     /// `None` when the run has paused or failed instead.
@@ -208,4 +239,15 @@ impl Machine<'_> {
         self.append_memory();
         Ok(())
     }
+}
+
+/// Two lanes that would review with the worker's own model. A test-only
+/// `fake` lane carries no model, so its lane name stands in for one.
+fn same_model(name: &str, lane: &config::Lane, worker: &str, worker_lane: &config::Lane) -> bool {
+    if lane.harness == crate::config::HarnessKind::Fake
+        || worker_lane.harness == crate::config::HarnessKind::Fake
+    {
+        return name == worker;
+    }
+    lane.harness == worker_lane.harness && lane.model == worker_lane.model
 }

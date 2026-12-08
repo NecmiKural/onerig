@@ -184,7 +184,7 @@ impl Adapter for Agy {
         let mut args = vec!["-p".to_string(), prompt];
         match job.role {
             Role::Worker => args.push("--dangerously-skip-permissions".to_string()),
-            Role::Planner | Role::Reviewer => {
+            Role::Lead | Role::Planner | Role::Reviewer => {
                 args.extend(["--mode".to_string(), "plan".to_string()])
             }
         }

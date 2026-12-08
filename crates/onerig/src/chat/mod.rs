@@ -3,6 +3,7 @@
 
 mod config_cmd;
 pub mod format;
+mod lead_mode;
 mod memory_cmd;
 pub mod picker;
 mod remote;
@@ -79,6 +80,11 @@ enum BgEvent {
     SideTurnDone(TurnResult),
     SidePanicked(String),
     Models(onerig_core::config::HarnessKind, Vec<(String, String)>),
+    LeadTurnDone(
+        Lanes,
+        Box<Result<onerig_core::lead::turn::LeadAnswer, String>>,
+    ),
+    LeadTurnPanicked(String),
 }
 
 /// What every tab is built from: the configuration and its path, the folder
@@ -238,6 +244,13 @@ struct Tab {
     /// Whether the tab's Telegram topic still carries a generic `"session N"`
     /// placeholder and should be renamed automatically on the first message.
     auto_title_topic: bool,
+    /// The binary a lead's MCP server is started from.
+    exe: PathBuf,
+    /// The tab's link and task executor (step 46), started with the first
+    /// lead turn and stopped with the tab.
+    lead: Option<lead_mode::LeadMode>,
+    /// Whether the "no lane can lead" notice was shown.
+    lead_notice: bool,
 }
 
 fn load_valid_session_models(
@@ -325,6 +338,9 @@ impl Tab {
             pending_undo: None,
             custom_title,
             auto_title_topic: false,
+            exe: base.exe.clone(),
+            lead: None,
+            lead_notice: false,
         };
         tab.chat.session_usage = session_usage;
         tab.chat
@@ -376,6 +392,10 @@ impl Tab {
 
     fn drain_bg(&mut self) -> bool {
         let mut changed = false;
+        while let Some(event) = self.lead.as_ref().and_then(|lead| lead.event()) {
+            changed = true;
+            self.on_host_event(event);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             self.on_bg(msg);
@@ -392,7 +412,133 @@ impl Tab {
             BgEvent::SideTurnDone(result) => self.on_side_turn_done(result),
             BgEvent::SidePanicked(err) => self.on_side_panic(&err),
             BgEvent::Models(kind, models) => self.chat.set_harness_models(kind, models),
+            BgEvent::LeadTurnDone(runner, result) => self.on_lead_turn_done(runner, *result),
+            BgEvent::LeadTurnPanicked(err) => self.on_lead_turn_panicked(&err),
         }
+    }
+
+    /// One event from the tab's lead host (step 46).
+    fn on_host_event(&mut self, event: onerig_core::lead::HostEvent) {
+        use onerig_core::lead::HostEvent;
+        match event {
+            HostEvent::Record(record) => self.on_lead_record(&record),
+            HostEvent::TaskStarted { run, .. } => {
+                self.append_record(TranscriptEntry::Run {
+                    run,
+                    from_owner: false,
+                    lead: true,
+                });
+            }
+            HostEvent::TaskDone { task, outcome } => self.on_lead_task_done(&task, *outcome),
+            HostEvent::ToolLine(line) => self.chat.push_system(&line),
+            HostEvent::Question { text, choices } => {
+                self.chat.pending_question = Some((text, choices));
+                self.chat
+                    .push_system("the lead waits for an answer: type it, or Esc to decline");
+            }
+        }
+    }
+
+    fn on_lead_record(&mut self, record: &LogRecord) {
+        self.chat.apply_log(record, &mut self.formatter);
+        if let LogEntry::State(StateEvent::JobUsage {
+            usage, cost_micros, ..
+        }) = &record.entry
+        {
+            self.chat.add_session_usage(usage, *cost_micros);
+            self.save_session_usage();
+        }
+        self.tap_milestone(record);
+    }
+
+    fn on_lead_task_done(&mut self, task: &str, outcome: onerig_core::lead::TaskOutcome) {
+        // The host already gave the record to the tools; this is the display.
+        let line = task_line(task, &outcome);
+        self.append_record(TranscriptEntry::System { text: line.clone() });
+        self.chat.push_system(&line);
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
+    }
+
+    fn on_lead_turn_done(
+        &mut self,
+        runner: Lanes,
+        result: Result<onerig_core::lead::turn::LeadAnswer, String>,
+    ) {
+        self.runner = Some(runner);
+        join_thread(&mut self.main_thread);
+        self.chat.main_busy = None;
+        self.chat.pending_question = None;
+        match result {
+            Ok(answer) => {
+                let usage = answer.usage;
+                let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+                let tokens = if let Some(lead) = &self.lead {
+                    lead.tools().record_lead_tokens(total);
+                    lead.tools().lead_tokens()
+                } else {
+                    total
+                };
+                let account = self
+                    .config
+                    .lanes
+                    .get(&answer.lane)
+                    .and_then(|lane| lane.account.clone());
+                let saved = onerig_core::lead::turn::LeadSession {
+                    v: 1,
+                    lane: answer.lane,
+                    account,
+                    session: answer.session,
+                    tokens,
+                };
+                if let Err(error) = saved.write(self.session.path()) {
+                    self.chat
+                        .push_system(&format!("cannot save lead.json: {error}"));
+                }
+                self.append_record(TranscriptEntry::Planner {
+                    text: answer.text,
+                    plan: None,
+                    btw: false,
+                });
+                if !usage.is_all_zero() {
+                    let cost = onerig_core::config::job_cost(Some(&usage), None);
+                    self.chat.add_session_usage(&usage, cost);
+                    self.save_session_usage();
+                }
+            }
+            Err(error) if error == "stopped" => {
+                self.clear_lead_session();
+                self.append_record(TranscriptEntry::System {
+                    text: "lead turn stopped".into(),
+                });
+            }
+            Err(error) => {
+                self.clear_lead_session();
+                self.append_record(TranscriptEntry::System {
+                    text: format!("lead turn failed: {error}"),
+                });
+            }
+        }
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
+    }
+
+    /// A killed or failed turn may leave a session with a tool call and no
+    /// result; the next message starts cold, as step 18 does for workers.
+    fn clear_lead_session(&mut self) {
+        let Some(saved) = onerig_core::lead::turn::LeadSession::read(self.session.path()) else {
+            return;
+        };
+        let cleared = onerig_core::lead::turn::LeadSession {
+            session: None,
+            ..saved
+        };
+        let _ = cleared.write(self.session.path());
+    }
+
+    fn on_lead_turn_panicked(&mut self, err: &str) {
+        self.clear_lead_session();
+        self.on_main_panic(&format!("lead turn {err}"));
     }
 
     fn on_main_record(&mut self, record: &LogRecord) {
@@ -402,6 +548,7 @@ impl Tab {
             self.append_record(TranscriptEntry::Run {
                 run: run_id.clone(),
                 from_owner,
+                lead: false,
             });
         }
         self.chat.apply_log(record, &mut self.formatter);
@@ -507,7 +654,12 @@ impl Tab {
         match action {
             CommandAction::None => {}
             CommandAction::Quit => return Ok(true),
-            CommandAction::StopMain => self.main_halt.stop(),
+            CommandAction::StopMain => {
+                self.main_halt.stop();
+                if let Some(lead) = &self.lead {
+                    lead.tools().stop();
+                }
+            }
             CommandAction::OpenModelPicker => self.open_model_picker(),
             CommandAction::SaveConfig(new_cfg, summary) => {
                 self.apply_new_config(new_cfg, &summary);
@@ -520,7 +672,9 @@ impl Tab {
 
     fn dispatch_work_action(&mut self, action: CommandAction) {
         match action {
-            CommandAction::SendPlanner(text) => self.start_planner_turn(text, false, None),
+            CommandAction::SendPlanner(text) => self.send_text(text),
+            CommandAction::AnswerQuestion(text) => self.answer_question(&text),
+            CommandAction::DeclineQuestion => self.decline_question(),
             CommandAction::Btw(text) => {
                 let snapshot = self.chat.active_run_snapshot();
                 self.start_planner_turn(text, true, snapshot);
@@ -555,6 +709,188 @@ impl Tab {
             | CommandAction::MemoryEdit
             | CommandAction::Remote(_) => {}
         }
+    }
+
+    /// Plain text: a lead turn when lead mode has a lane that can lead, today's
+    /// planner turn otherwise (design sections 3.5 and 4).
+    fn send_text(&mut self, text: String) {
+        if self.config.run.mode == onerig_core::config::WorkMode::Lead {
+            if self.lead_lanes().is_empty() {
+                if !self.lead_notice {
+                    self.lead_notice = true;
+                    self.chat.push_system(
+                        "lead mode: no lane in roles.lead can lead (claude can); running the planner \
+                         for this message. Set mode = \"pipeline\" to make that the default.",
+                    );
+                }
+                self.start_planner_turn(text, false, None);
+                return;
+            }
+            self.start_lead_turn(text);
+            return;
+        }
+        self.start_planner_turn(text, false, None);
+    }
+
+    /// The lanes of `roles.lead` that can actually lead: automatic, and a
+    /// harness that takes an MCP server and resumes a session.
+    fn lead_lanes(&self) -> Vec<String> {
+        self.config
+            .roles
+            .lead
+            .iter()
+            .filter(|name| {
+                self.config.lanes.get(*name).is_some_and(|lane| {
+                    !lane.is_off() && !lane.is_manual() && lane.harness.can_lead()
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Starts the tab's link and executor once.
+    fn ensure_lead(&mut self) -> bool {
+        if self.lead.is_some() {
+            return true;
+        }
+        let session_id = self.session_id();
+        match lead_mode::LeadMode::start(
+            &self.config,
+            self.session.path(),
+            &session_id,
+            &self.main_halt,
+            &self.main_repo,
+            &self.data_home,
+            self.tx.clone(),
+        ) {
+            Ok(mode) => {
+                self.lead = Some(mode);
+                true
+            }
+            Err(error) => {
+                self.chat.push_system(&error);
+                false
+            }
+        }
+    }
+
+    fn start_lead_turn(&mut self, text: String) {
+        if !self.ensure_lead() {
+            return;
+        }
+        let Some(tools) = self.lead.as_ref().map(|lead| lead.tools()) else {
+            return;
+        };
+        if !std::mem::take(&mut self.owner_recorded) {
+            self.append_record(TranscriptEntry::Owner {
+                text: text.clone(),
+                btw: false,
+                remote: false,
+            });
+        }
+        let runs = session_runs(&self.main_repo, &self.transcript);
+        tools.begin_message(runs.latest_done_branch.clone());
+        let saved = onerig_core::lead::turn::LeadSession::read(self.session.path());
+        // Only a session with no lead history needs the older conversation.
+        let conversation = saved
+            .as_ref()
+            .filter(|saved| saved.session.is_some())
+            .is_none()
+            .then(|| self.conversation_tail());
+        let mut lead_config = self.config.clone();
+        lead_config.run.idle_timeout = onerig_core::lead::turn::idle_limit(&self.config);
+        let session_id = self.session_id();
+        let exe = self.exe.clone();
+        let session_dir = self.session.path().to_path_buf();
+        let owner_message = text.clone();
+        let halt = self.main_halt.clone();
+        let tx = self.tx.clone();
+        let cwd = runs.planner_cwd.clone();
+        let Ok(mut runner) = Lanes::build(&lead_config, &halt, &self.main_repo, &self.data_home)
+        else {
+            self.chat.push_system("cannot build the lead's lanes");
+            return;
+        };
+        self.main_halt.clear_stop();
+        self.chat.main_busy = Some("lead".into());
+        self.main_thread = Some(thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut turn = onerig_core::lead::turn::LeadTurn {
+                    config: &lead_config,
+                    runner: &mut runner,
+                    stop: &halt,
+                    cwd: &cwd,
+                    session_dir: &session_dir,
+                    exe: &exe,
+                    session_id: &session_id,
+                    saved,
+                    owner_message: &owner_message,
+                    tools: &tools,
+                    conversation: conversation.as_deref(),
+                };
+                let result = onerig_core::lead::turn::run_turn(&mut turn, &mut |_| {});
+                (runner, result)
+            }));
+            let msg = match outcome {
+                Ok((runner, result)) => BgEvent::LeadTurnDone(runner, Box::new(result)),
+                Err(panic) => BgEvent::LeadTurnPanicked(panic_text(panic)),
+            };
+            let _ = tx.send(msg);
+        }));
+    }
+
+    /// The newest messages of a session that predates lead mode, so the first
+    /// lead turn starts with what was said.
+    fn conversation_tail(&self) -> String {
+        let messages = messages(&self.transcript);
+        let mut lines: Vec<String> = messages
+            .iter()
+            .rev()
+            .take(12)
+            .map(|message| {
+                let who = if message.from_owner {
+                    "owner"
+                } else {
+                    "planner"
+                };
+                format!("{who}: {}", message.text)
+            })
+            .collect();
+        lines.reverse();
+        let mut text = lines.join("\n");
+        if text.chars().count() > 8000 {
+            text = text.chars().skip(text.chars().count() - 8000).collect();
+        }
+        text
+    }
+
+    fn answer_question(&mut self, text: &str) {
+        let Some(lead) = &self.lead else {
+            return;
+        };
+        lead.tools().answer(text);
+        self.chat.pending_question = None;
+        self.append_record(TranscriptEntry::Owner {
+            text: text.to_string(),
+            btw: false,
+            remote: false,
+        });
+        let line = format!("lead → ask_owner answered: \"{text}\"");
+        self.append_record(TranscriptEntry::System { text: line.clone() });
+        self.chat.push_system(&line);
+    }
+
+    fn decline_question(&mut self) {
+        let Some(lead) = &self.lead else {
+            return;
+        };
+        lead.tools().decline();
+        self.chat.pending_question = None;
+        let line = "lead → ask_owner declined";
+        self.append_record(TranscriptEntry::System {
+            text: line.to_string(),
+        });
+        self.chat.push_system(line);
     }
 
     fn open_model_picker(&mut self) {
@@ -879,6 +1215,12 @@ impl Tab {
             return;
         }
         self.chat.waiting_plan_id = None;
+        if self.config.run.mode == onerig_core::config::WorkMode::Lead {
+            // A delegated task is the lead's to resume, never `/go`'s.
+            self.chat
+                .push_system("no waiting plan; the lead's tasks are resumed by the lead");
+            return;
+        }
         let runs = session_runs(&self.main_repo, &self.transcript);
         if let Some(run_id) = runs.latest_resumable {
             self.resume_run(run_id);
@@ -1076,6 +1418,9 @@ impl Tab {
         self.main_halt.stop();
         join_thread(&mut self.main_thread);
         join_thread(&mut self.side_thread);
+        if let Some(mut lead) = self.lead.take() {
+            lead.stop();
+        }
     }
 
     /// Whether this tab's main action or its `/btw` turn is running. The
@@ -1216,6 +1561,38 @@ pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {
     Ok((main, is_git))
 }
 
+/// The line a finished delegated task shows, and the one the transcript keeps.
+fn task_line(task: &str, outcome: &onerig_core::lead::TaskOutcome) -> String {
+    let id = task.to_uppercase();
+    match outcome.state {
+        onerig_core::lead::TaskState::Committed => format!(
+            "lead → task {id} committed {} · review {}",
+            outcome.commit.as_deref().unwrap_or("?"),
+            outcome
+                .review
+                .as_ref()
+                .map(|review| review.verdict.as_str())
+                .unwrap_or("none")
+        ),
+        onerig_core::lead::TaskState::Paused => format!(
+            "lead → task {id} paused ({})",
+            outcome
+                .paused
+                .as_ref()
+                .map(|paused| paused.reason.as_str())
+                .unwrap_or("unknown")
+        ),
+        onerig_core::lead::TaskState::Failed => {
+            let why = outcome.message.as_deref().unwrap_or("failed");
+            format!("lead → task {id} failed: {why}")
+        }
+        onerig_core::lead::TaskState::Stopped => format!("lead → task {id} stopped"),
+        onerig_core::lead::TaskState::Queued | onerig_core::lead::TaskState::Running => {
+            format!("lead → task {id} {}", outcome.state.name())
+        }
+    }
+}
+
 fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
     let mut text = String::new();
     if !answer.trim().is_empty() {
@@ -1274,7 +1651,8 @@ pub(super) mod test_support {
         std::fs::write(&script, json!({ "steps": steps }).to_string()).unwrap();
         let cfg_path = root.join("config.toml");
         let cfg_text = format!(
-            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\"]\n\n\
+            "[run]\nmode = \"pipeline\"\n\n\
+             [roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\"]\n\n\
              [lanes.plan]\nharness = \"fake\"\nscript = '{}'\n\n\
              [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\n\
              [lanes.w1]\nharness = \"fake\"\nscript = '{}'\n",
@@ -1303,7 +1681,8 @@ pub(super) mod test_support {
     pub(super) fn command_chain_config(case: &mut Fixture) {
         let script = case.base.config.lanes["w1"].script.clone().unwrap();
         let text = format!(
-            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"wc\", \"cmd\"]\n\n\
+            "[run]\nmode = \"pipeline\"\n\n\
+             [roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"wc\", \"cmd\"]\n\n\
              [lanes.plan]\nharness = \"fake\"\nscript = '{}'\n\n\
              [lanes.review]\nharness = \"fake\"\nscript = '{}'\n\n\
              [lanes.wc]\nharness = \"claude\"\nmodel = \"sonnet\"\nbin = \"/nonexistent/claude\"\n\n\
@@ -1338,6 +1717,16 @@ mod tests {
             ]
         );
         assert!(!harness_candidates().contains(&HarnessKind::Hermes));
+    }
+
+    /// A planner script step that only answers, with no proposal.
+    fn answer(reply: &str) -> serde_json::Value {
+        json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "reply": reply, "goal": "", "tasks": []
+            } }
+        })
     }
 
     fn proposal(goal: &str) -> Proposal {
@@ -1740,6 +2129,7 @@ mod tests {
         h.tab.append_record(TranscriptEntry::Run {
             run: "r1".into(),
             from_owner: false,
+            lead: false,
         });
         assert!(h.tab.chat.waiting_plan_id.is_none());
     }
@@ -1865,5 +2255,63 @@ mod tests {
             assert!(!prompt.contains("# Project lessons"), "{prompt}");
             assert!(!prompt.contains("MARKER-PREAMBLE"), "{prompt}");
         }
+    }
+
+    /// A tab whose configuration runs in lead mode on the fixture's lanes.
+    fn make_lead_harness(steps: Vec<serde_json::Value>) -> Harness {
+        let mut case = fixture(steps);
+        case.base.config.run.mode = onerig_core::config::WorkMode::Lead;
+        let session = SessionDir::create(&case.base.main_repo, "s1").unwrap();
+        let tab = Tab::new(&case.base, session, false).unwrap();
+        Harness {
+            _tmp: case._tmp,
+            base: case.base,
+            tab,
+        }
+    }
+
+    #[test]
+    fn lead_mode_falls_back_to_the_planner_when_no_lane_can_lead() {
+        let mut h = make_lead_harness(vec![answer("alpha answer"), answer("beta answer")]);
+
+        h.tab
+            .handle_action(CommandAction::SendPlanner("hello".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+        let joined = h.tab.chat.lines.join("\n");
+        assert!(
+            joined.contains("no lane in roles.lead can lead"),
+            "{joined}"
+        );
+        assert!(joined.contains("alpha answer"), "{joined}");
+
+        h.tab
+            .handle_action(CommandAction::SendPlanner("again".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+        let joined = h.tab.chat.lines.join("\n");
+        assert_eq!(
+            joined.matches("no lane in roles.lead can lead").count(),
+            1,
+            "the notice is shown once per session: {joined}"
+        );
+    }
+
+    #[test]
+    fn pipeline_mode_keeps_the_planner_turn_and_opens_no_link() {
+        let mut h = make_harness(vec![answer("alpha answer")], false, "s1");
+        assert_eq!(
+            h.base.config.run.mode,
+            onerig_core::config::WorkMode::Pipeline
+        );
+
+        h.tab
+            .handle_action(CommandAction::SendPlanner("hello".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+
+        let joined = h.tab.chat.lines.join("\n");
+        assert!(joined.contains("alpha answer"), "{joined}");
+        assert!(!h.tab.session.path().join("mcp.json").exists());
     }
 }

@@ -15,15 +15,49 @@ use crate::store::write_text_atomically;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub run: RunSettings,
+    /// Lead mode's limits (build step 46).
+    pub lead: LeadSettings,
     pub policy: PolicySettings,
     pub ui: UiSettings,
     pub memory: MemorySettings,
     /// How `/raw` hands the work over to an agent (build step 15b).
     pub raw: RawSettings,
     pub roles: Roles,
-    /// Named sets of the three chains, switched in one move (step 22).
-    pub profiles: BTreeMap<String, Roles>,
+    /// Named sets of the four chains, switched in one move (step 22).
+    pub profiles: BTreeMap<String, Profile>,
     pub lanes: BTreeMap<String, Lane>,
+}
+
+/// How much a lead may do for one owner message (build step 46).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadSettings {
+    /// Delegations accepted per owner message.
+    pub delegations: usize,
+    /// Tokens allowed across the lead session and the message's tasks;
+    /// `None` means off.
+    pub token_cap: Option<u64>,
+    /// How long one `ask_owner` waits for the owner, in seconds.
+    pub ask_seconds: u64,
+}
+
+/// A named set of chains and the mode it switches to (step 22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub roles: Roles,
+    /// Kept unchanged when the profile names no mode.
+    pub mode: Option<WorkMode>,
+}
+
+/// Whether the chat screen answers an owner message as a lead turn or as the
+/// planner turn of the pipeline (step 46).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkMode {
+    /// One agent decides and delegates through onerig's tools.
+    #[default]
+    Lead,
+    /// Today's planner, `/go`, worker and reviewer.
+    Pipeline,
 }
 
 /// What the project memory does (build step 16); all default on.
@@ -63,6 +97,8 @@ pub enum RawHandover {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSettings {
+    /// Lead mode or the pipeline (step 46).
+    pub mode: WorkMode,
     pub max_attempts: u32,
     pub idle_timeout: Duration,
     pub job_timeout: Duration,
@@ -72,6 +108,9 @@ pub struct RunSettings {
     pub resume_sessions: bool,
     /// Stop the run before it spends more than this, in US dollars.
     pub max_cost_usd: Option<f64>,
+    /// A delegated task's diff is reviewed on a model other than the worker's
+    /// (step 46). Off for pipeline runs, which keep today's rule.
+    pub review_other_model: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +150,10 @@ pub struct Roles {
     pub planner: Vec<String>,
     pub reviewer: Vec<String>,
     pub worker: Vec<String>,
+    /// The lead's chain (step 46); empty means "the planner chain", filled by
+    /// the parser and by `apply_profile`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead: Vec<String>,
 }
 
 /// Per-session role/lane overrides persisted in `<session dir>/models.toml`.
@@ -138,6 +181,12 @@ pub enum HarnessKind {
 }
 
 impl HarnessKind {
+    /// Whether this harness can serve as the lead (step 46): it must take an
+    /// MCP server and resume a session. Slice 1 knows only `claude`.
+    pub fn can_lead(self) -> bool {
+        matches!(self, HarnessKind::Claude)
+    }
+
     /// The name used in the configuration file.
     pub fn name(self) -> &'static str {
         match self {
@@ -386,6 +435,7 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
     let lanes_roles = lanes_roles_profiles(&raw, allow_fake)?;
     let config = Config {
         run,
+        lead: lead_settings(&raw.lead)?,
         policy,
         ui: UiSettings {
             mouse: raw.ui.mouse.unwrap_or(true),
@@ -404,7 +454,7 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
 struct LanesRoles {
     lanes: BTreeMap<String, Lane>,
     roles: Roles,
-    profiles: BTreeMap<String, Roles>,
+    profiles: BTreeMap<String, Profile>,
 }
 
 /// Builds the lanes, the roles and the profiles checked against those lanes.
@@ -414,13 +464,46 @@ fn lanes_roles_profiles(raw: &RawConfig, allow_fake: bool) -> Result<LanesRoles,
         .iter()
         .map(|(name, lane)| Ok((name.clone(), lane_from(name, lane, allow_fake)?)))
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
-    let roles = roles_from(&raw.roles, &lanes, "roles")?;
+    let roles = roles_from(
+        &raw.roles.planner,
+        &raw.roles.reviewer,
+        &raw.roles.worker,
+        raw.roles.lead.as_deref(),
+        &lanes,
+        "roles",
+    )?;
     let profiles = raw
         .profiles
         .iter()
         .map(|(name, raw)| {
             let key = format!("profiles.{name}");
-            Ok((name.clone(), roles_from(raw, &lanes, &key)?))
+            let roles = roles_from(
+                &raw.planner,
+                &raw.reviewer,
+                &raw.worker,
+                raw.lead.as_deref(),
+                &lanes,
+                &key,
+            )?;
+            Ok((
+                name.clone(),
+                Profile {
+                    roles,
+                    mode: match raw.mode.as_deref() {
+                        None => None,
+                        Some(text) => Some(match text {
+                            "lead" => WorkMode::Lead,
+                            "pipeline" => WorkMode::Pipeline,
+                            other => {
+                                return Err(invalid(
+                                    format!("profiles.{name}.mode"),
+                                    format!("{other} is not a mode; use \"lead\" or \"pipeline\""),
+                                ));
+                            }
+                        }),
+                    },
+                },
+            ))
         })
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
     Ok(LanesRoles {
@@ -447,6 +530,8 @@ struct RawConfig {
     #[serde(default)]
     run: RawRun,
     #[serde(default)]
+    lead: RawLead,
+    #[serde(default)]
     policy: RawPolicy,
     #[serde(default)]
     ui: RawUi,
@@ -456,19 +541,29 @@ struct RawConfig {
     raw: RawRaw,
     roles: RawRoles,
     #[serde(default)]
-    profiles: BTreeMap<String, RawRoles>,
+    profiles: BTreeMap<String, RawProfile>,
     lanes: BTreeMap<String, RawLane>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawRun {
+    mode: Option<String>,
     max_attempts: Option<i64>,
     idle_timeout: Option<String>,
     job_timeout: Option<String>,
     check: Option<String>,
     resume_sessions: Option<bool>,
     max_cost_usd: Option<f64>,
+    review_other_model: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawLead {
+    delegations: Option<i64>,
+    token_cap: Option<u64>,
+    ask_seconds: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -501,6 +596,21 @@ struct RawRaw {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRoles {
+    planner: Vec<String>,
+    reviewer: Vec<String>,
+    worker: Vec<String>,
+    #[serde(default)]
+    lead: Option<Vec<String>>,
+}
+
+/// A profile table: the four chains plus an optional mode. Kept flat (no
+/// serde `flatten`) so `deny_unknown_fields` still catches a typo.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    mode: Option<String>,
+    #[serde(default)]
+    lead: Option<Vec<String>>,
     planner: Vec<String>,
     reviewer: Vec<String>,
     worker: Vec<String>,
@@ -548,6 +658,37 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         check: check_setting(raw.check.as_deref())?,
         resume_sessions: raw.resume_sessions.unwrap_or(true),
         max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
+        review_other_model: raw.review_other_model.unwrap_or(false),
+        mode: mode_setting(raw.mode.as_deref())?,
+    })
+}
+
+fn mode_setting(text: Option<&str>) -> Result<WorkMode, ConfigError> {
+    match text {
+        None | Some("lead") => Ok(WorkMode::Lead),
+        Some("pipeline") => Ok(WorkMode::Pipeline),
+        Some(other) => Err(invalid(
+            "run.mode",
+            format!("{other} is not a mode; use \"lead\" or \"pipeline\""),
+        )),
+    }
+}
+
+/// The lead's limits. The idle limit of a lead job is derived from
+/// `ask_seconds` in `lead::turn`, so this only checks the values.
+fn lead_settings(raw: &RawLead) -> Result<LeadSettings, ConfigError> {
+    let delegations = raw.delegations.unwrap_or(6);
+    if !(1..=100).contains(&delegations) {
+        return Err(invalid("lead.delegations", "use a number from 1 to 100"));
+    }
+    let ask_seconds = raw.ask_seconds.unwrap_or(300);
+    if !(10..=900).contains(&ask_seconds) {
+        return Err(invalid("lead.ask_seconds", "use a number from 10 to 900"));
+    }
+    Ok(LeadSettings {
+        delegations: delegations as usize,
+        token_cap: raw.token_cap.filter(|cap| *cap > 0),
+        ask_seconds,
     })
 }
 
@@ -1122,16 +1263,27 @@ fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
 }
 
 fn roles_from(
-    raw: &RawRoles,
+    planner: &[String],
+    reviewer: &[String],
+    worker: &[String],
+    lead: Option<&[String]>,
     lanes: &BTreeMap<String, Lane>,
     key: &str,
 ) -> Result<Roles, ConfigError> {
+    let explicit = lead.filter(|chain| !chain.is_empty());
     let roles = Roles {
-        planner: raw.planner.clone(),
-        reviewer: raw.reviewer.clone(),
-        worker: raw.worker.clone(),
+        planner: planner.to_vec(),
+        reviewer: reviewer.to_vec(),
+        worker: worker.to_vec(),
+        // An absent or empty chain follows the planner's, as the design says.
+        lead: explicit
+            .map(<[String]>::to_vec)
+            .unwrap_or_else(|| planner.to_vec()),
     };
     check_role_chains(key, &roles, lanes)?;
+    if explicit.is_some() {
+        lead_lanes(&format!("{key}.lead"), &roles.lead, lanes)?;
+    }
     Ok(roles)
 }
 
@@ -1148,25 +1300,40 @@ fn check_role_chains(
     Ok(())
 }
 
+/// The lead chain's lanes: automatic, like the planner's. Whether a harness
+/// can actually lead is `HarnessKind::can_lead`, applied at dispatch, because
+/// an absent `roles.lead` follows the planner chain and an old planner may
+/// name a harness that cannot lead (step 46, section 3.5).
+fn lead_lanes(
+    key: &str,
+    names: &[String],
+    lanes: &BTreeMap<String, Lane>,
+) -> Result<(), ConfigError> {
+    auto_role_lanes(key, names, lanes).map(|_| ())
+}
+
 /// Checks every profile against the configuration's lanes, for a save that
 /// changed them: the file must load after it is written.
 pub fn check_profiles(config: &Config) -> Result<(), ConfigError> {
-    for (name, roles) in &config.profiles {
-        check_role_chains(&format!("profiles.{name}"), roles, &config.lanes)?;
+    for (name, profile) in &config.profiles {
+        check_role_chains(&format!("profiles.{name}"), &profile.roles, &config.lanes)?;
     }
     Ok(())
 }
 
-/// `config` with `name`'s chains copied into `[roles]`. A missing profile is
+/// `config` with `name`'s chains and mode copied into it. A missing profile is
 /// an error; the given configuration is left unchanged.
 pub fn apply_profile(config: &Config, name: &str) -> Result<Config, ConfigError> {
-    let roles = config
+    let profile = config
         .profiles
         .get(name)
         .cloned()
         .ok_or_else(|| ConfigError::MissingProfile(name.to_string()))?;
     let mut applied = config.clone();
-    applied.roles = roles;
+    applied.roles = profile.roles;
+    if let Some(mode) = profile.mode {
+        applied.run.mode = mode;
+    }
     check_profiles(&applied)?;
     Ok(applied)
 }
@@ -1175,6 +1342,7 @@ pub fn apply_profile(config: &Config, name: &str) -> Result<Config, ConfigError>
 pub fn session_models_from_config(config: &Config) -> SessionModels {
     let mut lanes = BTreeMap::new();
     for name in [
+        &config.roles.lead,
         &config.roles.planner,
         &config.roles.reviewer,
         &config.roles.worker,
@@ -1209,6 +1377,7 @@ pub fn session_models_to_toml(models: &SessionModels) -> String {
             planner: &models.roles.planner,
             reviewer: &models.roles.reviewer,
             worker: &models.roles.worker,
+            lead: &models.roles.lead,
         },
         lanes: models
             .lanes
@@ -1228,7 +1397,14 @@ pub fn parse_session_models(text: &str, allow_fake: bool) -> Result<SessionModel
         .iter()
         .map(|(name, lane)| Ok((name.clone(), lane_from(name, lane, allow_fake)?)))
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
-    let roles = roles_from(&raw.roles, &lanes, "roles")?;
+    let roles = roles_from(
+        &raw.roles.planner,
+        &raw.roles.reviewer,
+        &raw.roles.worker,
+        raw.roles.lead.as_deref(),
+        &lanes,
+        "roles",
+    )?;
     Ok(SessionModels { roles, lanes })
 }
 
@@ -1407,13 +1583,26 @@ fn worker_lanes(
 pub fn to_toml(config: &Config) -> String {
     let out = OutConfig {
         run: OutRun {
+            mode: (config.run.mode != WorkMode::Lead).then_some(config.run.mode),
             max_attempts: config.run.max_attempts,
             idle_timeout: format_duration(config.run.idle_timeout),
             job_timeout: format_duration(config.run.job_timeout),
             check: config.run.check.clone(),
             resume_sessions: (!config.run.resume_sessions).then_some(false),
             max_cost_usd: config.run.max_cost_usd,
+            review_other_model: config.run.review_other_model.then_some(true),
         },
+        lead: (config.lead
+            != LeadSettings {
+                delegations: 6,
+                token_cap: None,
+                ask_seconds: 300,
+            })
+        .then_some(OutLead {
+            delegations: config.lead.delegations,
+            token_cap: config.lead.token_cap,
+            ask_seconds: config.lead.ask_seconds,
+        }),
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
             routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
@@ -1435,17 +1624,22 @@ pub fn to_toml(config: &Config) -> String {
             planner: &config.roles.planner,
             reviewer: &config.roles.reviewer,
             worker: &config.roles.worker,
+            lead: &config.roles.lead,
         },
         profiles: config
             .profiles
             .iter()
-            .map(|(name, roles)| {
+            .map(|(name, profile)| {
                 (
                     name.clone(),
-                    OutRoles {
-                        planner: &roles.planner,
-                        reviewer: &roles.reviewer,
-                        worker: &roles.worker,
+                    OutProfile {
+                        mode: profile.mode,
+                        roles: OutRoles {
+                            planner: &profile.roles.planner,
+                            reviewer: &profile.roles.reviewer,
+                            worker: &profile.roles.worker,
+                            lead: &profile.roles.lead,
+                        },
                     },
                 )
             })
@@ -1512,6 +1706,8 @@ pub fn job_cost(usage: Option<&Usage>, price: Option<&Price>) -> Option<u64> {
 #[derive(Serialize)]
 struct OutConfig<'a> {
     run: OutRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<OutLead>,
     policy: OutPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     ui: Option<OutUi>,
@@ -1522,12 +1718,31 @@ struct OutConfig<'a> {
     raw: Option<OutRaw>,
     roles: OutRoles<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    profiles: BTreeMap<String, OutRoles<'a>>,
+    profiles: BTreeMap<String, OutProfile<'a>>,
     lanes: BTreeMap<String, OutLane<'a>>,
 }
 
 #[derive(Serialize)]
+struct OutLead {
+    delegations: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_cap: Option<u64>,
+    ask_seconds: u64,
+}
+
+/// A profile table: its mode (when set) and its chains, flat as it is read.
+#[derive(Serialize)]
+struct OutProfile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<WorkMode>,
+    #[serde(flatten)]
+    roles: OutRoles<'a>,
+}
+
+#[derive(Serialize)]
 struct OutRun {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<WorkMode>,
     max_attempts: u32,
     idle_timeout: String,
     job_timeout: String,
@@ -1537,6 +1752,8 @@ struct OutRun {
     resume_sessions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_other_model: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1571,6 +1788,7 @@ struct OutRoles<'a> {
     planner: &'a [String],
     reviewer: &'a [String],
     worker: &'a [String],
+    lead: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -3294,13 +3512,15 @@ script = "s.json"
         let config = parse(&with_profile(PROFILE_CHAINS), false).unwrap();
 
         assert_eq!(
-            config.profiles["cheap"],
+            config.profiles["cheap"].roles,
             Roles {
                 planner: vec!["plan".into()],
                 reviewer: vec!["review".into()],
                 worker: vec!["deepseek".into()],
+                lead: vec!["plan".into()],
             }
         );
+        assert_eq!(config.profiles["cheap"].mode, None);
         let written = to_toml(&config);
         assert!(written.contains("[profiles.cheap]"), "{written}");
         assert_eq!(parse(&written, false).unwrap(), config);
@@ -3360,7 +3580,7 @@ script = "s.json"
 
         let applied = apply_profile(&config, "cheap").unwrap();
 
-        assert_eq!(applied.roles, config.profiles["cheap"]);
+        assert_eq!(applied.roles, config.profiles["cheap"].roles);
         assert_eq!(config.roles.worker, ["deepseek", "gemini"]);
         assert_eq!(applied.profiles, config.profiles);
         assert_eq!(applied.lanes, config.lanes);
@@ -3410,7 +3630,9 @@ script = "s.json"
         let mut edited = base.clone();
         edited.roles.planner = vec!["deepseek".into()];
         let models = session_models_from_config(&edited);
-        assert!(!models.lanes.contains_key("plan"));
+        // The lead chain is a chain of its own once resolved, so its lane comes
+        // along even when the planner changed.
+        assert!(models.lanes.contains_key("plan"));
         assert!(models.lanes.contains_key("deepseek"));
 
         let text = session_models_to_toml(&models);
@@ -3539,5 +3761,155 @@ script = "/tmp/none.json"
             "{error}"
         );
         check_session_models(&fake_models, &fake_base, true).unwrap();
+    }
+
+    #[test]
+    fn mode_defaults_to_lead_and_pipeline_keeps_its_own_value() {
+        let config = parse(BASE, false).unwrap();
+        assert_eq!(config.run.mode, WorkMode::Lead);
+        assert_eq!(
+            parse(
+                &with(
+                    "[run]
+mode = \"pipeline\"
+"
+                ),
+                false
+            )
+            .unwrap()
+            .run
+            .mode,
+            WorkMode::Pipeline
+        );
+        let error = parse(
+            &with(
+                "[run]
+mode = \"auto\"
+",
+            ),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "run.mode"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_lead_chain_follows_the_planner_chain_unless_it_is_named() {
+        let config = parse(BASE, false).unwrap();
+        assert_eq!(config.roles.lead, config.roles.planner);
+        let named = parse(
+            "[roles]
+lead = [\"deepseek\"]
+planner = [\"plan\"]
+             reviewer = [\"review\"]
+worker = [\"deepseek\"]
+             [lanes.plan]
+harness = \"claude\"
+model = \"sonnet\"
+             [lanes.review]
+harness = \"claude\"
+model = \"sonnet\"
+             [lanes.deepseek]
+harness = \"codex\"
+model = \"deepseek-flash\"
+",
+            false,
+        )
+        .unwrap();
+        assert_eq!(named.roles.lead, ["deepseek"]);
+        assert_eq!(named.roles.planner, ["plan"]);
+    }
+
+    #[test]
+    fn a_planner_lane_that_cannot_lead_does_not_make_the_config_invalid() {
+        // An old configuration may plan with a `command` lane; the lead chain
+        // follows it and dispatch falls back to the planner (design 3.5).
+        let config = parse(
+            "[roles]
+planner = [\"cmd\"]
+reviewer = [\"review\"]
+worker = [\"deepseek\"]
+             [lanes.cmd]
+harness = \"command\"
+command = [\"sh\"]
+             [lanes.review]
+harness = \"claude\"
+model = \"sonnet\"
+             [lanes.deepseek]
+harness = \"codex\"
+model = \"deepseek-flash\"
+",
+            true,
+        )
+        .unwrap();
+        assert_eq!(config.roles.lead, ["cmd"]);
+        assert!(!config.lanes["cmd"].harness.can_lead());
+    }
+
+    #[test]
+    fn a_profile_carries_a_mode_and_a_lead_chain() {
+        let config = parse(
+            &with_profile(
+                "mode = \"pipeline\"
+lead = [\"claude\"]
+planner = [\"plan\"]
+                 reviewer = [\"review\"]
+worker = [\"deepseek\"]
+",
+            )
+            .replace(
+                "[lanes.deepseek]
+harness = \"codex\"",
+                "[lanes.claude]
+harness = \"claude\"
+model = \"opus\"
+
+[lanes.deepseek]
+harness = \"codex\"",
+            ),
+            false,
+        )
+        .unwrap();
+        let applied = apply_profile(&config, "cheap").unwrap();
+        assert_eq!(applied.run.mode, WorkMode::Pipeline);
+        assert_eq!(applied.roles.lead, ["claude"]);
+        let written = to_toml(&config);
+        assert!(written.contains("mode = \"pipeline\""), "{written}");
+        assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn a_lead_only_lane_survives_models_toml() {
+        let base = parse(
+            "[roles]
+lead = [\"lead\"]
+planner = [\"plan\"]
+             reviewer = [\"review\"]
+worker = [\"deepseek\"]
+             [lanes.lead]
+harness = \"claude\"
+model = \"opus\"
+             [lanes.plan]
+harness = \"claude\"
+model = \"sonnet\"
+             [lanes.review]
+harness = \"claude\"
+model = \"sonnet\"
+             [lanes.deepseek]
+harness = \"codex\"
+model = \"deepseek-flash\"
+",
+            false,
+        )
+        .unwrap();
+        assert_eq!(base.roles.lead, ["lead"]);
+        let models = session_models_from_config(&base);
+        assert!(models.lanes.contains_key("lead"));
+        let written = session_models_to_toml(&models);
+        assert!(written.contains("lead = [\"lead\"]"), "{written}");
+        check_session_models(&models, &base, false).unwrap();
     }
 }

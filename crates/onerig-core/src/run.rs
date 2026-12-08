@@ -388,11 +388,12 @@ fn profile_roles(config: &Config, profile: Option<&str>) -> Result<Option<Roles>
     let Some(name) = profile else {
         return Ok(None);
     };
-    let roles = config
+    let profile = config
         .profiles
         .get(name)
         .cloned()
         .ok_or_else(|| RunError::MissingProfile(name.to_string()))?;
+    let roles = profile.roles;
     let mut checked = config.clone();
     checked.roles = roles.clone();
     config::check_profiles(&checked)?;

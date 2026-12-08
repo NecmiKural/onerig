@@ -238,7 +238,7 @@ impl Adapter for Codex {
     fn spawn(&self, job: &Job) -> Spawn {
         let sandbox = match job.role {
             Role::Worker => "workspace-write",
-            Role::Planner | Role::Reviewer => "read-only",
+            Role::Lead | Role::Planner | Role::Reviewer => "read-only",
         };
         let mut args = match job.resume.as_deref() {
             Some(id) => vec!["exec".to_string(), "resume".to_string(), id.to_string()],
@@ -248,7 +248,7 @@ impl Adapter for Codex {
         match self.provider {
             CodexProvider::Openai => {
                 args.push("--ignore-user-config".to_string());
-                if !(job.role == Role::Worker && job.persist) {
+                if !(job.persist && matches!(job.role, Role::Worker | Role::Lead)) {
                     args.push("--ephemeral".to_string());
                 }
             }

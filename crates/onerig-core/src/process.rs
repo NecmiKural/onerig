@@ -3,7 +3,7 @@
 //! group, streams its output, and kills the whole group when a limit is hit,
 //! the stop flag is set, or the child is done.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;

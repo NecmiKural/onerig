@@ -112,14 +112,14 @@ pub(super) fn profiles(tab: &mut Tab, base_config: &Config) -> ConfigOutcome {
         return ConfigOutcome::Handled;
     }
     tab.chat.push_system("profiles:");
-    for (name, roles) in &base_config.profiles {
-        let active = *roles == base_config.roles;
+    for (name, profile) in &base_config.profiles {
+        let active = profile.roles == base_config.roles;
         tab.chat.push_system(&format!(
             "  {name}{}: plan {}, rev {}, work {}",
             if active { " (active)" } else { "" },
-            roles.planner.join(","),
-            roles.reviewer.join(","),
-            roles.worker.join(",")
+            profile.roles.planner.join(","),
+            profile.roles.reviewer.join(","),
+            profile.roles.worker.join(",")
         ));
     }
     ConfigOutcome::Handled
@@ -140,9 +140,10 @@ pub(super) fn apply(tab: &mut Tab, base_config: &Config, name: &str) -> ConfigOu
 /// `/profile save <name>`: store `base_config.roles` under `name`.
 pub(super) fn save(base_config: &Config, name: &str) -> ConfigOutcome {
     let mut config = base_config.clone();
+    let roles = config.roles.clone();
     config
         .profiles
-        .insert(name.to_string(), config.roles.clone());
+        .insert(name.to_string(), config::Profile { roles, mode: None });
     ConfigOutcome::Save(config, format!("profile save {name}"))
 }
 
@@ -240,11 +241,15 @@ mod tests {
         tab.chat.lines.join("\n")
     }
 
-    fn chains(reviewer: &str, worker: &str) -> Roles {
-        Roles {
-            planner: vec!["plan".into()],
-            reviewer: vec![reviewer.into()],
-            worker: vec![worker.into()],
+    fn chains(reviewer: &str, worker: &str) -> config::Profile {
+        config::Profile {
+            roles: Roles {
+                planner: vec!["plan".into()],
+                reviewer: vec![reviewer.into()],
+                worker: vec![worker.into()],
+                lead: vec!["plan".into()],
+            },
+            mode: None,
         }
     }
 
@@ -412,10 +417,13 @@ mod tests {
     #[test]
     fn profiles_are_listed_with_the_active_one_marked() {
         let mut c = case();
-        c.tab
-            .config
-            .profiles
-            .insert("cheap".into(), c.tab.config.roles.clone());
+        c.tab.config.profiles.insert(
+            "cheap".into(),
+            config::Profile {
+                roles: c.tab.config.roles.clone(),
+                mode: None,
+            },
+        );
         c.tab
             .config
             .profiles
@@ -442,7 +450,7 @@ mod tests {
         };
 
         assert_eq!(summary, "profile save best");
-        assert_eq!(saved.profiles["best"], roles);
+        assert_eq!(saved.profiles["best"].roles, roles);
         assert_eq!(saved.roles, roles);
     }
 

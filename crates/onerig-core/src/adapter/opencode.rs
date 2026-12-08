@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     Adapter, Output, Spawn, add_account_env, append_schema_instruction, classify_error_text,
-    exit_message, json_lines, overflow, prepend_role, structured_or_done, usd_micros,
+    exit_message, json_lines, lane_fields, overflow, prepend_role, probe_with, structured_or_done,
+    usd_micros,
 };
 use crate::config::{HarnessKind, Lane};
 use crate::runner::{
@@ -163,14 +164,14 @@ pub struct OpenCode {
 impl OpenCode {
     /// `data_home` is onerig's data directory; an account's login goes below it.
     pub fn new(lane: &Lane, data_home: &Path) -> OpenCode {
+        let (bin, model, base_url, gateway_key, account_home) =
+            lane_fields(HarnessKind::OpenCode, lane, data_home);
         OpenCode {
-            bin: lane.bin.clone(),
-            model: lane.model.clone().unwrap_or_default(),
-            base_url: lane.base_url.clone(),
-            gateway_key: crate::gateway::lane_key(lane, data_home),
-            account_home: lane.account.as_deref().map(|account| {
-                crate::config::account_home(data_home, HarnessKind::OpenCode, account)
-            }),
+            bin,
+            model,
+            base_url,
+            gateway_key,
+            account_home,
         }
     }
 
@@ -217,11 +218,11 @@ impl OpenCode {
 
 impl Adapter for OpenCode {
     fn probe_spawns(&self) -> Vec<Spawn> {
-        let version = self.command(&["--version"]);
-        if self.base_url.is_some() {
-            return vec![version];
-        }
-        vec![version, self.command(&["models"])]
+        probe_with(
+            |args| self.command(args),
+            self.base_url.is_some(),
+            &["models"],
+        )
     }
 
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError> {
@@ -274,7 +275,7 @@ impl Adapter for OpenCode {
 
     fn spawn(&self, job: &Job) -> Spawn {
         let agent = match job.role {
-            Role::Planner | Role::Reviewer => "plan",
+            Role::Lead | Role::Planner | Role::Reviewer => "plan",
             Role::Worker => "build",
         };
         let model = self.model_arg();
