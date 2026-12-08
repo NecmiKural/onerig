@@ -366,6 +366,13 @@ impl Listener {
     /// A live link for the same session is refused ([`LinkError::InUse`]); one
     /// whose listener no longer answers is replaced, with a stale socket file.
     pub fn bind(session_dir: &Path, session_id: &str, pid: u32) -> Result<Listener, LinkError> {
+        // Session directories are made 0755; the socket checks rely on 0700.
+        crate::config::create_private_dir(session_dir).map_err(|error| {
+            io_error(
+                format!("cannot make {} private", session_dir.display()),
+                error,
+            )
+        })?;
         if let Ok(existing) = Endpoint::read(session_dir)
             && existing.listening()
         {
