@@ -272,3 +272,64 @@ fn bind_makes_the_session_directory_private() {
     );
     listener.close();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_taken_socket_path_that_is_not_a_socket_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.sock");
+    std::fs::write(&path, "not a socket\n").unwrap();
+
+    let error = match Listener::bind(dir.path(), "session", 1) {
+        Ok(_) => panic!("the path should be refused"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(error, LinkError::Refused { .. }), "{error}");
+    assert!(error.to_string().contains("not a socket"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_path_that_cannot_be_inspected_is_an_io_error() {
+    // An interior NUL makes the metadata syscall fail with something other
+    // than "not found", which is the stale check's last branch.
+    let bad = Path::new("bad\0name");
+
+    let error = bind_transport(bad, "session", 1, "0".repeat(64)).unwrap_err();
+
+    assert!(matches!(error, LinkError::Io { .. }), "{error}");
+}
+
+fn write_tcp_endpoint(dir: &Path, port: u16) {
+    Endpoint {
+        v: VERSION,
+        session: String::from("session"),
+        pid: std::process::id(),
+        transport: Transport::Tcp,
+        path: PathBuf::new(),
+        port,
+        token: "0".repeat(64),
+    }
+    .write(dir)
+    .unwrap();
+}
+
+#[test]
+fn a_tcp_endpoint_on_port_zero_is_a_bad_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(dir.path(), 0);
+
+    let error = Client::connect(dir.path()).unwrap_err();
+
+    assert!(matches!(error, LinkError::BadEndpoint { .. }), "{error}");
+    assert!(error.to_string().contains("tcp port is 0"), "{error}");
+}
+
+#[test]
+fn a_tcp_endpoint_with_a_port_needs_no_socket_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(dir.path(), 43117);
+
+    assert!(Client::connect(dir.path()).is_ok());
+}

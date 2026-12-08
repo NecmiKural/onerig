@@ -21,8 +21,6 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(not(unix))]
-use std::net::TcpListener;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -428,92 +426,9 @@ impl Listener {
     }
 }
 
-#[cfg(unix)]
-fn bind_transport(
-    session_dir: &Path,
-    session_id: &str,
-    pid: u32,
-    token: String,
-) -> Result<(ListenerInner, Endpoint), LinkError> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+mod bind;
 
-    let socket_path = session_dir.join("mcp.sock");
-    match std::fs::symlink_metadata(&socket_path) {
-        // Nothing answered on it (bind checked) and the directory is 0700, so
-        // it is this session's own leftover.
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::fs::remove_file(&socket_path).map_err(|error| {
-                io_error(
-                    format!("cannot remove the stale {}", socket_path.display()),
-                    error,
-                )
-            })?;
-        }
-        Ok(_) => {
-            return Err(refused(
-                &socket_path,
-                "the path is taken by something that is not a socket",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io_error(
-                format!("cannot look at {}", socket_path.display()),
-                error,
-            ));
-        }
-    }
-
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|error| io_error(format!("cannot bind {}", socket_path.display()), error))?;
-    if let Err(error) =
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-    {
-        drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
-        return Err(io_error(
-            format!("cannot make {} private", socket_path.display()),
-            error,
-        ));
-    }
-
-    let endpoint = Endpoint {
-        v: VERSION,
-        session: session_id.to_string(),
-        pid,
-        transport: Transport::Unix,
-        path: socket_path,
-        port: 0,
-        token,
-    };
-    Ok((listener, endpoint))
-}
-
-#[cfg(not(unix))]
-fn bind_transport(
-    _session_dir: &Path,
-    session_id: &str,
-    pid: u32,
-    token: String,
-) -> Result<(ListenerInner, Endpoint), LinkError> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|error| io_error("cannot bind a loopback port", error))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| io_error("cannot read the bound loopback port", error))?
-        .port();
-
-    let endpoint = Endpoint {
-        v: VERSION,
-        session: session_id.to_string(),
-        pid,
-        transport: Transport::Tcp,
-        path: PathBuf::new(),
-        port,
-        token,
-    };
-    Ok((listener, endpoint))
-}
+use self::bind::bind_transport;
 
 /// One connected stream of either transport, so the line code is written once.
 enum Stream {

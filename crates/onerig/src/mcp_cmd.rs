@@ -2,12 +2,13 @@
 //! every tool call forwarded to the running chat screen over the local link
 //! (design sections 6 and 7).
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use onerig_core::lead::{Client, MAX_WAIT_SECONDS, Reply};
-use onerig_core::mcp::{self, ToolBackend};
+use onerig_core::mcp::{self, Tool, ToolBackend};
 use onerig_core::session::sessions_root;
 use serde_json::Value;
 
@@ -16,22 +17,38 @@ use serde_json::Value;
 fn session_dir(session: &str) -> Result<PathBuf, String> {
     let path = Path::new(session);
     if path.is_absolute() {
-        return if path.is_dir() {
-            Ok(path.to_path_buf())
-        } else {
-            Err(format!("there is no session directory at {session}"))
-        };
+        return absolute_session(path, session);
     }
-    if session.is_empty() || session.contains(['/', '\\']) || session == ".." || session == "." {
+    if !is_session_id(session) {
         return Err(format!("{session} is not a session id"));
     }
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
-    let dir = sessions_root(&cwd).join(session);
-    if !dir.is_dir() {
-        return Err(format!("there is no session {session} in this repository"));
+    session_in(&cwd, session)
+}
+
+fn absolute_session(path: &Path, session: &str) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        Ok(path.to_path_buf())
+    } else {
+        Err(format!("there is no session directory at {session}"))
     }
-    Ok(dir)
+}
+
+/// A session id is one path component, not an empty name and not a
+/// navigation step.
+fn is_session_id(session: &str) -> bool {
+    !session.is_empty() && session != "." && session != ".." && !session.contains(['/', '\\'])
+}
+
+/// The session's folder below a repository's sessions root.
+fn session_in(cwd: &Path, session: &str) -> Result<PathBuf, String> {
+    let dir = sessions_root(cwd).join(session);
+    if dir.is_dir() {
+        Ok(dir)
+    } else {
+        Err(format!("there is no session {session} in this repository"))
+    }
 }
 
 struct Link {
@@ -40,11 +57,7 @@ struct Link {
 
 impl ToolBackend for Link {
     fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let seconds = args
-            .get("seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(30)
-            .min(900);
+        let seconds = wait_seconds(args);
         match self
             .client
             .call(name, args, Duration::from_secs(seconds + 20))
@@ -56,30 +69,196 @@ impl ToolBackend for Link {
     }
 }
 
+/// The wait a tool asked for, bounded by the link's own limit.
+fn wait_seconds(args: &Value) -> u64 {
+    args.get("seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .min(900)
+}
+
 /// Runs the stdio server. Nothing but JSON-RPC goes to stdout.
 pub fn command(session: &str) -> ExitCode {
-    let dir = match session_dir(session) {
-        Ok(dir) => dir,
+    match connect(session) {
+        Ok(client) => {
+            let tools = mcp::tools(MAX_WAIT_SECONDS, 900);
+            serve(
+                &client,
+                &tools,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )
+        }
         Err(message) => {
             eprintln!("onerig mcp: {message}");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
+    }
+}
+
+/// The session directory and the link's client, or the sentence to print.
+fn connect(session: &str) -> Result<Client, String> {
+    let dir = session_dir(session)?;
+    Client::connect(&dir)
+        .map_err(|error| format!("the chat screen for session {session} is not running ({error})"))
+}
+
+/// Serves the MCP protocol on one reader and writer, so a test can drive it
+/// without the process's own stdin and stdout.
+fn serve(client: &Client, tools: &[Tool], reader: impl BufRead, writer: impl Write) -> ExitCode {
+    let link = Link {
+        client: client.clone(),
     };
-    let client = match Client::connect(&dir) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("onerig mcp: the chat screen for session {session} is not running ({error})");
-            return ExitCode::from(2);
-        }
-    };
-    let tools = mcp::tools(MAX_WAIT_SECONDS, 900);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    match mcp::serve_stdio(stdin.lock(), stdout.lock(), &Link { client }, &tools) {
+    match mcp::serve_stdio(reader, writer, &link, tools) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("onerig mcp: {error}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onerig_core::lead::Listener;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::thread;
+
+    fn bound(dir: &Path) -> Listener {
+        Listener::bind(dir, "s1", std::process::id()).unwrap()
+    }
+
+    /// Binds a link, connects a client, and answers one call with `reply`.
+    fn call_once(dir: &Path, reply: Result<Value, String>, args: Value) -> Result<Value, String> {
+        let listener = bound(dir);
+        let token = listener.endpoint().token.clone();
+        let client = Client::connect(dir).unwrap();
+        let handle = thread::spawn(move || {
+            let mut conn = listener.accept().unwrap();
+            let request = conn.read_request().unwrap();
+            assert_eq!(request.token, token);
+            match &reply {
+                Ok(value) => conn.reply(value).unwrap(),
+                Err(error) => conn.reply_error(error).unwrap(),
+            }
+            listener.close();
+        });
+        let result = Link { client }.call("status", &args);
+        handle.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn session_ids_and_absolute_paths_resolve_or_explain() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().to_str().unwrap();
+        assert_eq!(session_dir(absolute).unwrap(), dir.path());
+
+        let missing = dir.path().join("missing");
+        let error = session_dir(missing.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("there is no session directory"), "{error}");
+
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            let error = session_dir(bad).unwrap_err();
+            assert!(error.contains("is not a session id"), "{bad}: {error}");
+        }
+
+        assert!(is_session_id("20261208-0000-1234"));
+    }
+
+    #[test]
+    fn a_session_lives_below_the_repositorys_sessions_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = sessions_root(dir.path()).join("s1");
+        std::fs::create_dir_all(&session).unwrap();
+
+        assert_eq!(session_in(dir.path(), "s1").unwrap(), session);
+
+        let error = session_in(dir.path(), "s2").unwrap_err();
+        assert!(error.contains("there is no session s2"), "{error}");
+    }
+
+    #[test]
+    fn command_reports_a_bad_session_and_a_missing_link() {
+        assert_eq!(command(""), ExitCode::from(2));
+
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().to_str().unwrap();
+        // The folder exists, but no screen has written an endpoint into it.
+        assert_eq!(command(absolute), ExitCode::from(2));
+    }
+
+    #[test]
+    fn serve_runs_the_stdio_loop_and_reports_a_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = bound(dir.path());
+        let client = Client::connect(dir.path()).unwrap();
+        assert!(connect(dir.path().to_str().unwrap()).is_ok());
+        listener.close();
+        let tools = mcp::tools(MAX_WAIT_SECONDS, 900);
+
+        let mut output = Vec::new();
+        let code = serve(
+            &client,
+            &tools,
+            Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"id\":1"), "{text}");
+
+        struct Failing;
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("no output"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("no output"))
+            }
+        }
+        let code = serve(
+            &client,
+            &tools,
+            Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
+            Failing,
+        );
+        assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
+    fn a_link_call_returns_the_reply_or_the_error_word() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            call_once(dir.path(), Ok(json!({"tasks": []})), json!({"seconds": 1})),
+            Ok(json!({"tasks": []}))
+        );
+        assert_eq!(
+            call_once(dir.path(), Err("refused".into()), json!({})),
+            Err("refused".into())
+        );
+    }
+
+    #[test]
+    fn a_link_call_on_a_dead_endpoint_says_the_screen_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = bound(dir.path());
+        let client = Client::connect(dir.path()).unwrap();
+        // Dropping the listener leaves the endpoint file behind, so the client
+        // still parses it and fails only when it connects.
+        drop(listener);
+
+        let error = link_call(&client, json!({"seconds": 1})).unwrap_err();
+        assert!(error.contains("the chat screen is gone"), "{error}");
+    }
+
+    fn link_call(client: &Client, args: Value) -> Result<Value, String> {
+        Link {
+            client: client.clone(),
+        }
+        .call("status", &args)
     }
 }

@@ -6,10 +6,13 @@
 
 pub use self::host::*;
 pub use self::link::*;
+pub use self::prompt::{describe_call, turn_prompt};
 pub mod host;
 pub mod turn;
 
+mod args;
 mod link;
+mod prompt;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use self::args::{delegation, question_args, strings_arg};
 
 /// The lead's system prompt: stable across messages so the harness can cache
 /// it. Kept in step with design section 4.2.
@@ -273,6 +278,18 @@ struct Question {
     declined: bool,
 }
 
+impl Question {
+    /// The placeholder used when no question was left to take.
+    fn declined() -> Question {
+        Question {
+            text: String::new(),
+            choices: Vec::new(),
+            answer: None,
+            declined: true,
+        }
+    }
+}
+
 struct Inner {
     limits: LeadLimits,
     /// The lead session's tokens from earlier messages.
@@ -497,46 +514,16 @@ impl LeadTools {
     }
 
     fn delegate(&self, args: &Value) -> Result<Value, String> {
-        let title = string_arg(args, "title")?;
-        if title.trim().is_empty() || title.chars().count() > 100 {
-            return Err("delegate: give a title of 1 to 100 characters".to_string());
-        }
-        let instructions = string_arg(args, "instructions")?;
-        if instructions.trim().is_empty() {
-            return Err("delegate: give the worker instructions".to_string());
-        }
-        let acceptance = strings_arg(args, "acceptance")?;
-        if acceptance.is_empty() || acceptance.iter().any(|a| a.trim().is_empty()) {
-            return Err("delegate: give at least one acceptance criterion".to_string());
-        }
-        let lane = match args.get("lane") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(lane)) if !lane.trim().is_empty() => Some(lane.clone()),
-            Some(_) => return Err("delegate: lane must be a lane name".to_string()),
-        };
+        let request = delegation(args)?;
         let mut inner = self.lock();
-        if inner.stopping {
-            return Err("the chat screen is stopping; no task was started".to_string());
-        }
-        if inner.used_delegations >= inner.limits.delegations {
-            return Err(format!(
-                "delegation limit reached ({} per owner message); ask the owner with ask_owner, or finish this message",
-                inner.limits.delegations
-            ));
-        }
-        if inner.over_cap() {
-            return Err(
-                "token cap reached for this message; ask the owner with ask_owner, or finish this message"
-                    .to_string(),
-            );
-        }
+        check_can_delegate(&inner)?;
         let id = format!("t{}", inner.next);
         let spec = TaskSpec {
             id: id.clone(),
-            title: title.clone(),
-            instructions,
-            acceptance,
-            lane,
+            title: request.title.clone(),
+            instructions: request.instructions,
+            acceptance: request.acceptance,
+            lane: request.lane,
             base: inner.base.clone(),
         };
         if inner.queue.send(spec).is_err() {
@@ -544,15 +531,16 @@ impl LeadTools {
         }
         inner.next += 1;
         inner.used_delegations += 1;
-        inner
-            .tasks
-            .insert(id.clone(), TaskRecord::new(id.clone(), title.clone()));
+        inner.tasks.insert(
+            id.clone(),
+            TaskRecord::new(id.clone(), request.title.clone()),
+        );
         self.save(&inner);
         self.ready.notify_all();
         Ok(json!({
             "task_id": id,
             "state": "queued",
-            "message": format!("delegated {}: {title}", id.to_uppercase()),
+            "message": format!("delegated {}: {title}", id.to_uppercase(), title = request.title),
             "delegations_left": inner.limits.delegations - inner.used_delegations,
         }))
     }
@@ -595,26 +583,12 @@ impl LeadTools {
     }
 
     fn ask_owner(&self, args: &Value) -> Result<Value, String> {
-        let text = string_arg(args, "question")?;
-        if text.trim().is_empty() {
-            return Err("ask_owner: give a question".to_string());
-        }
-        let choices = match args.get("choices") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(_) => strings_arg(args, "choices")?,
-        };
-        if choices.len() > 4 {
-            return Err("ask_owner: give at most four choices".to_string());
-        }
+        let (text, choices) = question_args(args)?;
         let mut inner = self.lock();
         if inner.stopping {
-            return Ok(json!({ "answered": false, "declined": true }));
+            return Ok(declined_answer());
         }
-        if inner
-            .question
-            .as_ref()
-            .is_some_and(|q| q.answer.is_none() && !q.declined)
-        {
+        if another_question_waiting(&inner) {
             return Err("ask_owner: a question is already waiting for the owner".to_string());
         }
         let seconds = inner
@@ -628,6 +602,18 @@ impl LeadTools {
             declined: false,
         });
         self.ready.notify_all();
+        inner = self.wait_for_answer(inner, deadline);
+        let question = inner.question.take().unwrap_or_else(Question::declined);
+        self.save(&inner);
+        Ok(question_answer(question, inner.stopping))
+    }
+
+    /// Parks until the question is answered, declined, or the deadline passes.
+    fn wait_for_answer<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, Inner>,
+        deadline: Instant,
+    ) -> MutexGuard<'a, Inner> {
         loop {
             let done = inner
                 .question
@@ -646,17 +632,7 @@ impl LeadTools {
                 .unwrap_or_else(|e| e.into_inner());
             inner = guard;
         }
-        let question = inner.question.take().unwrap_or(Question {
-            text: String::new(),
-            choices: Vec::new(),
-            answer: None,
-            declined: true,
-        });
-        self.save(&inner);
-        match (question.answer, question.declined || inner.stopping) {
-            (Some(answer), false) => Ok(json!({ "answered": true, "answer": answer })),
-            _ => Ok(json!({ "answered": false, "declined": true })),
-        }
+        inner
     }
 
     /// The per-turn prompt's task lines, newest first.
@@ -686,81 +662,56 @@ struct SavedTasks {
     tasks: Vec<TaskRecord>,
 }
 
-fn string_arg(args: &Value, key: &str) -> Result<String, String> {
-    match args.get(key) {
-        Some(Value::String(text)) => Ok(text.clone()),
-        _ => Err(format!("{key} must be a string")),
-    }
+/// The refusals that stop a delegation before anything is queued.
+fn check_can_delegate(inner: &Inner) -> Result<(), String> {
+    refuse_stopping(inner)?;
+    refuse_delegation_limit(inner)?;
+    refuse_token_cap(inner)
 }
 
-fn strings_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
-    match args.get(key) {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| match item {
-                Value::String(text) => Ok(text.clone()),
-                _ => Err(format!("{key} must be a list of strings")),
-            })
-            .collect(),
-        _ => Err(format!("{key} must be a list of strings")),
+fn refuse_stopping(inner: &Inner) -> Result<(), String> {
+    if inner.stopping {
+        return Err("the chat screen is stopping; no task was started".to_string());
     }
+    Ok(())
 }
 
-/// The one transcript line a tool call shows before its answer exists.
-pub fn describe_call(tool: &str, args: &Value) -> String {
-    match tool {
-        "delegate" => {
-            let title = args["title"].as_str().unwrap_or_default();
-            format!("lead → delegate  \"{title}\" · queued")
-        }
-        "wait" => {
-            let ids: Vec<&str> = args["task_ids"]
-                .as_array()
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            format!("lead → wait      {}", ids.join(", "))
-        }
-        "ask_owner" => {
-            let question = args["question"].as_str().unwrap_or_default();
-            format!("lead → ask_owner \"{question}\" — waiting")
-        }
-        other => format!("lead → {other}"),
+fn refuse_delegation_limit(inner: &Inner) -> Result<(), String> {
+    if inner.used_delegations >= inner.limits.delegations {
+        return Err(format!(
+            "delegation limit reached ({} per owner message); ask the owner with ask_owner, or finish this message",
+            inner.limits.delegations
+        ));
     }
+    Ok(())
 }
 
-/// The lead turn's prompt: the owner's message, the task table, and the
-/// message's limits. `conversation` is the tail of an older session's
-/// transcript, used on the first lead turn only.
-pub fn turn_prompt(
-    owner: &str,
-    tasks: &[String],
-    limits: LeadLimits,
-    tokens_used: u64,
-    conversation: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    if let Some(conversation) = conversation.filter(|text| !text.trim().is_empty()) {
-        out.push_str("# Conversation so far\n");
-        out.push_str(conversation);
-        out.push_str("\n\n");
+fn refuse_token_cap(inner: &Inner) -> Result<(), String> {
+    if inner.over_cap() {
+        return Err(
+            "token cap reached for this message; ask the owner with ask_owner, or finish this message"
+                .to_string(),
+        );
     }
-    out.push_str("# Owner message\n");
-    out.push_str(owner.trim_end());
-    out.push_str("\n\n# This session's tasks\n");
-    if tasks.is_empty() {
-        out.push_str("(none yet)\n");
-    } else {
-        for line in tasks {
-            out.push_str(line);
-            out.push('\n');
-        }
+    Ok(())
+}
+
+fn another_question_waiting(inner: &Inner) -> bool {
+    inner
+        .question
+        .as_ref()
+        .is_some_and(|q| q.answer.is_none() && !q.declined)
+}
+
+fn declined_answer() -> Value {
+    json!({ "answered": false, "declined": true })
+}
+
+fn question_answer(question: Question, stopping: bool) -> Value {
+    match (question.answer, question.declined || stopping) {
+        (Some(answer), false) => json!({ "answered": true, "answer": answer }),
+        _ => declined_answer(),
     }
-    out.push_str("\n# This message\n");
-    out.push_str(&format!("delegations allowed: {}\n", limits.delegations));
-    if let Some(cap) = limits.token_cap {
-        out.push_str(&format!("token cap: {cap}, used {tokens_used}\n"));
-    }
-    out
 }
 
 #[cfg(test)]

@@ -1,0 +1,93 @@
+//! Argument readers for the lead tools. Each names the field it read, so a
+//! refusal is a sentence the lead can act on.
+
+use serde_json::Value;
+
+/// The `delegate` arguments, checked before any task state is touched.
+pub(super) struct Delegation {
+    pub title: String,
+    pub instructions: String,
+    pub acceptance: Vec<String>,
+    pub lane: Option<String>,
+}
+
+pub(super) fn delegation(args: &Value) -> Result<Delegation, String> {
+    Ok(Delegation {
+        title: title_arg(args)?,
+        instructions: instructions_arg(args)?,
+        acceptance: acceptance_arg(args)?,
+        lane: lane_arg(args)?,
+    })
+}
+
+/// The `ask_owner` question and its choices, already parsed.
+pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>), String> {
+    let text = string_arg(args, "question")?;
+    if text.trim().is_empty() {
+        return Err("ask_owner: give a question".to_string());
+    }
+    let choices = choices_arg(args)?;
+    if choices.len() > 4 {
+        return Err("ask_owner: give at most four choices".to_string());
+    }
+    Ok((text, choices))
+}
+
+pub(super) fn string_arg(args: &Value, key: &str) -> Result<String, String> {
+    match args.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        _ => Err(format!("{key} must be a string")),
+    }
+}
+
+pub(super) fn strings_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => Ok(text.clone()),
+                _ => Err(format!("{key} must be a list of strings")),
+            })
+            .collect(),
+        _ => Err(format!("{key} must be a list of strings")),
+    }
+}
+
+fn title_arg(args: &Value) -> Result<String, String> {
+    let title = string_arg(args, "title")?;
+    if title.trim().is_empty() || title.chars().count() > 100 {
+        return Err("delegate: give a title of 1 to 100 characters".to_string());
+    }
+    Ok(title)
+}
+
+fn instructions_arg(args: &Value) -> Result<String, String> {
+    let instructions = string_arg(args, "instructions")?;
+    if instructions.trim().is_empty() {
+        return Err("delegate: give the worker instructions".to_string());
+    }
+    Ok(instructions)
+}
+
+fn acceptance_arg(args: &Value) -> Result<Vec<String>, String> {
+    let acceptance = strings_arg(args, "acceptance")?;
+    if acceptance.is_empty() || acceptance.iter().any(|a| a.trim().is_empty()) {
+        return Err("delegate: give at least one acceptance criterion".to_string());
+    }
+    Ok(acceptance)
+}
+
+fn lane_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("lane") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(lane)) if !lane.trim().is_empty() => Ok(Some(lane.clone())),
+        Some(_) => Err("delegate: lane must be a lane name".to_string()),
+    }
+}
+
+fn choices_arg(args: &Value) -> Result<Vec<String>, String> {
+    match args.get("choices") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(_) => strings_arg(args, "choices"),
+    }
+}
