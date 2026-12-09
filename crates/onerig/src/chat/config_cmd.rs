@@ -1,13 +1,15 @@
-//! `/config` and `/profile` (design sections 1 and 2 of the profiles
-//! design): configuration revisions, undo, and named sets of role chains.
+//! `/config`, `/profile` and `/mode` (design sections 1 and 2 of the profiles
+//! design): configuration revisions, undo, named sets of role chains, and the
+//! chat screen's work mode.
 
-use onerig_core::config::{self, Config};
+use onerig_core::config::{self, Config, Profile, WorkMode};
 use onerig_core::config_history;
 use onerig_core::project_config;
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{local_time_text, write_text_atomically};
 
 use super::Tab;
+use super::picker::role_chain_summary;
 
 /// What the screen should do after a configuration command.
 pub(super) enum ConfigOutcome {
@@ -104,7 +106,7 @@ pub(super) fn undo_yes(tab: &mut Tab) -> ConfigOutcome {
     restore(tab, pending.config, pending.bytes, pending.time)
 }
 
-/// `/profile`: the profiles, marking the one equal to `[roles]` in `base_config`.
+/// `/profile`: the profiles, marking the one equal to `[roles]` and the mode in `base_config`.
 pub(super) fn profiles(tab: &mut Tab, base_config: &Config) -> ConfigOutcome {
     if base_config.profiles.is_empty() {
         tab.chat
@@ -113,9 +115,13 @@ pub(super) fn profiles(tab: &mut Tab, base_config: &Config) -> ConfigOutcome {
     }
     tab.chat.push_system("profiles:");
     for (name, profile) in &base_config.profiles {
-        let active = profile.roles == base_config.roles;
+        let active = profile_is_active(profile, base_config);
+        let mode = profile
+            .mode
+            .map(|mode| format!(", mode {}", mode.name()))
+            .unwrap_or_default();
         tab.chat.push_system(&format!(
-            "  {name}{}: plan {}, rev {}, work {}",
+            "  {name}{}: plan {}, rev {}, work {}{mode}",
             if active { " (active)" } else { "" },
             profile.roles.planner.join(","),
             profile.roles.reviewer.join(","),
@@ -123,6 +129,50 @@ pub(super) fn profiles(tab: &mut Tab, base_config: &Config) -> ConfigOutcome {
         ));
     }
     ConfigOutcome::Handled
+}
+
+/// Whether `profile` names the chains and mode `config` has now.
+pub(super) fn profile_is_active(profile: &Profile, config: &Config) -> bool {
+    let mode_matches = match profile.mode {
+        Some(mode) => mode == config.run.mode,
+        None => true,
+    };
+    profile.roles == config.roles && mode_matches
+}
+
+/// The mode line `/mode` shows, on the screen and on the phone.
+pub(super) fn mode_text(tab: &Tab) -> String {
+    match tab.config.run.mode {
+        WorkMode::Pipeline => {
+            "mode: pipeline (messages go to the planner, /go starts the run)".to_string()
+        }
+        WorkMode::Lead if tab.lead_lanes().is_empty() => {
+            "mode: lead, but no lane in roles.lead can lead (claude can), so messages go to the planner"
+                .to_string()
+        }
+        WorkMode::Lead => {
+            let lead = role_chain_summary(&tab.config, &tab.config.roles.lead);
+            format!("mode: lead (lead: {lead})")
+        }
+    }
+}
+
+/// `/mode`: show the mode, or switch `base_config` to the one named.
+pub(super) fn mode(tab: &mut Tab, base_config: &Config, wanted: Option<WorkMode>) -> ConfigOutcome {
+    let Some(wanted) = wanted else {
+        tab.chat.push_system(&mode_text(tab));
+        tab.chat
+            .push_system("switch with /mode lead or /mode pipeline");
+        return ConfigOutcome::Handled;
+    };
+    if wanted == base_config.run.mode {
+        tab.chat
+            .push_system(&format!("mode is already {}", wanted.name()));
+        return ConfigOutcome::Handled;
+    }
+    let mut config = base_config.clone();
+    config.run.mode = wanted;
+    ConfigOutcome::Save(config, format!("mode {}", wanted.name()))
 }
 
 /// `/profile <name>`: copy the profile's chains over `[roles]` in `base_config` and save.
@@ -137,13 +187,14 @@ pub(super) fn apply(tab: &mut Tab, base_config: &Config, name: &str) -> ConfigOu
     }
 }
 
-/// `/profile save <name>`: store `base_config.roles` under `name`.
+/// `/profile save <name>`: store `base_config.roles` and the mode under `name`.
 pub(super) fn save(base_config: &Config, name: &str) -> ConfigOutcome {
     let mut config = base_config.clone();
     let roles = config.roles.clone();
+    let mode = Some(config.run.mode);
     config
         .profiles
-        .insert(name.to_string(), config::Profile { roles, mode: None });
+        .insert(name.to_string(), config::Profile { roles, mode });
     ConfigOutcome::Save(config, format!("profile save {name}"))
 }
 
@@ -251,6 +302,137 @@ mod tests {
             },
             mode: None,
         }
+    }
+
+    #[test]
+    fn mode_text_speaks_for_lead_with_and_without_a_lane_that_can_lead() {
+        let mut c = case();
+        c.tab.config.run.mode = config::WorkMode::Lead;
+        assert_eq!(
+            mode_text(&c.tab),
+            "mode: lead, but no lane in roles.lead can lead (claude can), so messages go to the planner"
+        );
+
+        let mut lane = c.tab.config.lanes["plan"].clone();
+        lane.harness = config::HarnessKind::Claude;
+        lane.model = Some("opus".into());
+        c.tab.config.lanes.insert("chief".into(), lane);
+        c.tab.config.roles.lead = vec!["chief".into()];
+        let summary =
+            crate::chat::picker::role_chain_summary(&c.tab.config, &c.tab.config.roles.lead);
+        assert_eq!(mode_text(&c.tab), format!("mode: lead (lead: {summary})"));
+
+        c.tab.config.run.mode = config::WorkMode::Pipeline;
+        assert_eq!(
+            mode_text(&c.tab),
+            "mode: pipeline (messages go to the planner, /go starts the run)"
+        );
+    }
+
+    #[test]
+    fn a_bare_mode_shows_the_mode_and_how_to_switch() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+        let text = mode_text(&c.tab);
+
+        assert!(matches!(
+            mode(&mut c.tab, &base, None),
+            ConfigOutcome::Handled
+        ));
+
+        let lines = &c.tab.chat.lines;
+        assert!(
+            lines[lines.len() - 2].contains(&text),
+            "{:?}",
+            &lines[lines.len() - 2..]
+        );
+        assert!(
+            lines[lines.len() - 1].contains("switch with /mode lead or /mode pipeline"),
+            "{:?}",
+            &lines[lines.len() - 2..]
+        );
+    }
+
+    #[test]
+    fn the_mode_it_already_has_is_not_saved_again() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+
+        assert!(matches!(
+            mode(&mut c.tab, &base, Some(config::WorkMode::Pipeline)),
+            ConfigOutcome::Handled
+        ));
+
+        assert!(lines(&c.tab).contains("mode is already pipeline"));
+    }
+
+    #[test]
+    fn a_different_mode_saves_the_base_config_with_its_summary() {
+        let mut c = case();
+        let mut base = c.tab.config.clone();
+        base.run.mode = config::WorkMode::Lead;
+        c.tab.config.run.mode = config::WorkMode::Lead;
+
+        let ConfigOutcome::Save(saved, summary) =
+            mode(&mut c.tab, &base, Some(config::WorkMode::Pipeline))
+        else {
+            panic!("expected a save");
+        };
+
+        assert_eq!(summary, "mode pipeline");
+        assert_eq!(saved.run.mode, config::WorkMode::Pipeline);
+        assert_eq!(saved.roles, base.roles);
+    }
+
+    #[test]
+    fn saving_a_profile_records_the_mode_with_the_roles() {
+        let mut c = case();
+        c.tab.config.run.mode = config::WorkMode::Pipeline;
+
+        let ConfigOutcome::Save(saved, _) = save(&c.tab.config, "best") else {
+            panic!("expected a save");
+        };
+
+        assert_eq!(
+            saved.profiles["best"].mode,
+            Some(config::WorkMode::Pipeline)
+        );
+    }
+
+    #[test]
+    fn a_profile_is_active_only_when_its_mode_matches() {
+        let mut c = case();
+        c.tab.config.run.mode = config::WorkMode::Pipeline;
+        let roles = c.tab.config.roles.clone();
+        let profile = config::Profile {
+            roles: roles.clone(),
+            mode: Some(config::WorkMode::Lead),
+        };
+        assert!(!profile_is_active(&profile, &c.tab.config));
+        let profile = config::Profile { roles, mode: None };
+        assert!(profile_is_active(&profile, &c.tab.config));
+    }
+
+    #[test]
+    fn profiles_show_the_mode_they_name() {
+        let mut c = case();
+        c.tab.config.profiles.insert(
+            "cheap".into(),
+            config::Profile {
+                roles: c.tab.config.roles.clone(),
+                mode: Some(config::WorkMode::Pipeline),
+            },
+        );
+
+        let base = c.tab.config.clone();
+        assert!(matches!(
+            profiles(&mut c.tab, &base),
+            ConfigOutcome::Handled
+        ));
+
+        let joined = lines(&c.tab);
+        assert!(joined.contains("cheap (active)"), "{joined}");
+        assert!(joined.contains(", mode pipeline"), "{joined}");
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use onerig_core::catalog::{
     ALL_EFFORTS, ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot,
     any_agy_risk_accepted, available_harnesses, codex_provider_by_token, harness_choice_of,
-    opencode_groups, opencode_models_in_group, parse_effort, role_lanes, set_chain_lane,
+    harness_fits_role, opencode_groups, opencode_models_in_group, parse_effort, role_lanes,
+    set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
@@ -162,8 +163,9 @@ impl Screen {
             ModelScope::Default => "default config",
         };
         let mut text = format!("scope: {scope_label}\n");
+        text.push_str(&format!("mode: {}\n", config.run.mode.name()));
         let mut choices = Vec::new();
-        for role in [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker] {
+        for role in RoleSlot::ALL {
             let chain = role_chain_summary(&config, role_lanes(&config, role));
             text.push_str(&format!("{}: {chain}\n", role.label()));
             choices.push((
@@ -205,6 +207,7 @@ impl Screen {
         let choices: Vec<(String, String)> =
             remote_harnesses(&config, &self.base.installed_harnesses)
                 .into_iter()
+                .filter(|harness| harness_fits_role(*harness, role))
                 .map(|harness| {
                     (
                         harness.label().to_string(),
@@ -229,6 +232,10 @@ impl Screen {
         harness: HarnessChoice,
         args: &[String],
     ) {
+        if !harness_fits_role(harness, role) {
+            self.remote_record_and_answer(index, raw, "only claude can lead");
+            return;
+        }
         let config = self.scope_config(index, scope);
         if !first_lane_editable(&config, role) {
             self.remote_record_and_answer(

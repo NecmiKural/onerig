@@ -568,6 +568,7 @@ impl Tab {
             | CommandAction::Profiles
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_)
+            | CommandAction::Mode(_)
             | CommandAction::StopMain
             | CommandAction::Update
             | CommandAction::Quit

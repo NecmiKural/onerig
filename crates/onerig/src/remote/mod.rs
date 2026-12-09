@@ -654,6 +654,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "list the profiles or switch to one",
     },
     PhoneCommand {
+        name: "mode",
+        usage: "/mode",
+        description: "show or switch lead and pipeline mode",
+    },
+    PhoneCommand {
         name: "update",
         usage: "/update",
         description: "check for a newer onerig and install it",
@@ -699,6 +704,7 @@ pub(crate) enum RemoteCommand {
     Btw(String),
     Model(RemoteModelCmd),
     Profile(Option<String>),
+    Mode(Option<onerig_core::config::WorkMode>),
     Update { now: bool },
     Lane { lane: String, task: String },
     Planner(String),
@@ -751,9 +757,21 @@ fn parse_slash_with_arg(head: &str, rest: &str) -> Option<RemoteCommand> {
 fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
     match head {
         "/profile" => Some(parse_profile(rest)),
+        "/mode" => Some(parse_mode(rest)),
         "/model" => Some(parse_model(rest)),
         "/update" => Some(parse_update(rest)),
         _ => None,
+    }
+}
+
+/// `/mode [lead|pipeline]`.
+fn parse_mode(rest: &str) -> RemoteCommand {
+    if rest.is_empty() {
+        return RemoteCommand::Mode(None);
+    }
+    match onerig_core::config::WorkMode::from_name(rest) {
+        Some(mode) => RemoteCommand::Mode(Some(mode)),
+        None => refused(),
     }
 }
 
@@ -812,9 +830,7 @@ fn parse_model(rest: &str) -> RemoteCommand {
 }
 
 fn parse_role(word: &str) -> Option<RoleSlot> {
-    [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker]
-        .into_iter()
-        .find(|role| role.label() == word)
+    RoleSlot::ALL.into_iter().find(|role| role.label() == word)
 }
 
 fn parse_tab(rest: &str) -> RemoteCommand {
@@ -1897,6 +1913,35 @@ mod tests {
     }
 
     #[test]
+    fn mode_lists_bare_lead_and_pipeline_and_refuses_the_rest() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(parse_command("/mode", &lanes), RemoteCommand::Mode(None));
+        assert_eq!(
+            parse_command("/mode lead", &lanes),
+            RemoteCommand::Mode(Some(onerig_core::config::WorkMode::Lead))
+        );
+        assert_eq!(
+            parse_command("/mode pipeline", &lanes),
+            RemoteCommand::Mode(Some(onerig_core::config::WorkMode::Pipeline))
+        );
+        for text in ["/mode x", "/mode lead now", "/mode 1"] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+
+        let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
+        let profile = names.iter().position(|name| *name == "profile").unwrap();
+        assert_eq!(names[profile + 1], "mode");
+        assert_eq!(PHONE_COMMANDS[profile + 1].usage, "/mode");
+        assert_eq!(
+            PHONE_COMMANDS[profile + 1].description,
+            "show or switch lead and pipeline mode"
+        );
+        assert!(help_text().contains("/mode  show or switch lead and pipeline mode"));
+    }
+
+    #[test]
     fn update_parses_bare_and_now_and_refuses_the_rest() {
         let lanes = vec!["work".to_string()];
         let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
@@ -1913,11 +1958,11 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 12);
-        assert_eq!(PHONE_COMMANDS[11].name, "update");
-        assert_eq!(PHONE_COMMANDS[11].usage, "/update");
+        assert_eq!(PHONE_COMMANDS.len(), 13);
+        assert_eq!(PHONE_COMMANDS[12].name, "update");
+        assert_eq!(PHONE_COMMANDS[12].usage, "/update");
         assert_eq!(
-            PHONE_COMMANDS[11].description,
+            PHONE_COMMANDS[12].description,
             "check for a newer onerig and install it"
         );
         assert!(help_text().contains("/update  check for a newer onerig and install it"));

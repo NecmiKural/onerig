@@ -1,6 +1,6 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
-use onerig_core::config::{Config, HarnessKind};
+use onerig_core::config::{Config, HarnessKind, WorkMode};
 use onerig_core::memory::EntryKind;
 use onerig_core::runner::{HarnessEvent, Usage};
 use onerig_core::session::TranscriptEntry;
@@ -31,7 +31,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 17] = [
+const SLASH_COMMANDS: [SlashCommand; 18] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -54,6 +54,12 @@ const SLASH_COMMANDS: [SlashCommand; 17] = [
         name: "/profile",
         usage: "/profile [<name>|save <name>]",
         description: "list profiles, switch to one or save the current roles",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/mode",
+        usage: "/mode [lead|pipeline]",
+        description: "show or switch lead and pipeline mode",
         takes_arg: false,
     },
     SlashCommand {
@@ -189,6 +195,8 @@ pub enum CommandAction {
     Profiles,
     ProfileApply(String),
     ProfileSave(String),
+    /// `/mode`: show the mode, or switch to the one named.
+    Mode(Option<WorkMode>),
     StopMain,
     Update,
     Quit,
@@ -611,7 +619,10 @@ impl Chat {
         if matches.is_empty() {
             return None;
         }
-        let idx = self.slash_selected.min(matches.len() - 1);
+        let idx = matches
+            .iter()
+            .position(|cmd| cmd.name == self.input)
+            .unwrap_or_else(|| self.slash_selected.min(matches.len() - 1));
         match key.code {
             KeyCode::Up => {
                 self.slash_selected = idx.saturating_sub(1);
@@ -844,6 +855,7 @@ impl Chat {
             _ if raw == "/memory" || raw.starts_with("/memory ") => self.memory_line(raw),
             _ if raw == "/config" || raw.starts_with("/config ") => self.config_line(raw),
             _ if raw == "/profile" || raw.starts_with("/profile ") => self.profile_line(raw),
+            _ if raw == "/mode" || raw.starts_with("/mode ") => self.mode_line(raw),
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
             _ if raw.starts_with('/') => {
                 self.push_system(&format!("unknown command: {raw}"));
@@ -931,6 +943,21 @@ impl Chat {
             return CommandAction::None;
         }
         CommandAction::ProfileApply(rest.to_string())
+    }
+
+    /// `/mode`, `/mode lead` and `/mode pipeline`.
+    fn mode_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/mode").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Mode(None);
+        }
+        match WorkMode::from_name(rest) {
+            Some(mode) => CommandAction::Mode(Some(mode)),
+            None => {
+                self.push_system("usage: /mode [lead|pipeline]");
+                CommandAction::None
+            }
+        }
     }
 
     fn parse_direct_lane(&mut self, raw: &str, config: &Config) -> CommandAction {
@@ -1530,6 +1557,49 @@ mod tests {
                 chat.lines.last()
             );
         }
+    }
+
+    #[test]
+    fn mode_parses_bare_lead_and_pipeline_and_refuses_the_rest() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(chat.submit_text("/mode", &cfg), CommandAction::Mode(None));
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/mode lead"),
+            CommandAction::Mode(Some(WorkMode::Lead))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/mode pipeline"),
+            CommandAction::Mode(Some(WorkMode::Pipeline))
+        );
+        for bad in ["/mode auto", "/mode lead now", "/mode 1"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("usage: /mode"),
+                "{bad}: {:?}",
+                chat.lines.last()
+            );
+        }
+    }
+
+    #[test]
+    fn typing_mode_exactly_submits_the_mode_not_the_model_picker() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/mode"),
+            CommandAction::Mode(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/mode pipeline"),
+            CommandAction::Mode(Some(WorkMode::Pipeline))
+        );
     }
 
     #[test]

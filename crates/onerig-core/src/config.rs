@@ -60,6 +60,25 @@ pub enum WorkMode {
     Pipeline,
 }
 
+impl WorkMode {
+    /// The name `/mode` and the configuration file use.
+    pub fn name(self) -> &'static str {
+        match self {
+            WorkMode::Lead => "lead",
+            WorkMode::Pipeline => "pipeline",
+        }
+    }
+
+    /// The mode a name stands for, if it is one.
+    pub fn from_name(name: &str) -> Option<WorkMode> {
+        match name {
+            "lead" => Some(WorkMode::Lead),
+            "pipeline" => Some(WorkMode::Pipeline),
+            _ => None,
+        }
+    }
+}
+
 /// What the project memory does (build step 16); all default on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemorySettings {
@@ -3816,6 +3835,17 @@ mode = \"auto\"
             matches!(&error, ConfigError::Invalid { key, .. } if key == "run.mode"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn mode_names_round_trip_and_unknown_names_are_none() {
+        assert_eq!(WorkMode::Lead.name(), "lead");
+        assert_eq!(WorkMode::Pipeline.name(), "pipeline");
+        for mode in [WorkMode::Lead, WorkMode::Pipeline] {
+            assert_eq!(WorkMode::from_name(mode.name()), Some(mode), "{mode:?}");
+        }
+        assert_eq!(WorkMode::from_name("x"), None);
+        assert_eq!(WorkMode::from_name(""), None);
     }
 
     #[test]

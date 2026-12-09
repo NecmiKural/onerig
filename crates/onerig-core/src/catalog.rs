@@ -9,11 +9,20 @@ pub enum RoleSlot {
     Planner,
     Reviewer,
     Worker,
+    Lead,
 }
 
-const ROLE_LABELS: [&str; 3] = ["planner", "reviewer", "worker"];
+const ROLE_LABELS: [&str; 4] = ["planner", "reviewer", "worker", "lead"];
 
 impl RoleSlot {
+    /// Every slot, in the order `/model` lists them.
+    pub const ALL: [RoleSlot; 4] = [
+        RoleSlot::Planner,
+        RoleSlot::Reviewer,
+        RoleSlot::Worker,
+        RoleSlot::Lead,
+    ];
+
     pub fn label(self) -> &'static str {
         ROLE_LABELS[self as usize]
     }
@@ -382,12 +391,19 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
     }
 }
 
+/// Whether `harness` may fill `slot`: the lead is Claude-only, every other
+/// role takes any harness.
+pub fn harness_fits_role(harness: HarnessChoice, slot: RoleSlot) -> bool {
+    slot != RoleSlot::Lead || harness.kind().can_lead()
+}
+
 /// Returns the ordered lane chain for `slot`.
 pub fn role_lanes(config: &Config, slot: RoleSlot) -> &[String] {
     match slot {
         RoleSlot::Planner => &config.roles.planner,
         RoleSlot::Reviewer => &config.roles.reviewer,
         RoleSlot::Worker => &config.roles.worker,
+        RoleSlot::Lead => &config.roles.lead,
     }
 }
 
@@ -396,6 +412,7 @@ fn role_lanes_mut(config: &mut Config, slot: RoleSlot) -> &mut Vec<String> {
         RoleSlot::Planner => &mut config.roles.planner,
         RoleSlot::Reviewer => &mut config.roles.reviewer,
         RoleSlot::Worker => &mut config.roles.worker,
+        RoleSlot::Lead => &mut config.roles.lead,
     }
 }
 
@@ -533,14 +550,12 @@ pub fn any_agy_risk_accepted(config: &Config) -> bool {
 }
 
 fn used_outside(config: &Config, slot: RoleSlot, index: usize, name: &str) -> bool {
-    [RoleSlot::Planner, RoleSlot::Reviewer, RoleSlot::Worker]
-        .into_iter()
-        .any(|s| {
-            role_lanes(config, s)
-                .iter()
-                .enumerate()
-                .any(|(i, n)| (s != slot || i != index) && n == name)
-        })
+    RoleSlot::ALL.into_iter().any(|s| {
+        role_lanes(config, s)
+            .iter()
+            .enumerate()
+            .any(|(i, n)| (s != slot || i != index) && n == name)
+    })
 }
 
 fn preserved_bin(existing: Option<&Lane>, provider: ProviderId) -> Option<&str> {
@@ -569,9 +584,95 @@ mod tests {
         parse(EXAMPLE, false).unwrap()
     }
 
+    fn claude_spec(model: &str) -> LaneSpec {
+        LaneSpec {
+            provider: ProviderId::Claude,
+            model: model.into(),
+            effort: Effort::Medium,
+            ultracode: false,
+            accept_vendor_terms_risk: false,
+        }
+    }
+
+    #[test]
+    fn the_slots_name_themselves_in_order_with_the_lead_last() {
+        assert_eq!(
+            RoleSlot::ALL.map(RoleSlot::label),
+            ["planner", "reviewer", "worker", "lead"]
+        );
+    }
+
+    #[test]
+    fn the_lead_slot_reads_and_writes_the_lead_chain() {
+        let mut config = base_config();
+        assert_eq!(role_lanes(&config, RoleSlot::Lead), ["plan"]);
+
+        let mut own = config.lanes["plan"].clone();
+        own.model = Some("sonnet".into());
+        config.lanes.insert("lead-only".into(), own);
+        config.roles.lead = vec!["lead-only".into()];
+        assert_eq!(role_lanes(&config, RoleSlot::Lead), ["lead-only"]);
+
+        set_chain_lane(&mut config, RoleSlot::Lead, 0, claude_spec("haiku"));
+
+        assert_eq!(config.roles.lead, ["lead-only"]);
+        assert_eq!(config.lanes["lead-only"].model.as_deref(), Some("haiku"));
+    }
+
+    #[test]
+    fn editing_the_lead_forks_the_lane_it_shares_with_the_planner() {
+        let mut config = base_config();
+        assert_eq!(config.roles.lead, config.roles.planner);
+
+        set_chain_lane(&mut config, RoleSlot::Lead, 0, claude_spec("haiku"));
+
+        assert_eq!(config.roles.planner, ["plan"]);
+        assert_eq!(config.lanes["plan"].model.as_deref(), Some("opus"));
+        assert_ne!(config.roles.lead, ["plan"]);
+        assert_eq!(
+            config.lanes[&config.roles.lead[0]].model.as_deref(),
+            Some("haiku")
+        );
+    }
+
+    #[test]
+    fn editing_the_planner_forks_the_lane_it_shares_with_the_lead() {
+        let mut config = base_config();
+
+        set_chain_lane(&mut config, RoleSlot::Planner, 0, claude_spec("haiku"));
+
+        assert_eq!(config.roles.lead, ["plan"]);
+        assert_eq!(config.lanes["plan"].model.as_deref(), Some("opus"));
+        assert_ne!(config.roles.planner, ["plan"]);
+        assert_eq!(
+            config.lanes[&config.roles.planner[0]].model.as_deref(),
+            Some("haiku")
+        );
+    }
+
+    #[test]
+    fn only_claude_fits_the_lead_role() {
+        assert!(harness_fits_role(HarnessChoice::Claude, RoleSlot::Lead));
+        for harness in [
+            HarnessChoice::Codex,
+            HarnessChoice::Agy,
+            HarnessChoice::OpenCode,
+        ] {
+            assert!(!harness_fits_role(harness, RoleSlot::Lead), "{harness:?}");
+            assert!(harness_fits_role(harness, RoleSlot::Worker), "{harness:?}");
+            assert!(
+                harness_fits_role(harness, RoleSlot::Reviewer),
+                "{harness:?}"
+            );
+        }
+    }
+
     #[test]
     fn changing_a_gateway_lanes_model_keeps_its_base_url() {
         let mut config = base_config();
+        // The lead shares the planner chain by default; give it another one so
+        // this planner edit lands on `plan` itself.
+        config.roles.lead = vec!["review".into()];
         config.lanes.get_mut("plan").unwrap().base_url = Some("http://127.0.0.1:3425".into());
 
         set_chain_lane(
@@ -721,7 +822,7 @@ mod tests {
                 accept_vendor_terms_risk: false,
             },
         );
-        assert_eq!(config.lanes["plan"].account, None);
+        assert_eq!(config.lanes[&config.roles.planner[0]].account, None);
 
         let mut codex = base_config();
         let lane = codex.lanes.get_mut("deepseek").unwrap();
@@ -915,6 +1016,7 @@ mod tests {
 
         // Same provider on non-shared planner preserves custom bin; switching resets it.
         config.roles.worker.retain(|w| w != "plan");
+        config.roles.lead = vec!["review".into()];
         set_chain_lane(
             &mut config,
             RoleSlot::Planner,
@@ -1001,7 +1103,10 @@ mod tests {
             },
         );
         assert!(any_agy_risk_accepted(&config));
-        assert_eq!(config.roles.planner, ["plan"]);
+        assert_eq!(
+            config.lanes[&config.roles.planner[0]].harness,
+            HarnessKind::Agy
+        );
 
         // Out-of-bounds index at `len` must error, and non-direct lanes ignore risk flag.
         let oob = config.roles.worker.len();

@@ -4,9 +4,9 @@
 use onerig_core::adapter::{agy, opencode};
 use onerig_core::catalog::{
     ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot, add_chain_lane,
-    any_agy_risk_accepted, available_harnesses, default_models, harness_choice_of, move_chain_lane,
-    opencode_groups, opencode_models_in_group, provider_of, remove_chain_lane, role_lanes,
-    set_chain_lane,
+    any_agy_risk_accepted, available_harnesses, default_models, harness_choice_of,
+    harness_fits_role, move_chain_lane, opencode_groups, opencode_models_in_group, provider_of,
+    remove_chain_lane, role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -233,7 +233,7 @@ impl ModelPicker {
         let next = if code == KeyCode::Up {
             selected.saturating_sub(1)
         } else {
-            (selected + 1).min(2)
+            (selected + 1).min(3)
         };
         self.step = Step::Roles {
             selected: next,
@@ -394,7 +394,14 @@ impl ModelPicker {
         }
     }
 
-    fn harnesses_for_picker(&self) -> Vec<HarnessChoice> {
+    fn harnesses_for_picker(&self, target: EditTarget) -> Vec<HarnessChoice> {
+        let base = self.available_harnesses();
+        base.into_iter()
+            .filter(|harness| harness_fits_role(*harness, target_slot(target)))
+            .collect()
+    }
+
+    fn available_harnesses(&self) -> Vec<HarnessChoice> {
         let Some(installed) = &self.installed else {
             return ALL_HARNESSES.to_vec();
         };
@@ -407,7 +414,7 @@ impl ModelPicker {
     }
 
     fn open_harness(&mut self, target: EditTarget) {
-        let list = self.harnesses_for_picker();
+        let list = self.harnesses_for_picker(target);
         let current = self.current_lane(target).and_then(harness_choice_of);
         let selected = current
             .and_then(|h| list.iter().position(|&item| item == h))
@@ -421,7 +428,7 @@ impl ModelPicker {
         target: EditTarget,
         selected: usize,
     ) -> PickerAction {
-        let list = self.harnesses_for_picker();
+        let list = self.harnesses_for_picker(target);
         match key.code {
             KeyCode::Esc => {
                 self.back_to_chain(target);
@@ -1014,6 +1021,10 @@ impl ModelPicker {
                 "worker  : {}",
                 role_chain_summary(active, &active.roles.worker)
             ),
+            format!(
+                "lead    : {}",
+                role_chain_summary(active, &active.roles.lead)
+            ),
         ];
         let mut lines = to_picker_lines(rows, selected);
         if let Some(msg) = notice {
@@ -1053,6 +1064,7 @@ impl ModelPicker {
             RoleSlot::Planner => " Planner Fail-Over Chain ",
             RoleSlot::Reviewer => " Reviewer Fail-Over Chain ",
             RoleSlot::Worker => " Worker Fail-Over Chain ",
+            RoleSlot::Lead => " Lead Fail-Over Chain ",
         };
         PickerView {
             title: title.into(),
@@ -1063,7 +1075,7 @@ impl ModelPicker {
 
     fn view_harnesses(&self, target: EditTarget, selected: usize) -> PickerView {
         let rows = self
-            .harnesses_for_picker()
+            .harnesses_for_picker(target)
             .into_iter()
             .map(|h| h.label().to_string());
         PickerView {
@@ -1241,7 +1253,8 @@ fn slot_for_row(row: usize) -> RoleSlot {
     match row {
         0 => RoleSlot::Planner,
         1 => RoleSlot::Reviewer,
-        _ => RoleSlot::Worker,
+        2 => RoleSlot::Worker,
+        _ => RoleSlot::Lead,
     }
 }
 
@@ -1250,6 +1263,13 @@ fn row_for_slot(slot: RoleSlot) -> usize {
         RoleSlot::Planner => 0,
         RoleSlot::Reviewer => 1,
         RoleSlot::Worker => 2,
+        RoleSlot::Lead => 3,
+    }
+}
+
+fn target_slot(target: EditTarget) -> RoleSlot {
+    match target {
+        EditTarget::Edit(slot, _) | EditTarget::Add(slot) => slot,
     }
 }
 
@@ -1258,9 +1278,11 @@ fn target_label(target: EditTarget) -> &'static str {
         EditTarget::Edit(RoleSlot::Planner, _) => "planner lane",
         EditTarget::Edit(RoleSlot::Reviewer, _) => "reviewer lane",
         EditTarget::Edit(RoleSlot::Worker, _) => "worker lane",
+        EditTarget::Edit(RoleSlot::Lead, _) => "lead lane",
         EditTarget::Add(RoleSlot::Planner) => "new planner lane",
         EditTarget::Add(RoleSlot::Reviewer) => "new reviewer lane",
         EditTarget::Add(RoleSlot::Worker) => "new worker lane",
+        EditTarget::Add(RoleSlot::Lead) => "new lead lane",
     }
 }
 
@@ -1798,11 +1820,11 @@ mod tests {
 
         // Exercise Up / Down / Tab / Shift+Up / '[' / ']' / 'q' across Roles & WorkerChain.
         let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
-        picker.handle_key(key(KeyCode::Down));
-        picker.handle_key(key(KeyCode::Up));
+        picker.handle_key(key(KeyCode::Down)); // lead
+        picker.handle_key(key(KeyCode::Up)); // worker
         picker.handle_key(key(KeyCode::Char('x')));
-        picker.handle_key(key(KeyCode::Down));
-        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down)); // lead
+        picker.handle_key(key(KeyCode::Up)); // worker
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Up));
@@ -1863,9 +1885,9 @@ mod tests {
         else {
             panic!("expected Claude Apply");
         };
-        assert_eq!(claude_saved.lanes["plan"].effort, Effort::Xhigh);
-        assert!(claude_saved.lanes["plan"].ultracode);
-        assert!(lane_summary(&claude_saved, "plan").contains("ultracode"));
+        let planner_lane = &claude_saved.lanes[&claude_saved.roles.planner[0]];
+        assert_eq!(planner_lane.effort, Effort::Xhigh);
+        assert!(planner_lane.ultracode);
 
         // OpenCode harness -> dynamic group -> model -> lane summary.
         let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
@@ -1892,6 +1914,32 @@ mod tests {
             Some("opencode-go/kimi-k3")
         );
         assert!(lane_summary(&oc_cfg, "opencode").contains("opencode · opencode-go/kimi-k3"));
+    }
+
+    #[test]
+    fn the_lead_row_is_reachable_and_offers_only_claude() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut picker = ModelPicker::new(cfg, Vec::new());
+
+        for _ in 0..3 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(
+            picker.view().title.contains("Lead Fail-Over Chain"),
+            "{}",
+            picker.view().title
+        );
+
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(
+            picker.view().title.contains("Harness for lead lane"),
+            "{}",
+            picker.view().title
+        );
+        let view = picker.view();
+        let harnesses: Vec<&str> = view.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(harnesses, ["Claude Code"]);
     }
 
     #[test]
@@ -1923,7 +1971,11 @@ mod tests {
             panic!("expected session Apply");
         };
         assert_eq!(scope, ModelScope::Session);
-        assert_eq!(config.lanes["plan"].model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            config.lanes[&config.roles.planner[0]].model.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(config.lanes["plan"].model.as_deref(), Some("opus"));
         assert_eq!(
             picker.default_config.lanes["plan"].model.as_deref(),
             Some("opus")

@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use onerig_core::config::WorkMode;
 use serde_json::Value;
 
 use super::remote_web::{WebControl, WebStatus};
@@ -17,7 +18,7 @@ use super::render::RemoteBadge;
 use super::sessions::{SessionEntry, SessionResolve, list_recent_sessions, resolve_session_target};
 use super::state::RemoteAction;
 use super::tabs::Screen;
-use super::{OutboundTap, Tab, now_ms};
+use super::{OutboundTap, Tab, config_cmd, now_ms};
 use crate::remote::pairing::{PairResult, Pairing};
 use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
@@ -222,6 +223,7 @@ fn is_unmapped_global(command: &RemoteCommand) -> bool {
         RemoteCommand::Help
             | RemoteCommand::Status
             | RemoteCommand::Profile(_)
+            | RemoteCommand::Mode(_)
             | RemoteCommand::Update { .. }
             | RemoteCommand::Pair(_)
             | RemoteCommand::Tab(_)
@@ -1335,6 +1337,7 @@ impl Screen {
             RemoteCommand::Title(title) => self.handle_remote_title(index, raw, title.as_deref()),
             RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
             command @ (RemoteCommand::Profile(_)
+            | RemoteCommand::Mode(_)
             | RemoteCommand::Model(_)
             | RemoteCommand::Update { .. }) => {
                 self.dispatch_change_command(index, raw, in_mapped_topic, command)
@@ -1353,6 +1356,7 @@ impl Screen {
     ) {
         match command {
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
+            RemoteCommand::Mode(mode) => self.handle_remote_mode_command(index, raw, mode),
             RemoteCommand::Model(cmd) => self.handle_remote_model(index, raw, in_mapped_topic, cmd),
             RemoteCommand::Update { now } => self.handle_remote_update_command(index, raw, now),
             _ => {}
@@ -1603,7 +1607,7 @@ impl Screen {
             .profiles
             .iter()
             .map(|(name, profile)| {
-                let marker = if profile.roles == config.roles {
+                let marker = if config_cmd::profile_is_active(profile, &config) {
                     " *"
                 } else {
                     ""
@@ -1617,6 +1621,38 @@ impl Screen {
             "switch to which profile? (* is the current one)",
             choices,
         );
+    }
+
+    fn handle_remote_mode_command(&mut self, index: usize, raw: &str, mode: Option<WorkMode>) {
+        match mode {
+            Some(mode) => self.handle_remote_mode(index, raw, mode),
+            None => self.remote_mode_offer(index, raw),
+        }
+    }
+
+    fn handle_remote_mode(&mut self, index: usize, raw: &str, mode: WorkMode) {
+        if let Some(line) = self.remote_change_refusal(index) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        self.remote_submit(index, raw, &format!("/mode {}", mode.name()));
+    }
+
+    /// A bare `/mode`: one button per mode, the current one marked.
+    fn remote_mode_offer(&mut self, index: usize, raw: &str) {
+        let current = self.base.config.run.mode;
+        let text = format!("{}\nswitch to:", config_cmd::mode_text(&self.tabs[index]));
+        let choices: Vec<(String, String)> = [WorkMode::Lead, WorkMode::Pipeline]
+            .into_iter()
+            .map(|mode| {
+                let marker = if mode == current { " *" } else { "" };
+                (
+                    format!("{}{marker}", mode.name()),
+                    format!("/mode {}", mode.name()),
+                )
+            })
+            .collect();
+        self.remote_offer(index, raw, &text, choices);
     }
 
     /// `/update`: answers what the update check knows, with one button.
@@ -2179,6 +2215,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Go(_)
         | RemoteCommand::Model(_)
         | RemoteCommand::Profile(_)
+        | RemoteCommand::Mode(_)
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
@@ -3178,6 +3215,121 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_model_roles_reply_names_the_mode_and_the_lead_chain() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.contains("mode: lead\n"), "{text}");
+        assert!(
+            text.contains("lead: plan [claude · opus (high, ultracode)]"),
+            "{text}"
+        );
+        assert!(offer_choices(&queued).contains(&"lead".to_string()));
+    }
+
+    #[test]
+    fn a_phone_lead_edit_offers_only_claude() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model lead"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["Claude Code"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.contains("lead: plan [claude"), "{text}");
+        assert!(text.contains("which harness?"), "{text}");
+    }
+
+    #[test]
+    fn a_phone_lead_edit_with_a_harness_that_cannot_lead_changes_nothing() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        let before = screen.base.config.clone();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model lead codex"));
+        screen.drain_all();
+
+        assert_eq!(screen.base.config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("only claude can lead"), "{sent}");
+    }
+
+    #[test]
+    fn a_bare_mode_offers_lead_and_pipeline_with_the_current_one_marked() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/mode"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["lead", "pipeline *"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("mode: pipeline (messages go to the planner, /go starts the run)"),
+            "{text}"
+        );
+        assert!(text.contains("switch to:"), "{text}");
+    }
+
+    #[test]
+    fn a_phone_mode_switch_changes_the_screen_base_config() {
+        let mut case = fixture(vec![]);
+        case.base.config.run.mode = onerig_core::config::WorkMode::Lead;
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/mode pipeline"));
+        screen.drain_all();
+
+        assert_eq!(
+            screen.base.config.run.mode,
+            onerig_core::config::WorkMode::Pipeline
+        );
+        assert_eq!(
+            screen.tabs[0].config.run.mode,
+            onerig_core::config::WorkMode::Pipeline
+        );
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /mode pipeline"), "{lines}");
+    }
+
+    #[test]
     fn a_bare_model_offers_each_role_with_its_chain() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
@@ -3194,7 +3346,10 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(offer_choices(&queued), ["planner", "reviewer", "worker"]);
+        assert_eq!(
+            offer_choices(&queued),
+            ["planner", "reviewer", "worker", "lead"]
+        );
         let text = queued
             .iter()
             .find_map(|outbound| match outbound {
@@ -3209,6 +3364,7 @@ mod tests {
         );
         assert!(text.contains("reviewer: review [fake]"), "{text}");
         assert!(text.contains("worker: w1 → w2"), "{text}");
+        assert!(text.contains("lead: plan [claude"), "{text}");
         assert!(text.contains("change which role?"), "{text}");
     }
 
@@ -3367,7 +3523,8 @@ mod tests {
             "/model planner claude sonnet extra",
         ));
         screen.drain_all();
-        let lane = &screen.tabs[0].config.lanes["plan"];
+        let tab = &screen.tabs[0].config;
+        let lane = &tab.lanes[&tab.roles.planner[0]];
         assert_eq!(lane.model.as_deref(), Some("sonnet"));
         assert_eq!(lane.effort, onerig_core::config::Effort::Xhigh);
         assert!(lane.ultracode);
@@ -3682,7 +3839,8 @@ mod tests {
         ));
         screen.drain_all();
 
-        let lane = &screen.tabs[0].config.lanes["plan"];
+        let tab = &screen.tabs[0].config;
+        let lane = &tab.lanes[&tab.roles.planner[0]];
         assert_eq!(lane.model.as_deref(), Some("sonnet"));
         assert_eq!(lane.effort, onerig_core::config::Effort::High);
         assert!(lane.ultracode);

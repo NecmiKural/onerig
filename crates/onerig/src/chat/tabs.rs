@@ -455,6 +455,11 @@ impl Screen {
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
+            CommandAction::Mode(wanted) => {
+                let outcome = config_cmd::mode(&mut self.tabs[index], &self.base.config, wanted);
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
             other => self.memory_action_on(index, other),
         }
     }
@@ -566,6 +571,7 @@ impl Screen {
             | CommandAction::Profiles
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_) => self.refuse_other_tab_work(index),
+            CommandAction::Mode(Some(_)) => self.refuse_other_tab_work(index),
             CommandAction::Memory | CommandAction::MemoryAdd { .. } | CommandAction::MemoryEdit => {
                 self.refuse_memory_work(index)
             }
@@ -2675,6 +2681,77 @@ mod tests {
                 && line.contains("/model picker was closed")),
             "{:?}",
             screen.tabs[1].chat.lines
+        );
+    }
+
+    #[test]
+    fn a_mode_switch_saves_the_config_and_is_refused_while_a_tab_works() {
+        let mut case = fixture(vec![]);
+        case.base.config.run.mode = onerig_core::config::WorkMode::Lead;
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        let path = screen.tabs[0].config_path.clone();
+        let data = screen.tabs[0].data_home.clone();
+
+        assert!(
+            !screen
+                .handle_action_on(
+                    0,
+                    CommandAction::Mode(Some(onerig_core::config::WorkMode::Pipeline))
+                )
+                .unwrap()
+        );
+
+        assert_eq!(
+            screen.base.config.run.mode,
+            onerig_core::config::WorkMode::Pipeline
+        );
+        assert!(
+            screen
+                .tabs
+                .iter()
+                .all(|tab| tab.config.run.mode == onerig_core::config::WorkMode::Pipeline)
+        );
+        let revisions = onerig_core::config_history::list(&data, &path).unwrap();
+        assert_eq!(revisions[0].summary, "mode pipeline");
+
+        screen.tabs[1].chat.main_busy = Some("run".into());
+        assert!(
+            !screen
+                .handle_action_on(
+                    0,
+                    CommandAction::Mode(Some(onerig_core::config::WorkMode::Lead))
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            screen.base.config.run.mode,
+            onerig_core::config::WorkMode::Pipeline
+        );
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("busy: tab 2 works"),
+            "{:?}",
+            screen.tabs[0].chat.lines
+        );
+
+        // A bare `/mode` only reports and is never refused.
+        assert!(
+            !screen
+                .handle_action_on(0, CommandAction::Mode(None))
+                .unwrap()
+        );
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("switch with /mode lead or /mode pipeline"),
+            "{:?}",
+            screen.tabs[0].chat.lines
         );
     }
 

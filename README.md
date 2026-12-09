@@ -37,6 +37,27 @@ onerig run "add retries to the HTTP client"
    never merges, pushes or deletes anything; when the run is done it prints
    the branch name.
 
+### Lead mode in the chat screen
+
+In the chat screen, a message goes by default to one lead agent that decides
+for itself: it answers, reads the repository, or hands a task to a worker
+and waits for it, through onerig's own tools. Each handed-over task is still
+worked in a worktree and reviewed before it is committed. The lead is the
+first lane of `roles.lead` that can lead (today only `claude`); without
+`roles.lead` it is the planner chain. With no such lane, messages go to the
+planner as before.
+
+```toml
+[run]
+mode = "pipeline"        # lead (default) | pipeline: planner, /go, workers
+
+[roles]
+lead = ["plan"]          # optional; the planner chain when absent
+```
+
+`/mode` shows the mode, and `/mode lead` or `/mode pipeline` switches it
+(saved in `config.toml`; `/config undo` puts it back).
+
 When a worker's quota runs out, the task moves to the next worker lane with a
 hand-over: the task, the diff so far, the previous agent's last output and any
 review issues. When no lane is left, the run pauses and `onerig resume`
@@ -105,8 +126,10 @@ worker = ["deepseek", "opencode"]
 ```
 
 `/profile` lists them, `/profile cheap` switches every tab to it, and
-`/profile save <name>` stores the chains in use. `onerig run --profile
-cheap "<goal>"` uses a profile for one run without changing the file.
+`/profile save <name>` stores the chains and the mode in use (a profile's
+optional `mode` and `lead` work as in `[run]` and `[roles]`).
+`onerig run --profile cheap "<goal>"` uses a profile for one run without
+changing the file.
 Before each save onerig keeps the file as it was: `/config history` lists
 the last 20 versions and `/config undo` puts the newest back (run it twice
 to redo).
@@ -253,11 +276,14 @@ onerig undo                in a folder that is not a git repository, put back
 
 Inside interactive chat:
 
-- Type freely to talk with the planner until it proposes a plan.
+- Type freely: in lead mode the lead answers or hands work to the workers; in
+  pipeline mode you talk with the planner until it proposes a plan.
+- `/mode [lead|pipeline]` shows or switches the mode.
 - `/go` approves a waiting plan (or resumes a paused run).
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
-- `/model` opens the harness-first modal picker (`Role -> Harness -> Model`):
+- `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)
+  over planner, reviewer, worker and lead, lead taking only claude:
   Claude thinking depth (`low`..`max` via `Tab`, `ultracode` via `u`),
   Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`), OpenCode
   groups, and ordered fail-over chains. Press `s` in Roles to switch between
@@ -342,12 +368,14 @@ While the chat screen runs, you can follow and steer it from Telegram:
    private chat within five minutes. Your chat is saved in `remote.toml`
    beside the global configuration; a project's own configuration cannot set
    it.
-3. From the phone: plain text goes to the planner; `/go <id>` approves the
+3. From the phone: plain text goes to the lead (the planner in pipeline
+   mode); `/go <id>` approves the
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
    and `/tab <n>` work as on the screen. `/help` lists the commands, `/new`
    `/resume <id>` open a tab, `/model` (`[default|session]`, `/model reset`) and
-   `/profile` change role models or profiles (`/config undo` on the screen
-   reverts default saves), and `/update` asks first, then installs and
+   `/profile` change role models or profiles, `/mode` shows or switches lead
+   and pipeline mode (`/config undo` on the screen reverts default saves),
+   and `/update` asks first, then installs and
    restarts. Choices come as buttons in the bot's chat.
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
@@ -365,7 +393,7 @@ BotFather does the same). Each topic is then one session: start a topic, or
 write a session message under "All Messages", which opens and maps a topic
 ("session N") and a tab on the screen on demand. Global/control commands in
 an unmapped or implicit topic (`/help`, `/status`, `/pair`, `/tab`, bare
-`/resume`, `/profile`, `/update`, `/model`, `/model reset`) answer without
+`/resume`, `/profile`, `/mode`, `/update`, `/model`, `/model reset`) answer without
 opening an empty session tab, while `/new` and `/resume <id>` claim the topic
 directly. Inside a mapped topic, `/model` defaults to `this session`
 (saved independently per topic in `models.toml` even while other tabs work);
