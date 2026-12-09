@@ -1,10 +1,14 @@
 # Status: where the work stands
 
-Last updated 2026-12-09 (v0.2.11). Update this file in the same
+Last updated 2026-12-10 (v0.2.12). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.12 is on crates.io, adding `/mode` to switch between lead
+  and pipeline mode from the chat screen and from Telegram, and lead as a
+  fourth `/model` role on both (claude only); profiles now save the mode
+  (step 51).
 - onerig 0.2.11 is on crates.io (`onerig`, `onerig-core`, and
   `onerig-gateway`), adding lead mode, one agent that decides and delegates
   to workers over a local MCP link (step 46, slice 1), Hermes Agent as a
