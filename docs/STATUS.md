@@ -1,10 +1,17 @@
 # Status: where the work stands
 
-Last updated 2026-12-09 (v0.2.10). Update this file in the same
+Last updated 2026-12-09 (v0.2.11). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.11 is on crates.io (`onerig`, `onerig-core`, and
+  `onerig-gateway`), adding lead mode, one agent that decides and delegates
+  to workers over a local MCP link (step 46, slice 1), Hermes Agent as a
+  worker-only harness (42), bounded hand-overs with a fresh-session fallback
+  on context overflow and the project's lessons for workers (36, 37), the
+  worktree file guard (48), and harness spawns from an absolute path with a
+  run lock that does not use `flock` (49).
 - onerig 0.2.10 is on crates.io (`onerig`, `onerig-core`, and
   `onerig-gateway`), adding harness-first `/model` with per-session overrides
   and deferred implicit Telegram topic routing (step 32), plus session titles
