@@ -117,6 +117,11 @@ impl Tab {
 
     pub(super) fn start_lead_turn(&mut self, text: String) {
         if !self.ensure_lead() {
+            // ensure_lead already said why the link did not open; the message
+            // is still answered, by the plain planner, so it is not lost.
+            self.chat
+                .push_system("lead mode: running the planner for this message");
+            self.start_planner_turn(text, false, None);
             return;
         }
         let Some(tools) = self.lead.as_ref().map(|lead| lead.tools()) else {

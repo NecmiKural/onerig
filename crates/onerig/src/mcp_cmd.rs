@@ -127,7 +127,8 @@ mod tests {
     use std::thread;
 
     fn bound(dir: &Path) -> Listener {
-        Listener::bind(dir, "s1", std::process::id()).unwrap()
+        let data_home = dir.join("data-home");
+        Listener::bind(dir, &data_home, "s1", std::process::id()).unwrap()
     }
 
     /// Binds a link, connects a client, and answers one call with `reply`.

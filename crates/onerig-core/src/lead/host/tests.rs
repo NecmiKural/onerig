@@ -109,7 +109,7 @@ fn tools(dir: &Path) -> std::sync::Arc<LeadTools> {
 #[test]
 fn ask_owner_is_announced_with_its_choices_before_the_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = Listener::bind(dir.path(), "session", std::process::id()).unwrap();
+    let listener = Listener::bind(dir.path(), dir.path(), "session", std::process::id()).unwrap();
     let token = listener.endpoint().token.clone();
     let tools = tools(dir.path());
     let (events_tx, events) = channel();

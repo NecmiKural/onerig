@@ -2,8 +2,11 @@ use super::*;
 use std::sync::mpsc;
 use std::thread;
 
-fn bind(dir: &Path, session: &str) -> Listener {
-    Listener::bind(dir, session, std::process::id()).unwrap()
+#[cfg(unix)]
+use super::bind::{clear_stale_socket, private_socket_dir, socket_path};
+
+fn bind(data_home: &Path, dir: &Path, session: &str) -> Listener {
+    Listener::bind(dir, data_home, session, std::process::id()).unwrap()
 }
 
 /// The screen's half of one call: accept, check the token the way the
@@ -69,8 +72,10 @@ fn the_endpoint_file_round_trips() {
 fn each_bind_makes_a_new_64_hex_token() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let left = bind(first.path(), "left");
-    let right = bind(second.path(), "right");
+    let left_data = tempfile::tempdir().unwrap();
+    let right_data = tempfile::tempdir().unwrap();
+    let left = bind(left_data.path(), first.path(), "left");
+    let right = bind(right_data.path(), second.path(), "right");
 
     for token in [&left.endpoint().token, &right.endpoint().token] {
         assert_eq!(token.len(), 64, "the token is 32 bytes in hex");
@@ -135,7 +140,8 @@ fn token_eq_compares_the_length_and_every_byte() {
 #[test]
 fn a_client_and_a_listener_exchange_one_call() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = bind(dir.path(), "session");
+    let data = tempfile::tempdir().unwrap();
+    let listener = bind(data.path(), dir.path(), "session");
     let token = listener.endpoint().token.clone();
     let (handle, finished) = serve_on_thread(listener, token, serde_json::json!({"tasks": []}));
 
@@ -152,7 +158,8 @@ fn a_client_and_a_listener_exchange_one_call() {
 #[test]
 fn a_tampered_token_is_refused_as_unauthorized() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = bind(dir.path(), "session");
+    let data = tempfile::tempdir().unwrap();
+    let listener = bind(data.path(), dir.path(), "session");
     let token = listener.endpoint().token.clone();
     // The file a client reads now carries the wrong token, like a stale
     // endpoint left behind by an older link.
@@ -174,10 +181,11 @@ fn a_tampered_token_is_refused_as_unauthorized() {
 #[test]
 fn a_live_link_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let live = bind(dir.path(), "session");
+    let data = tempfile::tempdir().unwrap();
+    let live = bind(data.path(), dir.path(), "session");
 
     assert!(matches!(
-        Listener::bind(dir.path(), "session", 1),
+        Listener::bind(dir.path(), data.path(), "session", 1),
         Err(LinkError::InUse { .. })
     ));
     live.close();
@@ -187,12 +195,13 @@ fn a_live_link_is_refused() {
 #[test]
 fn a_dead_socket_file_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
-    let stale = bind(dir.path(), "session");
+    let data = tempfile::tempdir().unwrap();
+    let stale = bind(data.path(), dir.path(), "session");
     let socket = stale.endpoint().path.clone();
     // Dropping a listener leaves the socket file and the endpoint file.
     drop(stale);
 
-    let replaced = bind(dir.path(), "session");
+    let replaced = bind(data.path(), dir.path(), "session");
 
     replaced.close();
     assert!(!socket.exists());
@@ -220,7 +229,8 @@ fn a_socket_others_can_reach_is_refused_before_connecting() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let listener = bind(dir.path(), "session");
+    let data = tempfile::tempdir().unwrap();
+    let listener = bind(data.path(), dir.path(), "session");
     let socket = listener.endpoint().path.clone();
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "the socket must be private right after bind");
@@ -262,8 +272,9 @@ fn bind_makes_the_session_directory_private() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let listener = bind(dir.path(), "session");
+    let listener = bind(data.path(), dir.path(), "session");
 
     let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(
@@ -277,16 +288,18 @@ fn bind_makes_the_session_directory_private() {
 #[test]
 fn a_taken_socket_path_that_is_not_a_socket_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mcp.sock");
+    let data = tempfile::tempdir().unwrap();
+    let path = socket_path(dir.path(), data.path()).unwrap();
     std::fs::write(&path, "not a socket\n").unwrap();
 
-    let error = match Listener::bind(dir.path(), "session", 1) {
+    let error = match Listener::bind(dir.path(), data.path(), "session", 1) {
         Ok(_) => panic!("the path should be refused"),
         Err(error) => error,
     };
 
     assert!(matches!(error, LinkError::Refused { .. }), "{error}");
     assert!(error.to_string().contains("not a socket"), "{error}");
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[cfg(unix)]
@@ -296,9 +309,118 @@ fn a_socket_path_that_cannot_be_inspected_is_an_io_error() {
     // than "not found", which is the stale check's last branch.
     let bad = Path::new("bad\0name");
 
-    let error = bind_transport(bad, "session", 1, "0".repeat(64)).unwrap_err();
+    let error = clear_stale_socket(bad).unwrap_err();
 
     assert!(matches!(error, LinkError::Io { .. }), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deep_session_path_still_binds_a_short_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut session_dir = root.path().to_path_buf();
+    while session_dir.as_os_str().len() < 120 {
+        session_dir = session_dir.join("a-deeply-nested-session-folder");
+    }
+    std::fs::create_dir_all(&session_dir).unwrap();
+    assert!(session_dir.as_os_str().len() > 120);
+
+    let listener = bind(data.path(), &session_dir, "session");
+    let socket = listener.endpoint().path.clone();
+
+    assert!(
+        socket.starts_with(data.path().join("sockets")),
+        "{}",
+        socket.display()
+    );
+    assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+    assert!(socket.to_string_lossy().ends_with(".sock"), "{socket:?}");
+
+    let token = listener.endpoint().token.clone();
+    let (handle, finished) = serve_on_thread(listener, token, serde_json::json!({"ok": true}));
+    let reply = Client::connect(&session_dir)
+        .unwrap()
+        .call("status", &serde_json::json!({}), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(reply, Reply::Ok(serde_json::json!({"ok": true})));
+    finished.recv_timeout(Duration::from_secs(30)).unwrap();
+    handle.join().unwrap();
+
+    assert!(!socket.exists(), "the close removes the socket file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_dir_under_a_file_cannot_be_created() {
+    let base = tempfile::tempdir().unwrap();
+    let file = base.path().join("data");
+    std::fs::write(&file, "not a directory\n").unwrap();
+
+    let error = private_socket_dir(&file.join("sockets")).unwrap_err();
+
+    assert!(matches!(error, LinkError::Io { .. }), "{error}");
+    assert!(error.to_string().contains("cannot create"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_socket_dir_creates_a_0700_directory_and_tightens_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("data").join("sockets");
+    let made = private_socket_dir(&dir).unwrap();
+
+    assert_eq!(made, dir);
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "a fresh directory is private");
+
+    // 0o701 leaves exactly the lowest bit open to others.
+    for loose in [0o755, 0o701] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(loose)).unwrap();
+        assert_eq!(private_socket_dir(&dir).unwrap(), dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "a {loose:o} directory is tightened");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_socket_dir_refuses_a_symlink_and_a_regular_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("sockets");
+    let target = base.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+
+    let error = private_socket_dir(&dir).unwrap_err();
+
+    assert!(error.to_string().contains("not a directory"), "{error}");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "the symlink's target is left alone");
+    std::fs::remove_file(&dir).unwrap();
+
+    std::fs::write(&dir, "not a directory\n").unwrap();
+    let error = private_socket_dir(&dir).unwrap_err();
+    assert!(error.to_string().contains("not a directory"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_paths_differ_per_session_and_repeat_for_one_session() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let left = socket_path(first.path(), data.path()).unwrap();
+    let right = socket_path(second.path(), data.path()).unwrap();
+
+    assert_ne!(left, right);
+    assert_eq!(socket_path(first.path(), data.path()).unwrap(), left);
 }
 
 fn write_tcp_endpoint(dir: &Path, port: u16) {

@@ -57,7 +57,8 @@ fn lead_lanes_skip_off_manual_and_non_leading_lanes() {
 #[test]
 fn ensure_lead_reports_a_link_that_cannot_open() {
     let (_tmp, mut tab) = make_tab(vec![]);
-    let live = Listener::bind(tab.session.path(), "s1", std::process::id()).unwrap();
+    let live =
+        Listener::bind(tab.session.path(), &tab.data_home, "s1", std::process::id()).unwrap();
 
     assert!(!tab.ensure_lead());
     assert!(tab.lead.is_none());
@@ -71,6 +72,42 @@ fn ensure_lead_reports_a_link_that_cannot_open() {
         tab.chat.lines
     );
 
+    live.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_without_a_link_still_runs_the_planner() {
+    let (_tmp, mut tab) = make_tab(vec![json!({
+        "lane": "plan",
+        "session": "ses_1",
+        "outcome": { "type": "done", "text": "planned", "structured": null }
+    })]);
+    let live =
+        Listener::bind(tab.session.path(), &tab.data_home, "s1", std::process::id()).unwrap();
+
+    tab.start_lead_turn("hello".into());
+
+    assert!(
+        tab.chat
+            .lines
+            .iter()
+            .any(|line| line.contains("lead mode: running the planner for this message")),
+        "{:?}",
+        tab.chat.lines
+    );
+    assert!(tab.chat.main_busy.is_some());
+    assert!(
+        tab.transcript.iter().any(|record| matches!(
+            &record.entry,
+            TranscriptEntry::Owner { text, .. } if text == "hello"
+        )),
+        "{:?}",
+        tab.transcript
+    );
+
+    tab.main_thread.take().unwrap().join().unwrap();
+    tab.drain_bg();
     live.close();
 }
 

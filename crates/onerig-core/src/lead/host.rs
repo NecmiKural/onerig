@@ -89,8 +89,13 @@ impl Host {
             tokens,
             queue.clone(),
         ));
-        let listener = Listener::bind(cfg.session_dir, cfg.session_id, std::process::id())
-            .map_err(|error| format!("cannot open the lead link: {error}"))?;
+        let listener = Listener::bind(
+            cfg.session_dir,
+            cfg.data_home,
+            cfg.session_id,
+            std::process::id(),
+        )
+        .map_err(|error| format!("cannot open the lead link: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
             let tools = Arc::clone(&tools);
