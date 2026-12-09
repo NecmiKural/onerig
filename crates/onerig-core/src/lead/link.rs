@@ -5,7 +5,7 @@
 //! The screen owns the [`Listener`]; the harness process owns a [`Client`].
 //! They meet in the session directory, whose `mcp.json` names the transport,
 //! the address and a 32-byte token. On Unix the socket itself lives in
-//! `<data home>/sockets` (made `0700`), named by a hash of the session
+//! `<data home>/onerig/sockets` (made `0700`), named by a hash of the session
 //! directory, so no deep repo path can push it past the length a socket
 //! address allows; the data home is used rather than the temporary directory
 //! because the system may delete an idle socket there. The token is the
@@ -86,7 +86,7 @@ pub enum LinkError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
-    /// A Unix socket in `<data home>/sockets`, named for the session.
+    /// A Unix socket in `<data home>/onerig/sockets`, named for the session.
     Unix,
     /// A TCP port bound to 127.0.0.1, where `std` has no Unix sockets.
     Tcp,
@@ -232,8 +232,8 @@ impl Endpoint {
 
 /// The socket checks a client makes before it connects: a socket, owned by this
 /// user, closed to group and others. The socket's own directory,
-/// `<data home>/sockets`, being `0700` and owned by this user is what makes that
-/// enough.
+/// `<data home>/onerig/sockets`, being `0700` and owned by this user is what
+/// makes that enough.
 #[cfg(unix)]
 fn check_socket(path: &Path) -> Result<(), LinkError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -366,7 +366,7 @@ type ListenerInner = std::net::TcpListener;
 impl Listener {
     /// Binds the link for a session and writes its endpoint file.
     ///
-    /// The socket file goes under `<data home>/sockets`; the session directory
+    /// The socket file goes under `<data home>/onerig/sockets`; the session directory
     /// only holds `mcp.json`.
     ///
     /// A live link for the same session is refused ([`LinkError::InUse`]); one
@@ -379,7 +379,7 @@ impl Listener {
     ) -> Result<Listener, LinkError> {
         // Session directories are made 0755, but this one is still made 0700
         // because `mcp.json` holds the token; the socket's own directory is
-        // `<data home>/sockets`, which `bind_transport` checks.
+        // `<data home>/onerig/sockets`, which `bind_transport` checks.
         crate::config::create_private_dir(session_dir).map_err(|error| {
             io_error(
                 format!("cannot make {} private", session_dir.display()),

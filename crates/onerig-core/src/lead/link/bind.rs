@@ -1,6 +1,6 @@
 //! Binding the screen's side of the link: the Unix socket file in
-//! `<data home>/sockets`, its stale-file check, and the loopback TCP fallback
-//! where `std` has no Unix sockets.
+//! `<data home>/onerig/sockets`, its stale-file check, and the loopback TCP
+//! fallback where `std` has no Unix sockets.
 
 use std::path::{Path, PathBuf};
 
@@ -124,14 +124,14 @@ fn check_own_private_dir(dir: &Path) -> Result<(), LinkError> {
     Ok(())
 }
 
-/// The socket file for a session: a hash of its directory, in `<data
-/// home>/sockets`, because the system may delete an idle socket from the
-/// temporary directory it used to live in.
+/// The socket file for a session: a hash of its directory, in
+/// `<data home>/onerig/sockets`, not the temporary directory, where the
+/// system may delete a socket left idle for days.
 #[cfg(unix)]
 pub(super) fn socket_path(session_dir: &Path, data_home: &Path) -> Result<PathBuf, LinkError> {
     let digest = Sha256::digest(session_dir.as_os_str().as_encoded_bytes());
     let name = super::hex(&digest[..8]);
-    Ok(private_socket_dir(&data_home.join("sockets"))?.join(format!("{name}.sock")))
+    Ok(private_socket_dir(&data_home.join("onerig").join("sockets"))?.join(format!("{name}.sock")))
 }
 
 /// Removes a socket file left by a dead listener. Nothing answered on it (the

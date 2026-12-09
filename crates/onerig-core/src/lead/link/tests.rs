@@ -330,7 +330,7 @@ fn a_deep_session_path_still_binds_a_short_socket() {
     let socket = listener.endpoint().path.clone();
 
     assert!(
-        socket.starts_with(data.path().join("sockets")),
+        socket.starts_with(data.path().join("onerig").join("sockets")),
         "{}",
         socket.display()
     );

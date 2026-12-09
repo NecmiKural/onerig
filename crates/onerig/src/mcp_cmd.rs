@@ -126,6 +126,17 @@ mod tests {
     use std::io::Cursor;
     use std::thread;
 
+    /// The link's socket goes under the data home, and a socket path must fit
+    /// in about 100 bytes: macOS's own temporary directory is too deep.
+    fn short_tempdir() -> tempfile::TempDir {
+        if cfg!(unix) {
+            tempfile::tempdir_in("/tmp")
+        } else {
+            tempfile::tempdir()
+        }
+        .unwrap()
+    }
+
     fn bound(dir: &Path) -> Listener {
         let data_home = dir.join("data-home");
         Listener::bind(dir, &data_home, "s1", std::process::id()).unwrap()
@@ -153,7 +164,7 @@ mod tests {
 
     #[test]
     fn session_ids_and_absolute_paths_resolve_or_explain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         let absolute = dir.path().to_str().unwrap();
         assert_eq!(session_dir(absolute).unwrap(), dir.path());
 
@@ -171,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_session_lives_below_the_repositorys_sessions_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         let session = sessions_root(dir.path()).join("s1");
         std::fs::create_dir_all(&session).unwrap();
 
@@ -185,7 +196,7 @@ mod tests {
     fn command_reports_a_bad_session_and_a_missing_link() {
         assert_eq!(command(""), ExitCode::from(2));
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         let absolute = dir.path().to_str().unwrap();
         // The folder exists, but no screen has written an endpoint into it.
         assert_eq!(command(absolute), ExitCode::from(2));
@@ -193,7 +204,7 @@ mod tests {
 
     #[test]
     fn serve_runs_the_stdio_loop_and_reports_a_write_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         let listener = bound(dir.path());
         let client = Client::connect(dir.path()).unwrap();
         assert!(connect(dir.path().to_str().unwrap()).is_ok());
@@ -232,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_link_call_returns_the_reply_or_the_error_word() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         assert_eq!(
             call_once(dir.path(), Ok(json!({"tasks": []})), json!({"seconds": 1})),
             Ok(json!({"tasks": []}))
@@ -245,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_link_call_on_a_dead_endpoint_says_the_screen_is_gone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_tempdir();
         let listener = bound(dir.path());
         let client = Client::connect(dir.path()).unwrap();
         // Dropping the listener leaves the endpoint file behind, so the client

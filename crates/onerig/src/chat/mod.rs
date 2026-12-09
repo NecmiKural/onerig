@@ -1310,6 +1310,11 @@ pub(super) mod test_support {
     }
 
     pub(super) fn fixture(steps: Vec<serde_json::Value>) -> Fixture {
+        // The lead link's socket goes under the data home, and a socket path must
+        // fit in about 100 bytes: macOS's own temporary directory is too deep.
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
         let tmp = tempfile::tempdir().unwrap();
         let root = onerig_core::worktree::canonical(tmp.path()).unwrap();
         let repo = root.join("repo");
