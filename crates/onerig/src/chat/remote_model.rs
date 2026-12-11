@@ -8,7 +8,8 @@ use onerig_core::catalog::{
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
-use super::picker::{ModelScope, initial_effort, lane_summary, listed_models, role_chain_summary};
+use super::models::listed_models;
+use super::picker::{ModelScope, initial_effort, lane_summary, role_chain_summary};
 use super::state::CommandAction;
 use super::tabs::Screen;
 use crate::remote::{RemoteModelCmd, RemoteModelScope};
@@ -648,7 +649,15 @@ impl Screen {
 
     fn listed_remote_models(&self, index: usize, provider: ProviderId) -> Vec<(String, String)> {
         let tab = &self.tabs[index];
-        listed_models(provider, &tab.chat.agy_models, &tab.chat.opencode_models)
+        // OpenAI and DeepSeek lists come from `fetch_codex_models` and
+        // `fetch_deepseek_models`; the phone does not gather them yet.
+        listed_models(
+            provider,
+            &tab.chat.agy_models,
+            &tab.chat.opencode_models,
+            &[],
+            &[],
+        )
     }
 
     fn remote_missing_model(

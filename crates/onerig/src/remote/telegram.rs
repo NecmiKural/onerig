@@ -123,7 +123,7 @@ impl UreqBot {
 
 /// The HTTP settings: platform certificates, 30 seconds per call, and an
 /// error reply returned as a response so `read_response` sees its body.
-fn agent_config() -> ureq::config::Config {
+pub(crate) fn agent_config() -> ureq::config::Config {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();

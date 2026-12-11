@@ -5,6 +5,7 @@ mod config_cmd;
 pub mod format;
 mod lead_mode;
 mod memory_cmd;
+pub mod models;
 pub mod picker;
 mod remote;
 mod remote_model;
@@ -35,7 +36,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::chat::format::{LogFormatter, pause_reason_word};
-use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
+use crate::chat::models::{fetch_agy_models, fetch_opencode_models};
 use crate::chat::state::{Chat, CommandAction};
 use crate::chat::tabs::Screen;
 use crate::lanes::{Lanes, vendor_terms_warning};
