@@ -1,29 +1,55 @@
 //! Live model lists for the `/model` picker: each harness CLI's own listing,
 //! OpenAI's Codex catalog and DeepSeek's `/models` reply.
 
+use std::collections::BTreeMap;
+
 use onerig_core::adapter::{agy, codex, opencode};
 use onerig_core::catalog::{ProviderId, default_models};
+use onerig_core::config::HarnessKind;
 use serde_json::Value;
+
+/// Each provider's fetched `(id, label)` list, keyed by the provider whose
+/// list it is (see `list_key`).
+pub(crate) type ModelLists = BTreeMap<ProviderId, Vec<(String, String)>>;
+
+/// A function that fetches one provider's list, given the harness binary.
+pub(crate) type ModelFetch = fn(&str) -> Vec<(String, String)>;
+
+/// The providers whose lists are fetched live. Agy handover shares Agy's list
+/// and Claude's CLI has no model list, so neither is here.
+pub(crate) const FETCHED_PROVIDERS: [ProviderId; 4] = [
+    ProviderId::AgyDirect,
+    ProviderId::OpenCode,
+    ProviderId::CodexOpenai,
+    ProviderId::CodexDeepseek,
+];
+
+/// The provider whose fetched list `provider` shows.
+pub(crate) fn list_key(provider: ProviderId) -> ProviderId {
+    match provider {
+        ProviderId::AgyHandover => ProviderId::AgyDirect,
+        other => other,
+    }
+}
+
+/// The harness whose binary fetches `provider`'s list, and the fetch itself;
+/// none for a provider without a live list.
+pub(crate) fn model_fetcher(provider: ProviderId) -> Option<(HarnessKind, ModelFetch)> {
+    match list_key(provider) {
+        ProviderId::AgyDirect => Some((HarnessKind::Agy, fetch_agy_models as ModelFetch)),
+        ProviderId::OpenCode => Some((HarnessKind::OpenCode, fetch_opencode_models)),
+        ProviderId::CodexOpenai => Some((HarnessKind::Codex, fetch_codex_models)),
+        ProviderId::CodexDeepseek => Some((HarnessKind::Codex, fetch_deepseek_models)),
+        _ => None,
+    }
+}
 
 /// The models a provider offers: its fetched list when that is not empty, else
 /// the catalog's defaults. Agy and OpenCode list their models from the CLI,
 /// OpenAI from Codex's catalog and DeepSeek from its API.
-pub(crate) fn listed_models(
-    provider: ProviderId,
-    agy_models: &[(String, String)],
-    opencode_models: &[(String, String)],
-    codex_models: &[(String, String)],
-    deepseek_models: &[(String, String)],
-) -> Vec<(String, String)> {
-    let fetched = match provider {
-        ProviderId::AgyDirect | ProviderId::AgyHandover => agy_models,
-        ProviderId::OpenCode => opencode_models,
-        ProviderId::CodexOpenai => codex_models,
-        ProviderId::CodexDeepseek => deepseek_models,
-        ProviderId::Claude => &[],
-    };
-    if !fetched.is_empty() {
-        return fetched.to_vec();
+pub(crate) fn listed_models(provider: ProviderId, lists: &ModelLists) -> Vec<(String, String)> {
+    if let Some(fetched) = lists.get(&list_key(provider)).filter(|list| !list.is_empty()) {
+        return fetched.clone();
     }
     default_models(provider)
         .iter()
@@ -72,14 +98,12 @@ pub fn fetch_opencode_models(bin: &str) -> Vec<(String, String)> {
 
 /// Fetches the models the signed-in account can pick from `codex debug
 /// models`; it never starts a model turn.
-#[allow(dead_code)] // `listed_models` receives this list as data
 pub fn fetch_codex_models(bin: &str) -> Vec<(String, String)> {
     fetch_cli_models(bin, &["debug", "models"], None, codex::parse_models)
 }
 
 /// Parses DeepSeek's OpenAI-style `GET /models` reply into `(id, name)` pairs,
 /// in reply order. Anything that is not such a reply is empty.
-#[allow(dead_code)] // reached through `fetch_deepseek_models`
 pub(crate) fn parse_deepseek_models(body: &str) -> Vec<(String, String)> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
@@ -101,7 +125,6 @@ pub(crate) fn parse_deepseek_models(body: &str) -> Vec<(String, String)> {
 
 /// Fetches DeepSeek's model list with the key in `DEEPSEEK_API_KEY`; without a
 /// key, or on any API or reply error, the list is empty.
-#[allow(dead_code)] // `listed_models` receives this list as data
 pub fn fetch_deepseek_models(_bin: &str) -> Vec<(String, String)> {
     let Ok(key) = std::env::var("DEEPSEEK_API_KEY") else {
         return Vec::new();
@@ -138,61 +161,76 @@ mod tests {
             .collect()
     }
 
+    fn one(id: &str, label: &str) -> Vec<(String, String)> {
+        vec![(id.to_string(), label.to_string())]
+    }
+
     #[test]
     fn listed_models_prefers_the_fetched_lists_for_each_provider() {
-        let agy = vec![(
-            "gemini-4-carbon-high".to_string(),
-            "gemini-4-carbon-high".to_string(),
-        )];
-        let opencode = vec![("kimi".to_string(), "opencode-go/kimi-k3.1-pro".to_string())];
-        let codex = vec![("gpt-6.2-sol".to_string(), "GPT-6.2 Sol".to_string())];
-        let deepseek = vec![(
-            "deepseek-flash".to_string(),
-            "DeepSeek-V4.1-Flash".to_string(),
-        )];
+        let agy = one("gemini-4-carbon-high", "gemini-4-carbon-high");
+        let opencode = one("kimi", "opencode-go/kimi-k3.1-pro");
+        let codex = one("gpt-6.2-sol", "GPT-6.2 Sol");
+        let deepseek = one("deepseek-flash", "DeepSeek-V4.1-Flash");
+        let lists = ModelLists::from([
+            (ProviderId::AgyDirect, agy.clone()),
+            (ProviderId::OpenCode, opencode.clone()),
+            (ProviderId::CodexOpenai, codex.clone()),
+            (ProviderId::CodexDeepseek, deepseek.clone()),
+        ]);
 
+        assert_eq!(listed_models(ProviderId::AgyDirect, &lists), agy);
+        assert_eq!(listed_models(ProviderId::AgyHandover, &lists), agy);
+        assert_eq!(listed_models(ProviderId::OpenCode, &lists), opencode);
+        assert_eq!(listed_models(ProviderId::CodexOpenai, &lists), codex);
+        assert_eq!(listed_models(ProviderId::CodexDeepseek, &lists), deepseek);
         assert_eq!(
-            listed_models(ProviderId::AgyDirect, &agy, &opencode, &codex, &deepseek),
-            agy
-        );
-        assert_eq!(
-            listed_models(ProviderId::AgyHandover, &agy, &opencode, &codex, &deepseek),
-            agy
-        );
-        assert_eq!(
-            listed_models(ProviderId::OpenCode, &agy, &opencode, &codex, &deepseek),
-            opencode
-        );
-        assert_eq!(
-            listed_models(ProviderId::CodexOpenai, &agy, &opencode, &codex, &deepseek),
-            codex
-        );
-        assert_eq!(
-            listed_models(
-                ProviderId::CodexDeepseek,
-                &agy,
-                &opencode,
-                &codex,
-                &deepseek
-            ),
-            deepseek
-        );
-        assert_eq!(
-            listed_models(ProviderId::OpenCode, &[], &[], &[], &[]),
-            defaults(ProviderId::OpenCode)
-        );
-        assert_eq!(
-            listed_models(ProviderId::CodexOpenai, &[], &[], &[], &[]),
-            defaults(ProviderId::CodexOpenai)
-        );
-        assert_eq!(
-            listed_models(ProviderId::CodexDeepseek, &[], &[], &[], &[]),
-            defaults(ProviderId::CodexDeepseek)
-        );
-        assert_eq!(
-            listed_models(ProviderId::Claude, &agy, &opencode, &codex, &deepseek),
+            listed_models(ProviderId::Claude, &lists),
             defaults(ProviderId::Claude)
         );
+    }
+
+    #[test]
+    fn listed_models_falls_back_to_the_defaults_when_nothing_was_fetched() {
+        let empty = ModelLists::from([(ProviderId::OpenCode, Vec::new())]);
+        for provider in FETCHED_PROVIDERS {
+            assert_eq!(listed_models(provider, &empty), defaults(provider));
+        }
+        assert_eq!(
+            listed_models(ProviderId::AgyHandover, &ModelLists::new()),
+            defaults(ProviderId::AgyHandover)
+        );
+    }
+
+    #[test]
+    fn list_key_shares_agy_s_list_with_the_handover_provider_only() {
+        assert_eq!(list_key(ProviderId::AgyHandover), ProviderId::AgyDirect);
+        for provider in FETCHED_PROVIDERS {
+            assert_eq!(list_key(provider), provider);
+        }
+        assert_eq!(list_key(ProviderId::Claude), ProviderId::Claude);
+    }
+
+    #[test]
+    fn model_fetcher_runs_each_list_with_its_own_harness() {
+        let fetcher = |provider| model_fetcher(provider).map(|(kind, fetch)| (kind, fetch as usize));
+        assert_eq!(
+            fetcher(ProviderId::AgyDirect),
+            Some((HarnessKind::Agy, fetch_agy_models as ModelFetch as usize))
+        );
+        assert_eq!(fetcher(ProviderId::AgyHandover), fetcher(ProviderId::AgyDirect));
+        assert_eq!(
+            fetcher(ProviderId::OpenCode),
+            Some((HarnessKind::OpenCode, fetch_opencode_models as ModelFetch as usize))
+        );
+        assert_eq!(
+            fetcher(ProviderId::CodexOpenai),
+            Some((HarnessKind::Codex, fetch_codex_models as ModelFetch as usize))
+        );
+        assert_eq!(
+            fetcher(ProviderId::CodexDeepseek),
+            Some((HarnessKind::Codex, fetch_deepseek_models as ModelFetch as usize))
+        );
+        assert_eq!(fetcher(ProviderId::Claude), None);
     }
 
     #[test]
