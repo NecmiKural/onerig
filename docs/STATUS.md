@@ -1,9 +1,9 @@
 # Status: where the work stands
 
-Last updated 2026-12-13 (after v0.2.12). Update this file in the same
+Last updated 2026-12-13 (v0.2.13). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
-## Unreleased
+## In 0.2.13 (released 2026-12-13)
 
 - The lead can now be a `codex` or `opencode` lane as well as `claude`
   (step 46, slice 4 of `docs/designs/lead/design_draft.md`). `/model` on
@@ -79,6 +79,11 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.13 is on crates.io, adding live model lists for every
+  provider in `/model`, codex and opencode as lead lanes (step 46, slice 4),
+  the web village that shows each session's agents and what they are doing,
+  and Telegram replies that stay in their topics, forward lead questions
+  and report failed or stopped turns (details in the section above).
 - onerig 0.2.12 is on crates.io, adding `/mode` to switch between lead
   and pipeline mode from the chat screen and from Telegram, and lead as a
   fourth `/model` role on both (claude only); profiles now save the mode
