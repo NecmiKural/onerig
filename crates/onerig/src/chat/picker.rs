@@ -138,7 +138,86 @@ impl ModelPicker {
     }
 
     pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
-        self.models.insert(list_key(provider), models);
+        let key = list_key(provider);
+        let row = self.highlighted_row(key);
+        self.models.insert(key, models);
+        if let Some(row) = row {
+            self.reselect(row);
+        }
+    }
+
+    /// The row under the highlight, when `key` feeds the list this step shows:
+    /// the model id, or the OpenCode group name. The inner `None` is the
+    /// `[Custom model...]` row.
+    fn highlighted_row(&self, key: ProviderId) -> Option<Option<String>> {
+        match &self.step {
+            Step::ChooseModel {
+                provider,
+                group,
+                selected,
+                ..
+            } if list_key(*provider) == key => {
+                let rows = self.listed_group_models(*provider, group.as_deref());
+                Some(rows.get(*selected).map(|(id, _)| id.clone()))
+            }
+            Step::ChooseGroup {
+                harness: HarnessChoice::OpenCode,
+                selected,
+                ..
+            } if key == ProviderId::OpenCode => {
+                let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
+                Some(groups.get(*selected).cloned())
+            }
+            _ => None,
+        }
+    }
+
+    /// Moves the highlight back onto `row` in the current step's new list: its
+    /// position when found, row 0 when it is gone, or the `[Custom model...]`
+    /// row (the list length) for `None`.
+    fn reselect(&mut self, row: Option<String>) {
+        match self.step.clone() {
+            Step::ChooseModel {
+                target,
+                provider,
+                group,
+                effort,
+                ultracode,
+                custom,
+                ..
+            } => {
+                let models = self.listed_group_models(provider, group.as_deref());
+                let selected = row.map_or(models.len(), |id| {
+                    models
+                        .iter()
+                        .position(|(known, _)| *known == id)
+                        .unwrap_or(0)
+                });
+                self.step = Step::ChooseModel {
+                    target,
+                    provider,
+                    group,
+                    effort,
+                    ultracode,
+                    selected,
+                    custom,
+                };
+            }
+            Step::ChooseGroup {
+                target, harness, ..
+            } => {
+                let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
+                let selected = row.map_or(groups.len(), |name| {
+                    groups.iter().position(|known| *known == name).unwrap_or(0)
+                });
+                self.step = Step::ChooseGroup {
+                    target,
+                    harness,
+                    selected,
+                };
+            }
+            _ => {}
+        }
     }
 
     pub fn sync_config(&mut self, config: Config) {
@@ -1348,10 +1427,45 @@ pub(crate) fn initial_effort(current: Option<&Lane>) -> (Effort, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onerig_core::catalog::default_models;
     use onerig_core::config::{CodexProvider, EXAMPLE, parse};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn selected_text(picker: &ModelPicker) -> String {
+        picker
+            .view()
+            .lines
+            .into_iter()
+            .find(|line| line.selected)
+            .expect("a selected line")
+            .text
+    }
+
+    fn openai_model_picker() -> ModelPicker {
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        picker.handle_key(key(KeyCode::Enter)); // planner chain
+        picker.handle_key(key(KeyCode::Enter)); // edit lane 0 -> harness
+        picker.handle_key(key(KeyCode::Down)); // Codex
+        picker.handle_key(key(KeyCode::Enter)); // provider step, OpenAI selected
+        picker.handle_key(key(KeyCode::Enter)); // OpenAI model list
+        picker
+    }
+
+    fn opencode_group_picker(models: Vec<(String, String)>) -> ModelPicker {
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        picker.set_models(ProviderId::OpenCode, models);
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // worker chain
+        picker.handle_key(key(KeyCode::Char('a'))); // add worker lane
+        for _ in 0..3 {
+            picker.handle_key(key(KeyCode::Down)); // OpenCode
+        }
+        picker.handle_key(key(KeyCode::Enter)); // group step
+        picker
     }
 
     #[test]
@@ -1933,5 +2047,131 @@ mod tests {
         empty.handle_key(key(KeyCode::Enter));
         empty.handle_key(key(KeyCode::Enter));
         assert_eq!(empty.view().lines.len(), 4);
+    }
+
+    #[test]
+    fn a_live_list_keeps_the_highlighted_model() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down)); // second model
+        let model = default_models(ProviderId::CodexOpenai)[1];
+        assert!(selected_text(&picker).contains(model));
+
+        picker.set_models(
+            ProviderId::CodexOpenai,
+            vec![
+                ("new-a".into(), "new-a".into()),
+                ("new-b".into(), "new-b".into()),
+                (model.into(), model.into()),
+            ],
+        );
+        assert!(selected_text(&picker).contains(model));
+
+        let PickerAction::Apply {
+            config: updated, ..
+        } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        assert_eq!(
+            updated.lanes[&updated.roles.planner[0]].model.as_deref(),
+            Some(model)
+        );
+    }
+
+    #[test]
+    fn a_live_list_keeps_the_custom_row() {
+        let mut picker = openai_model_picker();
+        for _ in 0..default_models(ProviderId::CodexOpenai).len() {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(selected_text(&picker), "[Custom model...]");
+
+        picker.set_models(
+            ProviderId::CodexOpenai,
+            (0..10)
+                .map(|i| (format!("live-{i}"), format!("Live {i}")))
+                .collect(),
+        );
+        assert_eq!(selected_text(&picker), "[Custom model...]");
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(matches!(
+            picker.step,
+            Step::ChooseModel {
+                custom: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_model_missing_from_the_live_list_moves_the_highlight_to_the_top() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down));
+        picker.set_models(
+            ProviderId::CodexOpenai,
+            vec![("only".into(), "Only".into())],
+        );
+
+        assert!(picker.view().lines[0].selected);
+        assert!(!picker.view().lines[1].selected);
+    }
+
+    #[test]
+    fn another_providers_list_leaves_the_highlight_alone() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down));
+        let before = selected_text(&picker);
+
+        picker.set_models(
+            ProviderId::CodexDeepseek,
+            vec![("deepseek-flash".into(), "DeepSeek".into())],
+        );
+        assert_eq!(selected_text(&picker), before);
+    }
+
+    #[test]
+    fn a_live_opencode_list_keeps_the_highlighted_group() {
+        let mut picker = opencode_group_picker(vec![
+            ("opencode-go/a".into(), "opencode-go/a".into()),
+            ("zen/b".into(), "zen/b".into()),
+        ]);
+        assert!(picker.view().title.contains("OpenCode — Group"));
+
+        picker.handle_key(key(KeyCode::Down)); // zen
+        assert_eq!(selected_text(&picker), "zen");
+        picker.set_models(
+            ProviderId::OpenCode,
+            vec![
+                ("aaa/c".into(), "aaa/c".into()),
+                ("opencode-go/a".into(), "opencode-go/a".into()),
+                ("zen/b".into(), "zen/b".into()),
+            ],
+        );
+        assert_eq!(selected_text(&picker), "zen");
+
+        picker.handle_key(key(KeyCode::Down)); // [Custom model...]
+        assert_eq!(selected_text(&picker), "[Custom model...]");
+        picker.set_models(
+            ProviderId::OpenCode,
+            vec![
+                ("aaa/c".into(), "aaa/c".into()),
+                ("opencode-go/a".into(), "opencode-go/a".into()),
+                ("zen/b".into(), "zen/b".into()),
+                ("zzz/d".into(), "zzz/d".into()),
+            ],
+        );
+        assert_eq!(selected_text(&picker), "[Custom model...]");
+
+        // A group that disappears from the list moves the highlight to row 0.
+        let mut gone = opencode_group_picker(vec![
+            ("opencode-go/a".into(), "opencode-go/a".into()),
+            ("zen/b".into(), "zen/b".into()),
+        ]);
+        gone.handle_key(key(KeyCode::Down)); // zen
+        gone.set_models(
+            ProviderId::OpenCode,
+            vec![("other/c".into(), "other/c".into())],
+        );
+        assert_eq!(selected_text(&gone), "other");
     }
 }
