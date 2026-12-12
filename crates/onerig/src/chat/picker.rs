@@ -1,15 +1,16 @@
 //! Pure `/model` modal picker state machine for selecting roles, providers,
 //! models, effort, and the ordered worker fail-over chain.
 
-use onerig_core::adapter::{agy, opencode};
 use onerig_core::catalog::{
     ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot, add_chain_lane,
-    any_agy_risk_accepted, available_harnesses, default_models, harness_choice_of,
-    harness_fits_role, move_chain_lane, opencode_groups, opencode_models_in_group, provider_of,
-    remove_chain_lane, role_lanes, set_chain_lane,
+    any_agy_risk_accepted, available_harnesses, harness_choice_of, harness_fits_role,
+    move_chain_lane, opencode_groups, opencode_models_in_group, provider_of, remove_chain_lane,
+    role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::chat::models::{ModelLists, list_key, listed_models};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerLine {
@@ -93,31 +94,25 @@ pub struct ModelPicker {
     has_session_override: bool,
     can_edit_default: bool,
     installed: Option<Vec<HarnessKind>>,
-    agy_models: Vec<(String, String)>,
-    opencode_models: Vec<(String, String)>,
+    models: ModelLists,
     step: Step,
 }
 
 impl ModelPicker {
     #[cfg(test)]
-    pub fn new(config: Config, agy_models: Vec<(String, String)>) -> ModelPicker {
-        Self::with_context(
-            config.clone(),
-            config,
-            agy_models,
-            Vec::new(),
-            false,
-            true,
-            None,
-        )
+    pub fn new(config: Config, agy: Vec<(String, String)>) -> ModelPicker {
+        let models = if agy.is_empty() {
+            ModelLists::new()
+        } else {
+            ModelLists::from([(ProviderId::AgyDirect, agy)])
+        };
+        Self::with_context(config.clone(), config, models, false, true, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn with_context(
         default_config: Config,
         session_config: Config,
-        agy_models: Vec<(String, String)>,
-        opencode_models: Vec<(String, String)>,
+        models: ModelLists,
         has_session_override: bool,
         can_edit_default: bool,
         installed: Option<Vec<HarnessKind>>,
@@ -134,8 +129,7 @@ impl ModelPicker {
             has_session_override,
             can_edit_default,
             installed,
-            agy_models,
-            opencode_models,
+            models,
             step: Step::Roles {
                 selected: 0,
                 notice: None,
@@ -143,12 +137,8 @@ impl ModelPicker {
         }
     }
 
-    pub fn set_harness_models(&mut self, kind: HarnessKind, models: Vec<(String, String)>) {
-        match kind {
-            HarnessKind::Agy => self.agy_models = models,
-            HarnessKind::OpenCode => self.opencode_models = models,
-            _ => {}
-        }
+    pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
+        self.models.insert(list_key(provider), models);
     }
 
     pub fn sync_config(&mut self, config: Config) {
@@ -938,7 +928,7 @@ impl ModelPicker {
     }
 
     fn models_for(&self, provider: ProviderId) -> Vec<(String, String)> {
-        listed_models(provider, &self.agy_models, &self.opencode_models)
+        listed_models(provider, &self.models)
     }
 
     fn listed_group_models(
@@ -1355,62 +1345,6 @@ pub(crate) fn initial_effort(current: Option<&Lane>) -> (Effort, bool) {
     }
 }
 
-/// The models a provider offers: its fetched list when that is not empty,
-/// else the catalog's defaults. Only Agy and OpenCode have fetched lists.
-pub(crate) fn listed_models(
-    provider: ProviderId,
-    agy: &[(String, String)],
-    opencode: &[(String, String)],
-) -> Vec<(String, String)> {
-    if matches!(provider, ProviderId::AgyDirect | ProviderId::AgyHandover) && !agy.is_empty() {
-        return agy.to_vec();
-    }
-    if provider == ProviderId::OpenCode && !opencode.is_empty() {
-        return opencode.to_vec();
-    }
-    default_models(provider)
-        .iter()
-        .map(|model| ((*model).to_string(), (*model).to_string()))
-        .collect()
-}
-
-fn fetch_cli_models(
-    bin: &str,
-    extra_env: Option<(&str, &str)>,
-    parse: fn(&[String]) -> Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("models");
-    if let Some((k, v)) = extra_env {
-        cmd.env(k, v);
-    }
-    let Ok(output) = cmd.output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect();
-    parse(&lines)
-}
-
-/// Fetches live models from `agy models` (never starts a model turn).
-pub fn fetch_agy_models(bin: &str) -> Vec<(String, String)> {
-    fetch_cli_models(
-        bin,
-        Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
-        agy::parse_models,
-    )
-}
-
-/// Fetches live models from `opencode models` (never starts a model turn).
-pub fn fetch_opencode_models(bin: &str) -> Vec<(String, String)> {
-    fetch_cli_models(bin, None, opencode::parse_models)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,37 +1443,6 @@ mod tests {
     }
 
     #[test]
-    fn listed_models_prefers_the_fetched_lists_for_agy_and_opencode_only() {
-        let agy = vec![(
-            "gemini-4-carbon-high".to_string(),
-            "gemini-4-carbon-high".to_string(),
-        )];
-        let opencode = vec![("kimi".to_string(), "opencode-go/kimi-k3.1-pro".to_string())];
-
-        assert_eq!(listed_models(ProviderId::AgyDirect, &agy, &opencode), agy);
-        assert_eq!(listed_models(ProviderId::AgyHandover, &agy, &opencode), agy);
-        assert_eq!(
-            listed_models(ProviderId::OpenCode, &agy, &opencode),
-            opencode
-        );
-        assert_eq!(
-            listed_models(ProviderId::OpenCode, &[], &[]),
-            defaults(ProviderId::OpenCode)
-        );
-        assert_eq!(
-            listed_models(ProviderId::Claude, &agy, &opencode),
-            defaults(ProviderId::Claude)
-        );
-    }
-
-    fn defaults(provider: ProviderId) -> Vec<(String, String)> {
-        default_models(provider)
-            .iter()
-            .map(|model| ((*model).to_string(), (*model).to_string()))
-            .collect()
-    }
-
-    #[test]
     fn a_gateway_codex_lane_is_labelled_gateway() {
         let cfg = parse(
             "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"pool\"]\n\n\
@@ -1604,7 +1507,7 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, Vec::new());
 
-        // Enter Planner chain, Enter index 0 -> ChooseHarness (Claude=0) -> Down Codex (1) -> ChooseGroup (OpenAI=0) -> gpt-5.4 (0).
+        // Enter Planner chain, Enter index 0 -> ChooseHarness (Claude=0) -> Down Codex (1) -> ChooseGroup (OpenAI=0) -> gpt-6.2-sol (0).
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
         assert!(picker.view().title.contains("Planner Fail-Over"));
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
@@ -1630,7 +1533,7 @@ mod tests {
         );
         assert_eq!(
             updated.lanes[&updated.roles.planner[0]].model.as_deref(),
-            Some("gpt-5.4")
+            Some("gpt-6.2-sol")
         );
 
         // Add backup DeepSeek planner lane in the planner chain.
@@ -1891,8 +1794,8 @@ mod tests {
 
         // OpenCode harness -> dynamic group -> model -> lane summary.
         let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
-        oc.set_harness_models(
-            HarnessKind::OpenCode,
+        oc.set_models(
+            ProviderId::OpenCode,
             vec![("opencode-go/kimi-k3".into(), "opencode-go/kimi-k3".into())],
         );
         oc.handle_key(key(KeyCode::Down));
@@ -1948,8 +1851,7 @@ mod tests {
         let mut picker = ModelPicker::with_context(
             cfg.clone(),
             cfg,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             true,
             Some(vec![HarnessKind::Claude]),
@@ -1997,8 +1899,7 @@ mod tests {
         let mut picker = ModelPicker::with_context(
             cfg.clone(),
             cfg,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             false,
             Some(vec![HarnessKind::Claude]),
@@ -2024,8 +1925,7 @@ mod tests {
         let mut empty = ModelPicker::with_context(
             fake.clone(),
             fake,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             true,
             Some(Vec::new()),

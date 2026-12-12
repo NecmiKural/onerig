@@ -387,6 +387,37 @@ fn prompt_for_job(provider: CodexProvider, job: &Job) -> String {
     prompt
 }
 
+/// Parses `codex debug models` stdout lines into `(slug, display_name)`
+/// pairs, in priority order: a JSON object `{"models":[...]}` spread over
+/// lines, keeping only the models the picker may list.
+pub fn parse_models(stdout: &[String]) -> Vec<(String, String)> {
+    let Ok(value) = serde_json::from_str::<Value>(&stdout.join("\n")) else {
+        return Vec::new();
+    };
+    let Some(models) = value["models"].as_array() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(Option<i64>, (String, String))> = models
+        .iter()
+        .filter(|model| model["visibility"].as_str() == Some("list"))
+        .filter_map(|model| {
+            let slug = model["slug"].as_str().filter(|slug| !slug.is_empty())?;
+            let name = model["display_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(slug);
+            Some((
+                model["priority"].as_i64(),
+                (slug.to_string(), name.to_string()),
+            ))
+        })
+        .collect();
+    // A stable sort keeps the catalog's order for equal priorities, and an
+    // entry without a priority goes after every entry that has one.
+    entries.sort_by_key(|(priority, _)| priority.map_or((true, 0), |value| (false, value)));
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
 /// `codex-cli 0.171.0` to `(0, 171)`.
 fn parse_version(line: &str) -> Option<(u64, u64)> {
     let version = line.split_whitespace().last()?;
@@ -1019,6 +1050,76 @@ mod tests {
 
         assert_eq!(spawns[2].args, expected);
         assert_eq!(codex().quota_spawn(), None);
+    }
+
+    fn model_lines(value: Value) -> Vec<String> {
+        value.to_string().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn parse_models_keeps_only_entries_the_picker_lists() {
+        let lines = model_lines(json!({ "models": [
+            { "slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list", "priority": 1 },
+            { "slug": "gpt-hidden", "display_name": "Hidden", "visibility": "hide", "priority": 0 },
+            { "slug": "", "display_name": "No Slug", "visibility": "list", "priority": 2 },
+            { "slug": "gpt-6-sol", "display_name": "GPT-6 Sol", "visibility": "list", "priority": 3 }
+        ] }));
+
+        assert_eq!(
+            parse_models(&lines),
+            [
+                ("gpt-6.2-sol".to_string(), "GPT-6.2 Sol".to_string()),
+                ("gpt-6-sol".to_string(), "GPT-6 Sol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_models_orders_by_integer_priority_and_puts_missing_on_last() {
+        let lines = model_lines(json!({ "models": [
+            { "slug": "third", "visibility": "list", "priority": 30 },
+            { "slug": "no-priority", "visibility": "list" },
+            { "slug": "first", "visibility": "list", "priority": 10 },
+            { "slug": "second-a", "visibility": "list", "priority": 20 },
+            { "slug": "second-b", "visibility": "list", "priority": 20 }
+        ] }));
+
+        assert_eq!(
+            parse_models(&lines),
+            [
+                ("first".to_string(), "first".to_string()),
+                ("second-a".to_string(), "second-a".to_string()),
+                ("second-b".to_string(), "second-b".to_string()),
+                ("third".to_string(), "third".to_string()),
+                ("no-priority".to_string(), "no-priority".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_models_uses_the_slug_when_the_display_name_is_missing() {
+        let lines = model_lines(json!({ "models": [
+            { "slug": "gpt-6-sol", "visibility": "list", "priority": 1 },
+            { "slug": "gpt-6-luna", "display_name": "", "visibility": "list", "priority": 2 }
+        ] }));
+
+        assert_eq!(
+            parse_models(&lines),
+            [
+                ("gpt-6-sol".to_string(), "gpt-6-sol".to_string()),
+                ("gpt-6-luna".to_string(), "gpt-6-luna".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_models_reads_garbage_and_empty_output_as_no_models() {
+        assert_eq!(parse_models(&["not json".to_string()]), Vec::new());
+        assert_eq!(parse_models(&[]), Vec::new());
+        assert_eq!(
+            parse_models(&model_lines(json!({ "error": { "message": "no" } }))),
+            Vec::new()
+        );
     }
 
     #[test]

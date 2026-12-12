@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use onerig_core::catalog::ProviderId;
 use onerig_core::config::Config;
 use onerig_core::session::{SessionDir, TranscriptEntry};
 use onerig_core::store::LockError;
@@ -15,6 +16,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyEvent};
 
+use super::models::{FETCHED_PROVIDERS, ModelLists};
 use super::remote::{RemoteControl, updating_line};
 use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
@@ -113,8 +115,7 @@ pub(super) struct Screen {
     /// The screen is leaving for an update the phone asked for; the loop ends
     /// after the answer has been queued.
     pub(super) quit_pending: bool,
-    pub(super) agy_models: Vec<(String, String)>,
-    pub(super) opencode_models: Vec<(String, String)>,
+    pub(super) models: ModelLists,
 }
 
 impl Screen {
@@ -144,8 +145,7 @@ impl Screen {
             memory_edit_pending: None,
             declining_remote: false,
             quit_pending: false,
-            agy_models: Vec::new(),
-            opencode_models: Vec::new(),
+            models: ModelLists::new(),
         }
     }
 
@@ -653,19 +653,12 @@ impl Screen {
         match tab {
             Ok(mut tab) => {
                 tab.chat.update_note.clone_from(&self.update_note);
-                if !self.agy_models.is_empty() {
-                    tab.agy_fetched = true;
-                    tab.chat.set_harness_models(
-                        onerig_core::config::HarnessKind::Agy,
-                        self.agy_models.clone(),
-                    );
-                }
-                if !self.opencode_models.is_empty() {
-                    tab.opencode_fetched = true;
-                    tab.chat.set_harness_models(
-                        onerig_core::config::HarnessKind::OpenCode,
-                        self.opencode_models.clone(),
-                    );
+                for provider in FETCHED_PROVIDERS {
+                    if let Some(models) = self.models.get(&provider).filter(|list| !list.is_empty())
+                    {
+                        tab.model_fetches.insert(provider);
+                        tab.chat.set_models(provider, models.clone());
+                    }
                 }
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
@@ -746,37 +739,28 @@ impl Screen {
         self.sessions = Some(SessionPicker::new(list_sessions(&self.base.main_repo)));
     }
 
-    fn harness_fetched(&self, kind: onerig_core::config::HarnessKind) -> bool {
-        match kind {
-            onerig_core::config::HarnessKind::Agy => {
-                !self.agy_models.is_empty() || self.tabs.iter().any(|tab| tab.agy_fetched)
-            }
-            onerig_core::config::HarnessKind::OpenCode => {
-                !self.opencode_models.is_empty() || self.tabs.iter().any(|tab| tab.opencode_fetched)
-            }
-            _ => true,
-        }
+    fn provider_fetched(&self, provider: ProviderId) -> bool {
+        self.models
+            .get(&provider)
+            .is_some_and(|list| !list.is_empty())
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.model_fetches.contains(&provider))
     }
 
-    fn mark_harness_fetched(&mut self, kind: onerig_core::config::HarnessKind) {
-        let is_agy = kind == onerig_core::config::HarnessKind::Agy;
-        let is_oc = kind == onerig_core::config::HarnessKind::OpenCode;
+    fn mark_provider_fetched(&mut self, provider: ProviderId) {
         for tab in &mut self.tabs {
-            tab.agy_fetched |= is_agy;
-            tab.opencode_fetched |= is_oc;
+            tab.model_fetches.insert(provider);
         }
     }
 
-    pub(super) fn fetch_harness_models(
-        &mut self,
-        index: usize,
-        kind: onerig_core::config::HarnessKind,
-    ) {
-        if self.harness_fetched(kind) {
+    pub(super) fn fetch_provider_models(&mut self, index: usize, provider: ProviderId) {
+        if self.provider_fetched(provider) {
             return;
         }
-        self.tabs[index].fetch_models(kind);
-        self.mark_harness_fetched(kind);
+        self.tabs[index].fetch_models(provider);
+        self.mark_provider_fetched(provider);
     }
 
     fn open_model_picker_on(&mut self, index: usize) {
@@ -792,8 +776,9 @@ impl Screen {
             can_edit_default,
             installed,
         );
-        self.fetch_harness_models(index, onerig_core::config::HarnessKind::Agy);
-        self.fetch_harness_models(index, onerig_core::config::HarnessKind::OpenCode);
+        for provider in FETCHED_PROVIDERS {
+            self.fetch_provider_models(index, provider);
+        }
     }
 
     fn save_config_on(&mut self, index: usize, config: Config, summary: &str) {
@@ -1052,33 +1037,22 @@ impl Screen {
     }
 
     fn sync_shared_models(&mut self) {
-        let new_agy = self
-            .tabs
-            .iter()
-            .find(|tab| !tab.chat.agy_models.is_empty() && tab.chat.agy_models != self.agy_models)
-            .map(|tab| tab.chat.agy_models.clone());
-        if let Some(models) = new_agy {
-            self.agy_models = models.clone();
-            for tab in &mut self.tabs {
-                tab.agy_fetched = true;
-                tab.chat
-                    .set_harness_models(onerig_core::config::HarnessKind::Agy, models.clone());
-            }
-        }
-        let new_oc = self
-            .tabs
-            .iter()
-            .find(|tab| {
-                !tab.chat.opencode_models.is_empty()
-                    && tab.chat.opencode_models != self.opencode_models
-            })
-            .map(|tab| tab.chat.opencode_models.clone());
-        if let Some(models) = new_oc {
-            self.opencode_models = models.clone();
-            for tab in &mut self.tabs {
-                tab.opencode_fetched = true;
-                tab.chat
-                    .set_harness_models(onerig_core::config::HarnessKind::OpenCode, models.clone());
+        for provider in FETCHED_PROVIDERS {
+            let fetched = self
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.chat.models.get(&provider).is_some_and(|list| {
+                        !list.is_empty() && Some(list) != self.models.get(&provider)
+                    })
+                })
+                .and_then(|tab| tab.chat.models.get(&provider).cloned());
+            if let Some(models) = fetched {
+                self.models.insert(provider, models.clone());
+                for tab in &mut self.tabs {
+                    tab.model_fetches.insert(provider);
+                    tab.chat.set_models(provider, models.clone());
+                }
             }
         }
     }
@@ -1522,8 +1496,6 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
         screen.active = 0;
-        screen.tabs[0].agy_fetched = true;
-        screen.tabs[0].opencode_fetched = true;
         screen.tabs[1].chat.main_busy = Some("run".into());
 
         // /model still opens in session scope while another tab works.
@@ -2657,7 +2629,6 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
         screen.active = 0;
-        screen.tabs[0].agy_fetched = true;
         screen
             .handle_action_on(1, CommandAction::OpenModelPicker)
             .unwrap();
@@ -3381,5 +3352,78 @@ mod tests {
                 .unwrap()
                 .contains("title cannot be empty")
         );
+    }
+
+    #[test]
+    fn a_codex_list_fetched_in_one_tab_reaches_every_tab() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        let models = vec![("gpt-5.5".to_string(), "GPT-5.5".to_string())];
+        screen.tabs[0]
+            .chat
+            .models
+            .insert(ProviderId::CodexOpenai, models.clone());
+        // An empty list is not shared and does not count as fetched.
+        screen.tabs[0]
+            .chat
+            .models
+            .insert(ProviderId::CodexDeepseek, Vec::new());
+
+        screen.drain_all();
+
+        assert_eq!(screen.models.get(&ProviderId::CodexOpenai), Some(&models));
+        assert_eq!(
+            screen.tabs[1].chat.models.get(&ProviderId::CodexOpenai),
+            Some(&models)
+        );
+        for tab in &screen.tabs {
+            assert!(tab.model_fetches.contains(&ProviderId::CodexOpenai));
+        }
+        assert!(screen.provider_fetched(ProviderId::CodexOpenai));
+        assert!(!screen.provider_fetched(ProviderId::CodexDeepseek));
+    }
+
+    #[test]
+    fn a_screen_list_counts_as_fetched_only_when_not_empty() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        for provider in [ProviderId::CodexOpenai, ProviderId::CodexDeepseek] {
+            for tab in &screen.tabs {
+                assert!(!tab.model_fetches.contains(&provider), "{provider:?}");
+            }
+        }
+
+        screen.models.insert(
+            ProviderId::CodexOpenai,
+            vec![("gpt-5.5".into(), "GPT-5.5".into())],
+        );
+        screen.models.insert(ProviderId::CodexDeepseek, Vec::new());
+
+        assert!(screen.provider_fetched(ProviderId::CodexOpenai));
+        assert!(!screen.provider_fetched(ProviderId::CodexDeepseek));
+
+        screen.tabs[0]
+            .model_fetches
+            .insert(ProviderId::CodexDeepseek);
+        assert!(screen.provider_fetched(ProviderId::CodexDeepseek));
+    }
+
+    #[test]
+    fn a_new_tab_gets_the_lists_the_screen_already_has() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let models = vec![("gpt-5.5".to_string(), "GPT-5.5".to_string())];
+        screen
+            .models
+            .insert(ProviderId::CodexOpenai, models.clone());
+        screen.models.insert(ProviderId::OpenCode, Vec::new());
+
+        assert!(!screen.handle_action(CommandAction::NewTab(None)).unwrap());
+
+        assert_eq!(screen.tabs.len(), 2);
+        let tab = screen.tabs.last().unwrap();
+        assert_eq!(tab.chat.models.get(&ProviderId::CodexOpenai), Some(&models));
+        assert!(tab.model_fetches.contains(&ProviderId::CodexOpenai));
+        assert!(!tab.model_fetches.contains(&ProviderId::OpenCode));
     }
 }

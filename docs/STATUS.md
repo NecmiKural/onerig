@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `cargo clippy --workspace --all-targets -- -D warnings` passes on Rust
+  1.97 again: `lead::turn::run_lane` no longer calls `drop` on its event
+  closure, whose borrow ends at its last use anyway (`drop_non_drop`). The
+  process tests' `is_gone` now reads the state with `ps` and counts a zombie
+  as gone, because `kill -0` still finds one. In a cloud container whose
+  first process does not reap orphans, the killed `sleep` of two process
+  tests stayed a zombie, so they failed, one only sometimes.
+
 - The paired web page now has a phone-friendly village map, list, session
   inspector and shared attention queue. Each house is an open tab. Selecting
   it inspects the session, and a separate action switches the remote target.
@@ -199,6 +207,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 50 | Usage budgets per lane (owner's idea, 2026-12-09): a lane, a worker's or the lead's, gets a budget of tokens or spend over a period; once the usage onerig recorded for it reaches the budget, the lane counts as out of quota and its chain goes on with the next lane, as it does today when a harness reports its own limit. Today `[lead] token_cap` only caps one lead session, the quota fallback only reacts to the harness's message, and usage is summed per session (`usage.json`) and kept per job with its lane, but not summed per lane | idea |
 | 51 | `/mode` and the lead in `/model` (owner's request, 2026-12-09, after asking from Telegram where lead mode was): `/mode` on the screen shows the mode and the lead chain, `/mode lead|pipeline` saves `[run] mode` through the undoable save (refused while another tab works; an exact `/mode` no longer picks `/model` in the slash menu); on the phone `/mode` is in the menu after `/profile`, a bare `/mode` offers both modes as buttons with the current one marked, and `/mode <m>` runs the screen's command after the same refusals as `/profile`; `/profile save` records the mode, `/profile` lists it, and a profile is active only when its chains and mode match; the lead is a fourth role in `/model` on the screen and the phone (`RoleSlot::Lead`, only harnesses that can lead, today claude; `/model lead <other>` answers "only claude can lead"), and a lane the planner and the lead share is split when either is edited; the phone's `/model` reply starts with the mode; README gains a lead mode section. Gates: fmt, clippy (and Windows for the core), the workspace tests, every changed function under CRAP 10, no new duplicate; mutation on the changed production lines kills every mutant but two equivalent ones on the slash menu's clamp (`slash_selected` is reset on every edit and kept in range by the arrows) | built; open: the owner's first `/mode` and lead edit from Telegram |
 | 52 | Every setting from the screen and the phone (owner's rule, 2026-12-09): the owner never has to open `config.toml`; each setting gets a screen command and a phone command that write the file through the undoable save, and hand editing stays possible. Config-only today: `[run] check`, `max_attempts`, `idle_timeout`, `job_timeout`, `resume_sessions`, `max_cost_usd`, `review_other_model`; `[lead] delegations`, `token_cap`, `ask_seconds`; `[policy] min_remaining`, `routing`; `[memory] read`, `record_runs`, `worker_read`; `[raw] handover` (per call through `/raw --copass`); `[ui] mouse` (`/mouse` toggles it; whether it saves is unchecked); a lane's `bin`, `base_url`, `account`, `quota_group`, `idle_timeout`, `price` and the command-lane fields; `remote.toml`'s `[telegram] lanes` and `[web]` | idea; a design pass first (one `/settings` screen and phone menu, or one command per section) |
+| 53 | Live model lists for every provider in `/model` (owner's request, 2026-12-11): the screen picker and the phone's `/model` list each provider's models as the provider reports them, not from static code. Agy and OpenCode from their CLIs (`agy models`, `opencode models`), OpenAI from Codex's own catalog (`codex debug models`, the entries it lists, by priority), DeepSeek from `GET https://api.deepseek.com/models` with `DEEPSEEK_API_KEY`; a provider whose fetch fails or returns nothing falls back to the refreshed catalog defaults. `chat/models.rs` holds one `ModelLists` map keyed by provider (Agy handover shares Agy's list) and `model_fetcher`; the picker, `Chat`, each tab and the screen keep that one map instead of an Agy and an OpenCode copy, a tab marks each provider in `model_fetches` once, and the screen shares a list fetched in one tab with every tab. Tests never start a fetch (`cfg!(test)`) | built; open: the owner runs `/model` on their computer, signed in to Codex and with `DEEPSEEK_API_KEY` set, to see the OpenAI and DeepSeek lists come from the providers |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
@@ -241,6 +250,8 @@ on port 4141, then delete the clone).
   non-retry failure; the next attempt resets the streak anyway. Also
   `chat/remote.rs` `name_made_topic` `index + 1` (`+ -> -`, `1 -> 0`): the
   number only names an untitled topic, and the title there is never blank.
+  Also `chat/mod.rs` `spawn_model_fetch` `!fetched.insert` (`delete !`):
+  under `cfg!(test)` both branches return before a fetch starts.
 - Commit messages: conventional (`feat:`, `fix:`, `docs:` ...), with a body
   that says why. **No attribution lines**: no `Co-Authored-By`, no
   "Generated with". Push to `main` as work lands.

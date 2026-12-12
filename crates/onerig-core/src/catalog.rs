@@ -207,7 +207,7 @@ pub fn parse_effort(word: &str) -> Option<Effort> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProviderId {
     Claude,
     CodexOpenai,
@@ -266,16 +266,18 @@ const WORKER_PROVIDERS: [ProviderId; 6] = [
     ProviderId::OpenCode,
 ];
 
-const CLAUDE_MODELS: [&str; 6] = [
-    "opus",
-    "sonnet",
-    "haiku",
-    "fable",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+const OPENAI_MODELS: [&str; 8] = [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-luna",
 ];
-const OPENAI_MODELS: [&str; 4] = ["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"];
-const DEEPSEEK_MODELS: [&str; 3] = ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"];
+const DEEPSEEK_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
 const AGY_MODELS: [&str; 8] = [
     "gemini-4-carbon-high",
     "gemini-4-hydrogen-medium",
