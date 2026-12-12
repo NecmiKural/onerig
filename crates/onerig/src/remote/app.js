@@ -5,8 +5,18 @@
   const hidden = (id, value) => { el(id).hidden = value; };
   const text = (id, value) => { el(id).textContent = value; };
   const drafts = new Map();
-  let tabs = [], selected, area = 0, list = false;
+  const chosen = new Map();
+  const robotButtons = new Map();
+  const halls = new Map();
+  const feedLines = [];
+  const WORDS = {working:"Working", waiting_for_owner:"Needs you", idle:"Idle",
+    out_of_quota:"Out of quota", failed:"Failed"};
+  const DOTS = {working:"work", waiting_for_owner:"wait", idle:"idle",
+    out_of_quota:"sleep", failed:"error"};
+  const ROLES = {lead:"Lead", planner:"Planner", worker:"Worker", reviewer:"Reviewer"};
+  let tabs = [], selected, list = false, layout = null;
   let boot = null, after = 0, view = "", online = false;
+  const village = createVillage(document.querySelector("canvas"), moveRobot);
 
   function status(message, live = false) {
     online = live;
@@ -24,9 +34,16 @@
     hidden("pair", false);
     el("create").close();
     el("messages").replaceChildren();
+    el("tree").replaceChildren();
+    el("agentFeed").replaceChildren();
     drafts.clear();
+    chosen.clear();
+    robotButtons.clear();
+    halls.clear();
+    feedLines.length = 0;
     tabs = [];
     selected = null;
+    layout = null;
     el("text").value = "";
     boot = null;
     after = 0;
@@ -44,71 +61,318 @@
     return ["idle", t.phase === "done" ? "Done" : "Idle"];
   }
 
+  function stateWord(state) {
+    return WORDS[state] || "Idle";
+  }
+
+  function stateDot(state) {
+    return DOTS[state] || "idle";
+  }
+
+  function roleWord(role) {
+    return ROLES[role] || "Worker";
+  }
+
+  function agentName(agent) {
+    const lane = agent.lane === agent.harness ? "" : " (" + agent.lane + ")";
+    return roleWord(agent.role) + " · " + agent.harness + lane;
+  }
+
+  function chainOf(t, role) {
+    if (role === "lead") return t.leads || [];
+    if (role === "planner") return t.planners || [];
+    if (role === "worker") return t.workers || [];
+    return t.reviewers || [];
+  }
+
+  // A line that names a tab ("tab 3: ...") belongs to that tab only.
+  function mentions(line, lane, n) {
+    if (!lane) return false;
+    const tab = /^tab (\d+):/.exec(line);
+    if (tab && Number(tab[1]) !== n) return false;
+    const escaped = lane.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(^|[^\\w-])" + escaped + "(?![\\w-])").test(line);
+  }
+
+  function place(node, x, y, w, h) {
+    const px = value => value / layout.width * 100 + "%";
+    const py = value => value / layout.height * 100 + "%";
+    node.style.left = px(x);
+    node.style.top = py(y);
+    node.style.width = px(w);
+    node.style.height = py(h);
+  }
+
+  function focusKey(key, box = el("plots")) {
+    if (!key) return;
+    for (const button of box.querySelectorAll("button")) {
+      if (button.dataset.key === key) return button.focus();
+    }
+  }
+
+  function scrollHamlet(id) {
+    const button = halls.get(id);
+    if (!button) return;
+    const land = el("land");
+    const top = button.offsetTop;
+    if (!land.clientHeight) {
+      land.scrollTop = Math.max(0, top - 8);
+      return;
+    }
+    const bottom = top + button.offsetHeight;
+    if (top < land.scrollTop) land.scrollTop = Math.max(0, top - 8);
+    else if (bottom > land.scrollTop + land.clientHeight) {
+      land.scrollTop = bottom - land.clientHeight + 8;
+    }
+  }
+
   function pick(id, focus = false) {
     if (tabs.some(t => t.id === selected)) drafts.set(selected, el("text").value);
     selected = id;
     el("text").value = drafts.get(id) || "";
-    area = Math.floor(tabs.findIndex(t => t.id === id) / 4);
     render();
-    if (focus) el("inspector").scrollIntoView({block:"nearest"});
+    if (focus) scrollHamlet(id);
   }
 
-  function house(t, plot = false) {
+  function choose(t, agent) {
+    chosen.set(t.id, agentKey(agent));
+    pick(t.id);
+  }
+
+  function house(t) {
     const button = document.createElement("button");
     const title = document.createElement("span");
     title.textContent = t.title;
-    title.className = (plot ? "sign " : "") + "dot " + t.state;
+    title.className = "dot " + t.state;
     button.append(title);
-    button.className = plot ? "plot" : "entry";
+    button.className = "entry";
     button.setAttribute("aria-pressed", t.id === selected);
     button.setAttribute("aria-label", "Tab " + t.n + ", " + t.title + ", " + t.activity);
     button.title = t.title + " · " + t.activity;
-    if (!plot) {
-      const detail = document.createElement("small");
-      detail.textContent = (t.target ? "Target · " : "") + t.activity;
-      if (t.lane && !t.waiting) detail.textContent += " · " + t.lane;
-      button.append(detail);
-    }
+    const detail = document.createElement("small");
+    detail.textContent = (t.target ? "Target · " : "") + t.activity;
+    if (t.lane && !t.waiting) detail.textContent += " · " + t.lane;
+    button.append(detail);
     button.addEventListener("click", () => pick(t.id, true));
     return button;
   }
 
-  function showMap() {
-    const pages = Math.ceil(tabs.length / 4);
-    area = Math.max(0, Math.min(area, pages - 1));
-    hidden("land", list);
-    hidden("directory", !list);
-    hidden("pages", list || pages < 2);
-    el("map").setAttribute("aria-pressed", !list);
-    el("list").setAttribute("aria-pressed", list);
-    text("page", (area + 1) + " / " + pages);
-    el("prev").disabled = area === 0;
-    el("next").disabled = area >= pages - 1;
-    const lots = tabs.slice(area * 4, area * 4 + 4);
-    if (list) {
-      el("directory").replaceChildren(...tabs.map(t => house(t)));
-    } else {
-      paintVillage(document.querySelector("canvas"), lots);
-      el("plots").replaceChildren(...lots.map(t => house(t, true)));
-    }
+  function hallButton(t, hamlet) {
+    const button = document.createElement("button");
+    const sign = document.createElement("span");
+    sign.className = "sign dot " + t.state;
+    sign.textContent = t.title;
+    button.className = "plot";
+    button.dataset.key = t.id + "|hall";
+    button.setAttribute("aria-pressed", t.id === selected);
+    button.setAttribute("aria-label", "Tab " + t.n + ", " + t.title + ", " + t.activity);
+    button.append(sign);
+    button.addEventListener("click", () => {
+      chosen.delete(t.id);
+      pick(t.id, true);
+    });
+    const box = hamlet.buildings.hall;
+    place(button, box.x, box.y, box.w, box.h);
+    halls.set(t.id, button);
+    return button;
   }
 
-  function roles(t) {
-    const chains = [["Planner", t.planners], ["Worker", t.workers], ["Reviewer", t.reviewers]];
-    if (t.mode === "lead") chains.unshift(["Lead", t.leads]);
-    const table = el("roles");
-    table.replaceChildren();
-    for (const [role, lanes] of chains) {
-      const term = document.createElement("dt");
-      const names = document.createElement("dd");
-      term.textContent = role;
-      names.textContent = lanes.join(" → ") || (role === "Lead" ? "Planner fallback" : "None");
-      table.append(term, names);
+  function roleAgent(t, role) {
+    const agents = (t.agents || []).filter(agent => agent.role === role);
+    if (role === "worker") return agents.find(a => a.state === "working") || agents[0];
+    return agents[0];
+  }
+
+  function buildingButtons(t, hamlet) {
+    const specs = [["study", "Study", "planner"], ["workshop", "Workshop", "worker"],
+      ["tower", "Tower", "reviewer"]];
+    return specs.flatMap(([slot, name, role]) => {
+      const agent = roleAgent(t, role);
+      if (!agent) return [];
+      const button = document.createElement("button");
+      const label = name + " in " + t.title + ": " + agentName(agent) + ", " + stateWord(agent.state);
+      button.className = "bldg";
+      button.dataset.key = t.id + "|" + slot;
+      button.setAttribute("aria-label", label);
+      button.title = label;
+      button.addEventListener("click", () => choose(t, agent));
+      const box = hamlet.buildings[slot];
+      place(button, box.x, box.y, box.w, box.h);
+      return [button];
+    });
+  }
+
+  function robotButton(t, hamlet, agent) {
+    const key = t.id + "|" + agentKey(agent);
+    const post = hamlet.posts[agentKey(agent)];
+    if (!post) return null;
+    const button = document.createElement("button");
+    const tag = document.createElement("span");
+    tag.className = "tag" + (post.row === 1 ? " low" : "");
+    tag.textContent = agent.harness;
+    button.className = "robot";
+    button.dataset.key = key;
+    const label = t.title + ": " + agentName(agent) + ", " + stateWord(agent.state) +
+      (agent.task ? ": " + agent.task : "");
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.setAttribute("aria-pressed", t.id === selected && chosen.get(t.id) === agentKey(agent));
+    button.append(tag);
+    button.addEventListener("click", () => choose(t, agent));
+    place(button, post.x - 8, post.y - 20, 16, 22);
+    robotButtons.set(key, button);
+    return button;
+  }
+
+  function robotsOf(t, hamlet) {
+    return (t.agents || []).map(agent => robotButton(t, hamlet, agent)).filter(Boolean);
+  }
+
+  function plotsOf() {
+    const nodes = [];
+    layout.hamlets.forEach((hamlet, i) => {
+      const t = tabs[i];
+      if (!t) return;
+      nodes.push(hallButton(t, hamlet), ...buildingButtons(t, hamlet), ...robotsOf(t, hamlet));
+    });
+    return nodes;
+  }
+
+  function showMap() {
+    hidden("land", list);
+    hidden("directory", !list);
+    el("map").setAttribute("aria-pressed", !list);
+    el("list").setAttribute("aria-pressed", list);
+    if (list) {
+      el("directory").replaceChildren(...tabs.map(t => house(t)));
+      return;
     }
+    const land = el("land");
+    layout = villageLayout(tabs, villageColumns(land.clientWidth || 340));
+    const focus = document.activeElement?.dataset?.key;
+    robotButtons.clear();
+    halls.clear();
+    el("plots").replaceChildren(...plotsOf());
+    focusKey(focus);
+    village.update(layout, tabs);
+  }
+
+  function moveRobot(key, x, y) {
+    const button = robotButtons.get(key);
+    if (button) place(button, x - 8, y - 20, 16, 22);
+  }
+
+  function pair(term, value) {
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = term;
+    dd.textContent = value;
+    return [dt, dd];
+  }
+
+  function showFeed(t, agent) {
+    if (!agent) return;
+    const feed = el("agentFeed");
+    const lines = feedLines.filter(line => mentions(line, agent.lane, t.n)).slice(-6);
+    if (!lines.length) {
+      const empty = document.createElement("li");
+      empty.className = "none";
+      empty.textContent = "No feed lines mention " + agent.lane + " yet.";
+      feed.replaceChildren(empty);
+      return;
+    }
+    feed.replaceChildren(...lines.map(line => {
+      const item = document.createElement("li");
+      item.textContent = line;
+      return item;
+    }));
+  }
+
+  function refreshFeed() {
+    const t = tabs.find(tab => tab.id === selected);
+    if (!t) return;
+    const agent = (t.agents || []).find(a => agentKey(a) === chosen.get(t.id));
+    if (agent) showFeed(t, agent);
+  }
+
+  function showAgent(t, agent) {
+    hidden("agent", !agent);
+    if (!agent) {
+      el("agentFeed").replaceChildren();
+      return;
+    }
+    text("agentName", agentName(agent));
+    text("agentState", stateWord(agent.state));
+    el("agentState").className = "dot " + stateDot(agent.state);
+    const chain = chainOf(t, agent.role);
+    const index = chain.indexOf(agent.lane);
+    const prefix = index < 0 ? "" : (index + 1) + " of " + chain.length + ": ";
+    const facts = el("agentFacts");
+    facts.replaceChildren(
+      ...pair("Chain", prefix + (chain.join(" → ") || "None")),
+      ...pair("Quota", agent.quota || "No report yet"),
+      ...pair("Task", agent.task || "None right now"));
+    showFeed(t, agent);
+  }
+
+  function agentItem(t, agent) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const name = document.createElement("span");
+    name.className = "dot " + stateDot(agent.state);
+    name.textContent = agentName(agent);
+    const state = document.createElement("small");
+    state.textContent = stateWord(agent.state);
+    button.className = "node";
+    button.dataset.key = agentKey(agent);
+    button.append(name, state);
+    if (chosen.get(t.id) === agentKey(agent)) button.setAttribute("aria-current", "true");
+    button.addEventListener("click", () => {
+      chosen.set(t.id, agentKey(agent));
+      render();
+    });
+    item.append(button);
+    return item;
+  }
+
+  function crew(t) {
+    const root = document.createElement("li");
+    const head = document.createElement("button");
+    head.className = "node";
+    head.dataset.key = "session";
+    head.textContent = "Tab " + t.n + " · " + t.title;
+    if (!chosen.get(t.id)) head.setAttribute("aria-current", "true");
+    head.addEventListener("click", () => {
+      chosen.delete(t.id);
+      render();
+    });
+    root.append(head);
+    const agents = t.agents || [];
+    const lead = agents.find(agent => agent.role === "lead");
+    const branches = document.createElement("ul");
+    if (!lead) {
+      branches.append(...agents.map(agent => agentItem(t, agent)));
+    } else {
+      const first = agentItem(t, lead);
+      const rest = agents.filter(agent => agent !== lead);
+      if (rest.length) {
+        const nested = document.createElement("ul");
+        nested.append(...rest.map(agent => agentItem(t, agent)));
+        first.append(nested);
+      }
+      branches.append(first);
+    }
+    root.append(branches);
+    const tree = el("tree");
+    const focus = tree.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+    tree.replaceChildren(root);
+    focusKey(focus, tree);
   }
 
   function inspect(t) {
-    roles(t);
+    let agent = (t.agents || []).find(a => agentKey(a) === chosen.get(t.id));
+    if (!agent) chosen.delete(t.id);
+    crew(t);
     text("tab", "Tab " + t.n + " · " + t.mode + (t.target ? " · Target" : ""));
     text("name", t.title);
     text("activity", t.activity);
@@ -133,6 +397,7 @@
     text("destination", t.target ? "Send to tab " + t.n + " · " + t.title : "Select this house as target to send");
     el("text").disabled = !t.target;
     el("send").querySelector("button").disabled = !t.target;
+    showAgent(t, agent);
   }
 
   function render() {
@@ -159,6 +424,7 @@
       after = 0;
       view = "";
       el("messages").replaceChildren();
+      feedLines.length = 0;
       if (restart) {
         status("Reconnecting…");
         return false;
@@ -172,8 +438,11 @@
       log.append(item);
       if (log.children.length > 200) log.firstChild.remove();
       if (atEnd) log.scrollTop = log.scrollHeight;
+      feedLines.push(message.text);
+      if (feedLines.length > 200) feedLines.shift();
       after = message.n;
     }
+    refreshFeed();
     if (view === data.view) return;
     for (const id of drafts.keys()) {
       if (!data.village.some(t => t.id === id)) drafts.delete(id);
@@ -232,6 +501,14 @@
     setTimeout(poll, online ? 100 : 2000);
   }
 
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (list || !tabs.length) return;
+      if (villageColumns(el("land").clientWidth) !== layout?.columns) showMap();
+    }, 150);
+  });
   el("pair").addEventListener("submit", async event => {
     event.preventDefault();
     const code = el("code").value.trim();
@@ -269,8 +546,6 @@
   el("go").addEventListener("click", () => send("/go " + current().plan));
   el("map").addEventListener("click", () => { list = false; showMap(); });
   el("list").addEventListener("click", () => { list = true; showMap(); });
-  el("next").addEventListener("click", () => { area++; showMap(); });
-  el("prev").addEventListener("click", () => { area--; showMap(); });
   el("waiting").addEventListener("click", () => el("inbox").scrollIntoView({block:"nearest"}));
   poll();
 })();

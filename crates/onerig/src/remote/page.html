@@ -30,19 +30,16 @@
         </div>
       </div>
       <div id="land">
-        <canvas width="480" height="300" aria-hidden="true"></canvas>
-        <div id="plots"></div>
+        <div id="stage">
+          <canvas width="220" height="176" aria-hidden="true"></canvas>
+          <div id="plots" role="group" aria-label="Village map"></div>
+        </div>
       </div>
       <div id="directory" hidden></div>
       <div class="row totals">
         <span id="working"></span>
         <button id="waiting"></button>
         <span id="resting"></span>
-        <nav id="pages" aria-label="Village areas" hidden>
-          <button id="prev" aria-label="Previous area">‹</button>
-          <span id="page"></span>
-          <button id="next" aria-label="Next area">›</button>
-        </nav>
       </div>
       <section id="inbox" hidden><h3>Needs you</h3><div id="decisions"></div></section>
     </section>
@@ -52,10 +49,16 @@
         <h2 id="name"></h2>
         <p id="detail"></p>
         <progress id="progress" aria-label="Tasks completed" hidden></progress>
-        <details>
-          <summary>Assigned roles</summary>
-          <dl id="roles"></dl>
-        </details>
+        <section id="crew" aria-labelledby="crewTitle">
+          <h3 id="crewTitle">Agents</h3>
+          <ul id="tree"></ul>
+          <div id="agent" hidden>
+            <div class="row"><strong id="agentName"></strong><span id="agentState" class="dot"></span></div>
+            <dl id="agentFacts"></dl>
+            <h3>Feed lines for this lane</h3>
+            <ol id="agentFeed"></ol>
+          </div>
+        </section>
         <p id="question" hidden></p>
         <button id="target" hidden>Make remote target</button>
         <small id="notice" hidden>Also changes the target for Telegram outside topics.</small>
@@ -81,9 +84,9 @@
   <dialog id="create">
     <form id="createForm">
       <h2>New session</h2>
-      <label for="title">House name (optional)</label>
+      <label for="title">Hamlet name (optional)</label>
       <input id="title" autocomplete="off" maxlength="60" autofocus>
-      <div class="actions"><button type="button" id="cancel">Cancel</button><button>Create house</button></div>
+      <div class="actions"><button type="button" id="cancel">Cancel</button><button>Create hamlet</button></div>
     </form>
   </dialog>
 </main>

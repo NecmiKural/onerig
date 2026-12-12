@@ -327,6 +327,30 @@ mod tests {
         agents.iter().find(|agent| agent.lane == lane).unwrap()
     }
 
+    fn quiet(lanes: &[PanelLane]) -> Activity<'_> {
+        Activity {
+            lanes,
+            run: None,
+            busy: None,
+            side: false,
+            question: false,
+            plan_waiting: false,
+        }
+    }
+
+    fn pipeline<'a>(
+        planner: &'a [String],
+        worker: &'a [String],
+        reviewer: &'a [String],
+    ) -> Chains<'a> {
+        Chains {
+            lead: None,
+            planner,
+            worker,
+            reviewer,
+        }
+    }
+
     #[test]
     fn an_active_worker_carries_the_current_task() {
         let lanes = [
@@ -338,12 +362,7 @@ mod tests {
         let planner = chain(&["p"]);
         let worker = chain(&["w1", "w2"]);
         let reviewer = chain(&["r"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
         let run = run(
             "goal",
             &[("write", TaskMark::Done), ("test", TaskMark::Current)],
@@ -351,12 +370,8 @@ mod tests {
             Some("executing"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&run),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
 
         let out = agents(&activity, &chains, &harness);
@@ -395,12 +410,7 @@ mod tests {
         let planner = chain(&["p"]);
         let worker = chain(&["w1", "w2"]);
         let reviewer = chain(&["r"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
         let run = run(
             "goal",
             &[("write", TaskMark::Current)],
@@ -408,12 +418,8 @@ mod tests {
             Some("executing"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&run),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
 
         let out = agents(&activity, &chains, &harness);
@@ -435,17 +441,12 @@ mod tests {
         let reviewer = chain(&[]);
         let chains = Chains {
             lead: Some(&lead),
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
+            ..pipeline(&planner, &worker, &reviewer)
         };
         let activity = Activity {
-            lanes: &lanes,
-            run: None,
             busy: Some("lead"),
-            side: false,
             question: true,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
 
         let out = agents(&activity, &chains, &harness);
@@ -469,12 +470,7 @@ mod tests {
         let planner = chain(&["p"]);
         let worker = chain(&["w1"]);
         let reviewer = chain(&["r"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
 
         let planning = run(
             "goal",
@@ -483,12 +479,8 @@ mod tests {
             Some("planning"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&planning),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
         let out = agents(&activity, &chains, &harness);
         assert_eq!(by_role(&out, "planner").state, "working");
@@ -500,12 +492,8 @@ mod tests {
             Some("reviewing"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&reviewing),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
         let out = agents(&activity, &chains, &harness);
         let reviewer = by_role(&out, "reviewer");
@@ -524,20 +512,11 @@ mod tests {
         let planner = chain(&["p"]);
         let worker = chain(&["w1", "w2"]);
         let reviewer = chain(&["r"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
 
         let waiting = Activity {
-            lanes: &lanes,
-            run: None,
-            busy: None,
-            side: false,
-            question: false,
             plan_waiting: true,
+            ..quiet(&lanes)
         };
         let out = agents(&waiting, &chains, &harness);
         assert_eq!(by_role(&out, "planner").state, "waiting_for_owner");
@@ -549,12 +528,8 @@ mod tests {
             Some("paused"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&paused),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
         let out = agents(&activity, &chains, &harness);
         assert_eq!(by_lane(&out, "w1").state, "waiting_for_owner");
@@ -566,12 +541,8 @@ mod tests {
             lane("r", "…", None),
         ];
         let activity = Activity {
-            lanes: &exhausted,
             run: Some(&paused),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&exhausted)
         };
         let out = agents(&activity, &chains, &harness);
         assert_eq!(by_lane(&out, "w1").state, "out_of_quota");
@@ -583,12 +554,8 @@ mod tests {
             Some("failed"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&failed),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
         let out = agents(&activity, &chains, &harness);
         let w2 = by_lane(&out, "w2");
@@ -602,12 +569,8 @@ mod tests {
             Some("done"),
         );
         let activity = Activity {
-            lanes: &lanes,
             run: Some(&done),
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
+            ..quiet(&lanes)
         };
         let out = agents(&activity, &chains, &harness);
         assert!(out.iter().all(|agent| agent.state == "idle"));
@@ -625,20 +588,8 @@ mod tests {
         let planner = chain(&["p1", "p2"]);
         let worker = chain(&["w1", "w2"]);
         let reviewer = chain(&["r1"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
-        let activity = Activity {
-            lanes: &lanes,
-            run: None,
-            busy: None,
-            side: false,
-            question: false,
-            plan_waiting: false,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
+        let activity = quiet(&lanes);
 
         let out = agents(&activity, &chains, &harness);
 
@@ -653,12 +604,7 @@ mod tests {
         assert_eq!(reviewer.state, "out_of_quota");
 
         let empty = chain(&[]);
-        let chains = Chains {
-            lead: None,
-            planner: &empty,
-            worker: &empty,
-            reviewer: &empty,
-        };
+        let chains = pipeline(&empty, &empty, &empty);
         assert!(agents(&activity, &chains, &harness).is_empty());
     }
 
@@ -672,21 +618,13 @@ mod tests {
         let planner = chain(&["p"]);
         let worker = chain(&["w1"]);
         let reviewer = chain(&["r"]);
-        let chains = Chains {
-            lead: None,
-            planner: &planner,
-            worker: &worker,
-            reviewer: &reviewer,
-        };
+        let chains = pipeline(&planner, &worker, &reviewer);
 
         for (busy, side) in [(Some("planner"), false), (None, true)] {
             let activity = Activity {
-                lanes: &lanes,
-                run: None,
                 busy,
                 side,
-                question: false,
-                plan_waiting: false,
+                ..quiet(&lanes)
             };
             let out = agents(&activity, &chains, &harness);
             assert_eq!(by_role(&out, "planner").state, "working", "{busy:?}");
@@ -694,15 +632,56 @@ mod tests {
 
         for busy in [Some("lead"), Some("run")] {
             let activity = Activity {
-                lanes: &lanes,
-                run: None,
                 busy,
-                side: false,
-                question: false,
-                plan_waiting: false,
+                ..quiet(&lanes)
             };
             let out = agents(&activity, &chains, &harness);
             assert!(out.iter().all(|agent| agent.state == "idle"), "{busy:?}");
         }
+    }
+
+    #[test]
+    fn spent_statuses_off_fallback_and_long_tasks() {
+        let worker = chain(&["w1"]);
+        let empty = chain(&[]);
+
+        // A panel status of "0% left" is a spent lane.
+        let lanes = [lane("w1", "0% left", None)];
+        let chains = pipeline(&empty, &worker, &empty);
+        let activity = quiet(&lanes);
+        let out = agents(&activity, &chains, &harness);
+        assert_eq!(by_lane(&out, "w1").state, "out_of_quota");
+
+        // The fallback still skips a lane that is off.
+        let lanes = [lane("p1", "off", None), lane("p2", "exhausted", None)];
+        let planner = chain(&["p1", "p2"]);
+        let chains = pipeline(&planner, &worker, &empty);
+        let activity = quiet(&lanes);
+        let out = agents(&activity, &chains, &harness);
+        let planners = out.iter().filter(|agent| agent.role == "planner").count();
+        assert_eq!(planners, 1);
+        let picked = by_role(&out, "planner");
+        assert_eq!(picked.lane, "p2");
+        assert_eq!(picked.state, "out_of_quota");
+
+        // A long current task is cut to 160 characters.
+        let lanes = [lane("w1", "…", None)];
+        let chains = pipeline(&empty, &worker, &empty);
+        let long = "x".repeat(200);
+        let executing = run(
+            "goal",
+            &[(long.as_str(), TaskMark::Current)],
+            Some("w1"),
+            Some("executing"),
+        );
+        let activity = Activity {
+            run: Some(&executing),
+            ..quiet(&lanes)
+        };
+        let out = agents(&activity, &chains, &harness);
+        let working = by_lane(&out, "w1");
+        assert_eq!(working.state, "working");
+        let task = working.task.as_deref().unwrap();
+        assert_eq!(task.chars().count(), 160);
     }
 }

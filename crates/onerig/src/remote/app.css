@@ -11,7 +11,7 @@
 [hidden] { display: none !important }
 body, h1, h2, h3, p, ol { margin: 0 }
 header, main { max-width: 1480px; margin: auto; padding: 0 4vw }
-header, .brand, .row, .actions, nav, .switch { display:flex; align-items:center; gap: 10px }
+header, .brand, .row, .actions, .switch { display:flex; align-items:center; gap: 10px }
 header { height: 81px; border-bottom: 1px solid var(--line); gap: 24px }
 .brand { margin-right:auto; font-size: 26px; font-weight: 800; letter-spacing: -1.5px }
 button, input { color: inherit; font: inherit; border-radius: 10px }
@@ -31,6 +31,7 @@ input:disabled { background: #f4f4ef }
 }
 #resting::before, .dot.idle::before { background:#97a69c }
 #waiting::before, .dot.wait::before { background:#e89733 }
+.dot.sleep::before { background:#7d8fb3 }
 .dot.error::before { background:#cb5c39 }
 #workspace { display:grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 29%); gap: 28px; padding: 32px 0 }
 .overview { min-width:0 }
@@ -42,27 +43,36 @@ h3, #tab { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; fon
 .switch { padding:4px; background:#e9ebdf; border-radius:11px; gap:2px }
 .switch button { padding:6px 17px; background:transparent; color:var(--muted); border-radius:8px }
 .switch [aria-pressed=true] { background: var(--paper); box-shadow: 0 1px 3px #24372122; color:var(--green) }
-#land, #directory { margin-top: 20px; border-radius: 20px; overflow:hidden; position:relative; background:#e8edda }
-canvas { width:100%; image-rendering:pixelated; display:block }
-#plots button {
-  position:absolute; width:38%; height:35%; padding:0; left:4%; top:12%;
-  background:transparent; display:flex; align-items:center; justify-content:flex-end; flex-direction:column;
+#land { margin-top: 20px; border-radius: 20px; position: relative; background:#e8edda;
+  max-height: min(72vh, 820px); overflow: auto; overscroll-behavior: contain }
+#directory { margin-top: 20px }
+#stage { position: relative }
+#plots { position: absolute; inset: 0 }
+canvas { width:100%; height:auto; image-rendering:pixelated; display:block }
+#plots button { position:absolute; padding:0; background:transparent; border-radius:6px }
+.plot { display:flex; flex-direction:column; align-items:center; justify-content:flex-start }
+.bldg:hover, .bldg:focus-visible { box-shadow: inset 0 0 0 2px #fff8dec0 }
+.robot .tag {
+  position:absolute; top:100%; left:50%; transform:translateX(-50%);
+  font: 600 10px/1.2 system-ui, sans-serif; background:#fff8de; color:#3a2f2c;
+  border:1px solid #674b34; border-radius:4px; padding:0 3px; white-space:nowrap;
+  pointer-events:none;
 }
-#plots button:nth-child(even) { left:55% }
-#plots button:nth-child(n+3) { top:54% }
+.robot .tag.low { top: calc(100% + 13px) }
+.robot[aria-pressed=true] .tag { background:#163f33; color:white; border-color:#fff8de }
 .sign {
   display:block; max-width:100%; background:#fff8de; color:#473e2d; border-radius:8px;
-  border:2px solid #674b34; box-shadow:0 3px #604a3480; padding:5px 10px;
-  font-size:clamp(12px,1.12vw,16px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  border:2px solid #674b34; box-shadow:0 3px #604a3480; padding:3px 8px;
+  font-size:clamp(11px,1vw,14px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 #plots [aria-pressed=true] .sign { background:#163f33; color:white; border-color:#fff8de }
 #plots [aria-pressed=true] .sign::before { box-shadow:0 0 0 1px #fff9dc }
-#plots button:hover .sign { transform:translateY(-3px) }
+.plot .sign { position:absolute; left:50%; bottom:100%; transform:translateX(-50%);
+  width:max-content; max-width:min(240%, 230px) }
+#plots button:hover .sign { transform:translate(-50%, -3px) }
 .totals { justify-content:flex-start; margin: 10px 0; gap:20px; flex-wrap:wrap }
 #waiting { color:#86511c; background:none; padding:10px 0 }
 #waiting:disabled { opacity:1; color:inherit; font-weight:400 }
-nav { margin-left:auto; gap:8px }
-nav button { padding:3px 11px; color:var(--green); background:#e6ebdb; font-size:20px }
 #directory, #decisions { background:var(--paper); border:1px solid var(--line); border-radius:14px }
 #inbox h3 { margin:14px 0 9px }
 .entry { width:100%; display:flex; text-align:left; align-items:center; gap:12px; background:none; color:inherit; border-radius:0; padding:16px }
@@ -109,16 +119,24 @@ dialog::backdrop { background:#11281873 }
   .brand { font-size:22px; gap:5px }
   #status, .totals, #waiting { font-size:12px }
   #new { padding:10px; font-size:13px }
-  #plots button { height:38%; top:11%; width:42%; left:2% }
-  #plots button:nth-child(even) { left:53% }
-  #plots button:nth-child(n+3) { top:53% }
   .sign { padding:3px 6px; border-width:1px; font-size:11px }
-  #pages { margin:0 }
   #land { border-radius:12px }
 }
-details { margin-top:12px; font-size:14px }
-summary { cursor:pointer; color:var(--green); font-weight:600 }
 dl { display:grid; grid-template-columns:auto 1fr; gap:5px 14px; margin:10px 0 0 }
 dt { color:var(--muted) }
 dd { margin:0; font-weight:550; min-width:0 }
 .entry small { max-width:58%; overflow:hidden; text-overflow:ellipsis }
+#tree, #tree ul { list-style:none; margin:0; padding:0 }
+#tree ul { margin-left:12px; border-left:2px solid var(--line); padding-left:8px }
+.node { width:100%; display:flex; align-items:center; gap:8px; text-align:left;
+  background:none; color:inherit; padding:6px 8px; font-weight:550; border-radius:8px }
+.node small { margin-left:auto; white-space:nowrap }
+.node:hover, .node[aria-current=true] { background:#eaf1e3 }
+#crew { margin-top:14px }
+#crew h3 { margin-bottom:6px }
+#agent { margin-top:12px; padding:12px; background:#f3f5ec; border-radius:10px }
+#agent h3 { margin-top:12px }
+#agentFeed { list-style:none; padding:0; margin:8px 0 0; font-size:13px; max-height:160px; overflow:auto }
+#agentFeed li { white-space:pre-wrap; padding:6px 8px; margin-bottom:6px; background:#fffef9; border-radius:8px }
+#agentFeed .none { color:var(--muted); background:none }
+@media (prefers-reduced-motion: reduce) { #plots button:hover .sign { transform:translateX(-50%) } }
