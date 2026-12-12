@@ -98,12 +98,16 @@ pub(crate) struct WebRequest {
     pub(crate) body: Vec<u8>,
 }
 
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
 impl WebRequest {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(field, _)| field.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header_value(&self.headers, name)
     }
 
     fn path_only(&self) -> &str {
@@ -161,10 +165,7 @@ impl WebResponse {
 
     #[cfg(test)]
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(field, _)| field.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header_value(&self.headers, name)
     }
 }
 
@@ -192,6 +193,7 @@ pub(crate) enum Routed {
     Wait {
         session: String,
         after: u64,
+        view: u64,
     },
 }
 
@@ -255,13 +257,20 @@ fn events(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
         .and_then(|query| query.split('&').find_map(after_value))
         .unwrap_or(0);
     let after = state.start_after(after);
-    if state.has_after(after) {
+    let view = request
+        .query()
+        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("view=")));
+    if state.has_after(after) || view.is_some_and(|v| v.parse().ok() != Some(state.view)) {
         return Routed::Respond(state.events_response(after));
     }
     if !state.begin_wait(&session) {
         return Routed::Respond(too_many());
     }
-    Routed::Wait { session, after }
+    Routed::Wait {
+        session,
+        after,
+        view: state.view,
+    }
 }
 
 fn after_value(part: &str) -> Option<u64> {
@@ -317,7 +326,12 @@ fn send(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
         ));
     }
     let command = parse_command(&text, &state.config.lanes);
-    state.inbound.push_back(WebLine { raw: text, command });
+    let expected = json_string(&request.body, "expected");
+    state.inbound.push_back(WebLine {
+        raw: text,
+        command,
+        expected,
+    });
     Routed::Respond(WebResponse::json(200, &json!({"accepted": true})))
 }
 
@@ -330,6 +344,25 @@ fn json_string(body: &[u8], field: &str) -> Option<String> {
 pub(crate) struct WebLine {
     pub(crate) raw: String,
     pub(crate) command: RemoteCommand,
+    pub(crate) expected: Option<String>,
+}
+
+/// A paired page can inspect work across tabs without fetching transcripts.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct VillageTab {
+    pub id: String,
+    pub title: String,
+    pub target: bool,
+    pub mode: &'static str,
+    pub busy: Option<String>,
+    pub side: bool,
+    pub question: Option<String>,
+    pub plan: Option<String>,
+    pub phase: Option<String>,
+    pub lane: Option<String>,
+    pub task: Option<String>,
+    pub done: usize,
+    pub total: usize,
 }
 
 /// A numbered outbound message.
@@ -398,6 +431,8 @@ pub(crate) struct WebState {
     outbound: VecDeque<Numbered>,
     next_n: u64,
     status: String,
+    view: u64,
+    village: Vec<VillageTab>,
     offer: Option<WebOffer>,
     inbound: VecDeque<WebLine>,
     parked: HashMap<String, usize>,
@@ -417,6 +452,8 @@ impl WebState {
             outbound: VecDeque::new(),
             next_n: 1,
             status: String::new(),
+            view: super::random_u64(),
+            village: Vec::new(),
             offer: None,
             inbound: VecDeque::new(),
             parked: HashMap::new(),
@@ -449,8 +486,12 @@ impl WebState {
     }
 
     /// The status line the page shows.
-    pub(crate) fn set_status(&mut self, status: &str) {
-        self.status = status.to_string();
+    pub(crate) fn set_status(&mut self, status: String, village: Vec<VillageTab>) {
+        if self.village != village || self.status != status {
+            self.village = village;
+            self.status = status;
+            self.view = self.view.wrapping_add(1);
+        }
     }
 
     /// Takes the lines `POST /send` queued.
@@ -578,8 +619,30 @@ impl WebState {
             .collect();
         WebResponse::json(
             200,
-            &json!({"boot": self.boot, "status": self.status, "messages": messages}),
+            &json!({"boot": self.boot, "status": self.status, "messages": messages,
+                    "view": self.view.to_string(), "village": self.village}),
         )
+    }
+
+    fn poll_result(&mut self, poll: &Parked, now: u64) -> Option<WebResponse> {
+        let valid = self
+            .sessions
+            .entries
+            .iter()
+            .any(|entry| entry.hash == poll.session && entry.expires_at > now);
+        if valid
+            && self.view == poll.view
+            && !self.has_after(poll.after)
+            && !park_expired(poll.since, now)
+        {
+            return None;
+        }
+        self.finish_wait(&poll.session);
+        Some(if valid {
+            self.events_response(poll.after)
+        } else {
+            unauthorized()
+        })
     }
 
     fn begin_wait(&mut self, session: &str) -> bool {
@@ -794,6 +857,7 @@ struct Parked {
     request: tiny_http::Request,
     session: String,
     after: u64,
+    view: u64,
     since: u64,
 }
 
@@ -864,10 +928,15 @@ fn handle_request(
     };
     match routed {
         Routed::Respond(response) => respond(request, response),
-        Routed::Wait { session, after } => parked.push(Parked {
+        Routed::Wait {
+            session,
+            after,
+            view,
+        } => parked.push(Parked {
             request,
             session,
             after,
+            view,
             since: now,
         }),
     }
@@ -878,13 +947,7 @@ fn answer_parked(parked: &mut Vec<Parked>, state: &Arc<Mutex<WebState>>, now: u6
     while index < parked.len() {
         let ready = {
             let mut state = state.lock().unwrap();
-            let has_messages = state.has_after(parked[index].after);
-            if has_messages || park_expired(parked[index].since, now) {
-                state.finish_wait(&parked[index].session);
-                Some(state.events_response(parked[index].after))
-            } else {
-                None
-            }
+            state.poll_result(&parked[index], now)
         };
         match ready {
             Some(response) => {
@@ -1506,6 +1569,39 @@ mod tests {
             },
             429
         );
+    }
+
+    #[test]
+    fn a_parked_poll_wakes_on_a_view_change_and_checks_pairing_again() {
+        let (_dir, state) = state();
+        let session = paired(&state);
+        for revoke in [false, true] {
+            let Routed::Wait {
+                session,
+                after,
+                view,
+            } = events_after(&state, &cookie(&session), 0)
+            else {
+                panic!("expected a parked poll")
+            };
+            let poll = Parked {
+                request: tiny_http::TestRequest::new().into(),
+                session,
+                after,
+                view,
+                since: NOW,
+            };
+            let mut state = state.lock().unwrap();
+            assert!(state.poll_result(&poll, NOW).is_none());
+            if revoke {
+                state.revoke_sessions();
+            } else {
+                state.set_status("changed".into(), vec![]);
+            }
+            let response = state.poll_result(&poll, NOW).unwrap();
+            assert_eq!(response.status, if revoke { 401 } else { 200 });
+            assert_eq!(state.parked_total, 0);
+        }
     }
 
     #[test]

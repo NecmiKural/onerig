@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::remote::WebConfig;
 use crate::remote::web::{self, WebState};
+use crate::remote::{RemoteCommand, WebConfig};
 
 use super::now_ms;
 use super::remote::{RemoteControl, tab_remote_status};
@@ -74,9 +74,30 @@ impl Screen {
             return false;
         }
         for line in lines {
+            if let Some(expected) = &line.expected
+                && !self.matches_web_target(&line.command, expected)
+            {
+                if let Ok(mut state) = state.lock() {
+                    state.push_outbound(
+                        "Not sent: target changed. Check the session and try again.",
+                    );
+                }
+                continue;
+            }
             self.handle_remote_command(line.command, &line.raw);
         }
         true
+    }
+
+    /// A tab number can be reused while a command is in flight.
+    fn matches_web_target(&self, command: &RemoteCommand, expected: &str) -> bool {
+        let index = match command {
+            RemoteCommand::Tab(Some(n)) => (*n as usize).saturating_sub(1),
+            _ => self.remote_target,
+        };
+        self.tabs
+            .get(index)
+            .is_some_and(|tab| tab.session_id() == expected)
     }
 
     /// The page's status line: the target tab and what it is doing.
@@ -88,8 +109,14 @@ impl Screen {
             Some(tab) => format!("tab {}: {}", self.remote_target + 1, tab_remote_status(tab)),
             None => String::new(),
         };
+        let village = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| village_tab(tab, i == self.remote_target))
+            .collect();
         if let Ok(mut state) = state.lock() {
-            state.set_status(&text);
+            state.set_status(text, village);
         }
     }
 
@@ -196,6 +223,41 @@ impl Screen {
     pub(super) fn remote_web_pairing_code(&self) -> Option<String> {
         let state = self.remote.as_ref()?.web_state()?;
         state.lock().ok()?.pairing_code()
+    }
+}
+
+fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
+    use onerig_core::turn::TaskMark;
+    let chat = &tab.chat;
+    let run = chat.active_run.as_ref();
+    let tasks = run.map_or(&[][..], |run| run.tasks.as_slice());
+    let current = tasks.iter().find(|(_, mark)| *mark == TaskMark::Current);
+    let task = current
+        .map(|(title, _)| title)
+        .or_else(|| run.map(|run| &run.goal));
+    web::VillageTab {
+        id: tab.session_id(),
+        title: tab.title().chars().take(80).collect(),
+        target,
+        mode: tab.config.run.mode.name(),
+        busy: chat.main_busy.clone(),
+        side: chat.side_busy,
+        question: chat.pending_question.as_ref().map(|(question, choices)| {
+            std::iter::once(question)
+                .chain(choices)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        plan: chat.waiting_plan_id.clone(),
+        phase: run.and_then(|r| r.phase.clone()),
+        lane: run.and_then(|r| r.lane.clone()),
+        task: task.map(|s| s.chars().take(160).collect()),
+        done: tasks
+            .iter()
+            .filter(|(_, mark)| *mark == TaskMark::Done)
+            .count(),
+        total: tasks.len(),
     }
 }
 
@@ -372,6 +434,66 @@ mod tests {
             .iter()
             .map(|message| message["text"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn village_shows_every_tab_and_rejects_stale_commands() {
+        use super::super::state::RunPanel;
+        use onerig_core::turn::TaskMark;
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.active = 0;
+        screen.tabs[0].chat.pending_question = Some(("which?".into(), vec![]));
+        screen.tabs[1].chat.main_busy = Some("run".into());
+        screen.tabs[1].chat.active_run = Some(RunPanel {
+            run_id: None,
+            goal: "release".into(),
+            tasks: vec![
+                ("write".into(), TaskMark::Done),
+                ("test".into(), TaskMark::Current),
+            ],
+            lane: Some("work".into()),
+            attempt: Some(2),
+            phase: Some("reviewing".into()),
+            usage: Default::default(),
+        });
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let path = "/events?after=0&view=";
+        assert_eq!(request(&state, "GET", path, None, "").status, 401);
+        let session = state.lock().unwrap().test_session(now_ms());
+        let cookie = format!("onerig_session={session}");
+        let read = |path| {
+            let response = request(&state, "GET", path, Some(&cookie), "");
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        let body = read(path);
+        let tabs = &body["village"];
+        assert_eq!(tabs[0]["question"], "which?");
+        assert_eq!(tabs[0]["target"], true);
+        assert_eq!(tabs[1]["lane"], "work");
+        assert_eq!(tabs[1]["task"], "test");
+        assert_eq!(tabs[1]["done"], 1);
+        assert_eq!(tabs[1]["phase"], "reviewing");
+        screen.tabs[0].chat.pending_question = None;
+        screen.sync_web_status();
+        let next = read(&format!("{path}{}", body["view"].as_str().unwrap()));
+        assert_ne!(body["view"], next["view"]);
+        assert!(next["village"][0]["question"].is_null());
+        for (text, expected) in [("/tab 2", "s2"), ("/stop", "s1"), ("/tab 1", "s2")] {
+            let post = serde_json::json!({"text":text, "expected":expected});
+            assert_eq!(
+                request(&state, "POST", "/send", Some(&cookie), &post.to_string()).status,
+                200
+            );
+        }
+        screen.drain_all();
+        assert_eq!(screen.remote_target, 1);
+        assert!(!screen.tabs[1].chat.lines.join("\n").contains("/stop"));
+        assert!(
+            events_texts(&state, &session)
+                .iter()
+                .any(|line| line.contains("target changed"))
+        );
     }
 
     #[test]

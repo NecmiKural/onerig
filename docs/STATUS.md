@@ -5,6 +5,11 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The paired web event stream now carries a versioned village snapshot of
+  all open tabs. Changes wake parked polls even without chat output.
+  A web command can name the session it expects, so a stale tab number or
+  a changed remote target cannot redirect it. Revocation ends waiting polls.
+
 - Remote chat acknowledges a started turn and forwards lead questions with
   their choices. Failed and stopped turns report a short status, keeping
   diagnostic details in the terminal. Telegram retries a transient send
