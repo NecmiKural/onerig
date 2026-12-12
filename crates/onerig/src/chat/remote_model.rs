@@ -8,7 +8,7 @@ use onerig_core::catalog::{
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
-use super::models::listed_models;
+use super::models::{FETCHED_PROVIDERS, listed_models};
 use super::picker::{ModelScope, initial_effort, lane_summary, role_chain_summary};
 use super::state::CommandAction;
 use super::tabs::Screen;
@@ -78,8 +78,9 @@ impl Screen {
         in_mapped_topic: bool,
         cmd: RemoteModelCmd,
     ) {
-        self.fetch_harness_models(index, HarnessKind::Agy);
-        self.fetch_harness_models(index, HarnessKind::OpenCode);
+        for provider in FETCHED_PROVIDERS {
+            self.fetch_provider_models(index, provider);
+        }
         match cmd {
             RemoteModelCmd::Reset => self.remote_model_reset(index, raw),
             RemoteModelCmd::Roles { scope } => {
@@ -648,16 +649,7 @@ impl Screen {
     }
 
     fn listed_remote_models(&self, index: usize, provider: ProviderId) -> Vec<(String, String)> {
-        let tab = &self.tabs[index];
-        // OpenAI and DeepSeek lists come from `fetch_codex_models` and
-        // `fetch_deepseek_models`; the phone does not gather them yet.
-        listed_models(
-            provider,
-            &tab.chat.agy_models,
-            &tab.chat.opencode_models,
-            &[],
-            &[],
-        )
+        listed_models(provider, &self.tabs[index].chat.models)
     }
 
     fn remote_missing_model(

@@ -48,7 +48,10 @@ pub(crate) fn model_fetcher(provider: ProviderId) -> Option<(HarnessKind, ModelF
 /// the catalog's defaults. Agy and OpenCode list their models from the CLI,
 /// OpenAI from Codex's catalog and DeepSeek from its API.
 pub(crate) fn listed_models(provider: ProviderId, lists: &ModelLists) -> Vec<(String, String)> {
-    if let Some(fetched) = lists.get(&list_key(provider)).filter(|list| !list.is_empty()) {
+    if let Some(fetched) = lists
+        .get(&list_key(provider))
+        .filter(|list| !list.is_empty())
+    {
         return fetched.clone();
     }
     default_models(provider)
@@ -212,23 +215,36 @@ mod tests {
 
     #[test]
     fn model_fetcher_runs_each_list_with_its_own_harness() {
-        let fetcher = |provider| model_fetcher(provider).map(|(kind, fetch)| (kind, fetch as usize));
+        let fetcher =
+            |provider| model_fetcher(provider).map(|(kind, fetch)| (kind, fetch as usize));
         assert_eq!(
             fetcher(ProviderId::AgyDirect),
             Some((HarnessKind::Agy, fetch_agy_models as ModelFetch as usize))
         );
-        assert_eq!(fetcher(ProviderId::AgyHandover), fetcher(ProviderId::AgyDirect));
+        assert_eq!(
+            fetcher(ProviderId::AgyHandover),
+            fetcher(ProviderId::AgyDirect)
+        );
         assert_eq!(
             fetcher(ProviderId::OpenCode),
-            Some((HarnessKind::OpenCode, fetch_opencode_models as ModelFetch as usize))
+            Some((
+                HarnessKind::OpenCode,
+                fetch_opencode_models as ModelFetch as usize
+            ))
         );
         assert_eq!(
             fetcher(ProviderId::CodexOpenai),
-            Some((HarnessKind::Codex, fetch_codex_models as ModelFetch as usize))
+            Some((
+                HarnessKind::Codex,
+                fetch_codex_models as ModelFetch as usize
+            ))
         );
         assert_eq!(
             fetcher(ProviderId::CodexDeepseek),
-            Some((HarnessKind::Codex, fetch_deepseek_models as ModelFetch as usize))
+            Some((
+                HarnessKind::Codex,
+                fetch_deepseek_models as ModelFetch as usize
+            ))
         );
         assert_eq!(fetcher(ProviderId::Claude), None);
     }
@@ -280,6 +296,30 @@ mod tests {
     fn parse_deepseek_models_reads_garbage_as_no_models() {
         assert_eq!(parse_deepseek_models("not json"), Vec::new());
         assert_eq!(parse_deepseek_models(""), Vec::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_cli_models_parses_output_and_is_empty_on_failure() {
+        fn same(line: &[String]) -> Vec<(String, String)> {
+            line.iter()
+                .map(|line| (line.clone(), line.clone()))
+                .collect()
+        }
+        let args = ["-c", "printf \"a\\nb\\n\"; test \"$ONERIG_T\" = 1"];
+
+        assert_eq!(
+            fetch_cli_models("sh", &args, Some(("ONERIG_T", "1")), same),
+            [
+                ("a".to_string(), "a".to_string()),
+                ("b".to_string(), "b".to_string()),
+            ]
+        );
+        assert_eq!(fetch_cli_models("sh", &args, None, same), Vec::new());
+        assert_eq!(
+            fetch_cli_models("onerig-no-such-binary", &[], None, same),
+            Vec::new()
+        );
     }
 
     #[test]

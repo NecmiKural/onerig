@@ -10,7 +10,7 @@ use onerig_core::catalog::{
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::chat::models::listed_models;
+use crate::chat::models::{ModelLists, list_key, listed_models};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerLine {
@@ -94,31 +94,25 @@ pub struct ModelPicker {
     has_session_override: bool,
     can_edit_default: bool,
     installed: Option<Vec<HarnessKind>>,
-    agy_models: Vec<(String, String)>,
-    opencode_models: Vec<(String, String)>,
+    models: ModelLists,
     step: Step,
 }
 
 impl ModelPicker {
     #[cfg(test)]
-    pub fn new(config: Config, agy_models: Vec<(String, String)>) -> ModelPicker {
-        Self::with_context(
-            config.clone(),
-            config,
-            agy_models,
-            Vec::new(),
-            false,
-            true,
-            None,
-        )
+    pub fn new(config: Config, agy: Vec<(String, String)>) -> ModelPicker {
+        let models = if agy.is_empty() {
+            ModelLists::new()
+        } else {
+            ModelLists::from([(ProviderId::AgyDirect, agy)])
+        };
+        Self::with_context(config.clone(), config, models, false, true, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn with_context(
         default_config: Config,
         session_config: Config,
-        agy_models: Vec<(String, String)>,
-        opencode_models: Vec<(String, String)>,
+        models: ModelLists,
         has_session_override: bool,
         can_edit_default: bool,
         installed: Option<Vec<HarnessKind>>,
@@ -135,8 +129,7 @@ impl ModelPicker {
             has_session_override,
             can_edit_default,
             installed,
-            agy_models,
-            opencode_models,
+            models,
             step: Step::Roles {
                 selected: 0,
                 notice: None,
@@ -144,12 +137,8 @@ impl ModelPicker {
         }
     }
 
-    pub fn set_harness_models(&mut self, kind: HarnessKind, models: Vec<(String, String)>) {
-        match kind {
-            HarnessKind::Agy => self.agy_models = models,
-            HarnessKind::OpenCode => self.opencode_models = models,
-            _ => {}
-        }
+    pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
+        self.models.insert(list_key(provider), models);
     }
 
     pub fn sync_config(&mut self, config: Config) {
@@ -939,9 +928,7 @@ impl ModelPicker {
     }
 
     fn models_for(&self, provider: ProviderId) -> Vec<(String, String)> {
-        // OpenAI and DeepSeek lists come from `fetch_codex_models` and
-        // `fetch_deepseek_models`; the screen does not gather them yet.
-        listed_models(provider, &self.agy_models, &self.opencode_models, &[], &[])
+        listed_models(provider, &self.models)
     }
 
     fn listed_group_models(
@@ -1807,8 +1794,8 @@ mod tests {
 
         // OpenCode harness -> dynamic group -> model -> lane summary.
         let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
-        oc.set_harness_models(
-            HarnessKind::OpenCode,
+        oc.set_models(
+            ProviderId::OpenCode,
             vec![("opencode-go/kimi-k3".into(), "opencode-go/kimi-k3".into())],
         );
         oc.handle_key(key(KeyCode::Down));
@@ -1864,8 +1851,7 @@ mod tests {
         let mut picker = ModelPicker::with_context(
             cfg.clone(),
             cfg,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             true,
             Some(vec![HarnessKind::Claude]),
@@ -1913,8 +1899,7 @@ mod tests {
         let mut picker = ModelPicker::with_context(
             cfg.clone(),
             cfg,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             false,
             Some(vec![HarnessKind::Claude]),
@@ -1940,8 +1925,7 @@ mod tests {
         let mut empty = ModelPicker::with_context(
             fake.clone(),
             fake,
-            Vec::new(),
-            Vec::new(),
+            ModelLists::new(),
             false,
             true,
             Some(Vec::new()),
