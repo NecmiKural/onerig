@@ -21,6 +21,39 @@ commit as the work it describes, so any agent can pick up from here.
   with a scripted planner. See `docs/designs/village.md` for scope and the
   possible coordinator above the session leads.
 
+- Each village tab now carries `agents`: one entry per role slot in use
+  (the lead in lead mode, the planner, every worker lane not off, the
+  reviewer) with its lane, harness, state (`working`, `waiting_for_owner`,
+  `idle`, `out_of_quota`, `failed`), the run's current task on the agent the
+  run is at, and the lane's quota line. `chat/village.rs` builds it from
+  the panel's lanes, the role chains and the active run; its unit tests
+  cover an active worker, an exhausted lane with the next one working, a
+  lead waiting on a question and the other rules.
+
+- The web village now shows who is doing what in every open session. Each
+  session is a hamlet (hall for the lead, study for the planner, workshop
+  for the workers, tower for the reviewer) and each agent a robot labelled
+  with its harness: working lights its antenna and moves its tool, out of
+  quota sleeps with "zZ", waiting for the owner shows "!", failed turns red.
+  When the working agent changes between snapshots, the receiving robot
+  walks the roads from the previous agent's building with a parcel (a
+  failover when the same role's previous lane ran out or failed). The
+  four-house cap is gone: hamlets fill one to four columns and the map
+  scrolls; reduced motion keeps still poses. The side panel's tree
+  (session, lead, agents) replaces the role list; an agent shows its state,
+  its place in the role chain, quota, task and the feed lines naming its
+  lane (a line naming another tab is left out). Transparent buttons over
+  halls, buildings and robots keep it usable by keyboard and screen reader.
+  `crates/onerig/tests/village.test.cjs` covers layout growth, posts, road
+  routes, snapshot diffing into handoffs and failovers, the pose signals
+  and a full walk. Screenshots from a fake `/events` with three sessions:
+  `docs/assets/village-1280.png`, `village-375.png` and
+  `village-375-map-end.png`. crapper, dryer and mutator could not run in
+  the cloud container (its `tree_sitter_language_pack` 2.2.0 has no
+  `download`), so hand mutants of `chat/village.rs` and `village.js` stood
+  in; two JS survivors are equivalent (a walk always starts at a post at y
+  68 or 140, so the road threshold between them never decides).
+
 - The paired web event stream now carries a versioned village snapshot of
   all open tabs. Changes wake parked polls even without chat output.
   A web command can name the session it expects, so a stale tab number or

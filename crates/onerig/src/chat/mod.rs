@@ -16,6 +16,7 @@ pub mod state;
 mod style;
 mod tabs;
 mod terminal;
+mod village;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

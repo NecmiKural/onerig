@@ -368,6 +368,23 @@ pub(crate) struct VillageTab {
     pub task: Option<String>,
     pub done: usize,
     pub total: usize,
+    /// Who is doing what, lead first, then planner, workers, reviewer.
+    pub agents: Vec<VillageAgent>,
+}
+
+/// One agent of a session: a role slot in use and the lane filling it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VillageAgent {
+    /// `lead`, `planner`, `worker` or `reviewer`.
+    pub role: &'static str,
+    pub lane: String,
+    pub harness: &'static str,
+    /// `working`, `waiting_for_owner`, `idle`, `out_of_quota` or `failed`.
+    pub state: &'static str,
+    /// The run's current task, only on the agent the run is at.
+    pub task: Option<String>,
+    /// The lane's quota line as the terminal panel shows it.
+    pub quota: Option<String>,
 }
 
 /// A numbered outbound message.
