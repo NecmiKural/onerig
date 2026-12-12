@@ -40,6 +40,7 @@ pub(crate) const STATE_OTHER_READER: &str = "another program is reading this bot
 pub(crate) enum ApiError {
     Network,
     Http(u16),
+    RateLimited(u64),
     Timeout,
     /// A send into a topic the owner deleted (design 11.5).
     ThreadGone,
@@ -52,6 +53,7 @@ impl fmt::Display for ApiError {
         match self {
             Self::Network => formatter.write_str("network"),
             Self::Http(code) => write!(formatter, "HTTP {code}"),
+            Self::RateLimited(seconds) => write!(formatter, "HTTP 429, retry after {seconds}s"),
             Self::Timeout => formatter.write_str("timeout"),
             Self::ThreadGone => formatter.write_str("topic gone"),
             Self::NotModified => formatter.write_str("not modified"),
@@ -153,6 +155,12 @@ fn read_response(status: u16, body: &str) -> Result<Value, ApiError> {
         return Err(ApiError::NotModified);
     }
     match value.get("error_code").and_then(Value::as_u64) {
+        Some(429) => Err(ApiError::RateLimited(
+            value
+                .pointer("/parameters/retry_after")
+                .and_then(Value::as_u64)
+                .unwrap_or(2),
+        )),
         Some(code) => Err(ApiError::Http(u16::try_from(code).unwrap_or(0))),
         None => Err(ApiError::Network),
     }
@@ -707,8 +715,8 @@ fn join_texts(queue: &mut VecDeque<Outbound>, dest: Dest, first: String) -> Stri
 }
 
 /// Splits a text into Telegram-sized messages, paced, with `markup` on the
-/// last part only. A part that fails inside a topic is sent again without it,
-/// and the rest of the text stays outside topics (design 11.5).
+/// last part only. Only a rejected topic falls back to the main chat.
+/// Transient failures get one retry at the original destination.
 fn send_parts(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
@@ -722,16 +730,48 @@ fn send_parts(
     let last = parts.len().saturating_sub(1);
     for (index, part) in parts.iter().enumerate() {
         let markup = if index == last { markup } else { None };
-        if let Err(error) = send_part(api, clock, last_sent, dest, part, markup)
-            && let Some(thread) = dest.thread
-        {
+        let mut send = |dest: Dest| send_part(api, clock, last_sent, dest, part, markup);
+        let Err(error) = send(dest) else {
+            continue;
+        };
+        let thread = dest.thread;
+        let result = if prepare_retry(error, &mut dest, clock, on_event) {
+            send(dest)
+        } else {
+            Err(error)
+        };
+        if let Err(error) = result {
+            on_event(BotEvent::SendFailed { thread, error });
+            return;
+        }
+    }
+}
+
+fn prepare_retry(
+    error: ApiError,
+    dest: &mut Dest,
+    clock: &dyn Clock,
+    on_event: &mut dyn FnMut(BotEvent),
+) -> bool {
+    match error {
+        ApiError::ThreadGone | ApiError::Http(400) => {
+            let Some(thread) = dest.thread.take() else {
+                return false;
+            };
             if error == ApiError::ThreadGone {
                 on_event(BotEvent::ThreadGone { thread });
             }
-            dest.thread = None;
-            let _ = send_part(api, clock, last_sent, dest, part, markup);
         }
+        ApiError::Network | ApiError::Timeout | ApiError::Http(500..=599 | 429) => {
+            clock.sleep_ms(FIRST_BACKOFF_MS);
+        }
+        // Do not stall every tab for a long server-imposed cooldown.
+        ApiError::RateLimited(seconds) if seconds <= MAX_BACKOFF_MS / 1000 => {
+            clock.sleep_ms(seconds * 1000);
+        }
+        _ => return false,
     }
+    true
 }
 
 /// One paced `sendMessage`; the failure is passed back for the retry.
@@ -1339,6 +1379,63 @@ mod tests {
     }
 
     #[test]
+    fn a_transient_failure_retries_in_place_and_keeps_the_next_topic() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for thread in [9, 10] {
+            tx.send(Outbound::Text {
+                chat_id: 700,
+                thread: Some(thread),
+                text: "hello".into(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mut api = FakeApi::default();
+        api.fail_sends.push((Some(9), ApiError::Http(503)));
+        let mut events = Vec::new();
+        run_sender(&mut api, &rx, &clock, &|| false, &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(api.threads, [Some(9), Some(9), Some(10)]);
+        assert_eq!(
+            events,
+            [BotEvent::SendFailed {
+                thread: Some(9),
+                error: ApiError::Http(503)
+            }]
+        );
+    }
+
+    #[test]
+    fn rate_limit_waits_before_retrying_the_same_topic() {
+        let error = read_response(
+            429,
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":3}}"#,
+        )
+        .unwrap_err();
+        let clock = FakeClock::default();
+        let mut api = FakeApi::default();
+        api.fail_sends.push((Some(9), error));
+        let mut events = Vec::new();
+        send_parts(
+            &mut api,
+            &clock,
+            &mut None,
+            Dest {
+                chat_id: 700,
+                thread: Some(9),
+            },
+            "hello",
+            None,
+            &mut |event| events.push(event),
+        );
+        assert_eq!(api.threads, [Some(9), Some(9)]);
+        assert_eq!(clock.now_ms(), 3000);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
     fn a_failed_send_into_a_thread_is_retried_once_without_it() {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
@@ -1452,7 +1549,7 @@ mod tests {
 
         assert_eq!(api.sent, vec![(700, "hello".to_string())]);
         assert_eq!(api.threads, vec![None]);
-        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        assert_eq!(events.borrow().len(), 1);
         assert!(clock.sleeps.borrow().is_empty());
     }
 

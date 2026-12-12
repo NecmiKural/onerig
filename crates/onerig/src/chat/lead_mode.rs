@@ -216,11 +216,13 @@ impl Tab {
         };
         lead.tools().answer(text);
         self.chat.pending_question = None;
-        self.append_record(TranscriptEntry::Owner {
-            text: text.to_string(),
-            btw: false,
-            remote: false,
-        });
+        if !self.owner_recorded {
+            self.append_record(TranscriptEntry::Owner {
+                text: text.to_string(),
+                btw: false,
+                remote: false,
+            });
+        }
         let line = format!("lead → ask_owner answered: \"{text}\"");
         self.append_record(TranscriptEntry::System { text: line.clone() });
         self.chat.push_system(&line);
@@ -253,6 +255,13 @@ impl Tab {
             HostEvent::TaskDone { task, outcome } => self.on_lead_task_done(&task, *outcome),
             HostEvent::ToolLine(line) => self.chat.push_system(&line),
             HostEvent::Question { text, choices } => {
+                let mut prompt = format!("Lead asks: {text}");
+                for choice in &choices {
+                    prompt.push('\n');
+                    prompt.push_str(choice);
+                }
+                prompt.push_str("\nReply here to answer.");
+                self.tap(&prompt);
                 self.chat.pending_question = Some((text, choices));
                 self.chat
                     .push_system("the lead waits for an answer: type it, or Esc to decline");
@@ -325,12 +334,14 @@ impl Tab {
             }
             Err(error) if error == "stopped" => {
                 self.clear_lead_session();
+                self.tap("lead turn stopped");
                 self.append_record(TranscriptEntry::System {
                     text: "lead turn stopped".into(),
                 });
             }
             Err(error) => {
                 self.clear_lead_session();
+                self.tap("lead turn failed. See the terminal for details.");
                 self.append_record(TranscriptEntry::System {
                     text: format!("lead turn failed: {error}"),
                 });
@@ -355,6 +366,7 @@ impl Tab {
 
     pub(super) fn on_lead_turn_panicked(&mut self, err: &str) {
         self.clear_lead_session();
+        self.chat.pending_question = None;
         self.on_main_panic(&format!("lead turn {err}"));
     }
 }

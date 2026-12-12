@@ -1,7 +1,18 @@
 # Status: where the work stands
 
-Last updated 2026-12-10 (v0.2.12). Update this file in the same
+Last updated 2026-12-13 (after v0.2.12). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
+
+## Unreleased
+
+- Remote chat acknowledges a started turn and forwards lead questions with
+  their choices. Failed and stopped turns report a short status, keeping
+  diagnostic details in the terminal. Telegram retries a transient send
+  once in the original topic, honours retry_after up to 60 seconds and
+  reports undelivered messages locally. Tests use a scripted planner and
+  a fake Telegram API, including two tabs and a failed send followed by
+  another topic. A timeout can still cause a duplicate if Telegram already
+  accepted the first send.
 
 ## Shipped
 

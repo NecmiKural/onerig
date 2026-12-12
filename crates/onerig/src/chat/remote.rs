@@ -533,6 +533,15 @@ impl Screen {
 
     fn on_bot_event(&mut self, event: BotEvent) {
         match event {
+            BotEvent::SendFailed { thread, error } => {
+                let index = thread
+                    .and_then(|id| self.mapped_tab(id)?.1)
+                    .unwrap_or(self.active);
+                self.say_to(
+                    index,
+                    &format!("Telegram delivery failed ({error}). Check the reply here."),
+                );
+            }
             BotEvent::Me { topics, username } => self.on_me(topics, username),
             BotEvent::SettingsSaved { topics, ok } => self.on_settings_saved(topics, ok),
             BotEvent::ThreadGone { thread } => self.on_thread_gone(thread),
@@ -1804,11 +1813,15 @@ impl Screen {
             let config = tab.config.clone();
             tab.chat.submit_text(line, &config)
         };
+        let new_turn = matches!(action, super::state::CommandAction::SendPlanner(_));
         if index < self.tabs.len() {
             self.tabs[index].owner_recorded = true;
             let _ = self.handle_action_on(index, action);
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.owner_recorded = false;
+                if new_turn && tab.chat.main_busy.is_some() {
+                    self.tell_phone("Working on it.");
+                }
             }
         }
         self.send_pushed(index, before);
@@ -5166,6 +5179,94 @@ mod tests {
         screen.drain_all();
         let lines = screen.tabs[0].chat.lines.join("\n");
         assert!(lines.contains("remote: telegram"), "{lines}");
+    }
+
+    #[test]
+    fn a_remote_turn_acknowledges_start_then_sends_the_answer_in_its_topic() {
+        let case = fixture(vec![json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "reply": "Ready.", "goal": "", "tasks": []
+            }}
+        })]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        screen.tabs[1].config.run.mode = onerig_core::config::WorkMode::Pipeline;
+        screen.inject_remote_update(update_in_topic("Status?", 66));
+        screen.drain_remote();
+        let before = text_threads(&outbound_all(&out));
+        screen.tabs[1].main_thread.take().unwrap().join().unwrap();
+        screen.drain_all();
+        assert_eq!(before, [(Some(66), "Working on it.".into())]);
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(Some(66), "Ready.".into())]
+        );
+    }
+
+    #[test]
+    fn a_waiting_lead_and_an_answer_reach_their_own_topics() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s1");
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+
+        screen.tabs[1].on_host_event(onerig_core::lead::HostEvent::Question {
+            text: "Which branch?".into(),
+            choices: vec!["main".into(), "dev".into()],
+        });
+        screen.tabs[0].append_record(TranscriptEntry::Planner {
+            text: "done".into(),
+            plan: None,
+            btw: false,
+        });
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [
+                (
+                    Some(66),
+                    "Lead asks: Which branch?\nmain\ndev\nReply here to answer.".into()
+                ),
+                (Some(55), "done".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_reports_only_a_safe_summary_to_its_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        let tab = &mut screen.tabs[1];
+        let runner = tab.runner.take().unwrap();
+        tab.on_lead_turn_done(runner, Err("private details".into()));
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(
+                Some(66),
+                "lead turn failed. See the terminal for details.".into()
+            ),]
+        );
+    }
+
+    #[test]
+    fn a_delivery_failure_is_visible_only_on_the_affected_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.inject_bot_event(BotEvent::SendFailed {
+            thread: Some(66),
+            error: crate::remote::telegram::ApiError::Timeout,
+        });
+        screen.drain_all();
+        let warning = "Telegram delivery failed (timeout)";
+        assert!(screen.tabs[1].chat.lines.join("\n").contains(warning));
+        assert!(!screen.tabs[0].chat.lines.join("\n").contains(warning));
+        assert!(outbound_all(&out).is_empty());
     }
 
     #[test]

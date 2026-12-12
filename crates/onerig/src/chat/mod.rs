@@ -467,11 +467,13 @@ impl Tab {
                 }
             }
             TurnResult::Failed(err) => {
+                self.tap("planner turn failed. See the terminal for details.");
                 self.append_record(TranscriptEntry::System {
                     text: format!("planner turn failed: {err}"),
                 });
             }
             TurnResult::Stopped => {
+                self.tap("planner turn stopped");
                 self.append_record(TranscriptEntry::System {
                     text: "planner turn stopped".into(),
                 });
@@ -505,6 +507,7 @@ impl Tab {
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
         self.rebuild_runner();
+        self.tap("worker panicked. See the terminal for details.");
         self.append_record(TranscriptEntry::System {
             text: format!("worker panicked: {err}"),
         });
@@ -513,6 +516,7 @@ impl Tab {
     fn on_side_panic(&mut self, err: &str) {
         join_thread(&mut self.side_thread);
         self.chat.side_busy = false;
+        self.tap("side turn panicked. See the terminal for details.");
         self.append_record(TranscriptEntry::System {
             text: format!("side turn panicked: {err}"),
         });

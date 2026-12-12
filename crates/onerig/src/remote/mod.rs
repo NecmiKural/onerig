@@ -368,6 +368,11 @@ pub(crate) enum Accepted {
 /// A result from one of the bot threads (design section 11.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BotEvent {
+    /// A message could not be delivered, even after any applicable retry.
+    SendFailed {
+        thread: Option<i64>,
+        error: telegram::ApiError,
+    },
     /// getMe: whether topics are on, and the bot username for topic links.
     Me {
         topics: bool,
