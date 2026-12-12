@@ -267,7 +267,8 @@ const WORKER_PROVIDERS: [ProviderId; 6] = [
 ];
 
 const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
-const OPENAI_MODELS: [&str; 8] = [
+const OPENAI_MODELS: [&str; 9] = [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-terra",

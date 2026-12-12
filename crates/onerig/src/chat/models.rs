@@ -66,7 +66,10 @@ fn fetch_cli_models(
     extra_env: Option<(&str, &str)>,
     parse: fn(&[String]) -> Vec<(String, String)>,
 ) -> Vec<(String, String)> {
-    let mut cmd = std::process::Command::new(bin);
+    // On Windows npm installs .cmd shims that `Command::new` cannot find without PATHEXT.
+    let program = onerig_core::process::which(std::path::Path::new(bin))
+        .unwrap_or_else(|| std::path::PathBuf::from(bin));
+    let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     if let Some((k, v)) = extra_env {
         cmd.env(k, v);
@@ -99,10 +102,61 @@ pub fn fetch_opencode_models(bin: &str) -> Vec<(String, String)> {
     fetch_cli_models(bin, &["models"], None, opencode::parse_models)
 }
 
+/// The Codex config file the CLI reads: `CODEX_HOME/config.toml` when
+/// `CODEX_HOME` holds a path, else `~/.codex/config.toml`, else nothing.
+pub(crate) fn codex_config_path(
+    codex_home: Option<std::ffi::OsString>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if let Some(codex_home) = codex_home.filter(|value| !value.is_empty()) {
+        return Some(std::path::PathBuf::from(codex_home).join("config.toml"));
+    }
+    home.map(|home| home.join(".codex").join("config.toml"))
+}
+
+/// `models` with the config's own top-level `model` put first, so a model the
+/// catalog does not list yet still shows up in the picker. A list that is
+/// empty, a config that will not parse or names no model, a model already in
+/// the list and a `model_provider` other than `openai` all leave it unchanged.
+pub(crate) fn with_configured_model(
+    mut models: Vec<(String, String)>,
+    config_text: Option<&str>,
+) -> Vec<(String, String)> {
+    if models.is_empty() {
+        return models;
+    }
+    let Some(text) = config_text else {
+        return models;
+    };
+    let Ok(config) = toml::from_str::<toml::Table>(text) else {
+        return models;
+    };
+    let Some(model) = config
+        .get("model")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return models;
+    };
+    let other_provider = config
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|provider| provider != "openai");
+    if other_provider || models.iter().any(|(id, _)| id == model) {
+        return models;
+    }
+    models.insert(0, (model.to_string(), model.to_string()));
+    models
+}
+
 /// Fetches the models the signed-in account can pick from `codex debug
-/// models`; it never starts a model turn.
+/// models`, plus the model its config names; it never starts a model turn.
 pub fn fetch_codex_models(bin: &str) -> Vec<(String, String)> {
-    fetch_cli_models(bin, &["debug", "models"], None, codex::parse_models)
+    let models = fetch_cli_models(bin, &["debug", "models"], None, codex::parse_models);
+    let config_text = codex_config_path(std::env::var_os("CODEX_HOME"), std::env::home_dir())
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    with_configured_model(models, config_text.as_deref())
 }
 
 /// Parses DeepSeek's OpenAI-style `GET /models` reply into `(id, name)` pairs,
@@ -320,6 +374,76 @@ mod tests {
             fetch_cli_models("onerig-no-such-binary", &[], None, same),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn codex_config_path_reads_codex_home_before_the_default_home() {
+        let codex = Some(std::ffi::OsString::from("/opt/codex"));
+        let home = Some(std::path::PathBuf::from("/home/me"));
+
+        assert_eq!(
+            codex_config_path(codex, home.clone()),
+            Some(std::path::PathBuf::from("/opt/codex/config.toml"))
+        );
+        assert_eq!(
+            codex_config_path(Some(std::ffi::OsString::new()), home),
+            Some(std::path::PathBuf::from("/home/me/.codex/config.toml"))
+        );
+        assert_eq!(
+            codex_config_path(Some(std::ffi::OsString::new()), None),
+            None
+        );
+        assert_eq!(codex_config_path(None, None), None);
+    }
+
+    #[test]
+    fn with_configured_model_prepends_a_model_the_list_lacks() {
+        let models = one("gpt-6.3-astra", "GPT-6.3 Astra");
+
+        assert_eq!(
+            with_configured_model(models, Some("model = \"gpt-6.4-sol\"\n")),
+            [
+                ("gpt-6.4-sol".to_string(), "gpt-6.4-sol".to_string()),
+                ("gpt-6.3-astra".to_string(), "GPT-6.3 Astra".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_configured_model_prepends_under_the_openai_provider() {
+        let config = "model = \" gpt-6.4-sol \"\nmodel_provider = \"openai\"\n";
+
+        assert_eq!(
+            with_configured_model(one("gpt-6.3-astra", "GPT-6.3 Astra"), Some(config))[0],
+            ("gpt-6.4-sol".to_string(), "gpt-6.4-sol".to_string())
+        );
+    }
+
+    #[test]
+    fn with_configured_model_leaves_the_list_alone_when_it_cannot_add_to_it() {
+        let models = one("gpt-6.3-astra", "GPT-6.3 Astra");
+
+        for config in [
+            Some("model = \"gpt-6.3-astra\"\n"),
+            Some("model = \"gpt-6.4-sol\"\nmodel_provider = \"deepseek\"\n"),
+            Some("model = \"gpt-6.4-sol\"\nmodel_provider = \"openrouter\"\n"),
+            Some("model = \"   \"\n"),
+            Some("model_name = \"gpt-6.4-sol\"\n"),
+            Some("this is not toml"),
+            None,
+        ] {
+            assert_eq!(
+                with_configured_model(models.clone(), config),
+                models,
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_configured_model_keeps_an_empty_list_empty() {
+        assert!(with_configured_model(Vec::new(), Some("model = \"gpt-6.4-sol\"\n")).is_empty());
+        assert!(with_configured_model(Vec::new(), None).is_empty());
     }
 
     #[test]

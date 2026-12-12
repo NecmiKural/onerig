@@ -3,6 +3,28 @@
 Last updated 2026-12-13 (v0.2.14). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
+## Unreleased
+
+- `/model` now lists `gpt-6.3-astra` for OpenAI codex lanes. OpenAI's model
+  service hands that model only to codex 0.177 and later: on 2026-12-13,
+  twelve seconds apart on one account, `codex debug models` from the npm
+  codex 0.175.0 listed eight models without it and the ChatGPT app's codex
+  0.177.1 listed it first. The owner's codex 0.175 still runs it, because
+  `~/.codex/config.toml` sets `model = "gpt-6.3-astra"`, so onerig read the
+  older client's list and missed the model the owner uses.
+  The OpenAI list now also shows the top-level `model` of the config file
+  the codex CLI reads (`$CODEX_HOME/config.toml`, else
+  `~/.codex/config.toml`) when the list lacks it and `model_provider` is
+  unset or `openai`; an empty list still falls back to the catalog, whose
+  OpenAI defaults now start with `gpt-6.3-astra`. Updating the npm codex to
+  0.177 or later also lists it.
+
+- Live model lists work on Windows: the fetch resolved `codex`, `opencode`
+  and `agy` with `Command::new`, which finds no npm `.cmd` shim, so every
+  live list there was empty and the picker showed the catalog. It now
+  resolves the program with `process::which` (PATHEXT on Windows) first,
+  as harness spawns do.
+
 ## In 0.2.14 (released 2026-12-13)
 
 - A lead lane that is in no other role now gets its harness adapter. Every

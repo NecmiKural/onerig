@@ -1621,7 +1621,7 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, Vec::new());
 
-        // Enter Planner chain, Enter index 0 -> ChooseHarness (Claude=0) -> Down Codex (1) -> ChooseGroup (OpenAI=0) -> gpt-6.2-sol (0).
+        // Enter Planner chain, Enter index 0 -> ChooseHarness (Claude=0) -> Down Codex (1) -> ChooseGroup (OpenAI=0) -> gpt-6.3-astra (0).
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
         assert!(picker.view().title.contains("Planner Fail-Over"));
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
@@ -1647,7 +1647,7 @@ mod tests {
         );
         assert_eq!(
             updated.lanes[&updated.roles.planner[0]].model.as_deref(),
-            Some("gpt-6.2-sol")
+            Some("gpt-6.3-astra")
         );
 
         // Add backup DeepSeek planner lane in the planner chain.
