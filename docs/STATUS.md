@@ -1,9 +1,9 @@
 # Status: where the work stands
 
-Last updated 2026-12-13 (after v0.2.13). Update this file in the same
+Last updated 2026-12-13 (v0.2.14). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
-## Unreleased
+## In 0.2.14 (released 2026-12-13)
 
 - A lead lane that is in no other role now gets its harness adapter. Every
   lead turn failed with "lane claude has no adapter" when `/model` set the
@@ -89,6 +89,9 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.14 is on crates.io, fixing lead mode when `/model` gives the
+  lead a lane of its own: every lead turn failed with "lane ... has no
+  adapter" (details in the section above).
 - onerig 0.2.13 is on crates.io, adding live model lists for every
   provider in `/model`, codex and opencode as lead lanes (step 46, slice 4),
   the web village that shows each session's agents and what they are doing,
