@@ -175,7 +175,6 @@ fn run_lane(
         on_event(event);
     };
     let outcome = turn.runner.run(lane, &job, &mut |_| {}, &mut collect);
-    drop(collect);
     (outcome, usage, session)
 }
 
