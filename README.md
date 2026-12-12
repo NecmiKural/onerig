@@ -43,9 +43,9 @@ In the chat screen, a message goes by default to one lead agent that decides
 for itself: it answers, reads the repository, or hands a task to a worker
 and waits for it, through onerig's own tools. Each handed-over task is still
 worked in a worktree and reviewed before it is committed. The lead is the
-first lane of `roles.lead` that can lead (today only `claude`); without
-`roles.lead` it is the planner chain. With no such lane, messages go to the
-planner as before.
+first lane of `roles.lead` that can lead (today `claude`, `codex` or
+`opencode`); without `roles.lead` it is the planner chain. With no such lane,
+messages go to the planner as before.
 
 ```toml
 [run]
@@ -283,7 +283,8 @@ Inside interactive chat:
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
 - `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)
-  over planner, reviewer, worker and lead, lead taking only claude:
+  over planner, reviewer, worker and lead, lead taking only claude, codex or
+  opencode:
   Claude thinking depth (`low`..`max` via `Tab`, `ultracode` via `u`),
   Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`), OpenCode
   groups, and ordered fail-over chains. Press `s` in Roles to switch between

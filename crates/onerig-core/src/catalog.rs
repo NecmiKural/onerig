@@ -393,8 +393,8 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
     }
 }
 
-/// Whether `harness` may fill `slot`: the lead is Claude-only, every other
-/// role takes any harness.
+/// Whether `harness` may fill `slot`: the lead takes only harnesses whose
+/// `HarnessKind::can_lead` is true, every other role takes any harness.
 pub fn harness_fits_role(harness: HarnessChoice, slot: RoleSlot) -> bool {
     slot != RoleSlot::Lead || harness.kind().can_lead()
 }
@@ -653,20 +653,27 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_fits_the_lead_role() {
-        assert!(harness_fits_role(HarnessChoice::Claude, RoleSlot::Lead));
+    fn claude_codex_and_opencode_fit_the_lead_role_but_agy_does_not() {
         for harness in [
+            HarnessChoice::Claude,
             HarnessChoice::Codex,
-            HarnessChoice::Agy,
             HarnessChoice::OpenCode,
         ] {
-            assert!(!harness_fits_role(harness, RoleSlot::Lead), "{harness:?}");
+            assert!(harness_fits_role(harness, RoleSlot::Lead), "{harness:?}");
+        }
+        for harness in [
+            HarnessChoice::Agy,
+            HarnessChoice::Claude,
+            HarnessChoice::Codex,
+            HarnessChoice::OpenCode,
+        ] {
             assert!(harness_fits_role(harness, RoleSlot::Worker), "{harness:?}");
             assert!(
                 harness_fits_role(harness, RoleSlot::Reviewer),
                 "{harness:?}"
             );
         }
+        assert!(!harness_fits_role(HarnessChoice::Agy, RoleSlot::Lead));
     }
 
     #[test]

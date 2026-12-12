@@ -201,9 +201,18 @@ pub enum HarnessKind {
 
 impl HarnessKind {
     /// Whether this harness can serve as the lead (step 46): it must take an
-    /// MCP server and resume a session. Slice 1 knows only `claude`.
+    /// MCP server and resume a session. `claude` since slice 1; `codex` and
+    /// `opencode` since slice 4 of `docs/designs/lead/design_draft.md`.
     pub fn can_lead(self) -> bool {
-        matches!(self, HarnessKind::Claude)
+        matches!(
+            self,
+            HarnessKind::Claude | HarnessKind::Codex | HarnessKind::OpenCode
+        )
+    }
+
+    /// The harnesses that can lead, spelled for a sentence ("only … can lead").
+    pub fn lead_names() -> &'static str {
+        "claude, codex or opencode"
     }
 
     /// The name used in the configuration file.
@@ -3941,6 +3950,31 @@ model = \"deepseek-flash\"
         .unwrap();
         assert_eq!(config.roles.lead, ["cmd"]);
         assert!(!config.lanes["cmd"].harness.can_lead());
+    }
+
+    #[test]
+    fn claude_codex_and_opencode_can_lead_and_the_rest_cannot() {
+        for harness in [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::OpenCode,
+        ] {
+            assert!(harness.can_lead(), "{harness:?}");
+        }
+        for harness in [
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+            HarnessKind::Hermes,
+            HarnessKind::Command,
+            HarnessKind::Fake,
+        ] {
+            assert!(!harness.can_lead(), "{harness:?}");
+        }
+    }
+
+    #[test]
+    fn lead_names_lists_the_harnesses_that_can_lead() {
+        assert_eq!(HarnessKind::lead_names(), "claude, codex or opencode");
     }
 
     #[test]

@@ -53,20 +53,36 @@ fn session_in(cwd: &Path, session: &str) -> Result<PathBuf, String> {
 
 struct Link {
     client: Client,
+    /// The wait maximum the harness allows this lead (design 8.2).
+    wait_max: u64,
 }
 
 impl ToolBackend for Link {
     fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let seconds = wait_seconds(args);
+        let args = capped_args(name, args, self.wait_max);
+        let seconds = wait_seconds(&args);
         match self
             .client
-            .call(name, args, Duration::from_secs(seconds + 20))
+            .call(name, &args, Duration::from_secs(seconds + 20))
         {
             Ok(Reply::Ok(value)) => Ok(value),
             Ok(Reply::Error(error)) => Err(error),
             Err(error) => Err(format!("the chat screen is gone: {error}")),
         }
     }
+}
+
+/// The arguments the screen sees: a `wait` asks for no more than the
+/// harness's own maximum, with 30 s when it asked for no time; every other
+/// tool gets its arguments unchanged.
+fn capped_args(name: &str, args: &Value, wait_max: u64) -> Value {
+    if name != "wait" || !args.is_object() {
+        return args.clone();
+    }
+    let asked = args.get("seconds").and_then(Value::as_u64).unwrap_or(30);
+    let mut capped = args.clone();
+    capped["seconds"] = Value::from(asked.min(wait_max));
+    capped
 }
 
 /// The wait a tool asked for, bounded by the link's own limit.
@@ -77,14 +93,22 @@ fn wait_seconds(args: &Value) -> u64 {
         .min(900)
 }
 
+/// The `--wait-max` a harness may ask for: at least a second, at most the
+/// screen's own limit.
+fn wait_limit(asked: u64) -> u64 {
+    asked.clamp(1, MAX_WAIT_SECONDS)
+}
+
 /// Runs the stdio server. Nothing but JSON-RPC goes to stdout.
-pub fn command(session: &str) -> ExitCode {
+pub fn command(session: &str, wait_max: u64) -> ExitCode {
+    let wait_max = wait_limit(wait_max);
     match connect(session) {
         Ok(client) => {
-            let tools = mcp::tools(MAX_WAIT_SECONDS, 900);
+            let tools = mcp::tools(wait_max, 900);
             serve(
                 &client,
                 &tools,
+                wait_max,
                 std::io::stdin().lock(),
                 std::io::stdout().lock(),
             )
@@ -105,9 +129,16 @@ fn connect(session: &str) -> Result<Client, String> {
 
 /// Serves the MCP protocol on one reader and writer, so a test can drive it
 /// without the process's own stdin and stdout.
-fn serve(client: &Client, tools: &[Tool], reader: impl BufRead, writer: impl Write) -> ExitCode {
+fn serve(
+    client: &Client,
+    tools: &[Tool],
+    wait_max: u64,
+    reader: impl BufRead,
+    writer: impl Write,
+) -> ExitCode {
     let link = Link {
         client: client.clone(),
+        wait_max,
     };
     match mcp::serve_stdio(reader, writer, &link, tools) {
         Ok(()) => ExitCode::SUCCESS,
@@ -157,7 +188,11 @@ mod tests {
             }
             listener.close();
         });
-        let result = Link { client }.call("status", &args);
+        let result = Link {
+            client,
+            wait_max: MAX_WAIT_SECONDS,
+        }
+        .call("status", &args);
         handle.join().unwrap();
         result
     }
@@ -194,12 +229,12 @@ mod tests {
 
     #[test]
     fn command_reports_a_bad_session_and_a_missing_link() {
-        assert_eq!(command(""), ExitCode::from(2));
+        assert_eq!(command("", MAX_WAIT_SECONDS), ExitCode::from(2));
 
         let dir = short_tempdir();
         let absolute = dir.path().to_str().unwrap();
         // The folder exists, but no screen has written an endpoint into it.
-        assert_eq!(command(absolute), ExitCode::from(2));
+        assert_eq!(command(absolute, MAX_WAIT_SECONDS), ExitCode::from(2));
     }
 
     #[test]
@@ -215,6 +250,7 @@ mod tests {
         let code = serve(
             &client,
             &tools,
+            MAX_WAIT_SECONDS,
             Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
             &mut output,
         );
@@ -235,10 +271,40 @@ mod tests {
         let code = serve(
             &client,
             &tools,
+            MAX_WAIT_SECONDS,
             Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
             Failing,
         );
         assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
+    fn the_wait_limit_stays_between_one_second_and_the_screens_limit() {
+        assert_eq!(wait_limit(0), 1);
+        assert_eq!(wait_limit(45), 45);
+        assert_eq!(wait_limit(MAX_WAIT_SECONDS + 1), MAX_WAIT_SECONDS);
+    }
+
+    #[test]
+    fn capped_args_bounds_only_the_wait_seconds() {
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 300}), 45),
+            json!({"task_ids": ["t1"], "seconds": 45})
+        );
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 10}), 45),
+            json!({"task_ids": ["t1"], "seconds": 10})
+        );
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"]}), 45),
+            json!({"task_ids": ["t1"], "seconds": 30})
+        );
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"]}), 10),
+            json!({"task_ids": ["t1"], "seconds": 10})
+        );
+        let ask = json!({"question": "Which one?", "seconds": 300});
+        assert_eq!(capped_args("ask_owner", &ask, 45), ask);
     }
 
     #[test]
@@ -270,6 +336,7 @@ mod tests {
     fn link_call(client: &Client, args: Value) -> Result<Value, String> {
         Link {
             client: client.clone(),
+            wait_max: MAX_WAIT_SECONDS,
         }
         .call("status", &args)
     }

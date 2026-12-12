@@ -92,6 +92,14 @@ enum Command {
         /// The chat session whose screen answers the calls.
         #[arg(long = "session", value_name = "ID")]
         session: String,
+        /// The longest wait this harness allows, in seconds (design 8.2).
+        #[arg(
+            long = "wait-max",
+            value_name = "SECONDS",
+            default_value_t = onerig_core::lead::MAX_WAIT_SECONDS,
+            hide = true
+        )]
+        wait_max: u64,
     },
     /// Run onerig-gateway with these arguments (serve, check, status).
     #[command(disable_help_flag = true)]
@@ -298,8 +306,8 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     if let Some(Command::Gateway { args }) = &cli.command {
         return Ok(Some(gateway_cmd::command(args)));
     }
-    if let Some(Command::Mcp { session }) = &cli.command {
-        return Ok(Some(mcp_cmd::command(session)));
+    if let Some(Command::Mcp { session, wait_max }) = &cli.command {
+        return Ok(Some(mcp_cmd::command(session, *wait_max)));
     }
     Ok(None)
 }
@@ -1171,7 +1179,17 @@ model = "deepseek-flash"
     fn mcp_takes_its_own_session_and_stays_out_of_help() {
         let cli = Cli::try_parse_from(["onerig", "mcp", "--session", "s1"]).unwrap();
         assert!(cli.sessions.is_empty());
-        assert!(matches!(cli.command, Some(Command::Mcp { session }) if session == "s1"));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp { session, wait_max }) if session == "s1" && wait_max == 120
+        ));
+
+        let cli =
+            Cli::try_parse_from(["onerig", "mcp", "--session", "s1", "--wait-max", "45"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp { session, wait_max }) if session == "s1" && wait_max == 45
+        ));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("mcp"), "{help}");
         assert!(!help.contains("--session <ID>"), "{help}");

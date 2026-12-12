@@ -235,7 +235,8 @@ impl Screen {
         args: &[String],
     ) {
         if !harness_fits_role(harness, role) {
-            self.remote_record_and_answer(index, raw, "only claude can lead");
+            let text = format!("only {} can lead", HarnessKind::lead_names());
+            self.remote_record_and_answer(index, raw, &text);
             return;
         }
         let config = self.scope_config(index, scope);

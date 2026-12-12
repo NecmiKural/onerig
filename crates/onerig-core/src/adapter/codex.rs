@@ -149,6 +149,84 @@ impl Codex {
         }
         Ok(line)
     }
+
+    /// `exec` or `exec resume <id>`, the flags every job shares, and the OpenAI
+    /// lane's own flags. DeepSeek and gateway lanes bring their own
+    /// `CODEX_HOME` config and must read it.
+    fn head_args(&self, job: &Job) -> Vec<String> {
+        let mut args = resume_args(job);
+        args.extend(["--json".to_string(), "--skip-git-repo-check".to_string()]);
+        if self.provider == CodexProvider::Openai {
+            args.push("--ignore-user-config".to_string());
+            if !keeps_session(job) {
+                args.push("--ephemeral".to_string());
+            }
+        }
+        args
+    }
+
+    /// The `CODEX_HOME` config file, which only DeepSeek and gateway lanes read.
+    fn config_files(&self) -> Vec<(PathBuf, String)> {
+        match self.provider {
+            CodexProvider::Deepseek | CodexProvider::Gateway => {
+                vec![(self.home.join("config.toml"), self.config_toml())]
+            }
+            CodexProvider::Openai => Vec::new(),
+        }
+    }
+
+    /// The `--output-schema` file, which only an OpenAI lane gets: a gateway's
+    /// model may not honour it, so the schema goes in the prompt there.
+    fn schema_file(&self, job: &Job) -> Option<(PathBuf, String)> {
+        let schema = job.schema?;
+        (self.provider == CodexProvider::Openai).then(|| {
+            let path = schema_file_path(job);
+            (path, schema.to_string())
+        })
+    }
+}
+
+/// The sandbox a role may write in; only the worker writes.
+fn sandbox_for(role: Role) -> &'static str {
+    match role {
+        Role::Worker => "workspace-write",
+        Role::Lead | Role::Planner | Role::Reviewer => "read-only",
+    }
+}
+
+/// Whether the job's session survives the run: only a worker or lead that was
+/// asked to persist keeps one.
+fn keeps_session(job: &Job) -> bool {
+    job.persist && (job.role == Role::Worker || job.role == Role::Lead)
+}
+
+/// `exec` with a resumed session id, or a fresh `exec`.
+fn resume_args(job: &Job) -> Vec<String> {
+    match job.resume.as_deref() {
+        Some(id) => vec!["exec".to_string(), "resume".to_string(), id.to_string()],
+        None => vec!["exec".to_string()],
+    }
+}
+
+/// `exec resume` has no `--sandbox`; its config override works there.
+fn sandbox_args(job: &Job, sandbox: &str) -> Vec<String> {
+    if job.resume.is_some() {
+        vec!["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]
+    } else {
+        vec!["--sandbox".to_string(), sandbox.to_string()]
+    }
+}
+
+/// The lead's MCP overrides, read from the `mcp-client.json` `lead::turn`
+/// wrote before every turn; without it the lead runs without onerig's tools
+/// rather than guessing at a path. Other roles get nothing.
+fn lead_args(job: &Job) -> Vec<String> {
+    if job.role != Role::Lead {
+        return Vec::new();
+    }
+    crate::lead::turn::mcp_server(&job.run_dir)
+        .map(|(command, server_args)| lead_mcp_overrides(&command, &server_args))
+        .unwrap_or_default()
 }
 
 /// Whether the key variable is set. Only the environment of a child can be
@@ -236,50 +314,14 @@ impl Adapter for Codex {
     }
 
     fn spawn(&self, job: &Job) -> Spawn {
-        let sandbox = match job.role {
-            Role::Worker => "workspace-write",
-            Role::Lead | Role::Planner | Role::Reviewer => "read-only",
-        };
-        let mut args = match job.resume.as_deref() {
-            Some(id) => vec!["exec".to_string(), "resume".to_string(), id.to_string()],
-            None => vec!["exec".to_string()],
-        };
-        args.extend(["--json".to_string(), "--skip-git-repo-check".to_string()]);
-        match self.provider {
-            CodexProvider::Openai => {
-                args.push("--ignore-user-config".to_string());
-                if !(job.persist && matches!(job.role, Role::Worker | Role::Lead)) {
-                    args.push("--ephemeral".to_string());
-                }
-            }
-            // These lanes bring their own `CODEX_HOME` config and must read it.
-            CodexProvider::Deepseek | CodexProvider::Gateway => {}
-        }
-        // `exec resume` has no `--sandbox`; its config override works there.
-        if job.resume.is_some() {
-            args.extend(["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]);
-        } else {
-            args.extend(["--sandbox".to_string(), sandbox.to_string()]);
-        }
+        let mut args = self.head_args(job);
+        args.extend(sandbox_args(job, sandbox_for(job.role)));
+        args.extend(lead_args(job));
         args.extend(["--model".to_string(), self.model.clone()]);
-        let mut files = Vec::new();
-        match self.provider {
-            CodexProvider::Deepseek | CodexProvider::Gateway => {
-                files.push((self.home.join("config.toml"), self.config_toml()));
-            }
-            CodexProvider::Openai => {}
-        }
-        if let Some(schema) = job.schema {
-            match self.provider {
-                // A gateway's model may not honour `--output-schema`, so the
-                // schema goes in the prompt, as for DeepSeek.
-                CodexProvider::Deepseek | CodexProvider::Gateway => {}
-                CodexProvider::Openai => {
-                    let path = schema_file_path(job);
-                    args.extend(["--output-schema".to_string(), path.display().to_string()]);
-                    files.push((path, schema.to_string()));
-                }
-            }
+        let mut files = self.config_files();
+        if let Some((path, schema)) = self.schema_file(job) {
+            args.extend(["--output-schema".to_string(), path.display().to_string()]);
+            files.push((path, schema));
         }
         args.push("-".to_string());
         let mut spawn = self.command(&[]);
@@ -362,6 +404,31 @@ fn turn_usage(usage: &Value) -> Option<HarnessEvent> {
         cache_write: 0,
         cost_micros: None,
     }))
+}
+
+/// Codex reads MCP servers from config, so the lead gets onerig through `-c`.
+/// `tool_timeout_sec` 960 lets `ask_owner` wait up to its 900 s maximum
+/// (Codex defaults a tool call to 60 s), `default_tools_approval_mode`
+/// approve because `codex exec` cannot ask, `enabled_tools` keeps the three
+/// tools, and `--wait-max` 45 keeps `wait` under the default cut in case the
+/// timeout is not honoured.
+fn lead_mcp_overrides(command: &str, args: &[String]) -> Vec<String> {
+    let mut server_args = args.to_vec();
+    server_args.push("--wait-max".to_string());
+    server_args.push(crate::lead::CODEX_WAIT_SECONDS.to_string());
+    let command = serde_json::to_string(command).unwrap_or_default();
+    let server_args = serde_json::to_string(&server_args).unwrap_or_default();
+    let mut overrides = Vec::with_capacity(10);
+    for value in [
+        format!("mcp_servers.onerig.command={command}"),
+        format!("mcp_servers.onerig.args={server_args}"),
+        "mcp_servers.onerig.tool_timeout_sec=960".to_string(),
+        "mcp_servers.onerig.default_tools_approval_mode=\"approve\"".to_string(),
+        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\"]".to_string(),
+    ] {
+        overrides.extend(["-c".to_string(), value]);
+    }
+    overrides
 }
 
 fn schema_file_path(job: &Job) -> PathBuf {
@@ -648,6 +715,32 @@ mod tests {
             assert_eq!(probe.env_set, [("CODEX_HOME".to_string(), value.clone())]);
         }
         assert_eq!(spawn.files.len(), 0);
+    }
+
+    #[test]
+    fn interactive_resumes_a_session_and_names_the_model_on_a_fresh_one() {
+        let fresh = codex().interactive(Some("o3"), None, "hello").unwrap();
+        let resumed = codex()
+            .interactive(Some("o3"), Some("th_1"), "hello")
+            .unwrap();
+
+        assert_eq!(fresh.args, ["--model", "o3", "hello"]);
+        assert_eq!(resumed.args, ["resume", "th_1", "hello"]);
+        for spawn in [fresh, resumed] {
+            assert_eq!(spawn.program, PathBuf::from("codex"));
+            assert_eq!(spawn.files.len(), 1);
+            assert_eq!(spawn.files[0].0, home().join("config.toml"));
+        }
+    }
+
+    #[test]
+    fn an_openai_interactive_spawn_has_no_config_file() {
+        let spawn = codex_with(CodexProvider::Openai, "gpt-5.4")
+            .interactive(None, None, "hello")
+            .unwrap();
+
+        assert_eq!(spawn.args, ["hello"]);
+        assert!(spawn.files.is_empty());
     }
 
     #[test]
@@ -1225,5 +1318,107 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn lead_job(run_dir: &Path) -> Job {
+        Job {
+            role: Role::Lead,
+            run_dir: run_dir.to_path_buf(),
+            ..job_with(None, true)
+        }
+    }
+
+    fn mcp_overrides() -> [&'static str; 5] {
+        [
+            "mcp_servers.onerig.command=\"/opt/onerig\"",
+            "mcp_servers.onerig.args=[\"mcp\",\"--session\",\"s1\",\"--wait-max\",\"45\"]",
+            "mcp_servers.onerig.tool_timeout_sec=960",
+            "mcp_servers.onerig.default_tools_approval_mode=\"approve\"",
+            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\"]",
+        ]
+    }
+
+    #[test]
+    fn a_codex_lead_gets_onerig_through_config_overrides_before_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let spawn = codex().spawn(&lead_job(dir.path()));
+
+        let mut expected = vec![
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+        ];
+        for value in mcp_overrides() {
+            expected.extend(["-c", value]);
+        }
+        expected.extend(["--model", "deepseek-flash", "-"]);
+        assert_eq!(spawn.args, expected);
+    }
+
+    #[test]
+    fn a_resumed_codex_lead_keeps_the_overrides_and_the_sandbox_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+        let job = Job {
+            resume: Some("th_123".to_string()),
+            ..lead_job(dir.path())
+        };
+
+        let spawn = codex().spawn(&job);
+
+        let mut expected = vec![
+            "exec",
+            "resume",
+            "th_123",
+            "--json",
+            "--skip-git-repo-check",
+            "-c",
+            "sandbox_mode=\"read-only\"",
+        ];
+        for value in mcp_overrides() {
+            expected.extend(["-c", value]);
+        }
+        expected.extend(["--model", "deepseek-flash", "-"]);
+        assert_eq!(spawn.args, expected);
+    }
+
+    #[test]
+    fn only_the_lead_role_gets_the_onerig_config_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let spawn = codex().spawn(&Job {
+            role: Role::Planner,
+            ..lead_job(dir.path())
+        });
+
+        assert!(
+            !spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("mcp_servers.onerig")),
+            "{:?}",
+            spawn.args
+        );
+    }
+
+    #[test]
+    fn a_codex_lead_without_the_config_file_gets_no_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn = codex().spawn(&lead_job(dir.path()));
+
+        assert!(
+            !spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("mcp_servers.onerig")),
+            "{:?}",
+            spawn.args
+        );
     }
 }
