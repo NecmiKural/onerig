@@ -585,16 +585,19 @@ mod tests {
         }
     }
 
-    /// Whether a process disappears within a second.
+    /// Whether a process disappears within a second. A zombie counts as gone:
+    /// it has exited, and a killed orphan stays one where the first process
+    /// does not reap orphans (some containers), while `kill -0` still finds it.
     fn is_gone(pid: &str) -> bool {
         (0..100).any(|_| {
             thread::sleep(Duration::from_millis(10));
-            !Command::new("/bin/kill")
-                .args(["-0", pid])
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
                 .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&ps.stdout);
+            state.trim().is_empty() || state.trim_start().starts_with('Z')
         })
     }
 

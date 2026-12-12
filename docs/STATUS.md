@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `cargo clippy --workspace --all-targets -- -D warnings` passes on Rust
+  1.97 again: `lead::turn::run_lane` no longer calls `drop` on its event
+  closure, whose borrow ends at its last use anyway (`drop_non_drop`). The
+  process tests' `is_gone` now reads the state with `ps` and counts a zombie
+  as gone, because `kill -0` still finds one. In a cloud container whose
+  first process does not reap orphans, the killed `sleep` of two process
+  tests stayed a zombie, so they failed, one only sometimes.
+
 - The paired web page now has a phone-friendly village map, list, session
   inspector and shared attention queue. Each house is an open tab. Selecting
   it inspects the session, and a separate action switches the remote target.
