@@ -3,24 +3,89 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>onerig remote</title>
+<title>Village · onerig</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
+<header>
+  <div class="brand"><svg viewBox="0 0 24 24" width="33" height="33" aria-hidden="true"><path fill="#234b3c" d="M2 7h4V4h4V1h4v3h4v3h4v5h-2v10H4V12H2Z"/><path fill="#ffd983" d="M7 12h10v5H7z"/><path fill="#234b3c" d="M11 12h2v5h-2z"/></svg>onerig</div>
+  <span id="status" role="status">Connecting…</span>
+  <button id="new" hidden>＋ New session</button>
+</header>
 <main>
-<h1>onerig</h1>
-<p id="status">starting</p>
-<form id="pair" hidden>
-  <label for="code">pairing code</label>
-  <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
-  <button type="submit">pair</button>
-</form>
-<section id="messages" aria-live="polite"></section>
-<form id="send" hidden>
-  <label for="text">message</label>
-  <input id="text" autocomplete="off" placeholder="message, /status, /go abcd">
-  <button type="submit">send</button>
-</form>
+  <form id="pair" hidden>
+    <h1>Enter the village</h1>
+    <p>Run <code>/remote pair web</code> in onerig, then enter the six-digit code.</p>
+    <label for="code">Pairing code</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
+    <button type="submit">Pair device</button>
+  </form>
+  <div id="workspace" hidden>
+    <section class="overview">
+      <div class="row">
+        <h1>Village</h1>
+        <div class="switch">
+          <button id="map" aria-pressed="true">Map</button>
+          <button id="list" aria-pressed="false">List</button>
+        </div>
+      </div>
+      <div id="land">
+        <canvas width="480" height="300" aria-hidden="true"></canvas>
+        <div id="plots"></div>
+      </div>
+      <div id="directory" hidden></div>
+      <div class="row totals">
+        <span id="working"></span>
+        <button id="waiting"></button>
+        <span id="resting"></span>
+        <nav id="pages" aria-label="Village areas" hidden>
+          <button id="prev" aria-label="Previous area">‹</button>
+          <span id="page"></span>
+          <button id="next" aria-label="Next area">›</button>
+        </nav>
+      </div>
+      <section id="inbox" hidden><h3>Needs you</h3><div id="decisions"></div></section>
+    </section>
+    <aside>
+      <div id="inspector">
+        <div class="row"><span id="tab"></span><strong id="activity"></strong></div>
+        <h2 id="name"></h2>
+        <p id="detail"></p>
+        <progress id="progress" aria-label="Tasks completed" hidden></progress>
+        <details>
+          <summary>Assigned roles</summary>
+          <dl id="roles"></dl>
+        </details>
+        <p id="question" hidden></p>
+        <button id="target" hidden>Make remote target</button>
+        <small id="notice" hidden>Also changes the target for Telegram outside topics.</small>
+        <div class="actions">
+          <button id="report">Status</button>
+          <button id="go" hidden>Approve plan</button>
+          <button id="stop" hidden>Stop</button>
+        </div>
+      </div>
+      <section class="feed">
+        <h3>Remote feed</h3>
+        <ol id="messages" aria-live="polite"></ol>
+      </section>
+      <form id="send">
+        <label for="text" id="destination"></label>
+        <div class="row">
+          <input id="text" autocomplete="off" placeholder="Message or /command" required>
+          <button type="submit" aria-label="Send message">↑</button>
+        </div>
+      </form>
+    </aside>
+  </div>
+  <dialog id="create">
+    <form id="createForm">
+      <h2>New session</h2>
+      <label for="title">House name (optional)</label>
+      <input id="title" autocomplete="off" maxlength="60" autofocus>
+      <div class="actions"><button type="button" id="cancel">Cancel</button><button>Create house</button></div>
+    </form>
+  </dialog>
 </main>
 <script src="/app.js"></script>
 </body>

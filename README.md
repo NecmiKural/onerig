@@ -427,6 +427,25 @@ within five minutes; the phone keeps a session for 30 days, and
 `/remote unpair web` ends every session. The page takes the same commands as
 the bot. Both can run at once.
 
+The paired page opens **Village**. Each open chat tab has a house. Choose
+**New session** to open another one. Use **List** to see every tab at once.
+The map shows four houses per area, with gardens on unused plots.
+
+- Select a house to inspect its mode, assigned roles, last selected lane,
+  task progress and any question or plan. **Needs you** gathers questions,
+  plans, paused runs and failures across the open tabs.
+- Choose **Make remote target** to send commands to the selected tab. This
+  also changes the destination for Telegram outside topics. Inspecting a
+  house alone leaves the target unchanged.
+- **Remote feed** is shared across target changes. It shows the server's
+  recent remote output. A paired device can also read session titles,
+  task summaries, questions, plans and role names across all open tabs.
+  Pair only devices you trust.
+
+In lead mode the lead in each house coordinates that session's workers.
+The village has no separate model, and closing the page leaves the terminal
+and the work running.
+
 To reach the page from another computer without a Tailscale account, bind
 loopback (`listen = "127.0.0.1:8765"`) and tunnel the port with
 [tailcat](https://github.com/tailscale/tailcat): run `tailcat serve 8765` on

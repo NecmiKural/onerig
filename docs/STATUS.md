@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The paired web page now has a phone-friendly village map, list, session
+  inspector and shared attention queue. Each house is an open tab. Selecting
+  it inspects the session, and a separate action switches the remote target.
+  The embedded canvas uses original art, with no external dependencies.
+  Checked in Chromium at 390 and 1360 pixels and against a local onerig
+  with a scripted planner. See `docs/designs/village.md` for scope and the
+  possible coordinator above the session leads.
+
 - The paired web event stream now carries a versioned village snapshot of
   all open tabs. Changes wake parked polls even without chat output.
   A web command can name the session it expects, so a stale tab number or

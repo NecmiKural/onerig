@@ -240,6 +240,10 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
         title: tab.title().chars().take(80).collect(),
         target,
         mode: tab.config.run.mode.name(),
+        workers: tab.config.roles.worker.clone(),
+        reviewers: tab.config.roles.reviewer.clone(),
+        leads: tab.lead_lanes(),
+        planners: tab.config.roles.planner.clone(),
         busy: chat.main_busy.clone(),
         side: chat.side_busy,
         question: chat.pending_question.as_ref().map(|(question, choices)| {
@@ -250,6 +254,11 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
                 .join("\n")
         }),
         plan: chat.waiting_plan_id.clone(),
+        proposal: chat
+            .waiting_plan
+            .as_ref()
+            .zip(chat.waiting_plan_id.as_ref())
+            .map(|(plan, id)| super::proposal_text("", plan, id)),
         phase: run.and_then(|r| r.phase.clone()),
         lane: run.and_then(|r| r.lane.clone()),
         task: task.map(|s| s.chars().take(160).collect()),
@@ -471,6 +480,7 @@ mod tests {
         assert_eq!(tabs[0]["question"], "which?");
         assert_eq!(tabs[0]["target"], true);
         assert_eq!(tabs[1]["lane"], "work");
+        assert_eq!(tabs[1]["workers"][0], "w1");
         assert_eq!(tabs[1]["task"], "test");
         assert_eq!(tabs[1]["done"], 1);
         assert_eq!(tabs[1]["phase"], "reviewing");

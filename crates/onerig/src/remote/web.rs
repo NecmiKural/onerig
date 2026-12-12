@@ -42,7 +42,7 @@ const SESSION_COOKIE: &str = "onerig_session";
 const SESSION_FILE: &str = "web-sessions.json";
 
 const PAGE_HTML: &str = include_str!("page.html");
-const PAGE_JS: &str = include_str!("app.js");
+const PAGE_JS: &str = concat!(include_str!("village.js"), "\n", include_str!("app.js"));
 const PAGE_CSS: &str = include_str!("app.css");
 
 const CONTENT_HTML: &str = "text/html; charset=utf-8";
@@ -354,10 +354,15 @@ pub(crate) struct VillageTab {
     pub title: String,
     pub target: bool,
     pub mode: &'static str,
+    pub leads: Vec<String>,
+    pub planners: Vec<String>,
+    pub workers: Vec<String>,
+    pub reviewers: Vec<String>,
     pub busy: Option<String>,
     pub side: bool,
     pub question: Option<String>,
     pub plan: Option<String>,
+    pub proposal: Option<String>,
     pub phase: Option<String>,
     pub lane: Option<String>,
     pub task: Option<String>,
@@ -1646,12 +1651,16 @@ mod tests {
         let response = answered(&state, &get("/", host()), NOW);
         assert_eq!(response.status, 200);
         assert_eq!(response.header("Content-Type"), Some(CONTENT_HTML));
-        assert!(String::from_utf8_lossy(&response.body).contains("onerig"));
+        let page = String::from_utf8_lossy(&response.body);
+        assert!(page.contains("onerig"));
+        assert!(page.contains("id=\"plots\""));
 
         let response = answered(&state, &get("/app.js", host()), NOW);
         assert_eq!(response.status, 200);
         assert_eq!(response.header("Content-Type"), Some(CONTENT_JS));
-        assert!(String::from_utf8_lossy(&response.body).contains("textContent"));
+        let js = String::from_utf8_lossy(&response.body);
+        assert!(js.contains("textContent"));
+        assert!(js.contains("function paintVillage"));
 
         let response = answered(&state, &get("/app.css", host()), NOW);
         assert_eq!(response.header("Content-Type"), Some(CONTENT_CSS));

@@ -1,87 +1,124 @@
 :root {
-  color-scheme: light dark;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 16px/1.45 system-ui, sans-serif;
+  color: #213f36;
+  background: #f7f6ee;
+  --green: #205846;
+  --line: #dedfd3;
+  --muted: #637268;
+  --paper: #fffef9;
 }
-
-body {
-  margin: 0;
-  padding: 0;
-  background: #101014;
-  color: #e8e8ec;
-}
-
-main {
-  display: flex;
-  flex-direction: column;
-  min-height: 100vh;
-  max-width: 46rem;
-  margin: 0 auto;
-  padding: 0.75rem;
-  box-sizing: border-box;
-}
-
-h1 {
-  font-size: 1.1rem;
-  margin: 0 0 0.25rem;
-}
-
-#status {
-  margin: 0 0 0.75rem;
-  font-size: 0.9rem;
-  color: #9a9aa8;
-}
-
-#messages {
-  flex: 1;
-  overflow-y: auto;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-#messages li {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 0 0 0.6rem;
-  padding: 0.55rem 0.7rem;
-  border-radius: 0.6rem;
-  background: #1c1c24;
-}
-
-form {
-  margin: 0.5rem 0 0;
-  display: flex;
-  gap: 0.5rem;
-}
-
-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-}
-
-input {
-  flex: 1;
-  min-width: 0;
-  padding: 0.7rem;
-  border: 1px solid #33333f;
-  border-radius: 0.5rem;
-  background: #181820;
-  color: inherit;
-  font-size: 1rem;
-}
-
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, ol { margin: 0 }
+header, main { max-width: 1480px; margin: auto; padding: 0 4vw }
+header, .brand, .row, .actions, nav, .switch { display:flex; align-items:center; gap: 10px }
+header { height: 81px; border-bottom: 1px solid var(--line); gap: 24px }
+.brand { margin-right:auto; font-size: 26px; font-weight: 800; letter-spacing: -1.5px }
+button, input { color: inherit; font: inherit; border-radius: 10px }
 button {
-  padding: 0.7rem 1rem;
-  border: 0;
-  border-radius: 0.5rem;
-  background: #5b8def;
-  color: #fff;
-  font-size: 1rem;
+  padding: 10px 16px; border: 0; font-weight: 650; font-size: 14px;
+  color: white; background: var(--green); cursor:pointer;
 }
-
-button:active {
-  background: #4473d4;
+button:hover:not(:disabled) { filter: brightness(1.09) }
+button:disabled { opacity:.6; cursor:default }
+:focus-visible { outline: 3px solid #db8934; outline-offset: 2px }
+input { padding: 11px; background: white; border:1px solid #cbd1c5; min-width:0; width:100% }
+input:disabled { background: #f4f4ef }
+#status, small, label, #detail, .totals { font-size:14px; color:var(--muted) }
+#status.live::before, #working::before, #waiting::before, #resting::before, .dot::before {
+  content:""; display:inline-block; width:9px; height:9px; border-radius:50%;
+  margin-right:7px; background: #388a59;
 }
+#resting::before, .dot.idle::before { background:#97a69c }
+#waiting::before, .dot.wait::before { background:#e89733 }
+.dot.error::before { background:#cb5c39 }
+#workspace { display:grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 29%); gap: 28px; padding: 32px 0 }
+.overview { min-width:0 }
+.row { justify-content:space-between }
+h1, h2 { font-family: Georgia, serif; letter-spacing:-.04em; line-height:1.15 }
+h1 { font-size: 42px }
+h2 { font-size: 27px; margin: 10px 0 }
+h3, #tab { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; font-weight:700; color:var(--muted) }
+.switch { padding:4px; background:#e9ebdf; border-radius:11px; gap:2px }
+.switch button { padding:6px 17px; background:transparent; color:var(--muted); border-radius:8px }
+.switch [aria-pressed=true] { background: var(--paper); box-shadow: 0 1px 3px #24372122; color:var(--green) }
+#land, #directory { margin-top: 20px; border-radius: 20px; overflow:hidden; position:relative; background:#e8edda }
+canvas { width:100%; image-rendering:pixelated; display:block }
+#plots button {
+  position:absolute; width:38%; height:35%; padding:0; left:4%; top:12%;
+  background:transparent; display:flex; align-items:center; justify-content:flex-end; flex-direction:column;
+}
+#plots button:nth-child(even) { left:55% }
+#plots button:nth-child(n+3) { top:54% }
+.sign {
+  display:block; max-width:100%; background:#fff8de; color:#473e2d; border-radius:8px;
+  border:2px solid #674b34; box-shadow:0 3px #604a3480; padding:5px 10px;
+  font-size:clamp(12px,1.12vw,16px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#plots [aria-pressed=true] .sign { background:#163f33; color:white; border-color:#fff8de }
+#plots [aria-pressed=true] .sign::before { box-shadow:0 0 0 1px #fff9dc }
+#plots button:hover .sign { transform:translateY(-3px) }
+.totals { justify-content:flex-start; margin: 10px 0; gap:20px; flex-wrap:wrap }
+#waiting { color:#86511c; background:none; padding:10px 0 }
+#waiting:disabled { opacity:1; color:inherit; font-weight:400 }
+nav { margin-left:auto; gap:8px }
+nav button { padding:3px 11px; color:var(--green); background:#e6ebdb; font-size:20px }
+#directory, #decisions { background:var(--paper); border:1px solid var(--line); border-radius:14px }
+#inbox h3 { margin:14px 0 9px }
+.entry { width:100%; display:flex; text-align:left; align-items:center; gap:12px; background:none; color:inherit; border-radius:0; padding:16px }
+.entry span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.entry small { margin-left:auto; white-space:nowrap }
+.entry + .entry { border-top:1px solid var(--line) }
+.entry:hover, .entry[aria-pressed=true] { background:#eaf1e3 }
+aside, #pair, dialog { border-radius:20px; border:1px solid var(--line); background:var(--paper); color:inherit }
+aside { display:flex; flex-direction:column; overflow-wrap:anywhere; min-width:0; align-self:start; min-height: min(720px, 49vw) }
+#inspector, #send, .feed { padding:20px 22px }
+#activity { font-size:13px }
+#target, #question, progress { margin-top:14px }
+#question { white-space:pre-wrap; background:#fff0cf; color:#754b22; padding:13px; border-radius:9px; max-height:155px; overflow:auto }
+progress { width:100%; height:10px; accent-color:var(--green) }
+#notice, label { display:block; margin-top:8px; font-size:13px }
+.actions { margin-top:15px; flex-wrap:wrap }
+.actions button { font-size:13px; padding:8px 14px }
+#report, #cancel { color:var(--green); background:#e5eee3 }
+#stop { color:#983f27; background:#fae6d9 }
+.feed { flex:1; display:flex; flex-direction:column; border-block:1px solid var(--line); background:#fbfbf5 }
+#messages { flex:1 0 175px; height:175px; max-height:40vh; overflow:auto; margin-top:12px; list-style:none; padding:0; font-size:14px }
+#messages:empty::after { content:"Replies and updates will appear here."; color:var(--muted) }
+#messages li { white-space:pre-wrap; padding:9px 12px; margin-bottom:10px; background:#edf0e7; border-radius:10px }
+#send label { margin:0 0 8px; font-weight:600 }
+#send button { padding:7px 16px; font-size:22px }
+#pair, dialog { max-width:420px; padding:28px }
+#pair { margin:10vh auto }
+#pair p, #pair input, dialog input { margin:12px 0 }
+#pair button { width:100% }
+dialog::backdrop { background:#11281873 }
+@media(max-width:950px) {
+  #workspace { grid-template-columns:1fr; padding:18px 0; gap:12px }
+  aside { min-height:0 }
+  header { height:68px; gap:12px }
+  h1 { font-size:34px }
+  #land { margin-top:14px }
+  .totals { gap:12px; margin:4px 0 }
+  #inspector, .feed, #send { padding:16px }
+  #messages { flex-basis:140px }
+  #inbox { margin-bottom:14px }
+}
+@media(max-width:560px) {
+  header { flex-wrap:wrap; height:auto; padding-block:12px; gap:8px }
+  .brand { font-size:22px; gap:5px }
+  #status, .totals, #waiting { font-size:12px }
+  #new { padding:10px; font-size:13px }
+  #plots button { height:38%; top:11%; width:42%; left:2% }
+  #plots button:nth-child(even) { left:53% }
+  #plots button:nth-child(n+3) { top:53% }
+  .sign { padding:3px 6px; border-width:1px; font-size:11px }
+  #pages { margin:0 }
+  #land { border-radius:12px }
+}
+details { margin-top:12px; font-size:14px }
+summary { cursor:pointer; color:var(--green); font-weight:600 }
+dl { display:grid; grid-template-columns:auto 1fr; gap:5px 14px; margin:10px 0 0 }
+dt { color:var(--muted) }
+dd { margin:0; font-weight:550; min-width:0 }
+.entry small { max-width:58%; overflow:hidden; text-overflow:ellipsis }
