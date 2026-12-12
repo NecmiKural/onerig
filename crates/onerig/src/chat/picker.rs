@@ -1820,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lead_row_is_reachable_and_offers_only_claude() {
+    fn the_lead_row_is_reachable_and_offers_only_harnesses_that_can_lead() {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut picker = ModelPicker::new(cfg, Vec::new());
 
@@ -1842,7 +1842,7 @@ mod tests {
         );
         let view = picker.view();
         let harnesses: Vec<&str> = view.lines.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(harnesses, ["Claude Code"]);
+        assert_eq!(harnesses, ["Claude Code", "Codex", "OpenCode"]);
     }
 
     #[test]

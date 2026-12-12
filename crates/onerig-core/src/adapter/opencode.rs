@@ -151,6 +151,45 @@ fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value
     config
 }
 
+/// The lead's part of `OPENCODE_CONFIG_CONTENT`: onerig's MCP server and the
+/// read-only permissions the claude lead gets. OpenCode starts MCP servers
+/// from its configuration, so the lead gets onerig here. `timeout` is in
+/// milliseconds and OpenCode 2.4.1 defaults an MCP request to 5000, which
+/// would cut `wait` and `ask_owner`, so 960000 covers `ask_owner` up to its
+/// 900 s maximum. The lead reads and runs five read-only git commands like the
+/// claude lead, and makes changes only through `delegate`. Built with
+/// `serde_json` so no command or argument can break it.
+fn lead_config(command: &str, args: &[String]) -> Value {
+    let command: Vec<&str> = std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    json!({
+        "mcp": {
+            "onerig": {
+                "type": "local",
+                "command": command,
+                "enabled": true,
+                "timeout": 960000
+            }
+        },
+        "permission": {
+            "edit": "deny",
+            "task": "deny",
+            "todowrite": "deny",
+            "webfetch": "allow",
+            "websearch": "allow",
+            "bash": {
+                "*": "deny",
+                "git log*": "allow",
+                "git diff*": "allow",
+                "git status*": "allow",
+                "git show*": "allow",
+                "git grep*": "allow"
+            }
+        }
+    })
+}
+
 pub struct OpenCode {
     bin: String,
     model: String,
@@ -203,17 +242,34 @@ impl OpenCode {
     }
 
     /// The `OPENCODE_CONFIG_CONTENT` for `role`: every role on a gateway lane,
-    /// only the worker's permissions otherwise.
-    fn config_content(&self, role: Role) -> Option<String> {
-        match &self.base_url {
-            Some(url) => Some(
-                gateway_config(url, &self.model, &self.gateway_key, role == Role::Worker)
-                    .to_string(),
-            ),
-            None if role == Role::Worker => Some(worker_permissions().to_string()),
+    /// only the worker's permissions otherwise, and the lead's MCP server plus
+    /// permissions when `lead` names it.
+    fn config_content(&self, role: Role, lead: Option<&(String, Vec<String>)>) -> Option<String> {
+        let base = match &self.base_url {
+            Some(url) => Some(gateway_config(
+                url,
+                &self.model,
+                &self.gateway_key,
+                role == Role::Worker,
+            )),
+            None if role == Role::Worker => Some(worker_permissions()),
             None => None,
-        }
+        };
+        let config = match (role, lead) {
+            (Role::Lead, Some((command, args))) => Some(with_lead(base, command, args)),
+            _ => base,
+        };
+        config.map(|config| config.to_string())
     }
+}
+
+/// `base`, or an empty object, with the lead's MCP server and permissions.
+fn with_lead(base: Option<Value>, command: &str, args: &[String]) -> Value {
+    let mut config = base.unwrap_or_else(|| json!({}));
+    let lead = lead_config(command, args);
+    config["mcp"] = lead["mcp"].clone();
+    config["permission"] = lead["permission"].clone();
+    config
 }
 
 impl Adapter for OpenCode {
@@ -296,6 +352,10 @@ impl Adapter for OpenCode {
         if let Some(id) = job.resume.as_deref() {
             args.extend(["--session", id]);
         }
+        // The lead's server is the `mcp-client.json` `lead::turn` wrote.
+        let lead = (job.role == Role::Lead)
+            .then(|| crate::lead::turn::mcp_server(&job.run_dir))
+            .flatten();
         let mut prompt = prepend_role(job.role, &job.prompt);
         if let Some(schema) = job.schema {
             append_schema_instruction(&mut prompt, schema);
@@ -304,7 +364,7 @@ impl Adapter for OpenCode {
             stdin: Some(prompt),
             ..self.command(&args)
         };
-        if let Some(config) = self.config_content(job.role) {
+        if let Some(config) = self.config_content(job.role, lead.as_ref()) {
             spawn
                 .env_set
                 .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
@@ -328,7 +388,7 @@ impl Adapter for OpenCode {
         args.extend(["--prompt".to_string(), prompt.to_string()]);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut spawn = self.command(&borrowed);
-        if let Some(config) = self.config_content(Role::Worker) {
+        if let Some(config) = self.config_content(Role::Worker, None) {
             spawn
                 .env_set
                 .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
@@ -636,6 +696,15 @@ mod tests {
         }
     }
 
+    /// A lead job whose run directory is `run_dir`; the lead reads its MCP
+    /// server from `mcp-client.json` there.
+    fn lead_job(run_dir: &Path, resume: Option<&str>) -> Job {
+        Job {
+            run_dir: run_dir.to_path_buf(),
+            ..job_with(Role::Lead, None, resume)
+        }
+    }
+
     fn out(text: &str, exit_code: Option<i32>) -> Output {
         Output {
             exit_code,
@@ -790,6 +859,66 @@ mod tests {
     }
 
     #[test]
+    fn interactive_passes_the_model_and_session_before_the_prompt() {
+        let spawn = opencode()
+            .interactive(
+                Some("opencode-go/deepseek-v4.1-flash"),
+                Some("ses_123"),
+                "hello",
+            )
+            .unwrap();
+
+        assert_eq!(
+            spawn.args,
+            [
+                "-m",
+                "opencode-go/deepseek-v4.1-flash",
+                "--session",
+                "ses_123",
+                "--prompt",
+                "hello",
+            ]
+        );
+        assert_eq!(spawn.program, std::path::PathBuf::from("opencode"));
+        assert_eq!(spawn.stdin, None);
+        let config = config_of(&spawn);
+        assert_eq!(config["permission"]["bash"]["sudo *"], "deny");
+        assert_eq!(config["permission"]["bash"]["git push*"], "deny");
+        assert_eq!(config["permission"]["bash"]["*"], "allow");
+        assert_eq!(config.get("provider"), None);
+    }
+
+    #[test]
+    fn a_gateway_interactive_model_goes_through_onerig_gateway() {
+        let spawn = gateway()
+            .interactive(Some("group/coder-anywhere"), None, "hello")
+            .unwrap();
+
+        assert_eq!(
+            spawn.args,
+            [
+                "-m",
+                "onerig-gateway/group/coder-anywhere",
+                "--prompt",
+                "hello",
+            ]
+        );
+        let config = config_of(&spawn);
+        assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
+        assert_eq!(config["permission"]["bash"]["*"], "allow");
+    }
+
+    #[test]
+    fn interactive_without_a_model_or_session_sends_only_the_prompt() {
+        let spawn = opencode().interactive(None, None, "hello").unwrap();
+
+        assert_eq!(spawn.args, ["--prompt", "hello"]);
+        assert_eq!(spawn.stdin, None);
+        let config = config_of(&spawn);
+        assert_eq!(config["permission"]["bash"]["*"], "allow");
+    }
+
+    #[test]
     fn worker_spawns_carry_the_bash_permission_config_and_planners_do_not() {
         let worker = opencode().spawn(&job(Role::Worker, None));
         let config = config_of(&worker);
@@ -801,6 +930,89 @@ mod tests {
         let planner = opencode().spawn(&job(Role::Planner, None));
         assert!(
             !planner
+                .env_set
+                .iter()
+                .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+        );
+    }
+
+    #[test]
+    fn a_lead_job_carries_the_mcp_server_and_the_lead_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let spawn = opencode().spawn(&lead_job(dir.path(), None));
+
+        let config = config_of(&spawn);
+        assert_eq!(
+            config["mcp"]["onerig"],
+            json!({
+                "type": "local",
+                "command": ["/opt/onerig", "mcp", "--session", "s1"],
+                "enabled": true,
+                "timeout": 960000
+            })
+        );
+        assert_eq!(config["permission"]["edit"], "deny");
+        assert_eq!(config["permission"]["bash"]["*"], "deny");
+        assert_eq!(config["permission"]["bash"]["git log*"], "allow");
+        assert!(spawn.args.windows(2).any(|w| w == ["--agent", "plan"]));
+        assert!(!spawn.args.iter().any(|a| a == "--auto"));
+    }
+
+    #[test]
+    fn a_resumed_lead_job_adds_its_session_and_keeps_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let resumed = opencode().spawn(&lead_job(dir.path(), Some("ses_123")));
+
+        let config = config_of(&resumed);
+        assert_eq!(config["mcp"]["onerig"]["command"][0], "/opt/onerig");
+        assert_eq!(
+            &resumed.args[resumed.args.len() - 2..],
+            ["--session", "ses_123"]
+        );
+    }
+
+    #[test]
+    fn a_gateway_lead_lane_keeps_its_provider_and_adds_the_mcp_server() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let spawn = gateway().spawn(&lead_job(dir.path(), None));
+
+        let config = config_of(&spawn);
+        assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
+        assert_eq!(config["mcp"]["onerig"]["command"][3], "s1");
+        assert_eq!(config["permission"]["edit"], "deny");
+    }
+
+    #[test]
+    fn a_planner_with_the_lead_server_file_gets_no_config_on_a_plain_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+        let mut planner = job(Role::Planner, None);
+        planner.run_dir = dir.path().to_path_buf();
+
+        let spawn = opencode().spawn(&planner);
+
+        assert!(
+            !spawn
+                .env_set
+                .iter()
+                .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+        );
+    }
+
+    #[test]
+    fn a_lead_job_without_the_server_file_gets_no_config_on_a_plain_lane() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn = opencode().spawn(&lead_job(dir.path(), None));
+
+        assert!(
+            !spawn
                 .env_set
                 .iter()
                 .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")

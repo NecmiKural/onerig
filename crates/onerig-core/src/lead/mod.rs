@@ -53,6 +53,9 @@ did and what you need, not with a restatement of the request.";
 
 /// The longest `wait` a tool call may ask for.
 pub const MAX_WAIT_SECONDS: u64 = 120;
+/// The wait maximum a Codex lead publishes and gets: Codex cuts one MCP tool
+/// call at 60 s, so the margin leaves it room to answer (design 8.2).
+pub const CODEX_WAIT_SECONDS: u64 = 45;
 /// The newest task lines the per-turn prompt shows.
 pub const PROMPT_TASK_LINES: usize = 20;
 

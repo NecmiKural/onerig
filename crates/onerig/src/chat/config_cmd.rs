@@ -2,7 +2,7 @@
 //! design): configuration revisions, undo, named sets of role chains, and the
 //! chat screen's work mode.
 
-use onerig_core::config::{self, Config, Profile, WorkMode};
+use onerig_core::config::{self, Config, HarnessKind, Profile, WorkMode};
 use onerig_core::config_history;
 use onerig_core::project_config;
 use onerig_core::session::TranscriptEntry;
@@ -147,8 +147,10 @@ pub(super) fn mode_text(tab: &Tab) -> String {
             "mode: pipeline (messages go to the planner, /go starts the run)".to_string()
         }
         WorkMode::Lead if tab.lead_lanes().is_empty() => {
-            "mode: lead, but no lane in roles.lead can lead (claude can), so messages go to the planner"
-                .to_string()
+            format!(
+                "mode: lead, but no lane in roles.lead can lead ({} can), so messages go to the planner",
+                HarnessKind::lead_names()
+            )
         }
         WorkMode::Lead => {
             let lead = role_chain_summary(&tab.config, &tab.config.roles.lead);
@@ -310,7 +312,8 @@ mod tests {
         c.tab.config.run.mode = config::WorkMode::Lead;
         assert_eq!(
             mode_text(&c.tab),
-            "mode: lead, but no lane in roles.lead can lead (claude can), so messages go to the planner"
+            "mode: lead, but no lane in roles.lead can lead (claude, codex or opencode can), so \
+             messages go to the planner"
         );
 
         let mut lane = c.tab.config.lanes["plan"].clone();

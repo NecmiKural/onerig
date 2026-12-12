@@ -89,6 +89,39 @@ pub fn write_mcp_config(session_dir: &Path, exe: &Path, session_id: &str) -> std
     crate::store::write_text_atomically(&session_dir.join("mcp-client.json"), &config.to_string())
 }
 
+/// The `mcp-client.json` shape [`write_mcp_config`] writes, as far as the
+/// adapters read it. Unknown fields such as `env` are ignored.
+#[derive(Deserialize)]
+struct ClientConfig {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: Servers,
+}
+
+#[derive(Deserialize)]
+struct Servers {
+    onerig: Server,
+}
+
+#[derive(Deserialize)]
+struct Server {
+    command: String,
+    args: Vec<String>,
+}
+
+/// The `onerig` MCP server as [`write_mcp_config`] wrote it: its command and
+/// its arguments. `None` when the file is missing, does not parse, or lacks a
+/// string command and an array of strings args. The codex and opencode
+/// adapters read the server from this file, so the turn stays the one place
+/// that names it.
+pub fn mcp_server(session_dir: &Path) -> Option<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(session_dir.join("mcp-client.json")).ok()?;
+    let config: ClientConfig = serde_json::from_str(&text).ok()?;
+    Some((
+        config.mcp_servers.onerig.command,
+        config.mcp_servers.onerig.args,
+    ))
+}
+
 /// Runs one lead turn: the lanes of `roles.lead` in order, a job each, until
 /// one answers. A lane change starts a fresh session.
 pub fn run_turn(
@@ -305,6 +338,40 @@ mod tests {
         assert!(jobs.contains("\"persist\":true"), "{jobs}");
         let client = std::fs::read_to_string(dir.path().join("mcp-client.json")).unwrap();
         assert!(client.contains("\"--session\""), "{client}");
+    }
+
+    #[test]
+    fn the_mcp_server_round_trips_from_the_client_config() {
+        let dir = tempfile::tempdir().unwrap();
+        write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        assert_eq!(
+            mcp_server(dir.path()),
+            Some((
+                "/opt/onerig".to_string(),
+                vec!["mcp".to_string(), "--session".to_string(), "s1".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn a_missing_client_config_names_no_server() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(mcp_server(dir.path()), None);
+    }
+
+    #[test]
+    fn a_client_config_with_a_non_string_arg_names_no_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({
+            "mcpServers": {
+                "onerig": { "command": "onerig", "args": ["mcp", 1], "env": {} }
+            }
+        });
+        std::fs::write(dir.path().join("mcp-client.json"), config.to_string()).unwrap();
+
+        assert_eq!(mcp_server(dir.path()), None);
     }
 
     #[test]

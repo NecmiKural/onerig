@@ -3249,7 +3249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_lead_edit_offers_only_claude() {
+    fn a_phone_lead_edit_offers_only_harnesses_that_can_lead() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
         let (mut screen, out) = model_screen(&case, &["s1"]);
@@ -3258,7 +3258,7 @@ mod tests {
         screen.drain_all();
 
         let queued = outbound_all(&out);
-        assert_eq!(offer_choices(&queued), ["Claude Code"]);
+        assert_eq!(offer_choices(&queued), ["Claude Code", "OpenCode"]);
         let text = queued
             .iter()
             .find_map(|outbound| match outbound {
@@ -3277,12 +3277,15 @@ mod tests {
         let (mut screen, out) = model_screen(&case, &["s1"]);
         let before = screen.base.config.clone();
 
-        screen.inject_remote_update(update_text(700, 800, "private", "/model lead codex"));
+        screen.inject_remote_update(update_text(700, 800, "private", "/model lead agy"));
         screen.drain_all();
 
         assert_eq!(screen.base.config, before);
         let sent = outbound_text(&out).join("\n");
-        assert!(sent.contains("only claude can lead"), "{sent}");
+        assert!(
+            sent.contains("only claude, codex or opencode can lead"),
+            "{sent}"
+        );
     }
 
     #[test]

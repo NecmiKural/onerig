@@ -600,10 +600,11 @@ impl Tab {
             if self.lead_lanes().is_empty() {
                 if !self.lead_notice {
                     self.lead_notice = true;
-                    self.chat.push_system(
-                        "lead mode: no lane in roles.lead can lead (claude can); running the planner \
+                    self.chat.push_system(&format!(
+                        "lead mode: no lane in roles.lead can lead ({} can); running the planner \
                          for this message. Set mode = \"pipeline\" to make that the default.",
-                    );
+                        onerig_core::config::HarnessKind::lead_names()
+                    ));
                 }
                 self.start_planner_turn(text, false, None);
                 return;

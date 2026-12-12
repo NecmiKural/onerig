@@ -173,8 +173,8 @@ When `mode = "lead"` and no lane in `roles.lead` can lead:
   lane is `direct`; drop the rest.
 - If none is left, run today's planner turn for this message and push
   one line, once per session:
-  `lead mode: no lane in roles.lead can lead (claude can); running the
-  planner for this message. Set mode = "pipeline" to make that the
+  `lead mode: no lane in roles.lead can lead (claude, codex or opencode can);
+  running the planner for this message. Set mode = "pipeline" to make that the
   default.`
 - If at least one can lead but it fails (quota, auth, missing binary),
   the turn fails as section 4.5 says; there is **no** silent fallback to
@@ -423,29 +423,57 @@ Delta against today's planner job (which stays byte-for-byte as it is,
   beyond the git allowlist" claim rests on `--tools` + `--allowedTools` +
   `dontAsk`, not on repository content.
 
-### 5.2 `codex` — later slice, flags named only
+### 5.2 `codex` (slice 4)
 
-`-c mcp_servers.onerig.command="<onerig>"`,
-`-c mcp_servers.onerig.args=["mcp","--session","<id>"]`,
-`-c mcp_servers.onerig.tool_timeout_sec=<n>`, `--sandbox read-only`,
-`exec resume <id>`, and a role prompt through `-c` or the prompt. Codex
-defaults `tool_timeout_sec` to 60 seconds and `startup_timeout_sec` to 10
-(docs, 2026-12-08), which bounds `wait` (section 8.2).
+Built 2026-12-12; the keys were checked against Codex's
+`codex-rs/config/src/mcp_types.rs` (npm `@openai/codex` 0.177.3). The lead
+job is today's read-only codex job (`--sandbox read-only`, or
+`-c sandbox_mode="read-only"` after `exec resume <id>`, the role prompt on
+stdin) plus, before `--model`:
 
-### 5.3 `opencode` — later slice, flags named only
+```text
+-c mcp_servers.onerig.command="<abs onerig>"
+-c mcp_servers.onerig.args=["mcp","--session","<id>","--wait-max","45"]
+-c mcp_servers.onerig.tool_timeout_sec=960
+-c mcp_servers.onerig.default_tools_approval_mode="approve"
+-c mcp_servers.onerig.enabled_tools=["delegate","wait","ask_owner"]
+```
 
-`mcp.onerig = { type = "local", command = [...], enabled = true }` in
-`OPENCODE_CONFIG_CONTENT` (the key step 28c already writes), `--session
-<id>`, and its write tools denied; `opencode` starts MCP servers from
-that configuration, not from an argv flag.
+The command and arguments come from `mcp-client.json` (written by the turn,
+read back by `lead::turn::mcp_server`). Codex defaults `tool_timeout_sec` to
+60 s, which would cut `ask_owner`; 960 covers its 900 s maximum. `codex
+exec` cannot ask for a tool's approval, so the three tools are approved.
+`wait` stays capped at 45 s (section 8.2) in case a Codex version ignores
+the timeout.
+
+### 5.3 `opencode` (slice 4)
+
+Built 2026-12-12 against OpenCode 2.4.1. The lead job is today's `--agent
+plan` job (`--session <id>` when resuming, the role prompt on stdin) with
+`OPENCODE_CONFIG_CONTENT` holding, on top of the gateway configuration on a
+gateway lane:
+
+```json
+{"mcp": {"onerig": {"type": "local", "command": ["<abs onerig>", "mcp", "--session", "<id>"],
+                    "enabled": true, "timeout": 960000}},
+ "permission": {"edit": "deny", "task": "deny", "todowrite": "deny",
+                "webfetch": "allow", "websearch": "allow",
+                "bash": {"*": "deny", "git log*": "allow", "git diff*": "allow",
+                         "git status*": "allow", "git show*": "allow", "git grep*": "allow"}}}
+```
+
+`timeout` is in milliseconds; OpenCode defaults an MCP request to 5000,
+which would cut `wait` and `ask_owner`. OpenCode merges this with the
+owner's own configuration, so their own MCP servers may still load; to be
+seen in the live turn.
 
 ### 5.4 Which harnesses can lead
 
 | Harness | Lead | Why |
 |---------|------|-----|
 | `claude` | slice 1 | `--mcp-config`, `--strict-mcp-config`, `--resume`. |
-| `codex` | slice 4 | `-c mcp_servers…`, `exec resume`. |
-| `opencode` | slice 4 | `mcp` in its configuration, `--session`. |
+| `codex` | slice 4, built | `-c mcp_servers…`, `exec resume`. |
+| `opencode` | slice 4, built | `mcp` in its configuration, `--session`. |
 | `agy` | no | No MCP server and no session resume checked. |
 | `pi` | no | Worker-only today; no MCP server. |
 | `hermes` | no | Worker-only today; no MCP server checked. |
@@ -689,7 +717,9 @@ ask_owner, or finish this message`.
   Claude can wait 120 s. Codex gives one tool call 60 s
   (`tool_timeout_sec`, default 60), so a Codex lead's `tools/list`
   publishes `maximum: 45` instead (slice 4); the schema is generated per
-  lead lane, not a constant.
+  lead lane, not a constant: the codex adapter starts `onerig mcp` with
+  `--wait-max 45`, which sets the published maximum and cuts a longer
+  `wait` before it reaches the screen.
 - An unknown id is a tool error naming it; a mix returns the known tasks
   and lists the unknown ids in `unknown`.
 - A task that was `running` when the screen died is reconciled to
