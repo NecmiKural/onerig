@@ -1,7 +1,17 @@
 # Status: where the work stands
 
-Last updated 2026-12-13 (v0.2.13). Update this file in the same
+Last updated 2026-12-13 (after v0.2.13). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
+
+## Unreleased
+
+- A lead lane that is in no other role now gets its harness adapter. Every
+  lead turn failed with "lane claude has no adapter" when `/model` set the
+  lead to its own lane (here `claude`, beside `plan`, `review` and
+  `deepseek`), because `lanes_in_roles` listed only planner, reviewer and
+  worker lanes, and `Lanes::build` makes adapters from that list. It now
+  lists `roles.lead` last, so such a lane also shows in the Lanes panel and
+  gets the start-up probe and `onerig doctor` line the other lanes get.
 
 ## In 0.2.13 (released 2026-12-13)
 

@@ -133,7 +133,7 @@ fn sort_lanes(config: &Config, data_home: &Path) -> anyhow::Result<Sorted> {
     Ok(sorted)
 }
 
-/// Every lane named in a role, once, planner first.
+/// Every lane named in a role, lead included, once, planner first.
 pub fn lanes_in_roles(config: &Config) -> Vec<&String> {
     let roles = &config.roles;
     let mut names: Vec<&String> = Vec::new();
@@ -142,6 +142,7 @@ pub fn lanes_in_roles(config: &Config) -> Vec<&String> {
         .iter()
         .chain(&roles.reviewer)
         .chain(&roles.worker)
+        .chain(&roles.lead)
     {
         if !names.contains(&name) {
             names.push(name);
@@ -696,5 +697,28 @@ model = "sonnet"
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("lane gemini drives agy directly"));
         assert_eq!(lines[1], PI_WARNING);
+    }
+
+    #[test]
+    fn a_lead_only_lane_gets_its_adapter() {
+        let text = "[roles]\nplanner = ['plan']\nreviewer = ['plan']\nworker = ['plan']\n\
+                    lead = ['claude']\n\n\
+                    [lanes.plan]\nharness = 'claude'\nmodel = 'sonnet'\n\n\
+                    [lanes.claude]\nharness = 'claude'\nmodel = 'opus'\n";
+        let config = config::parse(text, true).unwrap();
+
+        assert_eq!(
+            lanes_in_roles(&config)
+                .into_iter()
+                .filter(|name| name.as_str() == "claude")
+                .count(),
+            1
+        );
+        assert!(
+            sort_lanes(&config, Path::new("/data"))
+                .unwrap()
+                .adapters
+                .contains_key("claude")
+        );
     }
 }
