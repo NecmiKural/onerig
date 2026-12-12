@@ -1,5 +1,6 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
+use onerig_core::catalog::ProviderId;
 use onerig_core::config::{Config, HarnessKind, WorkMode};
 use onerig_core::memory::EntryKind;
 use onerig_core::runner::{HarnessEvent, Usage};
@@ -9,6 +10,7 @@ use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::format::{LogFormatter, format_transcript_entry};
+use crate::chat::models::{ModelLists, list_key};
 use crate::chat::picker::{ModelPicker, ModelScope, PickerAction, role_chain_summary};
 use crate::lanes::lanes_in_roles;
 use crate::plain;
@@ -241,8 +243,7 @@ pub struct Chat {
     pub lanes: Vec<PanelLane>,
     pub role_summary: [String; 3],
     pub picker: Option<ModelPicker>,
-    pub agy_models: Vec<(String, String)>,
-    pub opencode_models: Vec<(String, String)>,
+    pub models: ModelLists,
     pub slash_selected: usize,
     pub update_note: Option<String>,
     pub has_session_models: bool,
@@ -273,8 +274,7 @@ impl Chat {
             lanes: Vec::new(),
             role_summary: [String::new(), String::new(), String::new()],
             picker: None,
-            agy_models: Vec::new(),
-            opencode_models: Vec::new(),
+            models: ModelLists::new(),
             slash_selected: 0,
             update_note: None,
             has_session_models: false,
@@ -565,8 +565,7 @@ impl Chat {
         let picker = ModelPicker::with_context(
             default_config.clone(),
             session_config.clone(),
-            self.agy_models.clone(),
-            self.opencode_models.clone(),
+            self.models.clone(),
             has_session_override,
             can_edit_default,
             installed,
@@ -574,14 +573,10 @@ impl Chat {
         self.picker = Some(picker);
     }
 
-    pub fn set_harness_models(&mut self, kind: HarnessKind, models: Vec<(String, String)>) {
-        match kind {
-            HarnessKind::Agy => self.agy_models = models.clone(),
-            HarnessKind::OpenCode => self.opencode_models = models.clone(),
-            _ => {}
-        }
+    pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
+        self.models.insert(list_key(provider), models.clone());
         if let Some(picker) = &mut self.picker {
-            picker.set_harness_models(kind, models);
+            picker.set_models(provider, models);
         }
     }
 
@@ -1388,9 +1383,12 @@ mod tests {
 
         // Picker intercepts keys and closes cleanly.
         chat.open_picker(&cfg);
-        chat.set_harness_models(HarnessKind::Agy, vec![("gemini-4".into(), "Gemini".into())]);
-        chat.set_harness_models(
-            HarnessKind::OpenCode,
+        chat.set_models(
+            ProviderId::AgyDirect,
+            vec![("gemini-4".into(), "Gemini".into())],
+        );
+        chat.set_models(
+            ProviderId::OpenCode,
             vec![("opencode-go/deepseek-v4.1-flash".into(), "Flash".into())],
         );
         assert_eq!(

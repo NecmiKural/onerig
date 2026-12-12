@@ -5,6 +5,7 @@ mod config_cmd;
 pub mod format;
 mod lead_mode;
 mod memory_cmd;
+pub mod models;
 pub mod picker;
 mod remote;
 mod remote_model;
@@ -16,12 +17,14 @@ mod style;
 mod tabs;
 mod terminal;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use onerig_core::catalog::ProviderId;
 use onerig_core::config::{self, Config, HarnessKind, SessionModels};
 use onerig_core::halt::Halt;
 use onerig_core::plan::owner_plan;
@@ -35,7 +38,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::chat::format::{LogFormatter, pause_reason_word};
-use crate::chat::picker::{fetch_agy_models, fetch_opencode_models};
+use crate::chat::models::{FETCHED_PROVIDERS, ModelFetch, model_fetcher};
 use crate::chat::state::{Chat, CommandAction};
 use crate::chat::tabs::Screen;
 use crate::lanes::{Lanes, vendor_terms_warning};
@@ -79,7 +82,7 @@ enum BgEvent {
     MainPanicked(String),
     SideTurnDone(TurnResult),
     SidePanicked(String),
-    Models(onerig_core::config::HarnessKind, Vec<(String, String)>),
+    Models(ProviderId, Vec<(String, String)>),
     LeadTurnDone(
         Lanes,
         Box<Result<onerig_core::lead::turn::LeadAnswer, String>>,
@@ -228,8 +231,7 @@ struct Tab {
     main_thread: Option<JoinHandle<()>>,
     side_thread: Option<JoinHandle<()>>,
     record_next_run: Option<bool>,
-    agy_fetched: bool,
-    opencode_fetched: bool,
+    model_fetches: BTreeSet<ProviderId>,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
     /// The remote line already recorded, so starting its planner turn must
@@ -329,8 +331,7 @@ impl Tab {
             main_thread: None,
             side_thread: None,
             record_next_run: None,
-            agy_fetched: false,
-            opencode_fetched: false,
+            model_fetches: BTreeSet::new(),
             tx,
             rx,
             owner_recorded: false,
@@ -411,7 +412,7 @@ impl Tab {
             BgEvent::MainPanicked(err) => self.on_main_panic(&err),
             BgEvent::SideTurnDone(result) => self.on_side_turn_done(result),
             BgEvent::SidePanicked(err) => self.on_side_panic(&err),
-            BgEvent::Models(kind, models) => self.chat.set_harness_models(kind, models),
+            BgEvent::Models(provider, models) => self.chat.set_models(provider, models),
             BgEvent::LeadTurnDone(runner, result) => self.on_lead_turn_done(runner, *result),
             BgEvent::LeadTurnPanicked(err) => self.on_lead_turn_panicked(&err),
         }
@@ -615,29 +616,23 @@ impl Tab {
 
     fn open_model_picker(&mut self) {
         self.chat.open_picker(&self.config);
-        self.fetch_models(onerig_core::config::HarnessKind::Agy);
-        self.fetch_models(onerig_core::config::HarnessKind::OpenCode);
+        for provider in FETCHED_PROVIDERS {
+            self.fetch_models(provider);
+        }
     }
 
-    /// Starts the target tab's model fetch for a harness that has one, once.
-    fn fetch_models(&mut self, kind: onerig_core::config::HarnessKind) {
-        match kind {
-            onerig_core::config::HarnessKind::Agy => spawn_model_fetch(
-                &mut self.agy_fetched,
-                bin_for(&self.config, kind),
-                kind,
-                fetch_agy_models,
-                &self.tx,
-            ),
-            onerig_core::config::HarnessKind::OpenCode => spawn_model_fetch(
-                &mut self.opencode_fetched,
-                bin_for(&self.config, kind),
-                kind,
-                fetch_opencode_models,
-                &self.tx,
-            ),
-            _ => {}
-        }
+    /// Starts this tab's model fetch for a provider with a live list, once.
+    fn fetch_models(&mut self, provider: ProviderId) {
+        let Some((kind, fetch)) = model_fetcher(provider) else {
+            return;
+        };
+        spawn_model_fetch(
+            &mut self.model_fetches,
+            provider,
+            bin_for(&self.config, kind),
+            fetch,
+            &self.tx,
+        );
     }
 
     /// Checks profiles, keeps the current file as a revision, and saves; true
@@ -1230,21 +1225,24 @@ fn mouse_event(mouse: MouseEvent) -> TerminalEvent {
 }
 
 fn spawn_model_fetch(
-    fetched: &mut bool,
+    fetched: &mut BTreeSet<ProviderId>,
+    provider: ProviderId,
     bin: String,
-    kind: onerig_core::config::HarnessKind,
-    fetch: fn(&str) -> Vec<(String, String)>,
+    fetch: ModelFetch,
     tx: &Sender<BgEvent>,
 ) {
-    if *fetched {
+    if !fetched.insert(provider) {
         return;
     }
-    *fetched = true;
+    // Tests never run codex debug models, the harness CLIs or call DeepSeek.
+    if cfg!(test) {
+        return;
+    }
     let tx = tx.clone();
     thread::spawn(move || {
         let models = fetch(&bin);
         if !models.is_empty() {
-            let _ = tx.send(BgEvent::Models(kind, models));
+            let _ = tx.send(BgEvent::Models(provider, models));
         }
     });
 }
@@ -1691,8 +1689,7 @@ mod tests {
         });
         let mut h = make_harness(vec![work, approve], false, "s3");
 
-        // OpenModelPicker opens picker (skipping live agy spawn when already flagged).
-        h.tab.agy_fetched = true;
+        // OpenModelPicker opens picker; tests never spawn a live fetch.
         assert!(!h.tab.handle_action(CommandAction::OpenModelPicker).unwrap());
         assert!(h.tab.chat.picker.is_some());
         h.tab.chat.picker = None;
@@ -1793,6 +1790,31 @@ mod tests {
         ] {
             assert_eq!(classify(kind), TerminalEvent::Ignore);
         }
+    }
+
+    #[test]
+    fn a_fetched_model_list_reaches_the_open_picker() {
+        let mut h = make_harness(vec![], false, "m1");
+        assert!(!h.tab.handle_action(CommandAction::OpenModelPicker).unwrap());
+        assert!(h.tab.chat.picker.is_some());
+        for provider in FETCHED_PROVIDERS {
+            assert!(
+                h.tab.model_fetches.contains(&provider),
+                "{provider:?} was not fetched"
+            );
+        }
+
+        let models = vec![("deepseek-v4-pro".to_string(), "DeepSeek V4 Pro".to_string())];
+        h.tab
+            .tx
+            .send(BgEvent::Models(ProviderId::CodexDeepseek, models.clone()))
+            .unwrap();
+        h.tab.drain_bg();
+
+        assert_eq!(
+            h.tab.chat.models.get(&ProviderId::CodexDeepseek),
+            Some(&models)
+        );
     }
 
     #[test]

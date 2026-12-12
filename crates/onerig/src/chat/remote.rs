@@ -2364,16 +2364,12 @@ mod tests {
         case.base.config = onerig_core::config::parse(&text, true).unwrap();
     }
 
-    /// A paired screen on tab 1 whose tabs never start a real model fetch.
+    /// A paired screen on tab 1; tabs never start a real model fetch in tests.
     fn model_screen(
         case: &crate::chat::test_support::Fixture,
         ids: &[&str],
     ) -> (Screen, Receiver<Outbound>) {
-        let mut tabs = open(case, ids);
-        for tab in &mut tabs {
-            tab.agy_fetched = true;
-            tab.opencode_fetched = true;
-        }
+        let tabs = open(case, ids);
         let mut screen = Screen::new(case.base.clone(), tabs);
         let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
         screen.active = 0;
@@ -3726,8 +3722,10 @@ mod tests {
             },
             &case.base.data_home,
         );
-        screen.tabs[0].chat.agy_models =
-            vec![("gemini-4-pro".to_string(), "Gemini 4 Pro".to_string())];
+        screen.tabs[0].chat.models.insert(
+            onerig_core::catalog::ProviderId::AgyDirect,
+            vec![("gemini-4-pro".to_string(), "Gemini 4 Pro".to_string())],
+        );
 
         screen.inject_remote_update(update_text(
             700,
@@ -3981,11 +3979,7 @@ mod tests {
     fn per_topic_session_model_override_saves_independently_reopens_and_resets() {
         let mut case = fixture(vec![]);
         model_config(&mut case);
-        let mut tabs = open(&case, &["s1", "s2"]);
-        for tab in &mut tabs {
-            tab.agy_fetched = true;
-            tab.opencode_fetched = true;
-        }
+        let tabs = open(&case, &["s1", "s2"]);
         let mut screen = Screen::new(case.base.clone(), tabs);
         let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
         screen.remote.as_mut().unwrap().topics = Some(true);
