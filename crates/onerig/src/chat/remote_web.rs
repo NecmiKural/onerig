@@ -235,6 +235,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
     let task = current
         .map(|(title, _)| title)
         .or_else(|| run.map(|run| &run.goal));
+    let lead = tab.lead_lanes();
     web::VillageTab {
         id: tab.session_id(),
         title: tab.title().chars().take(80).collect(),
@@ -242,7 +243,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
         mode: tab.config.run.mode.name(),
         workers: tab.config.roles.worker.clone(),
         reviewers: tab.config.roles.reviewer.clone(),
-        leads: tab.lead_lanes(),
+        leads: lead.clone(),
         planners: tab.config.roles.planner.clone(),
         busy: chat.main_busy.clone(),
         side: chat.side_busy,
@@ -267,6 +268,22 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
             .filter(|(_, mark)| *mark == TaskMark::Done)
             .count(),
         total: tasks.len(),
+        agents: {
+            let lead_mode = tab.config.run.mode == onerig_core::config::WorkMode::Lead;
+            let roles = &tab.config.roles;
+            let chains = super::village::Chains {
+                lead: (lead_mode && !lead.is_empty()).then_some(lead.as_slice()),
+                planner: &roles.planner,
+                worker: &roles.worker,
+                reviewer: &roles.reviewer,
+            };
+            let lanes = &tab.config.lanes;
+            super::village::agents(&super::village::Activity::of(chat), &chains, &|name| {
+                lanes
+                    .get(name)
+                    .map_or("unknown", |lane| lane.harness.name())
+            })
+        },
     }
 }
 
@@ -484,6 +501,18 @@ mod tests {
         assert_eq!(tabs[1]["task"], "test");
         assert_eq!(tabs[1]["done"], 1);
         assert_eq!(tabs[1]["phase"], "reviewing");
+        let agents = tabs[1]["agents"].as_array().unwrap();
+        let reviewer = agents
+            .iter()
+            .find(|agent| agent["role"] == "reviewer")
+            .unwrap();
+        assert_eq!(reviewer["state"], "working");
+        assert_eq!(reviewer["task"], "test");
+        let worker = agents
+            .iter()
+            .find(|agent| agent["role"] == "worker" && agent["lane"] == "w1")
+            .unwrap();
+        assert_eq!(worker["state"], "idle");
         screen.tabs[0].chat.pending_question = None;
         screen.sync_web_status();
         let next = read(&format!("{path}{}", body["view"].as_str().unwrap()));

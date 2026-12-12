@@ -15,6 +15,7 @@ pub mod state;
 mod style;
 mod tabs;
 mod terminal;
+mod village;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};

@@ -13,6 +13,16 @@ commit as the work it describes, so any agent can pick up from here.
   with a scripted planner. See `docs/designs/village.md` for scope and the
   possible coordinator above the session leads.
 
+- Each village tab now carries `agents`: one entry per role slot in use
+  (the lead in lead mode, the planner, every worker lane not off, the
+  reviewer) with its lane, harness, state (`working`, `waiting_for_owner`,
+  `idle`, `out_of_quota`, `failed`), the run's current task on the agent the
+  run is at, and the lane's quota line. `chat/village.rs` builds it from
+  the panel's lanes, the role chains and the active run; its unit tests
+  cover an active worker, an exhausted lane with the next one working, a
+  lead waiting on a question and the other rules. The page does not use it
+  yet.
+
 - The paired web event stream now carries a versioned village snapshot of
   all open tabs. Changes wake parked polls even without chat output.
   A web command can name the session it expects, so a stale tab number or
