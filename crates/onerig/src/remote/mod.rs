@@ -823,7 +823,14 @@ fn parse_model(rest: &str) -> RemoteCommand {
     let Some(harness) = HarnessChoice::from_token(harness_word) else {
         return refused();
     };
-    if tail.len() > 2 {
+    // `codex openai <model> <effort>` is three words; every other harness
+    // takes two (a model, then at most its effort word).
+    let limit = if harness == HarnessChoice::Codex {
+        3
+    } else {
+        2
+    };
+    if tail.len() > limit {
         return refused();
     }
     RemoteCommand::Model(RemoteModelCmd::Step {
@@ -2053,6 +2060,15 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command("/model worker codex openai gpt-6.3-astra high", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                harness: HarnessChoice::Codex,
+                args: vec!["openai".into(), "gpt-6.3-astra".into(), "high".into()],
+            })
+        );
+        assert_eq!(
             parse_command("/model reviewer opencode", &lanes),
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
@@ -2071,6 +2087,9 @@ mod tests {
             "/model worker gemini",
             "/model worker deepseek",
             "/model worker claude a b c",
+            "/model worker claude sonnet high extra",
+            "/model worker antigravity gemini-4-neon-high extra more",
+            "/model worker opencode group model extra",
         ] {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }

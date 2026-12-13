@@ -16,7 +16,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyEvent};
 
-use super::models::{FETCHED_PROVIDERS, ModelLists};
+use super::models::{FETCHED_PROVIDERS, Fetched, ModelEfforts, ModelLists};
 use super::remote::{RemoteControl, updating_line};
 use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
@@ -116,6 +116,8 @@ pub(super) struct Screen {
     /// after the answer has been queued.
     pub(super) quit_pending: bool,
     pub(super) models: ModelLists,
+    /// The codex models' levels, shared like the lists.
+    pub(super) efforts: ModelEfforts,
 }
 
 impl Screen {
@@ -146,6 +148,7 @@ impl Screen {
             declining_remote: false,
             quit_pending: false,
             models: ModelLists::new(),
+            efforts: ModelEfforts::new(),
         }
     }
 
@@ -661,7 +664,13 @@ impl Screen {
                     if let Some(models) = self.models.get(&provider).filter(|list| !list.is_empty())
                     {
                         tab.model_fetches.insert(provider);
-                        tab.chat.set_models(provider, models.clone());
+                        tab.chat.set_models(
+                            provider,
+                            Fetched {
+                                models: models.clone(),
+                                efforts: self.efforts.clone(),
+                            },
+                        );
                     }
                 }
                 self.tabs.push(tab);
@@ -1050,13 +1059,24 @@ impl Screen {
                         !list.is_empty() && Some(list) != self.models.get(&provider)
                     })
                 })
-                .and_then(|tab| tab.chat.models.get(&provider).cloned());
-            if let Some(models) = fetched {
-                self.models.insert(provider, models.clone());
-                for tab in &mut self.tabs {
-                    tab.model_fetches.insert(provider);
-                    tab.chat.set_models(provider, models.clone());
-                }
+                .map(|tab| Fetched {
+                    models: tab.chat.models.get(&provider).cloned().unwrap_or_default(),
+                    efforts: tab.chat.efforts.clone(),
+                });
+            let Some(fetched) = fetched else {
+                continue;
+            };
+            self.models.insert(provider, fetched.models.clone());
+            self.efforts.extend(fetched.efforts);
+            for tab in &mut self.tabs {
+                tab.model_fetches.insert(provider);
+                tab.chat.set_models(
+                    provider,
+                    Fetched {
+                        models: fetched.models.clone(),
+                        efforts: self.efforts.clone(),
+                    },
+                );
             }
         }
     }
@@ -3364,10 +3384,18 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
         let models = vec![("gpt-5.5".to_string(), "GPT-5.5".to_string())];
+        let efforts = ModelEfforts::from([(
+            "gpt-5.5".to_string(),
+            onerig_core::catalog::ModelEffort {
+                levels: vec![onerig_core::config::Effort::Low],
+                default: Some(onerig_core::config::Effort::Low),
+            },
+        )]);
         screen.tabs[0]
             .chat
             .models
             .insert(ProviderId::CodexOpenai, models.clone());
+        screen.tabs[0].chat.efforts = efforts.clone();
         // An empty list is not shared and does not count as fetched.
         screen.tabs[0]
             .chat
@@ -3377,10 +3405,12 @@ mod tests {
         screen.drain_all();
 
         assert_eq!(screen.models.get(&ProviderId::CodexOpenai), Some(&models));
+        assert_eq!(screen.efforts, efforts);
         assert_eq!(
             screen.tabs[1].chat.models.get(&ProviderId::CodexOpenai),
             Some(&models)
         );
+        assert_eq!(screen.tabs[1].chat.efforts, efforts);
         for tab in &screen.tabs {
             assert!(tab.model_fetches.contains(&ProviderId::CodexOpenai));
         }
@@ -3418,9 +3448,17 @@ mod tests {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
         let models = vec![("gpt-5.5".to_string(), "GPT-5.5".to_string())];
+        let efforts = ModelEfforts::from([(
+            "gpt-5.5".to_string(),
+            onerig_core::catalog::ModelEffort {
+                levels: vec![onerig_core::config::Effort::Low],
+                default: Some(onerig_core::config::Effort::Low),
+            },
+        )]);
         screen
             .models
             .insert(ProviderId::CodexOpenai, models.clone());
+        screen.efforts.clone_from(&efforts);
         screen.models.insert(ProviderId::OpenCode, Vec::new());
 
         assert!(!screen.handle_action(CommandAction::NewTab(None)).unwrap());
@@ -3428,6 +3466,7 @@ mod tests {
         assert_eq!(screen.tabs.len(), 2);
         let tab = screen.tabs.last().unwrap();
         assert_eq!(tab.chat.models.get(&ProviderId::CodexOpenai), Some(&models));
+        assert_eq!(tab.chat.efforts, efforts);
         assert!(tab.model_fetches.contains(&ProviderId::CodexOpenai));
         assert!(!tab.model_fetches.contains(&ProviderId::OpenCode));
     }

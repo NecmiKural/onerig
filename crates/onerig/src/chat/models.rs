@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use onerig_core::adapter::{agy, codex, opencode};
-use onerig_core::catalog::{ProviderId, default_models};
+use onerig_core::catalog::{ModelEffort, ProviderId, default_models};
 use onerig_core::config::HarnessKind;
 use serde_json::Value;
 
@@ -12,8 +12,21 @@ use serde_json::Value;
 /// list it is (see `list_key`).
 pub(crate) type ModelLists = BTreeMap<ProviderId, Vec<(String, String)>>;
 
-/// A function that fetches one provider's list, given the harness binary.
-pub(crate) type ModelFetch = fn(&str) -> Vec<(String, String)>;
+/// Each model's reasoning levels, keyed by the model id; codex is the only
+/// provider whose live list says them.
+pub(crate) type ModelEfforts = BTreeMap<String, ModelEffort>;
+
+/// One fetch's answer: the provider's `(id, label)` list and, for codex, each
+/// model's levels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Fetched {
+    pub models: Vec<(String, String)>,
+    pub efforts: ModelEfforts,
+}
+
+/// A function that fetches one provider's list and efforts, given the harness
+/// binary.
+pub(crate) type ModelFetch = fn(&str) -> Fetched;
 
 /// The providers whose lists are fetched live. Agy handover shares Agy's list
 /// and Claude's CLI has no model list, so neither is here.
@@ -60,12 +73,7 @@ pub(crate) fn listed_models(provider: ProviderId, lists: &ModelLists) -> Vec<(St
         .collect()
 }
 
-fn fetch_cli_models(
-    bin: &str,
-    args: &[&str],
-    extra_env: Option<(&str, &str)>,
-    parse: fn(&[String]) -> Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn fetch_cli_models(bin: &str, args: &[&str], extra_env: Option<(&str, &str)>) -> Vec<String> {
     // On Windows npm installs .cmd shims that `Command::new` cannot find without PATHEXT.
     let program = onerig_core::process::which(std::path::Path::new(bin))
         .unwrap_or_else(|| std::path::PathBuf::from(bin));
@@ -80,26 +88,31 @@ fn fetch_cli_models(
     if !output.status.success() {
         return Vec::new();
     }
-    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_string)
-        .collect();
-    parse(&lines)
+        .collect()
 }
 
 /// Fetches live models from `agy models` (never starts a model turn).
-pub fn fetch_agy_models(bin: &str) -> Vec<(String, String)> {
-    fetch_cli_models(
+pub fn fetch_agy_models(bin: &str) -> Fetched {
+    let lines = fetch_cli_models(
         bin,
         &["models"],
         Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
-        agy::parse_models,
-    )
+    );
+    Fetched {
+        models: agy::parse_models(&lines),
+        efforts: ModelEfforts::new(),
+    }
 }
 
 /// Fetches live models from `opencode models` (never starts a model turn).
-pub fn fetch_opencode_models(bin: &str) -> Vec<(String, String)> {
-    fetch_cli_models(bin, &["models"], None, opencode::parse_models)
+pub fn fetch_opencode_models(bin: &str) -> Fetched {
+    Fetched {
+        models: opencode::parse_models(&fetch_cli_models(bin, &["models"], None)),
+        efforts: ModelEfforts::new(),
+    }
 }
 
 /// The Codex config file the CLI reads: `CODEX_HOME/config.toml` when
@@ -152,11 +165,20 @@ pub(crate) fn with_configured_model(
 
 /// Fetches the models the signed-in account can pick from `codex debug
 /// models`, plus the model its config names; it never starts a model turn.
-pub fn fetch_codex_models(bin: &str) -> Vec<(String, String)> {
-    let models = fetch_cli_models(bin, &["debug", "models"], None, codex::parse_models);
+pub fn fetch_codex_models(bin: &str) -> Fetched {
+    let lines = fetch_cli_models(bin, &["debug", "models"], None);
     let config_text = codex_config_path(std::env::var_os("CODEX_HOME"), std::env::home_dir())
         .and_then(|path| std::fs::read_to_string(path).ok());
-    with_configured_model(models, config_text.as_deref())
+    codex_fetched(&lines, config_text.as_deref())
+}
+
+/// Reads one `codex debug models` output twice: the list, with the config's
+/// own model put first, and each listed model's reasoning levels.
+pub(crate) fn codex_fetched(lines: &[String], config_text: Option<&str>) -> Fetched {
+    Fetched {
+        models: with_configured_model(codex::parse_models(lines), config_text),
+        efforts: codex::parse_model_efforts(lines),
+    }
 }
 
 /// Parses DeepSeek's OpenAI-style `GET /models` reply into `(id, name)` pairs,
@@ -182,7 +204,14 @@ pub(crate) fn parse_deepseek_models(body: &str) -> Vec<(String, String)> {
 
 /// Fetches DeepSeek's model list with the key in `DEEPSEEK_API_KEY`; without a
 /// key, or on any API or reply error, the list is empty.
-pub fn fetch_deepseek_models(_bin: &str) -> Vec<(String, String)> {
+pub fn fetch_deepseek_models(_bin: &str) -> Fetched {
+    Fetched {
+        models: fetch_deepseek_list(),
+        efforts: ModelEfforts::new(),
+    }
+}
+
+fn fetch_deepseek_list() -> Vec<(String, String)> {
     let Ok(key) = std::env::var("DEEPSEEK_API_KEY") else {
         return Vec::new();
     };
@@ -210,6 +239,8 @@ pub fn fetch_deepseek_models(_bin: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onerig_core::config::Effort;
+    use serde_json::json;
 
     fn defaults(provider: ProviderId) -> Vec<(String, String)> {
         default_models(provider)
@@ -354,25 +385,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fetch_cli_models_parses_output_and_is_empty_on_failure() {
-        fn same(line: &[String]) -> Vec<(String, String)> {
-            line.iter()
-                .map(|line| (line.clone(), line.clone()))
-                .collect()
-        }
+    fn fetch_cli_models_returns_the_stdout_lines_and_is_empty_on_failure() {
         let args = ["-c", "printf \"a\\nb\\n\"; test \"$ONERIG_T\" = 1"];
 
         assert_eq!(
-            fetch_cli_models("sh", &args, Some(("ONERIG_T", "1")), same),
-            [
-                ("a".to_string(), "a".to_string()),
-                ("b".to_string(), "b".to_string()),
-            ]
+            fetch_cli_models("sh", &args, Some(("ONERIG_T", "1"))),
+            ["a".to_string(), "b".to_string()]
         );
-        assert_eq!(fetch_cli_models("sh", &args, None, same), Vec::new());
+        assert_eq!(fetch_cli_models("sh", &args, None), Vec::<String>::new());
         assert_eq!(
-            fetch_cli_models("onerig-no-such-binary", &[], None, same),
-            Vec::new()
+            fetch_cli_models("onerig-no-such-binary", &[], None),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_codex_fetch_reads_models_and_their_efforts_from_one_listing() {
+        let lines = vec![
+            json!({ "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3 Astra",
+                    "priority": 1,
+                    "visibility": "list",
+                    "supported_reasoning_levels": [
+                        { "effort": "low" },
+                        { "effort": "medium" },
+                        { "effort": "high" }
+                    ],
+                    "default_reasoning_level": "medium"
+                }
+            ] })
+            .to_string(),
+        ];
+
+        let fetched = codex_fetched(&lines, None);
+
+        assert_eq!(
+            fetched.models,
+            [("gpt-6.3-astra".to_string(), "GPT-6.3 Astra".to_string())]
+        );
+        assert_eq!(
+            fetched.efforts["gpt-6.3-astra"],
+            ModelEffort {
+                levels: vec![Effort::Low, Effort::Medium, Effort::High],
+                default: Some(Effort::Medium),
+            }
         );
     }
 
@@ -452,9 +510,9 @@ mod tests {
         // SAFETY: this test is the only reader of the variable, and it puts the
         // value back before it ends; no request is made without a key.
         unsafe { std::env::remove_var("DEEPSEEK_API_KEY") };
-        assert_eq!(fetch_deepseek_models("deepseek"), Vec::new());
+        assert_eq!(fetch_deepseek_models("deepseek"), Fetched::default());
         unsafe { std::env::set_var("DEEPSEEK_API_KEY", "   ") };
-        assert_eq!(fetch_deepseek_models("deepseek"), Vec::new());
+        assert_eq!(fetch_deepseek_models("deepseek"), Fetched::default());
         match before {
             Some(value) => unsafe { std::env::set_var("DEEPSEEK_API_KEY", value) },
             None => unsafe { std::env::remove_var("DEEPSEEK_API_KEY") },

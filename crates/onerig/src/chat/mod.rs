@@ -40,7 +40,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::chat::format::{LogFormatter, pause_reason_word};
-use crate::chat::models::{FETCHED_PROVIDERS, ModelFetch, model_fetcher};
+use crate::chat::models::{FETCHED_PROVIDERS, Fetched, ModelFetch, model_fetcher};
 use crate::chat::state::{Chat, CommandAction};
 use crate::chat::tabs::Screen;
 use crate::lanes::{Lanes, vendor_terms_warning};
@@ -86,7 +86,7 @@ enum BgEvent {
     MainPanicked(String),
     SideTurnDone(TurnResult),
     SidePanicked(String),
-    Models(ProviderId, Vec<(String, String)>),
+    Models(ProviderId, Fetched),
     LeadTurnDone(
         Lanes,
         Box<Result<onerig_core::lead::turn::LeadAnswer, String>>,
@@ -1248,9 +1248,9 @@ fn spawn_model_fetch(
     }
     let tx = tx.clone();
     thread::spawn(move || {
-        let models = fetch(&bin);
-        if !models.is_empty() {
-            let _ = tx.send(BgEvent::Models(provider, models));
+        let fetched = fetch(&bin);
+        if !fetched.models.is_empty() {
+            let _ = tx.send(BgEvent::Models(provider, fetched));
         }
     });
 }
@@ -1398,6 +1398,7 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::fixture;
     use super::*;
+    use crate::chat::models::ModelEfforts;
     use crate::chat::render::View;
     use crate::chat::tabs::Screen;
     use onerig_core::lead::Client;
@@ -1816,7 +1817,13 @@ mod tests {
         let models = vec![("deepseek-v4-pro".to_string(), "DeepSeek V4 Pro".to_string())];
         h.tab
             .tx
-            .send(BgEvent::Models(ProviderId::CodexDeepseek, models.clone()))
+            .send(BgEvent::Models(
+                ProviderId::CodexDeepseek,
+                Fetched {
+                    models: models.clone(),
+                    efforts: ModelEfforts::new(),
+                },
+            ))
             .unwrap();
         h.tab.drain_bg();
 
@@ -1824,6 +1831,52 @@ mod tests {
             h.tab.chat.models.get(&ProviderId::CodexDeepseek),
             Some(&models)
         );
+    }
+
+    #[test]
+    fn a_fetched_codex_effort_reaches_the_open_picker() {
+        let mut h = make_harness(vec![], false, "m2");
+        assert!(!h.tab.handle_action(CommandAction::OpenModelPicker).unwrap());
+        let model = "gpt-6.3-astra";
+        let efforts = ModelEfforts::from([(
+            model.to_string(),
+            onerig_core::catalog::ModelEffort {
+                levels: vec![onerig_core::config::Effort::Low],
+                default: Some(onerig_core::config::Effort::Low),
+            },
+        )]);
+        h.tab
+            .tx
+            .send(BgEvent::Models(
+                ProviderId::CodexOpenai,
+                Fetched {
+                    models: vec![(model.to_string(), "GPT-6.3 Astra".to_string())],
+                    efforts: efforts.clone(),
+                },
+            ))
+            .unwrap();
+        h.tab.drain_bg();
+        assert_eq!(h.tab.chat.efforts, efforts);
+
+        let config = h.tab.config.clone();
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let keys = [
+            KeyCode::Enter, // planner chain
+            KeyCode::Enter, // edit lane -> harness
+            KeyCode::Down,  // Codex
+            KeyCode::Enter, // provider step
+            KeyCode::Enter, // OpenAI model list
+            KeyCode::Enter, // effort step
+        ];
+        for code in keys {
+            h.tab
+                .chat
+                .handle_key(KeyEvent::new(code, KeyModifiers::NONE), &config);
+        }
+
+        let view = h.tab.chat.picker.as_ref().unwrap().view();
+        assert!(view.title.contains("effort"), "{}", view.title);
+        assert_eq!(view.lines[0].text, "default (low)");
     }
 
     #[test]

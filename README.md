@@ -284,11 +284,12 @@ Inside interactive chat:
 - `/btw <question>` asks the planner a side question while a run is working.
 - `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)
   over planner, reviewer, worker and lead, lead taking only claude, codex or
-  opencode:
-  Claude thinking depth (`low`..`max` via `Tab`, `ultracode` via `u`),
-  Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`), OpenCode
-  groups, and ordered fail-over chains. Press `s` in Roles to switch between
-  `default config` (`config.toml`) and `this session`
+  opencode. After the model, claude and OpenAI codex lanes get an effort
+  step: claude `low`..`max` with `u` for `ultracode`, codex `default` plus
+  the levels the model takes (`low`, `medium`, `high` when unknown). It also
+  offers Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`),
+  OpenCode groups, and ordered fail-over chains. Press `s` in Roles to switch
+  between `default config` (`config.toml`) and `this session`
   (`.onerig/sessions/<id>/models.toml`), or `r` to reset session overrides.
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
@@ -377,7 +378,8 @@ While the chat screen runs, you can follow and steer it from Telegram:
    `/profile` change role models or profiles, `/mode` shows or switches lead
    and pipeline mode (`/config undo` on the screen reverts default saves),
    and `/update` asks first, then installs and
-   restarts. Choices come as buttons in the bot's chat.
+   restarts. Choices come as buttons in the bot's chat; `/model <role> codex
+   openai <model> <effort|default>` sets an OpenAI codex lane's effort.
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
 

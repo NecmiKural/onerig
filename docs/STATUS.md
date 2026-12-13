@@ -37,7 +37,26 @@ commit as the work it describes, so any agent can pick up from here.
   reads each listed model's levels and default from `codex debug models`
   (it drops `ultra` and `persistent`, which onerig has no word for), and
   `catalog::effort_choices` says which efforts a provider and model offer.
-  Slice 2 puts the step in `/model` on the screen and on Telegram.
+
+- `/model` asks for the effort after the model, on the screen and on
+  Telegram (effort design slice 2). Claude offers `low`..`max`, with `u`
+  for ultracode on the screen. An OpenAI codex lane offers `default`
+  (labelled with the model's own default, e.g. `default (low)`) and the
+  levels `codex debug models` lists for that model, or low, medium and
+  high when the live list does not know it. `default` saves no `effort`
+  key. agy, opencode, DeepSeek and gateway codex lanes save without the
+  step. On the screen, Esc goes back to the model row or the custom model
+  text, and `Tab` no longer cycles claude's effort on the model list. On
+  the phone, `/model <role> codex openai <model>` answers with effort
+  buttons and `/model <role> codex openai <model> <effort|default>` saves.
+  A level the model does not take answers with the ones it does, and a
+  third word after deepseek answers "deepseek lanes have no effort". An
+  effort never carries over to another provider. Lane summaries show a
+  codex effort as `codex/openai · gpt-6.3-astra (high)`. The live fetch
+  now returns each codex model's levels beside the list (`Fetched`), and
+  tabs share them the way they share the lists. Not offered: codex
+  `ultra` and `persistent`, and OpenCode variants, which no OpenCode
+  command lists.
 
 ## In 0.2.14 (released 2026-12-13)
 

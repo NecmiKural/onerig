@@ -10,7 +10,7 @@ use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::format::{LogFormatter, format_transcript_entry};
-use crate::chat::models::{ModelLists, list_key};
+use crate::chat::models::{Fetched, ModelEfforts, ModelLists, list_key};
 use crate::chat::picker::{ModelPicker, ModelScope, PickerAction, role_chain_summary};
 use crate::lanes::lanes_in_roles;
 use crate::plain;
@@ -251,6 +251,8 @@ pub struct Chat {
     pub role_summary: [String; 3],
     pub picker: Option<ModelPicker>,
     pub models: ModelLists,
+    /// Each codex model's reasoning levels, from the live list.
+    pub efforts: ModelEfforts,
     pub slash_selected: usize,
     pub update_note: Option<String>,
     pub has_session_models: bool,
@@ -282,6 +284,7 @@ impl Chat {
             role_summary: [String::new(), String::new(), String::new()],
             picker: None,
             models: ModelLists::new(),
+            efforts: ModelEfforts::new(),
             slash_selected: 0,
             update_note: None,
             has_session_models: false,
@@ -573,6 +576,7 @@ impl Chat {
             default_config.clone(),
             session_config.clone(),
             self.models.clone(),
+            self.efforts.clone(),
             has_session_override,
             can_edit_default,
             installed,
@@ -580,10 +584,12 @@ impl Chat {
         self.picker = Some(picker);
     }
 
-    pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
-        self.models.insert(list_key(provider), models.clone());
+    pub fn set_models(&mut self, provider: ProviderId, fetched: Fetched) {
+        self.models
+            .insert(list_key(provider), fetched.models.clone());
+        self.efforts.extend(fetched.efforts.clone());
         if let Some(picker) = &mut self.picker {
-            picker.set_models(provider, models);
+            picker.set_models(provider, fetched);
         }
     }
 
@@ -1405,11 +1411,17 @@ mod tests {
         chat.open_picker(&cfg);
         chat.set_models(
             ProviderId::AgyDirect,
-            vec![("gemini-4".into(), "Gemini".into())],
+            Fetched {
+                models: vec![("gemini-4".into(), "Gemini".into())],
+                efforts: ModelEfforts::new(),
+            },
         );
         chat.set_models(
             ProviderId::OpenCode,
-            vec![("opencode-go/deepseek-v4.1-flash".into(), "Flash".into())],
+            Fetched {
+                models: vec![("opencode-go/deepseek-v4.1-flash".into(), "Flash".into())],
+                efforts: ModelEfforts::new(),
+            },
         );
         assert_eq!(
             chat.handle_key(key(KeyCode::Esc), &cfg),

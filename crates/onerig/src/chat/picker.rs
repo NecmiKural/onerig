@@ -3,14 +3,14 @@
 
 use onerig_core::catalog::{
     ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot, add_chain_lane,
-    any_agy_risk_accepted, available_harnesses, harness_choice_of, harness_fits_role,
-    move_chain_lane, opencode_groups, opencode_models_in_group, provider_of, remove_chain_lane,
-    role_lanes, set_chain_lane,
+    any_agy_risk_accepted, available_harnesses, effort_choices, harness_choice_of,
+    harness_fits_role, move_chain_lane, opencode_groups, opencode_models_in_group, provider_of,
+    remove_chain_lane, role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::chat::models::{ModelLists, list_key, listed_models};
+use crate::chat::models::{Fetched, ModelEfforts, ModelLists, list_key, listed_models};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerLine {
@@ -61,15 +61,22 @@ enum Step {
         target: EditTarget,
         provider: ProviderId,
         group: Option<String>,
-        effort: Effort,
-        ultracode: bool,
         selected: usize,
         custom: Option<String>,
+    },
+    ChooseEffort {
+        target: EditTarget,
+        provider: ProviderId,
+        group: Option<String>,
+        model: String,
+        choices: Vec<Option<Effort>>,
+        selected: usize,
+        ultracode: bool,
+        custom: bool,
     },
     ConfirmRisk {
         target: EditTarget,
         model: String,
-        effort: Effort,
     },
 }
 
@@ -95,6 +102,7 @@ pub struct ModelPicker {
     can_edit_default: bool,
     installed: Option<Vec<HarnessKind>>,
     models: ModelLists,
+    efforts: ModelEfforts,
     step: Step,
 }
 
@@ -106,13 +114,23 @@ impl ModelPicker {
         } else {
             ModelLists::from([(ProviderId::AgyDirect, agy)])
         };
-        Self::with_context(config.clone(), config, models, false, true, None)
+        Self::with_context(
+            config.clone(),
+            config,
+            models,
+            ModelEfforts::new(),
+            false,
+            true,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_context(
         default_config: Config,
         session_config: Config,
         models: ModelLists,
+        efforts: ModelEfforts,
         has_session_override: bool,
         can_edit_default: bool,
         installed: Option<Vec<HarnessKind>>,
@@ -130,6 +148,7 @@ impl ModelPicker {
             can_edit_default,
             installed,
             models,
+            efforts,
             step: Step::Roles {
                 selected: 0,
                 notice: None,
@@ -137,10 +156,11 @@ impl ModelPicker {
         }
     }
 
-    pub fn set_models(&mut self, provider: ProviderId, models: Vec<(String, String)>) {
+    pub fn set_models(&mut self, provider: ProviderId, fetched: Fetched) {
         let key = list_key(provider);
         let row = self.highlighted_row(key);
-        self.models.insert(key, models);
+        self.models.insert(key, fetched.models);
+        self.efforts.extend(fetched.efforts);
         if let Some(row) = row {
             self.reselect(row);
         }
@@ -181,8 +201,6 @@ impl ModelPicker {
                 target,
                 provider,
                 group,
-                effort,
-                ultracode,
                 custom,
                 ..
             } => {
@@ -197,8 +215,6 @@ impl ModelPicker {
                     target,
                     provider,
                     group,
-                    effort,
-                    ultracode,
                     selected,
                     custom,
                 };
@@ -265,18 +281,22 @@ impl ModelPicker {
                 target,
                 provider,
                 group,
-                effort,
-                ultracode,
                 selected,
                 custom,
-            } => self.on_choose_model(
-                key, target, provider, group, effort, ultracode, selected, custom,
-            ),
-            Step::ConfirmRisk {
+            } => self.on_choose_model(key, target, provider, group, selected, custom),
+            Step::ChooseEffort {
                 target,
+                provider,
+                group,
                 model,
-                effort,
-            } => self.on_confirm_risk(key, target, &model, effort),
+                choices,
+                selected,
+                ultracode,
+                custom,
+            } => self.on_choose_effort(
+                key, target, provider, group, model, choices, selected, ultracode, custom,
+            ),
+            Step::ConfirmRisk { target, model } => self.on_confirm_risk(key, target, &model),
         }
     }
 
@@ -673,7 +693,6 @@ impl ModelPicker {
         custom: Option<String>,
     ) {
         let current_lane = self.current_lane(target);
-        let (effort, ultracode) = initial_effort(current_lane);
         let models = self.listed_group_models(provider, group.as_deref());
         let selected = current_lane
             .and_then(|l| l.model.as_deref())
@@ -683,47 +702,37 @@ impl ModelPicker {
             target,
             provider,
             group,
-            effort,
-            ultracode,
             selected,
             custom,
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_choose_model(
         &mut self,
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
         group: Option<String>,
-        effort: Effort,
-        ultracode: bool,
         selected: usize,
         custom: Option<String>,
     ) -> PickerAction {
         if let Some(buf) = custom {
-            return self.on_custom_model(
-                key, target, provider, group, effort, ultracode, selected, buf,
-            );
+            return self.on_custom_model(key, target, provider, group, selected, buf);
         }
         if key.code == KeyCode::Enter {
-            return self.confirm_model_row(target, provider, group, effort, ultracode, selected);
+            return self.confirm_model_row(target, provider, group, selected);
         }
         if key.code == KeyCode::Esc {
             self.back_from_model(target, provider, group);
             return PickerAction::None;
         }
         let max_idx = self.listed_group_models(provider, group.as_deref()).len();
-        let (next_provider, next_effort_val, next_ultra, next_sel) = step_model_options(
-            key.code, target, provider, effort, ultracode, selected, max_idx,
-        );
+        let (next_provider, next_sel) =
+            step_model_options(key.code, target, provider, selected, max_idx);
         self.step = Step::ChooseModel {
             target,
             provider: next_provider,
             group,
-            effort: next_effort_val,
-            ultracode: next_ultra,
             selected: next_sel,
             custom: None,
         };
@@ -765,8 +774,6 @@ impl ModelPicker {
         target: EditTarget,
         provider: ProviderId,
         group: Option<String>,
-        effort: Effort,
-        ultracode: bool,
         selected: usize,
     ) -> PickerAction {
         let models = self.listed_group_models(provider, group.as_deref());
@@ -775,31 +782,141 @@ impl ModelPicker {
                 target,
                 provider,
                 group,
-                effort,
-                ultracode,
                 selected,
                 custom: Some(String::new()),
             };
             return PickerAction::None;
         }
-        self.commit_selection(
+        self.enter_effort(target, provider, group, models[selected].0.clone(), false)
+    }
+
+    /// Opens the effort step for `model`, or saves the lane when the provider
+    /// offers no effort (agy, opencode, deepseek, gateway codex).
+    fn enter_effort(
+        &mut self,
+        target: EditTarget,
+        provider: ProviderId,
+        group: Option<String>,
+        model: String,
+        custom: bool,
+    ) -> PickerAction {
+        let choices = effort_choices(provider, self.efforts.get(&model));
+        if choices.is_empty() {
+            return self.commit_selection(target, provider, model, None, false);
+        }
+        let (current, ultracode) = initial_effort(self.current_lane(target), provider);
+        let selected = current
+            .and_then(|effort| choices.iter().position(|choice| *choice == Some(effort)))
+            .unwrap_or(0);
+        self.step = Step::ChooseEffort {
             target,
             provider,
-            models[selected].0.clone(),
-            effort,
+            group,
+            model,
+            choices,
+            selected,
             ultracode,
-        )
+            custom,
+        };
+        PickerAction::None
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn on_choose_effort(
+        &mut self,
+        key: KeyEvent,
+        target: EditTarget,
+        provider: ProviderId,
+        group: Option<String>,
+        model: String,
+        choices: Vec<Option<Effort>>,
+        selected: usize,
+        ultracode: bool,
+        custom: bool,
+    ) -> PickerAction {
+        let last = choices.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                let selected = if key.code == KeyCode::Up {
+                    selected.saturating_sub(1)
+                } else {
+                    (selected + 1).min(last)
+                };
+                self.step = Step::ChooseEffort {
+                    target,
+                    provider,
+                    group,
+                    model,
+                    choices,
+                    selected,
+                    ultracode,
+                    custom,
+                };
+                PickerAction::None
+            }
+            KeyCode::Char('u') if provider == ProviderId::Claude => {
+                self.step = Step::ChooseEffort {
+                    target,
+                    provider,
+                    group,
+                    model,
+                    choices,
+                    selected,
+                    ultracode: !ultracode,
+                    custom,
+                };
+                PickerAction::None
+            }
+            KeyCode::Enter => {
+                let effort = choices.get(selected).copied().flatten();
+                let ultracode = ultracode && provider == ProviderId::Claude;
+                self.apply_spec(target, provider, model, effort, ultracode, false)
+            }
+            KeyCode::Esc => {
+                self.back_from_effort(target, provider, group, model, custom);
+                PickerAction::None
+            }
+            _ => PickerAction::None,
+        }
+    }
+
+    /// Esc on the effort step: the model row it came from, or the custom input
+    /// still holding the typed name.
+    fn back_from_effort(
+        &mut self,
+        target: EditTarget,
+        provider: ProviderId,
+        group: Option<String>,
+        model: String,
+        custom: bool,
+    ) {
+        let models = self.listed_group_models(provider, group.as_deref());
+        if custom {
+            self.step = Step::ChooseModel {
+                target,
+                provider,
+                group,
+                selected: models.len(),
+                custom: Some(model),
+            };
+            return;
+        }
+        let selected = models.iter().position(|(id, _)| *id == model).unwrap_or(0);
+        self.step = Step::ChooseModel {
+            target,
+            provider,
+            group,
+            selected,
+            custom: None,
+        };
+    }
+
     fn on_custom_model(
         &mut self,
         key: KeyEvent,
         target: EditTarget,
         provider: ProviderId,
         group: Option<String>,
-        effort: Effort,
-        ultracode: bool,
         selected: usize,
         mut buf: String,
     ) -> PickerAction {
@@ -812,8 +929,6 @@ impl ModelPicker {
                         target,
                         provider,
                         group,
-                        effort,
-                        ultracode,
                         selected,
                         custom: None,
                     };
@@ -825,7 +940,7 @@ impl ModelPicker {
                 if model.is_empty() {
                     return PickerAction::None;
                 }
-                self.commit_selection(target, provider, model, effort, ultracode)
+                self.enter_effort(target, provider, group, model, true)
             }
             KeyCode::Backspace => {
                 buf.pop();
@@ -833,8 +948,6 @@ impl ModelPicker {
                     target,
                     provider,
                     group,
-                    effort,
-                    ultracode,
                     selected,
                     custom: Some(buf),
                 };
@@ -846,8 +959,6 @@ impl ModelPicker {
                     target,
                     provider,
                     group,
-                    effort,
-                    ultracode,
                     selected,
                     custom: Some(buf),
                 };
@@ -857,19 +968,13 @@ impl ModelPicker {
         }
     }
 
-    fn on_confirm_risk(
-        &mut self,
-        key: KeyEvent,
-        target: EditTarget,
-        model: &str,
-        effort: Effort,
-    ) -> PickerAction {
+    fn on_confirm_risk(&mut self, key: KeyEvent, target: EditTarget, model: &str) -> PickerAction {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => self.apply_spec(
                 target,
                 ProviderId::AgyDirect,
                 model.to_string(),
-                effort,
+                None,
                 false,
                 true,
             ),
@@ -878,8 +983,6 @@ impl ModelPicker {
                     target,
                     provider: ProviderId::AgyDirect,
                     group: None,
-                    effort,
-                    ultracode: false,
                     selected: 0,
                     custom: None,
                 };
@@ -898,7 +1001,7 @@ impl ModelPicker {
         target: EditTarget,
         provider: ProviderId,
         model: String,
-        effort: Effort,
+        effort: Option<Effort>,
         ultracode: bool,
     ) -> PickerAction {
         if provider == ProviderId::AgyDirect && !self.risk_accepted() {
@@ -913,11 +1016,7 @@ impl ModelPicker {
                 };
                 return PickerAction::None;
             }
-            self.step = Step::ConfirmRisk {
-                target,
-                model,
-                effort,
-            };
+            self.step = Step::ConfirmRisk { target, model };
             return PickerAction::None;
         }
         self.apply_spec(
@@ -935,7 +1034,7 @@ impl ModelPicker {
         target: EditTarget,
         provider: ProviderId,
         model: String,
-        effort: Effort,
+        effort: Option<Effort>,
         ultracode: bool,
         accept_risk: bool,
     ) -> PickerAction {
@@ -943,7 +1042,7 @@ impl ModelPicker {
         let spec = LaneSpec {
             provider,
             model: model.clone(),
-            effort: Some(effort),
+            effort,
             ultracode,
             accept_vendor_terms_risk: accept_risk,
         };
@@ -972,6 +1071,10 @@ impl ModelPicker {
                 };
                 format!("{} added: {name} ({model})", slot.label())
             }
+        };
+        let summary = match effort {
+            Some(effort) => format!("{summary} ({})", effort.as_str()),
+            None => summary,
         };
         self.set_active_config(next.clone());
         PickerAction::Apply {
@@ -1040,19 +1143,24 @@ impl ModelPicker {
                 target,
                 provider,
                 group,
-                effort,
-                ultracode,
                 selected,
                 custom,
             } => self.view_models(
                 *target,
                 *provider,
                 group.as_deref(),
-                *effort,
-                *ultracode,
                 *selected,
                 custom.as_deref(),
             ),
+            Step::ChooseEffort {
+                target,
+                provider,
+                model,
+                choices,
+                selected,
+                ultracode,
+                ..
+            } => self.view_effort(*target, *provider, model, choices, *selected, *ultracode),
             Step::ConfirmRisk { model, .. } => PickerView {
                 title: " Accept Antigravity Terms Risk? ".into(),
                 lines: vec![
@@ -1177,14 +1285,11 @@ impl ModelPicker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn view_models(
         &self,
         target: EditTarget,
         provider: ProviderId,
         group: Option<&str>,
-        effort: Effort,
-        ultracode: bool,
         selected: usize,
         custom: Option<&str>,
     ) -> PickerView {
@@ -1202,7 +1307,31 @@ impl ModelPicker {
         PickerView {
             title,
             lines,
-            footer: model_footer(target, provider, effort, ultracode, custom.is_some()),
+            footer: model_footer(target, provider, custom.is_some()),
+        }
+    }
+
+    fn view_effort(
+        &self,
+        target: EditTarget,
+        provider: ProviderId,
+        model: &str,
+        choices: &[Option<Effort>],
+        selected: usize,
+        ultracode: bool,
+    ) -> PickerView {
+        let known_default = self.efforts.get(model).and_then(|known| known.default);
+        let rows = choices.iter().map(|choice| match choice {
+            Some(effort) => effort.as_str().to_string(),
+            None => match known_default {
+                Some(default) => format!("default ({})", default.as_str()),
+                None => "default".to_string(),
+            },
+        });
+        PickerView {
+            title: format!(" {} · {model}: effort ", target_label(target)),
+            lines: to_picker_lines(rows, selected),
+            footer: effort_footer(provider, ultracode),
         }
     }
 
@@ -1241,24 +1370,14 @@ fn step_model_options(
     code: KeyCode,
     target: EditTarget,
     provider: ProviderId,
-    effort: Effort,
-    ultracode: bool,
     selected: usize,
     max_idx: usize,
-) -> (ProviderId, Effort, bool, usize) {
+) -> (ProviderId, usize) {
     match code {
-        KeyCode::Tab if provider == ProviderId::Claude => {
-            (provider, next_effort(effort), ultracode, selected)
-        }
-        KeyCode::Char('u') if provider == ProviderId::Claude => {
-            (provider, effort, !ultracode, selected)
-        }
-        KeyCode::Tab if is_worker_target(target) => {
-            (toggle_agy_mode(provider), effort, ultracode, selected)
-        }
-        KeyCode::Up => (provider, effort, ultracode, selected.saturating_sub(1)),
-        KeyCode::Down => (provider, effort, ultracode, (selected + 1).min(max_idx)),
-        _ => (provider, effort, ultracode, selected),
+        KeyCode::Tab if is_worker_target(target) => (toggle_agy_mode(provider), selected),
+        KeyCode::Up => (provider, selected.saturating_sub(1)),
+        KeyCode::Down => (provider, (selected + 1).min(max_idx)),
+        _ => (provider, selected),
     }
 }
 
@@ -1277,24 +1396,12 @@ fn toggle_agy_mode(provider: ProviderId) -> ProviderId {
     }
 }
 
-fn model_footer(
-    target: EditTarget,
-    provider: ProviderId,
-    effort: Effort,
-    ultracode: bool,
-    custom: bool,
-) -> String {
+fn model_footer(target: EditTarget, provider: ProviderId, custom: bool) -> String {
     if custom {
         return "Type model name, Enter save, Esc back".into();
     }
     match provider {
-        ProviderId::Claude => {
-            let ultra = if ultracode { "on" } else { "off" };
-            format!(
-                "effort: {} (Tab)  ultracode: {ultra} (u)  Enter save  Esc back",
-                effort.as_str()
-            )
-        }
+        ProviderId::Claude | ProviderId::CodexOpenai => "Enter choose effort  Esc back".into(),
         ProviderId::AgyDirect | ProviderId::AgyHandover if is_worker_target(target) => {
             let mode = if provider == ProviderId::AgyDirect {
                 "direct"
@@ -1306,6 +1413,14 @@ fn model_footer(
         ProviderId::AgyDirect => "mode: direct (auto required)  Enter save  Esc back".into(),
         _ => "Enter save  Esc back".into(),
     }
+}
+
+fn effort_footer(provider: ProviderId, ultracode: bool) -> String {
+    if provider != ProviderId::Claude {
+        return "Enter save  Esc back".into();
+    }
+    let ultra = if ultracode { "on" } else { "off" };
+    format!("ultracode: {ultra} (u)  Enter save  Esc back")
 }
 
 fn to_picker_lines(rows: impl IntoIterator<Item = String>, selected: usize) -> Vec<PickerLine> {
@@ -1355,31 +1470,14 @@ fn target_label(target: EditTarget) -> &'static str {
     }
 }
 
-fn next_effort(effort: Effort) -> Effort {
-    match effort {
-        Effort::Low => Effort::Medium,
-        Effort::Medium => Effort::High,
-        Effort::High => Effort::Xhigh,
-        Effort::Xhigh => Effort::Max,
-        Effort::Max => Effort::Low,
-    }
-}
-
 pub fn lane_summary(config: &Config, name: &str) -> String {
     let Some(lane) = config.lanes.get(name) else {
         return name.to_string();
     };
     let model = lane.model.as_deref().unwrap_or("fake");
     let detail = match lane.harness {
-        HarnessKind::Claude if lane.ultracode => {
-            let effort = lane.effort.unwrap_or(Effort::Medium);
-            format!("claude · {model} ({}, ultracode)", effort.as_str())
-        }
-        HarnessKind::Claude => {
-            let effort = lane.effort.unwrap_or(Effort::Medium);
-            format!("claude · {model} ({})", effort.as_str())
-        }
-        HarnessKind::Codex => format!("codex/{} · {model}", codex_provider(lane)),
+        HarnessKind::Claude => claude_lane_detail(lane, model),
+        HarnessKind::Codex => codex_lane_detail(lane, model),
         HarnessKind::Agy => format!("agy/{} · {model}", agy_mode(lane)),
         HarnessKind::OpenCode if lane.base_url.is_some() => {
             format!("opencode/gateway · {model}")
@@ -1391,6 +1489,23 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::Fake => "fake".to_string(),
     };
     format!("{name} [{detail}]")
+}
+
+fn claude_lane_detail(lane: &Lane, model: &str) -> String {
+    let effort = lane.effort.unwrap_or(Effort::Medium);
+    if lane.ultracode {
+        format!("claude · {model} ({}, ultracode)", effort.as_str())
+    } else {
+        format!("claude · {model} ({})", effort.as_str())
+    }
+}
+
+fn codex_lane_detail(lane: &Lane, model: &str) -> String {
+    let provider = codex_provider(lane);
+    match lane.effort {
+        Some(effort) => format!("codex/{provider} · {model} ({})", effort.as_str()),
+        None => format!("codex/{provider} · {model}"),
+    }
 }
 
 fn codex_provider(lane: &onerig_core::config::Lane) -> &'static str {
@@ -1420,22 +1535,40 @@ pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
 }
 
 /// The effort and ultracode a provider edit starts from: the current lane's
-/// own values when it is a Claude lane, else the defaults.
-pub(crate) fn initial_effort(current: Option<&Lane>) -> (Effort, bool) {
-    match current.filter(|lane| lane.harness == HarnessKind::Claude) {
-        Some(lane) => (lane.effort.unwrap_or(Effort::Medium), lane.ultracode),
-        None => (Effort::Medium, false),
+/// own values when the edited lane already has that provider, else Claude's
+/// medium (with ultracode only ever on Claude) and codex's own default. An
+/// effort never carries across providers.
+pub(crate) fn initial_effort(
+    current: Option<&Lane>,
+    provider: ProviderId,
+) -> (Option<Effort>, bool) {
+    match current.filter(|lane| provider_of(lane) == Some(provider)) {
+        Some(lane) => (
+            lane.effort,
+            lane.ultracode && provider == ProviderId::Claude,
+        ),
+        None if provider == ProviderId::Claude => (Some(Effort::Medium), false),
+        None => (None, false),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onerig_core::catalog::default_models;
+    use crate::chat::models::{Fetched, ModelEfforts};
+    use onerig_core::catalog::{ModelEffort, default_models};
     use onerig_core::config::{CodexProvider, EXAMPLE, parse};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// A fetched list with no efforts, for the tests that only care about models.
+    fn fetched(models: Vec<(String, String)>) -> Fetched {
+        Fetched {
+            models,
+            efforts: ModelEfforts::new(),
+        }
     }
 
     fn selected_text(picker: &ModelPicker) -> String {
@@ -1460,7 +1593,7 @@ mod tests {
 
     fn opencode_group_picker(models: Vec<(String, String)>) -> ModelPicker {
         let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
-        picker.set_models(ProviderId::OpenCode, models);
+        picker.set_models(ProviderId::OpenCode, fetched(models));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Down));
         picker.handle_key(key(KeyCode::Enter)); // worker chain
@@ -1542,22 +1675,44 @@ mod tests {
     }
 
     #[test]
-    fn initial_effort_keeps_a_claude_lanes_effort_and_ultracode_and_defaults_otherwise() {
+    fn initial_effort_keeps_a_lane_effort_only_for_its_own_provider() {
         let cfg = parse(
             "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"local\"]\n\n\
              [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\neffort = \"high\"\n\
              ultracode = true\n\n\
+             [lanes.gpt]\nharness = \"codex\"\nprovider = \"openai\"\n\
+             model = \"gpt-6.3-astra\"\neffort = \"low\"\n\n\
              [lanes.local]\nharness = \"fake\"\nscript = \"/tmp/script.json\"\n",
             true,
         )
         .unwrap();
 
-        assert_eq!(initial_effort(cfg.lanes.get("plan")), (Effort::High, true));
         assert_eq!(
-            initial_effort(cfg.lanes.get("local")),
-            (Effort::Medium, false)
+            initial_effort(cfg.lanes.get("plan"), ProviderId::Claude),
+            (Some(Effort::High), true)
         );
-        assert_eq!(initial_effort(None), (Effort::Medium, false));
+        assert_eq!(
+            initial_effort(cfg.lanes.get("gpt"), ProviderId::CodexOpenai),
+            (Some(Effort::Low), false)
+        );
+        // An effort never carries across providers.
+        assert_eq!(
+            initial_effort(cfg.lanes.get("plan"), ProviderId::CodexOpenai),
+            (None, false)
+        );
+        assert_eq!(
+            initial_effort(cfg.lanes.get("gpt"), ProviderId::Claude),
+            (Some(Effort::Medium), false)
+        );
+        assert_eq!(
+            initial_effort(None, ProviderId::Claude),
+            (Some(Effort::Medium), false)
+        );
+        assert_eq!(initial_effort(None, ProviderId::CodexOpenai), (None, false));
+        assert_eq!(
+            initial_effort(cfg.lanes.get("local"), ProviderId::Claude),
+            (Some(Effort::Medium), false)
+        );
     }
 
     #[test]
@@ -1634,7 +1789,8 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
         assert!(picker.view().title.contains("Codex — Provider"));
         picker.handle_key(key(KeyCode::Enter));
-        let action = picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+        let action = picker.handle_key(key(KeyCode::Enter)); // default
 
         let PickerAction::Apply {
             config: updated,
@@ -1689,11 +1845,11 @@ mod tests {
         };
         assert_eq!(reordered.roles.worker, ["deepseek", "gemini"]);
 
-        // Add Claude worker (harness 0, Tab -> high, model 1 -> sonnet).
+        // Add Claude worker (harness 0, model 1 -> sonnet, Enter saves medium).
         picker.handle_key(key(KeyCode::Char('a')));
         picker.handle_key(key(KeyCode::Enter));
-        picker.handle_key(key(KeyCode::Tab));
         picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // effort step
         let PickerAction::Apply { config: added, .. } = picker.handle_key(key(KeyCode::Enter))
         else {
             panic!("expected add");
@@ -1783,7 +1939,7 @@ mod tests {
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
-        assert!(picker.view().footer.contains("effort:"));
+        assert!(picker.view().footer.contains("Enter choose effort"));
         for _ in 0..6 {
             picker.handle_key(key(KeyCode::Down));
         }
@@ -1795,6 +1951,8 @@ mod tests {
         picker.handle_key(key(KeyCode::Char('x')));
         picker.handle_key(key(KeyCode::Backspace));
         picker.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(picker.view().title.contains("effort"));
         let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
         else {
             panic!("expected custom Apply");
@@ -1887,16 +2045,17 @@ mod tests {
             "new worker lane"
         );
 
-        // Model list cursor Tab/Up/Down/u on Claude (xhigh, max, ultracode).
+        // Effort step on Claude: Up/Down move, `u` toggles ultracode.
         let mut m = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
         m.handle_key(key(KeyCode::Enter));
         m.handle_key(key(KeyCode::Enter));
-        m.handle_key(key(KeyCode::Enter));
-        m.handle_key(key(KeyCode::Down));
-        m.handle_key(key(KeyCode::Up));
-        m.handle_key(key(KeyCode::Tab)); // High
-        m.handle_key(key(KeyCode::Tab)); // Xhigh
-        assert!(m.view().footer.contains("xhigh"));
+        m.handle_key(key(KeyCode::Enter)); // Claude model list
+        m.handle_key(key(KeyCode::Enter)); // effort step (medium)
+        m.handle_key(key(KeyCode::Down)); // high
+        m.handle_key(key(KeyCode::Up)); // medium
+        m.handle_key(key(KeyCode::Down)); // high
+        m.handle_key(key(KeyCode::Down)); // xhigh
+        assert!(selected_text(&m).contains("xhigh"));
         m.handle_key(key(KeyCode::Char('u'))); // ultracode on
         assert!(m.view().footer.contains("ultracode: on"));
         let PickerAction::Apply {
@@ -1914,7 +2073,10 @@ mod tests {
         let mut oc = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
         oc.set_models(
             ProviderId::OpenCode,
-            vec![("opencode-go/kimi-k3".into(), "opencode-go/kimi-k3".into())],
+            Fetched {
+                models: vec![("opencode-go/kimi-k3".into(), "opencode-go/kimi-k3".into())],
+                efforts: ModelEfforts::new(),
+            },
         );
         oc.handle_key(key(KeyCode::Down));
         oc.handle_key(key(KeyCode::Down));
@@ -1970,6 +2132,7 @@ mod tests {
             cfg.clone(),
             cfg,
             ModelLists::new(),
+            ModelEfforts::new(),
             false,
             true,
             Some(vec![HarnessKind::Claude]),
@@ -1981,11 +2144,12 @@ mod tests {
         picker.handle_key(key(KeyCode::Char('s')));
         assert_eq!(picker.view().title, " Models & Providers (this session) ");
 
-        // Edit planner -> Claude -> sonnet (index 1).
+        // Edit planner -> Claude -> sonnet (index 1), Enter saves medium.
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Enter));
         picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // effort step
         let PickerAction::Apply { scope, config, .. } = picker.handle_key(key(KeyCode::Enter))
         else {
             panic!("expected session Apply");
@@ -2018,6 +2182,7 @@ mod tests {
             cfg.clone(),
             cfg,
             ModelLists::new(),
+            ModelEfforts::new(),
             false,
             false,
             Some(vec![HarnessKind::Claude]),
@@ -2044,6 +2209,7 @@ mod tests {
             fake.clone(),
             fake,
             ModelLists::new(),
+            ModelEfforts::new(),
             false,
             true,
             Some(Vec::new()),
@@ -2062,14 +2228,15 @@ mod tests {
 
         picker.set_models(
             ProviderId::CodexOpenai,
-            vec![
+            fetched(vec![
                 ("new-a".into(), "new-a".into()),
                 ("new-b".into(), "new-b".into()),
                 (model.into(), model.into()),
-            ],
+            ]),
         );
         assert!(selected_text(&picker).contains(model));
 
+        picker.handle_key(key(KeyCode::Enter)); // effort step
         let PickerAction::Apply {
             config: updated, ..
         } = picker.handle_key(key(KeyCode::Enter))
@@ -2092,9 +2259,11 @@ mod tests {
 
         picker.set_models(
             ProviderId::CodexOpenai,
-            (0..10)
-                .map(|i| (format!("live-{i}"), format!("Live {i}")))
-                .collect(),
+            fetched(
+                (0..10)
+                    .map(|i| (format!("live-{i}"), format!("Live {i}")))
+                    .collect(),
+            ),
         );
         assert_eq!(selected_text(&picker), "[Custom model...]");
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
@@ -2113,7 +2282,7 @@ mod tests {
         picker.handle_key(key(KeyCode::Down));
         picker.set_models(
             ProviderId::CodexOpenai,
-            vec![("only".into(), "Only".into())],
+            fetched(vec![("only".into(), "Only".into())]),
         );
 
         assert!(picker.view().lines[0].selected);
@@ -2128,7 +2297,7 @@ mod tests {
 
         picker.set_models(
             ProviderId::CodexDeepseek,
-            vec![("deepseek-flash".into(), "DeepSeek".into())],
+            fetched(vec![("deepseek-flash".into(), "DeepSeek".into())]),
         );
         assert_eq!(selected_text(&picker), before);
     }
@@ -2145,11 +2314,11 @@ mod tests {
         assert_eq!(selected_text(&picker), "zen");
         picker.set_models(
             ProviderId::OpenCode,
-            vec![
+            fetched(vec![
                 ("aaa/c".into(), "aaa/c".into()),
                 ("opencode-go/a".into(), "opencode-go/a".into()),
                 ("zen/b".into(), "zen/b".into()),
-            ],
+            ]),
         );
         assert_eq!(selected_text(&picker), "zen");
 
@@ -2157,12 +2326,12 @@ mod tests {
         assert_eq!(selected_text(&picker), "[Custom model...]");
         picker.set_models(
             ProviderId::OpenCode,
-            vec![
+            fetched(vec![
                 ("aaa/c".into(), "aaa/c".into()),
                 ("opencode-go/a".into(), "opencode-go/a".into()),
                 ("zen/b".into(), "zen/b".into()),
                 ("zzz/d".into(), "zzz/d".into()),
-            ],
+            ]),
         );
         assert_eq!(selected_text(&picker), "[Custom model...]");
 
@@ -2174,8 +2343,388 @@ mod tests {
         gone.handle_key(key(KeyCode::Down)); // zen
         gone.set_models(
             ProviderId::OpenCode,
-            vec![("other/c".into(), "other/c".into())],
+            fetched(vec![("other/c".into(), "other/c".into())]),
         );
         assert_eq!(selected_text(&gone), "other");
+    }
+
+    /// One lane's section of the configuration as it would be written.
+    fn lane_section(config: &Config, name: &str) -> String {
+        let text = onerig_core::config::to_toml(config);
+        let marker = format!("[lanes.{name}]");
+        let start = text.find(&marker).expect("the lane's section") + marker.len();
+        let rest = &text[start..];
+        rest.split("\n[").next().unwrap_or(rest).to_string()
+    }
+
+    /// The planner's Claude model list, opened on lane 0.
+    fn claude_model_picker() -> ModelPicker {
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        picker.handle_key(key(KeyCode::Enter)); // planner chain
+        picker.handle_key(key(KeyCode::Enter)); // edit lane 0 -> harness
+        picker.handle_key(key(KeyCode::Enter)); // Claude -> model list
+        picker
+    }
+
+    fn view_rows(picker: &ModelPicker) -> Vec<String> {
+        picker
+            .view()
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
+    }
+
+    #[test]
+    fn claude_reaches_the_effort_step_and_enter_saves_the_highlighted_effort() {
+        let mut picker = claude_model_picker();
+        assert!(picker.view().footer.contains("Enter choose effort"));
+
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(
+            picker.view().title.contains("effort"),
+            "{}",
+            picker.view().title
+        );
+        assert_eq!(selected_text(&picker), "medium");
+        assert!(picker.view().footer.contains("ultracode: off (u)"));
+
+        picker.handle_key(key(KeyCode::Down));
+        assert_eq!(selected_text(&picker), "high");
+        let PickerAction::Apply {
+            config: saved,
+            summary,
+            ..
+        } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        let lane = &saved.lanes[&saved.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::High));
+        assert!(!lane.ultracode);
+        assert!(lane_section(&saved, &saved.roles.planner[0]).contains("effort = \"high\""));
+        assert!(summary.contains("(high)"), "{summary}");
+    }
+
+    #[test]
+    fn a_codex_lane_summary_shows_a_set_effort_like_claude() {
+        let cfg = parse(
+            "[roles]\nplanner = [\"gpt\"]\nreviewer = [\"gpt\"]\nworker = [\"plain\"]\n\n\
+             [lanes.gpt]\nharness = \"codex\"\nprovider = \"openai\"\n\
+             model = \"gpt-6.3-astra\"\neffort = \"high\"\n\n\
+             [lanes.plain]\nharness = \"codex\"\nprovider = \"openai\"\n\
+             model = \"gpt-6.3-astra\"\n",
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lane_summary(&cfg, "gpt"),
+            "gpt [codex/openai · gpt-6.3-astra (high)]"
+        );
+        assert_eq!(
+            lane_summary(&cfg, "plain"),
+            "plain [codex/openai · gpt-6.3-astra]"
+        );
+    }
+
+    #[test]
+    fn a_codex_openai_lane_saves_default_with_no_effort_key() {
+        let mut picker = openai_model_picker();
+        assert!(picker.view().footer.contains("Enter choose effort"));
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+
+        let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        let lane = &saved.lanes[&saved.roles.planner[0]];
+        assert_eq!(lane.effort, None);
+        assert!(
+            !lane_section(&saved, &saved.roles.planner[0]).contains("effort"),
+            "a default effort writes no key"
+        );
+    }
+
+    #[test]
+    fn a_codex_openai_level_is_saved_on_the_lane() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+        picker.handle_key(key(KeyCode::Down)); // low
+
+        let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        let lane = &saved.lanes[&saved.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::Low));
+        assert!(lane_section(&saved, &saved.roles.planner[0]).contains("effort = \"low\""));
+    }
+
+    #[test]
+    fn the_codex_lead_reaches_the_effort_step_too() {
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        for _ in 0..3 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        picker.handle_key(key(KeyCode::Enter)); // lead chain
+        picker.handle_key(key(KeyCode::Enter)); // edit lane -> harness
+        picker.handle_key(key(KeyCode::Down)); // Codex
+        picker.handle_key(key(KeyCode::Enter)); // provider step
+        picker.handle_key(key(KeyCode::Enter)); // OpenAI model list
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(
+            picker.view().title.contains("effort"),
+            "{}",
+            picker.view().title
+        );
+    }
+
+    #[test]
+    fn a_known_codex_model_offers_its_default_and_levels() {
+        let model = "gpt-6.3-astra";
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        picker.set_models(
+            ProviderId::CodexOpenai,
+            Fetched {
+                models: vec![(model.to_string(), "GPT-6.3 Astra".to_string())],
+                efforts: ModelEfforts::from([(
+                    model.to_string(),
+                    ModelEffort {
+                        levels: vec![Effort::Low],
+                        default: Some(Effort::Low),
+                    },
+                )]),
+            },
+        );
+        picker.handle_key(key(KeyCode::Enter)); // planner chain
+        picker.handle_key(key(KeyCode::Enter)); // edit lane -> harness
+        picker.handle_key(key(KeyCode::Down)); // Codex
+        picker.handle_key(key(KeyCode::Enter)); // provider step
+        picker.handle_key(key(KeyCode::Enter)); // OpenAI model list
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+
+        assert_eq!(view_rows(&picker), ["default (low)", "low"]);
+    }
+
+    #[test]
+    fn an_unknown_codex_model_offers_default_low_medium_high() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+        assert_eq!(view_rows(&picker), ["default", "low", "medium", "high"]);
+    }
+
+    #[test]
+    fn esc_on_the_effort_step_returns_to_the_model_row_or_the_custom_text() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down)); // second model
+        let model = default_models(ProviderId::CodexOpenai)[1];
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+        picker.handle_key(key(KeyCode::Esc));
+        assert!(selected_text(&picker).contains(model));
+        assert!(picker.view().title.contains("Model —"));
+
+        let mut custom = claude_model_picker();
+        for _ in 0..default_models(ProviderId::Claude).len() {
+            custom.handle_key(key(KeyCode::Down));
+        }
+        custom.handle_key(key(KeyCode::Enter)); // custom row
+        for c in "my-model".chars() {
+            custom.handle_key(key(KeyCode::Char(c)));
+        }
+        custom.handle_key(key(KeyCode::Enter)); // effort step
+        assert!(custom.view().title.contains("effort"));
+        custom.handle_key(key(KeyCode::Esc));
+        assert!(
+            custom
+                .view()
+                .lines
+                .iter()
+                .any(|line| line.text == "Model name: my-model_"),
+            "{:?}",
+            custom.view().lines
+        );
+    }
+
+    #[test]
+    fn down_stops_at_the_last_effort_and_enter_saves_it() {
+        let mut picker = claude_model_picker();
+        picker.handle_key(key(KeyCode::Enter)); // effort step
+        for _ in 0..10 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(selected_text(&picker), "max");
+
+        let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        assert_eq!(
+            saved.lanes[&saved.roles.planner[0]].effort,
+            Some(Effort::Max)
+        );
+    }
+
+    #[test]
+    fn up_moves_back_on_the_model_list() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down));
+        assert!(selected_text(&picker).contains(default_models(ProviderId::CodexOpenai)[1]));
+
+        picker.handle_key(key(KeyCode::Up));
+        assert!(selected_text(&picker).contains(default_models(ProviderId::CodexOpenai)[0]));
+    }
+
+    #[test]
+    fn esc_from_the_effort_step_lands_on_the_first_row_when_the_model_left_the_list() {
+        let mut picker = openai_model_picker();
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Enter)); // effort step for model index 1
+        picker.set_models(
+            ProviderId::CodexOpenai,
+            Fetched {
+                models: vec![
+                    ("other-a".to_string(), "other-a".to_string()),
+                    ("other-b".to_string(), "other-b".to_string()),
+                ],
+                efforts: ModelEfforts::new(),
+            },
+        );
+        picker.handle_key(key(KeyCode::Esc));
+
+        let view = picker.view();
+        let highlighted: Vec<&PickerLine> =
+            view.lines.iter().filter(|line| line.selected).collect();
+        assert_eq!(highlighted.len(), 1, "{:?}", view.lines);
+        assert_eq!(highlighted[0].text, view.lines[0].text);
+        assert!(highlighted[0].text.contains("other-a"));
+    }
+
+    #[test]
+    fn u_toggles_ultracode_on_the_effort_step_only_for_claude() {
+        let mut claude = claude_model_picker();
+        claude.handle_key(key(KeyCode::Enter)); // effort step
+        claude.handle_key(key(KeyCode::Char('u')));
+        assert!(claude.view().footer.contains("ultracode: on (u)"));
+        let PickerAction::Apply { config: saved, .. } = claude.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        assert!(saved.lanes[&saved.roles.planner[0]].ultracode);
+
+        let mut codex = openai_model_picker();
+        codex.handle_key(key(KeyCode::Enter)); // effort step
+        codex.handle_key(key(KeyCode::Char('u')));
+        assert!(!codex.view().footer.contains("ultracode"));
+        let PickerAction::Apply { config: saved, .. } = codex.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        assert!(!saved.lanes[&saved.roles.planner[0]].ultracode);
+    }
+
+    #[test]
+    fn agy_opencode_and_deepseek_save_without_an_effort_step() {
+        // Agy handover worker: the model choice is the effort.
+        let mut agy = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        agy.handle_key(key(KeyCode::Down));
+        agy.handle_key(key(KeyCode::Down));
+        agy.handle_key(key(KeyCode::Enter)); // worker chain
+        agy.handle_key(key(KeyCode::Enter)); // edit gemini -> harness
+        agy.handle_key(key(KeyCode::Enter)); // Agy handover -> model list
+        assert!(agy.view().footer.contains("mode: handover"));
+        assert!(matches!(
+            agy.handle_key(key(KeyCode::Enter)),
+            PickerAction::Apply { .. }
+        ));
+
+        // Codex deepseek: no effort.
+        let mut deepseek = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        deepseek.handle_key(key(KeyCode::Enter));
+        deepseek.handle_key(key(KeyCode::Enter));
+        deepseek.handle_key(key(KeyCode::Down)); // Codex
+        deepseek.handle_key(key(KeyCode::Enter)); // providers
+        deepseek.handle_key(key(KeyCode::Down)); // DeepSeek
+        deepseek.handle_key(key(KeyCode::Enter)); // model list
+        assert!(deepseek.view().footer.contains("Enter save"));
+        assert!(matches!(
+            deepseek.handle_key(key(KeyCode::Enter)),
+            PickerAction::Apply { .. }
+        ));
+
+        // OpenCode: no effort either.
+        let mut opencode = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        opencode.set_models(
+            ProviderId::OpenCode,
+            fetched(vec![(
+                "opencode-go/kimi-k3".into(),
+                "opencode-go/kimi-k3".into(),
+            )]),
+        );
+        opencode.handle_key(key(KeyCode::Down));
+        opencode.handle_key(key(KeyCode::Down));
+        opencode.handle_key(key(KeyCode::Enter)); // worker chain
+        opencode.handle_key(key(KeyCode::Char('a'))); // add worker lane
+        for _ in 0..3 {
+            opencode.handle_key(key(KeyCode::Down)); // OpenCode
+        }
+        opencode.handle_key(key(KeyCode::Enter)); // group step
+        opencode.handle_key(key(KeyCode::Enter)); // group
+        assert!(matches!(
+            opencode.handle_key(key(KeyCode::Enter)),
+            PickerAction::Apply { .. }
+        ));
+    }
+
+    #[test]
+    fn an_effort_never_carries_across_providers() {
+        // A claude lane's high effort does not follow it into codex.
+        let mut to_codex = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        to_codex.handle_key(key(KeyCode::Enter));
+        to_codex.handle_key(key(KeyCode::Enter));
+        to_codex.handle_key(key(KeyCode::Down)); // Codex
+        to_codex.handle_key(key(KeyCode::Enter)); // providers
+        to_codex.handle_key(key(KeyCode::Enter)); // OpenAI models
+        to_codex.handle_key(key(KeyCode::Enter)); // effort step
+        assert_eq!(selected_text(&to_codex), "default");
+
+        // A codex lane's high effort does not follow it into claude.
+        let cfg = parse(
+            "[roles]\nplanner = [\"gpt\"]\nreviewer = [\"gpt\"]\nworker = [\"gpt\"]\n\n\
+             [lanes.gpt]\nharness = \"codex\"\nprovider = \"openai\"\n\
+             model = \"gpt-6.3-astra\"\neffort = \"high\"\n",
+            true,
+        )
+        .unwrap();
+        let mut to_claude = ModelPicker::new(cfg, Vec::new());
+        to_claude.handle_key(key(KeyCode::Enter));
+        to_claude.handle_key(key(KeyCode::Enter)); // harness, Codex selected
+        to_claude.handle_key(key(KeyCode::Up)); // Claude
+        to_claude.handle_key(key(KeyCode::Enter)); // model list
+        to_claude.handle_key(key(KeyCode::Enter)); // effort step
+        assert_eq!(selected_text(&to_claude), "medium");
+    }
+
+    #[test]
+    fn editing_the_leads_effort_splits_a_shared_lane_and_leaves_the_planner_alone() {
+        let mut picker = ModelPicker::new(parse(EXAMPLE, false).unwrap(), Vec::new());
+        for _ in 0..3 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        picker.handle_key(key(KeyCode::Enter)); // lead chain
+        picker.handle_key(key(KeyCode::Enter)); // edit the shared plan lane
+        picker.handle_key(key(KeyCode::Enter)); // Claude
+        picker.handle_key(key(KeyCode::Enter)); // model -> effort step
+        picker.handle_key(key(KeyCode::Down)); // high
+
+        let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected Apply");
+        };
+        assert_ne!(saved.roles.lead[0], saved.roles.planner[0]);
+        let planner = &saved.lanes[&saved.roles.planner[0]];
+        let lead = &saved.lanes[&saved.roles.lead[0]];
+        assert_eq!(planner.effort, Some(Effort::Medium));
+        assert_eq!(lead.effort, Some(Effort::High));
     }
 }

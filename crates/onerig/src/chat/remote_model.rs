@@ -1,10 +1,10 @@
 //! `/model` from the phone (harness-first + per-session overrides).
 
 use onerig_core::catalog::{
-    ALL_EFFORTS, ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot,
-    any_agy_risk_accepted, available_harnesses, codex_provider_by_token, harness_choice_of,
-    harness_fits_role, opencode_groups, opencode_models_in_group, parse_effort, role_lanes,
-    set_chain_lane,
+    ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot,
+    any_agy_risk_accepted, available_harnesses, codex_provider_by_token, effort_choices,
+    harness_choice_of, harness_fits_role, opencode_groups, opencode_models_in_group, parse_effort,
+    role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind};
 
@@ -60,14 +60,76 @@ fn remote_harnesses(config: &Config, installed: &[HarnessKind]) -> Vec<HarnessCh
     }
 }
 
-fn phone_lane_spec(provider: ProviderId, model: &str, effort: Effort, ultracode: bool) -> LaneSpec {
+fn phone_lane_spec(
+    provider: ProviderId,
+    model: &str,
+    effort: Option<Effort>,
+    ultracode: bool,
+) -> LaneSpec {
     LaneSpec {
         provider,
         model: model.to_string(),
-        effort: Some(effort),
+        effort,
         ultracode,
         accept_vendor_terms_risk: provider == ProviderId::AgyDirect,
     }
+}
+
+/// The codex effort buttons: `default` (with the model's own default when the
+/// live list knows it), then each level the model takes.
+fn codex_effort_buttons(
+    prefix: &str,
+    role: RoleSlot,
+    sub: &str,
+    model: &str,
+    choices: &[Option<Effort>],
+    known_default: Option<Effort>,
+) -> Vec<(String, String)> {
+    choices
+        .iter()
+        .map(|choice| match choice {
+            Some(effort) => {
+                let word = effort.as_str();
+                (
+                    word.to_string(),
+                    format!("{prefix} {} codex {sub} {model} {word}", role.label()),
+                )
+            }
+            None => {
+                let label = known_default.map_or_else(
+                    || "default".to_string(),
+                    |default| format!("default ({})", default.as_str()),
+                );
+                (
+                    label,
+                    format!("{prefix} {} codex {sub} {model} default", role.label()),
+                )
+            }
+        })
+        .collect()
+}
+
+fn choice_words(choices: &[Option<Effort>]) -> String {
+    choices
+        .iter()
+        .map(|choice| choice.map_or("default", |effort| effort.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Claude's effort buttons: the five levels `effort_choices` gives it.
+fn claude_effort_buttons(prefix: &str, role: RoleSlot, model: &str) -> Vec<(String, String)> {
+    effort_choices(ProviderId::Claude, None)
+        .into_iter()
+        .flatten()
+        .map(|effort| {
+            let word = effort.as_str();
+            (
+                word.to_string(),
+                format!("{prefix} {} claude {model} {word}", role.label()),
+            )
+        })
+        .collect()
 }
 
 impl Screen {
@@ -310,16 +372,7 @@ impl Screen {
             );
             return;
         }
-        let choices = ALL_EFFORTS
-            .iter()
-            .map(|effort| {
-                let e = effort.as_str();
-                (
-                    e.to_string(),
-                    format!("{prefix} {} claude {model} {e}", role.label()),
-                )
-            })
-            .collect();
+        let choices = claude_effort_buttons(prefix, role, model);
         self.remote_offer(
             index,
             raw,
@@ -398,12 +451,7 @@ impl Screen {
                 );
             }
             [sub] => {
-                let Some(provider) = codex_provider_by_token(sub) else {
-                    self.remote_record_and_answer(
-                        index,
-                        raw,
-                        &format!("unknown codex provider {sub}; use openai or deepseek"),
-                    );
+                let Some(provider) = self.codex_provider(index, raw, sub) else {
                     return;
                 };
                 let choices = self
@@ -421,38 +469,137 @@ impl Screen {
                 );
             }
             [sub, model] => {
-                let Some(provider) = codex_provider_by_token(sub) else {
-                    self.remote_record_and_answer(
-                        index,
-                        raw,
-                        &format!("unknown codex provider {sub}; use openai or deepseek"),
-                    );
-                    return;
-                };
-                let models = self.listed_remote_models(index, provider);
-                if !models.iter().any(|(id, _)| id == model) {
-                    self.remote_missing_model(
-                        index,
-                        raw,
-                        &format!("{prefix} {} codex {sub}", role.label()),
-                        &format!("codex {sub}"),
-                        model,
-                    );
-                    return;
-                }
-                self.remote_model_save(
-                    index,
-                    raw,
-                    scope,
-                    role,
-                    provider,
-                    model,
-                    None,
-                    &format!("codex/{sub} {model}"),
-                );
+                self.remote_codex_choose_effort(index, raw, prefix, scope, role, sub, model)
+            }
+            [sub, model, word] => {
+                self.remote_codex_save(index, raw, prefix, scope, role, sub, model, word)
             }
             _ => {}
         }
+    }
+
+    /// The provider a `codex <sub>` word names, or the answer it gets instead.
+    fn codex_provider(&mut self, index: usize, raw: &str, sub: &str) -> Option<ProviderId> {
+        let provider = codex_provider_by_token(sub);
+        if provider.is_none() {
+            self.remote_record_and_answer(
+                index,
+                raw,
+                &format!("unknown codex provider {sub}; use openai or deepseek"),
+            );
+        }
+        provider
+    }
+
+    /// The provider and model a `codex <sub> <model>` pair names, or the answer
+    /// it gets instead when either is unknown.
+    fn codex_listed_model(
+        &mut self,
+        index: usize,
+        raw: &str,
+        prefix: &str,
+        role: RoleSlot,
+        sub: &str,
+        model: &str,
+    ) -> Option<ProviderId> {
+        let provider = self.codex_provider(index, raw, sub)?;
+        let models = self.listed_remote_models(index, provider);
+        if !models.iter().any(|(id, _)| id == model) {
+            self.remote_missing_model(
+                index,
+                raw,
+                &format!("{prefix} {} codex {sub}", role.label()),
+                &format!("codex {sub}"),
+                model,
+            );
+            return None;
+        }
+        Some(provider)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_codex_choose_effort(
+        &mut self,
+        index: usize,
+        raw: &str,
+        prefix: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        sub: &str,
+        model: &str,
+    ) {
+        let Some(provider) = self.codex_listed_model(index, raw, prefix, role, sub, model) else {
+            return;
+        };
+        let known = self.tabs[index].chat.efforts.get(model).cloned();
+        let choices = effort_choices(provider, known.as_ref());
+        if choices.is_empty() {
+            self.remote_model_save(
+                index,
+                raw,
+                scope,
+                role,
+                provider,
+                model,
+                None,
+                &format!("codex/{sub} {model}"),
+            );
+            return;
+        }
+        let buttons = codex_effort_buttons(
+            prefix,
+            role,
+            sub,
+            model,
+            &choices,
+            known.as_ref().and_then(|known| known.default),
+        );
+        self.remote_offer(
+            index,
+            raw,
+            &format!("{} codex {sub} {model}: which effort?", role.label()),
+            buttons,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remote_codex_save(
+        &mut self,
+        index: usize,
+        raw: &str,
+        prefix: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        sub: &str,
+        model: &str,
+        word: &str,
+    ) {
+        let Some(provider) = self.codex_listed_model(index, raw, prefix, role, sub, model) else {
+            return;
+        };
+        let known = self.tabs[index].chat.efforts.get(model).cloned();
+        let choices = effort_choices(provider, known.as_ref());
+        if choices.is_empty() {
+            self.remote_record_and_answer(index, raw, "deepseek lanes have no effort");
+            return;
+        }
+        let effort = if word == "default" {
+            None
+        } else {
+            match parse_effort(word).filter(|effort| choices.contains(&Some(*effort))) {
+                Some(effort) => Some(effort),
+                None => {
+                    let text = format!("{model} takes: {}", choice_words(&choices));
+                    self.remote_record_and_answer(index, raw, &text);
+                    return;
+                }
+            }
+        };
+        let desc = match effort {
+            Some(effort) => format!("codex/{sub} {model} ({})", effort.as_str()),
+            None => format!("codex/{sub} {model}"),
+        };
+        self.remote_model_save(index, raw, scope, role, provider, model, effort, &desc);
     }
 
     fn remote_model_agy(
@@ -677,7 +824,7 @@ impl Screen {
         role: RoleSlot,
         provider: ProviderId,
         model: &str,
-        effort_override: Option<Effort>,
+        effort: Option<Effort>,
         desc: &str,
     ) {
         if let Some(line) = self.scope_refusal(index, scope) {
@@ -688,8 +835,7 @@ impl Screen {
         let first_lane = role_lanes(&config, role)
             .first()
             .and_then(|name| config.lanes.get(name));
-        let (default_effort, ultracode) = initial_effort(first_lane);
-        let effort = effort_override.unwrap_or(default_effort);
+        let (_, ultracode) = initial_effort(first_lane, provider);
         let mut copy = config;
         set_chain_lane(
             &mut copy,
@@ -721,7 +867,11 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::Tab;
+    use crate::chat::test_support::{Fixture, fixture};
+    use onerig_core::catalog::ModelEffort;
     use onerig_core::config::parse;
+    use onerig_core::session::SessionDir;
 
     fn config() -> Config {
         parse(
@@ -801,5 +951,278 @@ mod tests {
         )
         .unwrap();
         assert_eq!(remote_harnesses(&fake, &[]), ALL_HARNESSES);
+    }
+
+    const MODEL: &str = "gpt-6.3-astra";
+
+    /// A screen whose worker's first lane is an OpenAI codex lane.
+    fn model_screen(case: &Fixture) -> Screen {
+        let session = SessionDir::create(&case.base.main_repo, "s1").unwrap();
+        let tab = Tab::new(&case.base, session, false).unwrap();
+        Screen::new(case.base.clone(), vec![tab])
+    }
+
+    fn model_config(case: &mut Fixture) {
+        case.base.config = parse(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"codex\"]\n\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\neffort = \"high\"\n\
+             bin = \"/nonexistent/claude\"\n\n\
+             [lanes.codex]\nharness = \"codex\"\nprovider = \"openai\"\nmodel = \"gpt-6.3-astra\"\n\
+             bin = \"/nonexistent/codex\"\n",
+            true,
+        )
+        .unwrap();
+    }
+
+    fn codex_step(args: &[&str]) -> RemoteModelCmd {
+        RemoteModelCmd::Step {
+            scope: RemoteModelScope::Default,
+            role: RoleSlot::Worker,
+            harness: HarnessChoice::Codex,
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+
+    fn claude_step(role: RoleSlot, args: &[&str]) -> RemoteModelCmd {
+        RemoteModelCmd::Step {
+            scope: RemoteModelScope::Default,
+            role,
+            harness: HarnessChoice::Claude,
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+
+    fn known_efforts(screen: &mut Screen) {
+        screen.tabs[0].chat.efforts.insert(
+            MODEL.to_string(),
+            ModelEffort {
+                levels: vec![Effort::Low, Effort::Medium, Effort::High],
+                default: Some(Effort::Low),
+            },
+        );
+    }
+
+    fn lines(screen: &Screen) -> String {
+        screen.tabs[0].chat.lines.join("\n")
+    }
+
+    fn worker_lane(screen: &Screen) -> &onerig_core::config::Lane {
+        let config = &screen.tabs[0].config;
+        &config.lanes[&config.roles.worker[0]]
+    }
+
+    #[test]
+    fn a_codex_openai_model_offers_its_efforts() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+        known_efforts(&mut screen);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex openai gpt-6.3-astra",
+            false,
+            codex_step(&["openai", MODEL]),
+        );
+
+        assert!(
+            lines(&screen).contains("worker codex openai gpt-6.3-astra: which effort?"),
+            "{}",
+            lines(&screen)
+        );
+    }
+
+    #[test]
+    fn the_codex_effort_buttons_name_each_level_and_the_default() {
+        let choices = effort_choices(ProviderId::CodexOpenai, None);
+        let buttons = codex_effort_buttons(
+            "/model default",
+            RoleSlot::Worker,
+            "openai",
+            MODEL,
+            &choices,
+            None,
+        );
+
+        assert_eq!(
+            buttons,
+            [
+                (
+                    "default".to_string(),
+                    format!("/model default worker codex openai {MODEL} default")
+                ),
+                (
+                    "low".to_string(),
+                    format!("/model default worker codex openai {MODEL} low")
+                ),
+                (
+                    "medium".to_string(),
+                    format!("/model default worker codex openai {MODEL} medium")
+                ),
+                (
+                    "high".to_string(),
+                    format!("/model default worker codex openai {MODEL} high")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_model_default_labels_the_codex_default_button() {
+        let choices = effort_choices(ProviderId::CodexOpenai, None);
+
+        let known = codex_effort_buttons(
+            "/model default",
+            RoleSlot::Worker,
+            "openai",
+            MODEL,
+            &choices,
+            Some(Effort::Low),
+        );
+        assert_eq!(known[0].0, "default (low)");
+    }
+
+    #[test]
+    fn a_codex_level_word_saves_that_effort() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+        known_efforts(&mut screen);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex openai gpt-6.3-astra high",
+            false,
+            codex_step(&["openai", MODEL, "high"]),
+        );
+
+        assert_eq!(worker_lane(&screen).effort, Some(Effort::High));
+        assert!(
+            lines(&screen).contains(&format!("codex/openai {MODEL} (high)")),
+            "{}",
+            lines(&screen)
+        );
+    }
+
+    #[test]
+    fn a_codex_default_word_saves_no_effort() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+        known_efforts(&mut screen);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex openai gpt-6.3-astra default",
+            false,
+            codex_step(&["openai", MODEL, "default"]),
+        );
+
+        assert_eq!(worker_lane(&screen).effort, None);
+    }
+
+    #[test]
+    fn a_codex_word_the_model_does_not_take_answers_with_its_choices() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+        known_efforts(&mut screen);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex openai gpt-6.3-astra ultra",
+            false,
+            codex_step(&["openai", MODEL, "ultra"]),
+        );
+
+        let text = lines(&screen);
+        assert!(
+            text.contains(&format!("{MODEL} takes: default, low, medium, high")),
+            "{text}"
+        );
+        assert_eq!(worker_lane(&screen).effort, None);
+    }
+
+    #[test]
+    fn a_deepseek_third_word_says_deepseek_lanes_have_no_effort() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex deepseek deepseek-flash high",
+            false,
+            codex_step(&["deepseek", "deepseek-flash", "high"]),
+        );
+
+        assert!(
+            lines(&screen).contains("deepseek lanes have no effort"),
+            "{}",
+            lines(&screen)
+        );
+        assert!(!lines(&screen).contains("codex/openai"));
+    }
+
+    #[test]
+    fn a_deepseek_model_with_two_words_still_saves() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker codex deepseek deepseek-flash",
+            false,
+            codex_step(&["deepseek", "deepseek-flash"]),
+        );
+
+        let lane = worker_lane(&screen);
+        assert_eq!(lane.provider, Some(CodexProvider::Deepseek));
+        assert_eq!(lane.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(lane.effort, None);
+    }
+
+    #[test]
+    fn claude_still_offers_its_five_efforts_and_saves_one() {
+        let expected: Vec<(String, String)> = ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(|word| {
+                (
+                    word.to_string(),
+                    format!("/model default planner claude sonnet {word}"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet"),
+            expected
+        );
+
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet"]),
+        );
+        assert!(
+            lines(&screen).contains("planner claude sonnet: which effort?"),
+            "{}",
+            lines(&screen)
+        );
+
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet max",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "max"]),
+        );
+        let config = &screen.tabs[0].config;
+        let lane = &config.lanes[&config.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::Max));
     }
 }

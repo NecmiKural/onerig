@@ -140,7 +140,7 @@ phone both call it.
   test go. `Tab` still toggles agy handover/direct for workers. The model
   list footer for claude/codex says `Enter choose effort`.
 - `lane_summary` shows a set codex effort like claude's:
-  `codex · gpt-6.3-astra (high)`; `None` shows no parentheses.
+  `codex/openai · gpt-6.3-astra (high)`; `None` shows no parentheses.
 - Shared lanes: editing one role's lane already splits a lane two roles
   share (step 51), so an effort change on the lead leaves the planner's lane
   as it was. A test covers it.
@@ -161,7 +161,7 @@ needs nothing of its own.
   after deepseek answers "deepseek lanes have no effort".
 - The save path takes the effort explicitly (`Option<Effort>`); ultracode is
   kept from the lane only when it stays claude. The answer names the
-  effort: `codex gpt-6.3-astra (high)`, or no parentheses for `default`.
+  effort: `codex/openai gpt-6.3-astra (high)`, or no parentheses for `default`.
 - A model must be in the listed models, as today (the phone has no custom
   model input).
 
