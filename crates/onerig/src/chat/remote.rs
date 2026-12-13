@@ -13,12 +13,13 @@ use std::time::Duration;
 use onerig_core::config::WorkMode;
 use serde_json::Value;
 
+use super::project_cmd::ProjectCmd;
 use super::remote_web::{WebControl, WebStatus};
 use super::render::RemoteBadge;
 use super::sessions::{SessionEntry, SessionResolve, list_recent_sessions, resolve_session_target};
 use super::state::RemoteAction;
 use super::tabs::Screen;
-use super::{OutboundTap, Tab, config_cmd, folder_name, now_ms};
+use super::{Folder, OutboundTap, Tab, config_cmd, folder_name, now_ms};
 use crate::remote::pairing::{PairResult, Pairing};
 use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
@@ -218,6 +219,9 @@ fn runs_in_tab(command: &RemoteCommand) -> bool {
 /// Commands from an unmapped topic that answer globally without opening a
 /// session tab.
 fn is_unmapped_global(command: &RemoteCommand) -> bool {
+    if let RemoteCommand::Project(cmd) = command {
+        return !matches!(cmd, ProjectCmd::Open { .. });
+    }
     matches!(
         command,
         RemoteCommand::Help
@@ -964,14 +968,14 @@ impl Screen {
         }
         match command {
             RemoteCommand::Model(cmd) => self.handle_unmapped_model(thread, cmd, raw),
-            RemoteCommand::New(title) => {
+            RemoteCommand::New(title) | RemoteCommand::Title(title @ Some(_)) => {
                 let _ = self.open_topic_tab_with_title(thread, true, title.as_deref());
+            }
+            RemoteCommand::Project(ProjectCmd::Open { name, title }) => {
+                self.open_topic_project(thread, &name, title.as_deref());
             }
             RemoteCommand::Title(None) => {
                 self.tell_phone("no session in this topic yet; send a message or /title <name>");
-            }
-            RemoteCommand::Title(Some(title)) => {
-                let _ = self.open_topic_tab_with_title(thread, true, Some(&title));
             }
             RemoteCommand::Resume(Some(query)) => self.handle_unmapped_resume(thread, &query, raw),
             other => {
@@ -1015,26 +1019,28 @@ impl Screen {
     }
 
     fn handle_unmapped_resume(&mut self, thread: i64, query: &str, raw: &str) {
-        let id =
-            match resolve_session_target(&self.base.main_repo, &self.open_tabs_as_entries(), query)
-            {
-                SessionResolve::Exact(id) => id,
-                SessionResolve::Ambiguous(matches) => {
-                    self.ensure_remote_target();
-                    let choices = self.resume_choices(&matches);
-                    self.remote_offer(
-                        self.remote_target,
-                        raw,
-                        &format!("multiple sessions match \"{query}\":"),
-                        choices,
-                    );
-                    return;
-                }
-                SessionResolve::NotFound => {
-                    self.tell_phone(&format!("no session matching \"{query}\""));
-                    return;
-                }
-            };
+        let id = match resolve_session_target(
+            &self.base.main_repo,
+            &self.open_tabs_as_entries(&self.base.main_repo),
+            query,
+        ) {
+            SessionResolve::Exact(id) => id,
+            SessionResolve::Ambiguous(matches) => {
+                self.ensure_remote_target();
+                let choices = self.resume_choices(&matches);
+                self.remote_offer(
+                    self.remote_target,
+                    raw,
+                    &format!("multiple sessions match \"{query}\":"),
+                    choices,
+                );
+                return;
+            }
+            SessionResolve::NotFound => {
+                self.tell_phone(&format!("no session matching \"{query}\""));
+                return;
+            }
+        };
         let active = self.active;
         let opened = self.open_session(&id);
         self.active = active;
@@ -1174,6 +1180,30 @@ impl Screen {
     ) -> Option<usize> {
         let active = self.active;
         let opened = self.new_tab_with_title(title);
+        self.finish_topic_tab(thread, rename, active, opened)
+    }
+
+    /// Opens a tab in `folder` as the topic's session; `/project <name>` names
+    /// the project's folder.
+    fn open_topic_tab_in(
+        &mut self,
+        thread: i64,
+        rename: bool,
+        folder: Folder,
+        title: Option<&str>,
+    ) -> Option<usize> {
+        let active = self.active;
+        let opened = self.new_tab_in(folder, title);
+        self.finish_topic_tab(thread, rename, active, opened)
+    }
+
+    fn finish_topic_tab(
+        &mut self,
+        thread: i64,
+        rename: bool,
+        active: usize,
+        opened: Result<usize, String>,
+    ) -> Option<usize> {
         self.active = active;
         let index = match opened {
             Ok(index) => index,
@@ -1261,7 +1291,7 @@ impl Screen {
 
     fn map_topic(&mut self, thread: i64, index: usize) {
         let entry = TopicEntry {
-            repo: self.base.main_repo.clone(),
+            repo: self.tabs[index].main_repo.clone(),
             session: self.tabs[index].session_id(),
         };
         self.change_topic(|map| map.insert(thread, entry));
@@ -1334,9 +1364,10 @@ impl Screen {
         match command {
             RemoteCommand::Tab(number) => self.handle_remote_tab_command(index, raw, number),
             RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
-            RemoteCommand::New(title) => self.handle_remote_new(index, raw, title.as_deref()),
             RemoteCommand::Title(title) => self.handle_remote_title(index, raw, title.as_deref()),
-            RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
+            command @ (RemoteCommand::New(_)
+            | RemoteCommand::Resume(_)
+            | RemoteCommand::Project(_)) => self.dispatch_open_command(index, raw, command),
             command @ (RemoteCommand::Profile(_)
             | RemoteCommand::Mode(_)
             | RemoteCommand::Model(_)
@@ -1344,6 +1375,30 @@ impl Screen {
                 self.dispatch_change_command(index, raw, in_mapped_topic, command)
             }
             _ => {}
+        }
+    }
+
+    /// The commands that open or resume a tab: `/new`, `/resume` and `/project`.
+    fn dispatch_open_command(&mut self, index: usize, raw: &str, command: RemoteCommand) {
+        match command {
+            RemoteCommand::New(title) => self.handle_remote_new(index, raw, title.as_deref()),
+            RemoteCommand::Resume(id) => self.handle_remote_resume_command(index, raw, id),
+            RemoteCommand::Project(cmd) => self.dispatch_project_command(index, raw, cmd),
+            _ => {}
+        }
+    }
+
+    /// `/project`: listing and opening answer from the registry; adding,
+    /// renaming and removing run the screen's own command on the tab.
+    fn dispatch_project_command(&mut self, index: usize, raw: &str, cmd: ProjectCmd) {
+        match cmd {
+            ProjectCmd::List => self.remote_project_offer(index, raw),
+            ProjectCmd::Open { name, title } => {
+                self.handle_remote_project(index, raw, &name, title.as_deref())
+            }
+            ProjectCmd::Add { .. } | ProjectCmd::Rename { .. } | ProjectCmd::Remove { .. } => {
+                self.remote_submit(index, raw, raw)
+            }
         }
     }
 
@@ -1402,7 +1457,8 @@ impl Screen {
 
     fn handle_remote_new(&mut self, index: usize, raw: &str, title: Option<&str>) {
         let active = self.active;
-        let opened = self.new_tab_with_title(title);
+        let folder = self.tabs[index].folder();
+        let opened = self.new_tab_in(folder, title);
         let what = match &opened {
             Ok(new) => self.tabs[*new]
                 .custom_title
@@ -1411,6 +1467,64 @@ impl Screen {
             Err(_) => "new session".to_string(),
         };
         self.remote_opened(index, raw, active, opened, &what);
+    }
+
+    /// The registry read for the phone; a broken file's line is the error.
+    fn project_folder_named(&self, name: &str) -> Result<Folder, String> {
+        let projects = onerig_core::projects::Projects::load(&self.base.projects_path)
+            .map_err(|err| err.to_string())?;
+        self.project_folder(&projects, name)
+    }
+
+    /// `/project <name> [<title>]`: the phone's `/new` in the project's folder.
+    fn handle_remote_project(&mut self, index: usize, raw: &str, name: &str, title: Option<&str>) {
+        let folder = match self.project_folder_named(name) {
+            Ok(folder) => folder,
+            Err(err) => {
+                self.remote_record_and_answer(index, raw, &err);
+                return;
+            }
+        };
+        let stored = folder.project.clone().unwrap_or_else(|| name.to_string());
+        let what = format!("new session in {stored}");
+        let active = self.active;
+        let opened = self.new_tab_in(folder, title);
+        let what = match &opened {
+            Ok(new) => self.tabs[*new].custom_title.clone().unwrap_or(what),
+            Err(_) => what,
+        };
+        self.remote_opened(index, raw, active, opened, &what);
+    }
+
+    /// `/project <name>` in a topic nobody mapped: makes it the topic's session.
+    fn open_topic_project(&mut self, thread: i64, name: &str, title: Option<&str>) {
+        match self.project_folder_named(name) {
+            Ok(folder) => {
+                let _ = self.open_topic_tab_in(thread, true, folder, title);
+            }
+            Err(err) => self.tell_phone(&err),
+        }
+    }
+
+    /// A bare `/project`: the screen's list text, and a button per project.
+    fn remote_project_offer(&mut self, index: usize, raw: &str) {
+        let projects = match onerig_core::projects::Projects::load(&self.base.projects_path) {
+            Ok(projects) => projects,
+            Err(err) => {
+                self.remote_record_and_answer(index, raw, &err.to_string());
+                return;
+            }
+        };
+        let text = self.projects_text(&projects, index);
+        if projects.is_empty() {
+            self.remote_record_and_answer(index, raw, &text);
+            return;
+        }
+        let choices: Vec<(String, String)> = projects
+            .iter()
+            .map(|(name, _)| (name.to_string(), format!("/project {name}")))
+            .collect();
+        self.remote_offer(index, raw, &text, choices);
     }
 
     fn handle_remote_title(&mut self, index: usize, raw: &str, title: Option<&str>) {
@@ -1436,10 +1550,15 @@ impl Screen {
     }
 
     fn handle_remote_resume(&mut self, index: usize, raw: &str, query: &str) {
-        match resolve_session_target(&self.base.main_repo, &self.open_tabs_as_entries(), query) {
+        let folder = self.tabs[index].folder();
+        match resolve_session_target(
+            &folder.repo,
+            &self.open_tabs_as_entries(&folder.repo),
+            query,
+        ) {
             SessionResolve::Exact(id) => {
                 let active = self.active;
-                let opened = self.open_session(&id);
+                let opened = self.open_session_in(folder, &id);
                 self.remote_opened(index, raw, active, opened, &format!("session {id}"));
             }
             SessionResolve::Ambiguous(matches) => {
@@ -1461,9 +1580,11 @@ impl Screen {
         }
     }
 
-    fn open_tabs_as_entries(&self) -> Vec<SessionEntry> {
+    /// The open tabs of `repo`, for `/resume` to resolve titles against.
+    fn open_tabs_as_entries(&self, repo: &Path) -> Vec<SessionEntry> {
         self.tabs
             .iter()
+            .filter(|tab| tab.main_repo == repo)
             .map(|tab| SessionEntry {
                 id: tab.session_id(),
                 title: tab.title(),
@@ -1551,15 +1672,29 @@ impl Screen {
         }
     }
 
-    /// A bare `/resume`: a button for each of the newest saved sessions.
+    /// A bare `/resume`: a button for each of the newest saved sessions, of the
+    /// tab's own folder (a project tab names it on the first line).
     fn remote_resume_offer(&mut self, index: usize, raw: &str) {
-        let sessions = list_recent_sessions(&self.base.main_repo, 10);
+        let repo = self.tabs[index].main_repo.clone();
+        let sessions = list_recent_sessions(&repo, 10);
         if sessions.is_empty() {
             self.remote_record_and_answer(index, raw, "no earlier sessions");
             return;
         }
+        let text = self.resume_offer_text(index);
         let choices = self.resume_choices(&sessions);
-        self.remote_offer(index, raw, "open which session?", choices);
+        self.remote_offer(index, raw, &text, choices);
+    }
+
+    /// The first lines of a `/resume` offer; a project tab names its folder.
+    fn resume_offer_text(&self, index: usize) -> String {
+        if self.tabs[index].main_repo == self.base.main_repo {
+            return "open which session?".to_string();
+        }
+        format!(
+            "sessions in {}:\nopen which session?",
+            self.tabs[index].project_label()
+        )
     }
 
     /// Why the phone may not change the configuration of tab `index` now, if
@@ -1881,19 +2016,30 @@ impl Screen {
         lines.extend(self.topic_status_lines());
         lines.push("tabs:".to_string());
         for (index, tab) in self.tabs.iter().enumerate() {
-            let marker = if index == self.remote_target {
-                " *"
-            } else {
-                ""
-            };
-            lines.push(format!(
-                "  {}. {}{marker}  {}",
-                index + 1,
-                tab.session_id(),
-                tab_remote_status(tab)
-            ));
+            lines.push(self.status_tab_line(index, tab));
         }
         lines.join("\n")
+    }
+
+    /// One `/status` tab line: a project tab's line starts with the project
+    /// name, as the tab bar does (design projects 5.4).
+    fn status_tab_line(&self, index: usize, tab: &Tab) -> String {
+        let marker = if index == self.remote_target {
+            " *"
+        } else {
+            ""
+        };
+        let number = index + 1;
+        let status = tab_remote_status(tab);
+        if tab.main_repo == self.base.main_repo {
+            format!("  {number}. {}{marker}  {status}", tab.session_id())
+        } else {
+            format!(
+                "  {number}. {}·{}{marker}  {status}",
+                tab.project_label(),
+                tab.session_id()
+            )
+        }
     }
 
     /// The topic mode and a broken map, right after the status header.
@@ -2220,6 +2366,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Go(_)
         | RemoteCommand::Model(_)
         | RemoteCommand::Profile(_)
+        | RemoteCommand::Project(_)
         | RemoteCommand::Mode(_)
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
@@ -2308,6 +2455,76 @@ mod tests {
     fn saved_session(case: &crate::chat::test_support::Fixture, id: &str, title: &str) {
         SessionDir::create(&case.base.main_repo, id).unwrap();
         write_entry(case, id, title);
+    }
+
+    /// A second git repository in the fixture's temp root, with one commit.
+    fn git_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        std::fs::write(repo.join("README"), "hi\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-q", "-m", "init"]);
+        onerig_core::worktree::canonical(&repo).unwrap()
+    }
+
+    /// A `projects.toml` holding `name = folder`.
+    fn register_project(case: &crate::chat::test_support::Fixture, name: &str, folder: &Path) {
+        let mut projects = onerig_core::projects::Projects::load(&case.base.projects_path).unwrap();
+        projects.add(name, folder.to_path_buf()).unwrap();
+        projects.save(&case.base.projects_path).unwrap();
+    }
+
+    /// A paired screen on tab 1, ready for the phone to name tabs.
+    fn phone_screen(
+        case: &crate::chat::test_support::Fixture,
+        ids: &[&str],
+    ) -> (Screen, Receiver<Outbound>) {
+        let mut screen = Screen::new(case.base.clone(), open(case, ids));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+        (screen, out)
+    }
+
+    /// A session of `repo` saved with one owner line, for `/resume`.
+    fn saved_session_in(repo: &Path, id: &str, title: &str) {
+        SessionDir::create(repo, id).unwrap();
+        let session = SessionDir::open(repo, id).unwrap();
+        session
+            .append(&TranscriptRecord {
+                ts: 1,
+                entry: TranscriptEntry::Owner {
+                    text: title.to_string(),
+                    btw: false,
+                    remote: false,
+                },
+            })
+            .unwrap();
+    }
+
+    /// The texts the phone was sent, joined (a bare offer's text rides on its
+    /// `Choices` outbound).
+    fn sent_text(queued: &[Outbound]) -> String {
+        queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { text, .. } | Outbound::Choices { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// A tab for a session that exists or is made now.
@@ -2906,6 +3123,256 @@ mod tests {
             sent.contains("tab 3: new session; your messages go there now"),
             "{sent}"
         );
+    }
+
+    #[test]
+    fn a_bare_project_lists_each_project_and_offers_a_button_for_it() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "pms", &case.base.main_repo);
+        register_project(&case, "other", &other);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let sent = sent_text(&queued);
+        assert!(sent.contains("projects ("), "{sent}");
+        assert!(sent.contains("pms"), "{sent}");
+        assert_eq!(
+            offer_choices(&queued),
+            ["other", "pms"],
+            "a button per project, sorted by name"
+        );
+        let offer = offer_in(&screen, None);
+        let now = now_ms();
+        assert_eq!(
+            offer.honour(&format!("{} 1", offer.id), now),
+            Some("/project other".to_string())
+        );
+        assert_eq!(
+            offer.honour(&format!("{} 2", offer.id), now),
+            Some("/project pms".to_string())
+        );
+
+        let data = format!("{} 1", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].main_repo, other);
+        assert_eq!(screen.remote_target, 1);
+    }
+
+    #[test]
+    fn a_bare_project_with_none_registered_says_so_and_offers_nothing() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let sent = sent_text(&queued);
+        assert!(
+            sent.contains("no projects yet; /project add <name> [<folder>] registers one"),
+            "{sent}"
+        );
+        assert!(offer_choices(&queued).is_empty(), "{:?}", queued.len());
+    }
+
+    #[test]
+    fn a_remote_project_opens_a_tab_in_that_folder_and_targets_it() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.remote_target, 1);
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.tabs[1].main_repo, other);
+        assert_eq!(screen.tabs[1].project.as_deref(), Some("other"));
+        assert_eq!(
+            screen.tabs[1].session.path().parent().unwrap(),
+            other.join(".onerig").join("sessions")
+        );
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("tab 2: new session in other; your messages go there now"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_remote_project_that_is_not_registered_is_named() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project nope"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 1);
+        assert_eq!(screen.remote_target, 0);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("no project named nope; /project lists them"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_remote_project_add_registers_the_folder_and_works_while_a_tab_is_busy() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let (mut screen, out) = phone_screen(&case, &["s1", "s2"]);
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        let line = format!("/project add other {}", other.display());
+        screen.inject_remote_update(update_text(700, 800, "private", &line));
+        screen.drain_all();
+
+        let saved = onerig_core::projects::Projects::load(&case.base.projects_path).unwrap();
+        assert_eq!(saved.find("other"), Some(("other", other.as_path())));
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains(&format!("added other: {}", other.display())),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_remote_new_in_a_project_tab_stays_in_that_folder() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, _out) = phone_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/new"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.remote_target, 2);
+        assert_eq!(screen.tabs[2].main_repo, other);
+        assert_eq!(screen.tabs[2].project.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn resume_in_a_project_tab_lists_and_opens_that_folders_sessions() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        saved_session_in(&other, "20260101-000000-aaaa", "older work");
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/resume"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        let sent = sent_text(&queued);
+        let list = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Text { text, .. } | Outbound::Choices { text, .. }
+                    if text.contains("open which session?") =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no session offer in {sent}"));
+        assert!(list.starts_with("sessions in other:"), "{list}");
+        let choices = offer_choices(&queued);
+        assert_eq!(choices.len(), 1, "{choices:?}");
+        assert!(choices[0].contains("older work"), "{choices:?}");
+
+        let offer = offer_in(&screen, None);
+        let data = format!("{} 1", offer.id);
+        screen.inject_remote_update(update_tap(700, 800, "private", &data));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.remote_target, 2);
+        assert_eq!(screen.tabs[2].main_repo, other);
+        assert_eq!(screen.tabs[2].session_id(), "20260101-000000-aaaa");
+    }
+
+    #[test]
+    fn resume_in_a_project_tab_ignores_a_launch_tabs_session() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+        screen.tabs[0].set_custom_title("fix login").unwrap();
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+        let _ = outbound_all(&out);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/resume fix"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2, "no launch-folder tab is opened");
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("no session matching \"fix\""), "{sent}");
+        assert!(!sent.contains("fix login"), "{sent}");
+    }
+
+    #[test]
+    fn a_remote_project_answers_the_stored_name_not_the_typed_one() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "pms", &other);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project PMS"));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].project.as_deref(), Some("pms"));
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("tab 2: new session in pms; your messages go there now"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn remote_status_names_a_project_tabs_project_before_its_id() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+        let _ = outbound_all(&out);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/status"));
+        screen.drain_all();
+
+        let sent = outbound_text(&out).join("\n");
+        let line = sent
+            .lines()
+            .find(|line| line.contains("other·"))
+            .unwrap_or_else(|| panic!("no project tab line in {sent}"));
+        assert!(
+            line.starts_with(&format!("  2. other·{}", screen.tabs[1].session_id())),
+            "{line}"
+        );
+        assert!(line.contains(" *"), "the target tab is marked: {line}");
+        let launch = sent
+            .lines()
+            .find(|line| line.trim_start().starts_with("1. "))
+            .unwrap_or_else(|| panic!("no launch tab line in {sent}"));
+        assert!(!launch.contains('*'), "the other tab is not: {launch}");
+        assert!(sent.contains("  1. s1"), "{sent}");
     }
 
     #[test]
@@ -5552,6 +6019,96 @@ mod tests {
                 .get(96)
                 .map(|entry| entry.session.clone()),
             Some(closed_id.to_string())
+        );
+    }
+
+    #[test]
+    fn a_bare_project_and_project_add_in_an_unmapped_topic_open_no_tab() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/project", 95));
+        screen.inject_remote_update(update_in_topic(
+            &format!("/project add other {}", other.display()),
+            95,
+        ));
+        screen.drain_all();
+
+        assert_eq!(
+            screen.tabs.len(),
+            1,
+            "a bare /project and /project add open no tab"
+        );
+        assert!(
+            topic_map(&screen).get(95).is_none(),
+            "neither claims the topic"
+        );
+        let sent = phone(&out);
+        assert!(sent.contains("no projects yet"), "{sent}");
+        assert!(
+            sent.contains(&format!("added other: {}", other.display())),
+            "{sent}"
+        );
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_in_topic("/project other", 95));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2, "/project <name> opens one");
+    }
+
+    #[test]
+    fn project_in_an_unmapped_topic_opens_maps_and_renames_it() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/project other", 88));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        let tab = &screen.tabs[1];
+        assert_eq!(tab.main_repo, other);
+        assert_eq!(tab.project.as_deref(), Some("other"));
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        let entry = saved.get(88).unwrap();
+        assert_eq!(entry.session, tab.session_id());
+        assert_eq!(entry.repo, other);
+        let queued = outbound_all(&out);
+        assert!(
+            queued.contains(&Outbound::RenameTopic {
+                chat_id: 700,
+                thread: 88,
+                name: "session 2".into(),
+            }),
+            "{queued:?}"
+        );
+        assert!(
+            queued.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Text { text, .. } if text.contains("tab 2: new session")
+            )),
+            "{queued:?}"
+        );
+        assert_eq!(screen.active, 0);
+        assert_eq!(screen.remote_target, 0);
+    }
+
+    #[test]
+    fn an_unknown_project_in_an_unmapped_topic_is_named_and_opens_nothing() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_in_topic("/project nope", 89));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 1);
+        assert!(topic_map(&screen).get(89).is_none());
+        let sent = phone(&out);
+        assert!(
+            sent.contains("no project named nope; /project lists them"),
+            "{sent}"
         );
     }
 

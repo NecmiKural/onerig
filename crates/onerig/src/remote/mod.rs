@@ -659,6 +659,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "list the profiles or switch to one",
     },
     PhoneCommand {
+        name: "project",
+        usage: "/project [<name>|add|rename|remove]",
+        description: "list projects or open a session in one",
+    },
+    PhoneCommand {
         name: "mode",
         usage: "/mode",
         description: "show or switch lead and pipeline mode",
@@ -709,6 +714,7 @@ pub(crate) enum RemoteCommand {
     Btw(String),
     Model(RemoteModelCmd),
     Profile(Option<String>),
+    Project(crate::chat::project_cmd::ProjectCmd),
     Mode(Option<onerig_core::config::WorkMode>),
     Update { now: bool },
     Lane { lane: String, task: String },
@@ -762,10 +768,19 @@ fn parse_slash_with_arg(head: &str, rest: &str) -> Option<RemoteCommand> {
 fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
     match head {
         "/profile" => Some(parse_profile(rest)),
+        "/project" => Some(parse_project_remote(rest)),
         "/mode" => Some(parse_mode(rest)),
         "/model" => Some(parse_model(rest)),
         "/update" => Some(parse_update(rest)),
         _ => None,
+    }
+}
+
+/// `/project [<name> [<title>]|add|rename|remove]`, parsed by the screen's parser.
+fn parse_project_remote(rest: &str) -> RemoteCommand {
+    match crate::chat::project_cmd::parse_project(rest) {
+        Ok(cmd) => RemoteCommand::Project(cmd),
+        Err(usage) => RemoteCommand::Refused(usage.to_string()),
     }
 }
 
@@ -895,7 +910,8 @@ pub(crate) fn help_text() -> String {
     lines.join("\n")
 }
 
-fn split_head(text: &str) -> (&str, &str) {
+/// The first word and the trimmed rest of a line, shared with `/project`.
+pub(crate) fn split_head(text: &str) -> (&str, &str) {
     match text.split_once(char::is_whitespace) {
         Some((head, rest)) => (head, rest.trim()),
         None => (text, ""),
@@ -1922,6 +1938,65 @@ mod tests {
             PHONE_COMMANDS[btw + 2].description,
             "list the profiles or switch to one"
         );
+        assert_eq!(names[btw + 3], "project");
+        assert_eq!(
+            PHONE_COMMANDS[btw + 3].usage,
+            "/project [<name>|add|rename|remove]"
+        );
+        assert_eq!(
+            PHONE_COMMANDS[btw + 3].description,
+            "list projects or open a session in one"
+        );
+    }
+
+    #[test]
+    fn project_parses_open_add_rename_remove_and_refuses_a_bad_usage() {
+        use crate::chat::project_cmd::ProjectCmd;
+        let lanes = vec!["work".to_string()];
+
+        assert_eq!(
+            parse_command("/project", &lanes),
+            RemoteCommand::Project(ProjectCmd::List)
+        );
+        assert_eq!(
+            parse_command("/project pms", &lanes),
+            RemoteCommand::Project(ProjectCmd::Open {
+                name: "pms".into(),
+                title: None,
+            })
+        );
+        assert_eq!(
+            parse_command("/project pms fix login", &lanes),
+            RemoteCommand::Project(ProjectCmd::Open {
+                name: "pms".into(),
+                title: Some("fix login".into()),
+            })
+        );
+        assert_eq!(
+            parse_command("/project add pms /x", &lanes),
+            RemoteCommand::Project(ProjectCmd::Add {
+                name: "pms".into(),
+                folder: Some("/x".into()),
+            })
+        );
+        assert_eq!(
+            parse_command("/project rename a b", &lanes),
+            RemoteCommand::Project(ProjectCmd::Rename {
+                old: "a".into(),
+                new: "b".into(),
+            })
+        );
+        assert_eq!(
+            parse_command("/project remove a", &lanes),
+            RemoteCommand::Project(ProjectCmd::Remove { name: "a".into() })
+        );
+        assert_eq!(
+            parse_command("/project rename a", &lanes),
+            RemoteCommand::Refused(
+                "usage: /project [<name> [<title>]|add <name> [<folder>]|rename <old> <new>|remove <name>]"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -1944,10 +2019,11 @@ mod tests {
 
         let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
         let profile = names.iter().position(|name| *name == "profile").unwrap();
-        assert_eq!(names[profile + 1], "mode");
-        assert_eq!(PHONE_COMMANDS[profile + 1].usage, "/mode");
+        assert_eq!(names[profile + 1], "project");
+        assert_eq!(names[profile + 2], "mode");
+        assert_eq!(PHONE_COMMANDS[profile + 2].usage, "/mode");
         assert_eq!(
-            PHONE_COMMANDS[profile + 1].description,
+            PHONE_COMMANDS[profile + 2].description,
             "show or switch lead and pipeline mode"
         );
         assert!(help_text().contains("/mode  show or switch lead and pipeline mode"));
@@ -1970,11 +2046,11 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 13);
-        assert_eq!(PHONE_COMMANDS[12].name, "update");
-        assert_eq!(PHONE_COMMANDS[12].usage, "/update");
+        assert_eq!(PHONE_COMMANDS.len(), 14);
+        assert_eq!(PHONE_COMMANDS[13].name, "update");
+        assert_eq!(PHONE_COMMANDS[13].usage, "/update");
         assert_eq!(
-            PHONE_COMMANDS[12].description,
+            PHONE_COMMANDS[13].description,
             "check for a newer onerig and install it"
         );
         assert!(help_text().contains("/update  check for a newer onerig and install it"));

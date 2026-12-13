@@ -423,8 +423,10 @@ empty session does not clutter later lists.
 
 ### 5.4 `/status`
 
-Each tab line of the phone's `/status` starts with `<project_label>·` when
-the tab's `main_repo` is not the launch folder, as the tab bar does.
+Each tab line of the phone's `/status` names the project before the session
+id (`  2. pms·<id>  idle`) when the tab's `main_repo` is not the launch
+folder, as the tab bar puts it before the title; the indent and the number
+stay, so the lines keep their columns.
 
 ## 6. The web village
 

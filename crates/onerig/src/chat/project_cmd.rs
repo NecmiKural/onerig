@@ -36,20 +36,12 @@ pub(crate) fn parse_project(rest: &str) -> Result<ProjectCmd, &'static str> {
     if rest.is_empty() {
         return Ok(ProjectCmd::List);
     }
-    let (first, after) = split_first(rest);
+    let (first, after) = crate::remote::split_head(rest);
     match first {
         "add" => parse_add(after),
         "rename" => parse_rename(after),
         "remove" => parse_remove(after),
         name => Ok(parse_open(name, after)),
-    }
-}
-
-/// The first word and the trimmed rest of the line.
-fn split_first(text: &str) -> (&str, &str) {
-    match text.split_once(char::is_whitespace) {
-        Some((first, rest)) => (first, rest.trim()),
-        None => (text, ""),
     }
 }
 
@@ -112,28 +104,33 @@ impl Screen {
 
     /// `/project <name> [<title>]`: opens a tab in the registered folder.
     fn open_project(&mut self, index: usize, projects: &Projects, name: &str, title: Option<&str>) {
-        let Some((stored, folder)) = projects.find(name) else {
-            let err = projects::ProjectsError::NotFound(name.to_string());
-            self.say_to(index, &err.to_string());
-            return;
-        };
-        let stored = stored.to_string();
-        let path = folder.to_path_buf();
-        let (repo, is_git) = match crate::chat::ensure_session_repo(&path) {
-            Ok(found) => found,
+        let folder = match self.project_folder(projects, name) {
+            Ok(folder) => folder,
             Err(err) => {
-                self.say_to(index, &format!("cannot open a tab in {stored}: {err}"));
+                self.say_to(index, &err);
                 return;
             }
         };
-        let folder = Folder {
-            repo,
-            plain_folder: !is_git,
-            project: Some(stored.clone()),
-        };
+        let stored = folder.project.clone().unwrap_or_else(|| name.to_string());
         if let Err(text) = self.new_tab_in(folder, title) {
             self.say_to(index, &format!("cannot open a tab in {stored}: {text}"));
         }
+    }
+
+    /// The folder a registered project opens in, with the screen's error texts
+    /// (design projects 3.3); the phone's `/project <name>` uses it too.
+    pub(super) fn project_folder(&self, projects: &Projects, name: &str) -> Result<Folder, String> {
+        let Some((stored, folder)) = projects.find(name) else {
+            let err = projects::ProjectsError::NotFound(name.to_string());
+            return Err(err.to_string());
+        };
+        let (repo, is_git) = crate::chat::ensure_session_repo(folder)
+            .map_err(|err| format!("cannot open a tab in {stored}: {err}"))?;
+        Ok(Folder {
+            repo,
+            plain_folder: !is_git,
+            project: Some(stored.to_string()),
+        })
     }
 
     /// The registry, read afresh; a load error is said and `None`.
@@ -148,12 +145,15 @@ impl Screen {
     }
 
     fn list_projects(&mut self, index: usize, projects: &Projects) {
+        let text = self.projects_text(projects, index);
+        self.say_to(index, &text);
+    }
+
+    /// The list `/project` shows: the screen says it and the phone sends it, so
+    /// the two cannot drift (design projects 3.2).
+    pub(super) fn projects_text(&self, projects: &Projects, index: usize) -> String {
         if projects.is_empty() {
-            self.say_to(
-                index,
-                "no projects yet; /project add <name> [<folder>] registers one",
-            );
-            return;
+            return "no projects yet; /project add <name> [<folder>] registers one".to_string();
         }
         let longest = projects
             .iter()
@@ -172,7 +172,7 @@ impl Screen {
             "/project <name> opens a session there; /project add <name> [<folder>] registers one"
                 .to_string(),
         );
-        self.say_to(index, &lines.join("\n"));
+        lines.join("\n")
     }
 
     /// How the listing marks a project that this tab or the launch folder uses.

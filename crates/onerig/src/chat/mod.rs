@@ -7,7 +7,7 @@ mod lead_mode;
 mod memory_cmd;
 pub mod models;
 pub mod picker;
-mod project_cmd;
+pub(crate) mod project_cmd;
 mod remote;
 mod remote_model;
 mod remote_web;

@@ -346,7 +346,7 @@ pms = "/Users/me/work/pms"
 ```
 
 To open a new tab in the folder you started onerig in from a project tab,
-register that folder too.
+register that folder too. The phone takes the same commands (see below).
 
 In a terminal, `run` and `resume` show a live screen with the tasks, the lanes
 and the activity; `q` stops the run so that `resume` can continue it later.
@@ -406,7 +406,11 @@ While the chat screen runs, you can follow and steer it from Telegram:
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
    and `/tab <n>` work as on the screen. `/help` lists the commands, `/new`
    `/resume <id>` open a tab, `/model` (`[default|session]`, `/model reset`) and
-   `/profile` change role models or profiles, `/mode` shows or switches lead
+   `/profile` change role models or profiles, `/project` lists the registered
+   projects with a button for each, `/project <name> [<title>]` opens a tab in
+   one and `/project add|rename|remove` edit the list as on the screen (`/new`
+   and `/resume` sent to a project tab stay in its project, and `/status`
+   names each tab's project), `/mode` shows or switches lead
    and pipeline mode (`/config undo` on the screen reverts default saves),
    and `/update` asks first, then installs and
    restarts. Choices come as buttons in the bot's chat; `/model <role> codex
@@ -427,8 +431,9 @@ BotFather does the same). Each topic is then one session: start a topic, or
 write a session message under "All Messages", which opens and maps a topic
 ("session N") and a tab on the screen on demand. Global/control commands in
 an unmapped or implicit topic (`/help`, `/status`, `/pair`, `/tab`, bare
-`/resume`, `/profile`, `/mode`, `/update`, `/model`, `/model reset`) answer without
-opening an empty session tab, while `/new` and `/resume <id>` claim the topic
+`/resume`, `/profile`, `/project` and its `add`, `rename` and `remove`, `/mode`,
+`/update`, `/model`, `/model reset`) answer without opening an empty session
+tab, while `/new`, `/project <name>` and `/resume <id>` claim the topic
 directly. Inside a mapped topic, `/model` defaults to `this session`
 (saved independently per topic in `models.toml` even while other tabs work);
 outside mapped topics it defaults to `default config`. Writing in the topic of
