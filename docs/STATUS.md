@@ -1,9 +1,18 @@
 # Status: where the work stands
 
-Last updated 2026-12-13 (v0.2.14). Update this file in the same
+Last updated 2026-12-13 (v0.2.15). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
-## Unreleased
+## In 0.2.15 (released 2026-12-13)
+
+- Registered projects (step 54, five slices; details in its row of the
+  table below): register a repository once with `/project add`, then open
+  sessions in it with `/project <name>` from the screen and from Telegram.
+  A project tab runs its planner, lead and workers in the project's folder,
+  `/new` stays in the active tab's project, topics route to their project's
+  folder, `/update` reopens project tabs, and the tab bar, `/status` and the
+  web village name the project. On Windows a repository's folder is now
+  kept in its native `C:\...` form, so it matches the tabs' folders.
 
 - `/model` now lists `gpt-6.3-astra` for OpenAI codex lanes. OpenAI's model
   service hands that model only to codex 0.177 and later: on 2026-12-13,
@@ -144,6 +153,11 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.15 is on crates.io, adding registered projects with
+  `/project` on the screen and the phone (step 54), the reasoning effort as
+  a `/model` step for claude and OpenAI codex lanes, `gpt-6.3-astra` in the
+  codex list, and live model lists on Windows (details in the section
+  above).
 - onerig 0.2.14 is on crates.io, fixing lead mode when `/model` gives the
   lead a lane of its own: every lead turn failed with "lane ... has no
   adapter" (details in the section above).
