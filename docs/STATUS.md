@@ -20,6 +20,24 @@ commit as the work it describes, so any agent can pick up from here.
   per-turn prompt's `shell:` line, because Claude Code replays a
   conversation's first system prompt on every resume. `runner::Job` and
   `LeadLimits` gain `yolo`.
+  Gates: fmt, clippy, 2261 workspace tests, every changed function under
+  CRAP 10 (`Chat::dispatch_idle` went from 19 to 8 by moving the commands
+  that take arguments into `dispatch_with_args`), only the two known
+  dryer pairs; mutation on the changed production lines kills 17 of 18,
+  the survivor equivalent (`OpenCode::interactive` passes `yolo = false`
+  for a worker, and only a lead reads it), and a `--test-command true`
+  control survives. Open: a live lead turn that merges and pushes on
+  claude, codex and opencode (the owner's own OpenCode configuration
+  denies `git push*` for every agent on the Mac).
+
+- Telegram shows `**bold**` and `` `code` `` as bold and monospace. Messages
+  went out with no `parse_mode`, so a lead's Markdown arrived with its
+  asterisks and backticks (owner's report, 2026-12-13). `remote::markup`
+  now strips one-line `**x**` and `` `x` `` pairs and sends them as
+  `entities` (offsets in UTF-16 units), which Telegram cannot fail to parse;
+  an unmatched marker (`src/**/*.rs`) and fenced blocks stay as written.
+  Gates: fmt, clippy, the `onerig` tests, new functions at CRAP 7 or
+  below, no duplicate, mutation 9 of 9 killed on the new lines.
 
 ## In 0.2.15 (released 2026-12-13)
 

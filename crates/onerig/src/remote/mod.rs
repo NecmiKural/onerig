@@ -5,6 +5,7 @@
 //! `main`, before any thread or child process exists, so no harness or check
 //! can inherit it.
 
+pub(crate) mod markup;
 pub(crate) mod pairing;
 pub(crate) mod telegram;
 pub(crate) mod web;

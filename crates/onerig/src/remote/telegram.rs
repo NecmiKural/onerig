@@ -184,19 +184,25 @@ fn map_ureq_error(error: ureq::Error) -> ApiError {
     }
 }
 
-/// The `sendMessage` body; `reply_markup` is left out when there is none.
+/// The `sendMessage` body; `reply_markup` is left out when there is none, and
+/// so are `entities` when the text has no markers. Bold and code travel as
+/// entities, never as a `parse_mode`, so a send cannot fail to parse.
 fn send_message_payload(
     chat_id: i64,
     thread: Option<i64>,
     text: &str,
     reply_markup: Option<&Value>,
 ) -> Value {
+    let (text, entities) = super::markup::entities(text);
     let mut payload = json!({ "chat_id": chat_id, "text": text });
     if let Some(thread) = thread {
         payload["message_thread_id"] = json!(thread);
     }
     if let Some(reply_markup) = reply_markup {
         payload["reply_markup"] = reply_markup.clone();
+    }
+    if !entities.is_empty() {
+        payload["entities"] = Value::Array(entities);
     }
     payload
 }
@@ -1293,6 +1299,26 @@ mod tests {
                 "chat_id": 7,
                 "text": "hi",
                 "reply_markup": { "inline_keyboard": [] },
+            })
+        );
+    }
+
+    #[test]
+    fn the_send_message_payload_strips_markers_into_entities() {
+        assert_eq!(
+            send_message_payload(7, None, "**a** b", None),
+            json!({
+                "chat_id": 7,
+                "text": "a b",
+                "entities": [{ "type": "bold", "offset": 0, "length": 1 }],
+            })
+        );
+        assert_eq!(
+            send_message_payload(7, None, "`a` b", None),
+            json!({
+                "chat_id": 7,
+                "text": "a b",
+                "entities": [{ "type": "code", "offset": 0, "length": 1 }],
             })
         );
     }
