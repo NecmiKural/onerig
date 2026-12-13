@@ -398,20 +398,20 @@ fn denied_command(message: &str) -> String {
 /// The whole answer: the last `final_answer` message, else the last non-empty
 /// assistant message. `result` carries no text.
 fn answer(lines: &[Value]) -> String {
-    let text = |final_only: bool| {
-        lines.iter().rev().find_map(|v| {
-            if v["type"] != "assistant.message"
-                || (final_only && v["data"]["phase"] != "final_answer")
-            {
-                return None;
-            }
-            v["data"]["content"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-        })
+    let last = |phase: Option<&str>| {
+        lines
+            .iter()
+            .rev()
+            .filter(|v| v["type"] == "assistant.message")
+            .filter(|v| phase.is_none_or(|phase| v["data"]["phase"] == phase))
+            .find_map(|v| {
+                v["data"]["content"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+            })
     };
-    text(true)
-        .or_else(|| text(false))
+    last(Some("final_answer"))
+        .or_else(|| last(None))
         .unwrap_or_default()
         .to_string()
 }
@@ -842,6 +842,22 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_tool_completion_is_not_a_blocked_event() {
+        assert!(
+            copilot()
+                .parse(r#"{"type":"tool.execution_complete","data":{"success":true}}"#)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_ordinary_failed_tool_call_is_not_a_blocked_event() {
+        let line = r#"{"type":"tool.execution_complete","data":{"success":false,"error":{"code":"tool_error","message":"boom"}}}"#;
+
+        assert!(copilot().parse(line).is_empty());
+    }
+
+    #[test]
     fn a_denied_tool_call_reports_the_rule_that_denied_it() {
         let blocked: Vec<HarnessEvent> = events(DENY)
             .into_iter()
@@ -924,6 +940,61 @@ mod tests {
             copilot().outcome(&worker(), &out(TASK, Some(0), "")),
             Outcome::Done {
                 text: "done".into(),
+                structured: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_note_after_the_final_answer_does_not_replace_it() {
+        let stream = concat!(
+            r#"{"type":"assistant.message","data":{"phase":"final_answer","content":"the answer"}}"#,
+            "\n",
+            r#"{"type":"assistant.message","data":{"content":"a note"}}"#,
+            "\n",
+            r#"{"type":"result","sessionId":"s1","exitCode":0}"#
+        );
+
+        assert_eq!(
+            copilot().outcome(&worker(), &out(stream, Some(0), "")),
+            Outcome::Done {
+                text: "the answer".into(),
+                structured: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_non_final_message_does_not_replace_the_final_answer() {
+        let stream = concat!(
+            r#"{"type":"assistant.message","data":{"content":"let me look"}}"#,
+            "\n",
+            r#"{"type":"assistant.message","data":{"phase":"final_answer","content":"the answer"}}"#,
+            "\n",
+            r#"{"type":"result","sessionId":"s1","exitCode":0}"#
+        );
+
+        assert_eq!(
+            copilot().outcome(&worker(), &out(stream, Some(0), "")),
+            Outcome::Done {
+                text: "the answer".into(),
+                structured: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_without_a_final_answer_phase_is_still_the_answer() {
+        let stream = concat!(
+            r#"{"type":"assistant.message","data":{"content":"the answer"}}"#,
+            "\n",
+            r#"{"type":"result","sessionId":"s1","exitCode":0}"#
+        );
+
+        assert_eq!(
+            copilot().outcome(&worker(), &out(stream, Some(0), "")),
+            Outcome::Done {
+                text: "the answer".into(),
                 structured: None
             }
         );
