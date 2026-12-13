@@ -376,7 +376,7 @@ fn classify(message: String) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Effort, HarnessKind, Mode};
+    use crate::config::{HarnessKind, Mode};
     use crate::runner::Role;
 
     const USAGE: &str = include_str!("../../tests/fixtures/agy/usage.json");
@@ -390,7 +390,7 @@ mod tests {
             model: Some("gemini-4-hydrogen-medium".into()),
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: Some(group.into()),

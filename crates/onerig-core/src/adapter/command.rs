@@ -192,7 +192,7 @@ fn kept_stdout(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Effort, HarnessKind, Mode};
+    use crate::config::{HarnessKind, Mode};
     use crate::runner::{FailureKind, Role};
     #[cfg(unix)]
     use std::sync::Mutex;
@@ -205,7 +205,7 @@ mod tests {
             model: None,
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

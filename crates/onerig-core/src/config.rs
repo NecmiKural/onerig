@@ -294,7 +294,8 @@ pub struct Lane {
     /// A login of the harness's own under the data home (step 13); `None` uses
     /// the harness's usual login.
     pub account: Option<String>,
-    pub effort: Effort,
+    /// How hard the harness thinks; `None` means the harness's own default.
+    pub effort: Option<Effort>,
     pub ultracode: bool,
     pub mode: Mode,
     pub quota_group: Option<String>,
@@ -831,7 +832,7 @@ fn build_lane(
         model: required(name, "model", raw.model.clone(), harness.needs_model())?,
         base_url: base_url_of(harness, provider, raw.base_url.as_deref()),
         account: raw.account.clone(),
-        effort: effort_of(name, raw)?,
+        effort: effort_of(name, raw, harness, provider)?,
         ultracode: raw.ultracode.unwrap_or(false),
         mode,
         quota_group: raw.quota_group.clone(),
@@ -1052,7 +1053,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             &[Claude, Codex, OpenCode, Pi],
         ),
         ("account", raw.account.is_some(), &[Claude, Codex, OpenCode]),
-        ("effort", raw.effort.is_some(), &[Claude]),
+        ("effort", raw.effort.is_some(), &[Claude, Codex]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
         ("quota_group", raw.quota_group.is_some(), &[Agy]),
@@ -1280,18 +1281,36 @@ fn valid_account_name(account: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn effort_of(name: &str, raw: &RawLane) -> Result<Effort, ConfigError> {
-    match raw.effort.as_deref().unwrap_or("medium") {
-        "low" => Ok(Effort::Low),
-        "medium" => Ok(Effort::Medium),
-        "high" => Ok(Effort::High),
-        "xhigh" => Ok(Effort::Xhigh),
-        "max" => Ok(Effort::Max),
-        _ => Err(invalid(
+fn effort_of(
+    name: &str,
+    raw: &RawLane,
+    harness: HarnessKind,
+    provider: Option<CodexProvider>,
+) -> Result<Option<Effort>, ConfigError> {
+    let Some(level) = raw.effort.as_deref() else {
+        // A claude lane is never `None` after loading; a codex lane keeps the
+        // harness's own default.
+        return Ok((harness == HarnessKind::Claude).then_some(Effort::Medium));
+    };
+    // Codex takes a reasoning effort only from OpenAI: a DeepSeek or gateway
+    // lane (and a missing `provider`, which is DeepSeek) runs with its own
+    // settings.
+    if harness == HarnessKind::Codex && provider != Some(CodexProvider::Openai) {
+        return Err(invalid(
             format!("lanes.{name}.effort"),
-            "use low, medium, high, xhigh or max",
-        )),
+            "effort applies to OpenAI codex lanes only",
+        ));
     }
+    crate::catalog::ALL_EFFORTS
+        .into_iter()
+        .find(|effort| effort.as_str() == level)
+        .map(Some)
+        .ok_or_else(|| {
+            invalid(
+                format!("lanes.{name}.effort"),
+                "use low, medium, high, xhigh or max",
+            )
+        })
 }
 
 fn roles_from(
@@ -1886,7 +1905,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
         .then_some(lane.base_url.as_deref())
         .flatten(),
         account: lane.account.as_deref(),
-        effort: is(HarnessKind::Claude).then_some(lane.effort),
+        effort: out_effort(lane),
         ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
         mode: is(HarnessKind::Agy).then_some(lane.mode),
         quota_group: is(HarnessKind::Agy)
@@ -1909,6 +1928,16 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             .then(|| lane.idle_timeout.map(format_duration))
             .flatten(),
         price: lane.price.as_ref(),
+    }
+}
+
+/// The effort `out_lane` writes: a claude lane's, or an OpenAI codex lane's
+/// when set; never another harness's.
+fn out_effort(lane: &Lane) -> Option<Effort> {
+    match lane.harness {
+        HarnessKind::Claude => Some(lane.effort.unwrap_or(Effort::Medium)),
+        HarnessKind::Codex if lane.provider == Some(CodexProvider::Openai) => lane.effort,
+        _ => None,
     }
 }
 
@@ -2019,7 +2048,7 @@ model = "deepseek-flash"
             config.lanes["deepseek"].provider,
             Some(CodexProvider::Deepseek)
         );
-        assert_eq!(config.lanes["review"].effort, Effort::Low);
+        assert_eq!(config.lanes["review"].effort, Some(Effort::Low));
     }
 
     #[test]
@@ -2034,7 +2063,7 @@ model = "deepseek-flash"
         assert_eq!(config.policy.min_remaining, 0.05);
         assert_eq!(config.policy.routing, Routing::Order);
         assert_eq!(config.lanes["deepseek"].bin, "codex");
-        assert_eq!(config.lanes["plan"].effort, Effort::Medium);
+        assert_eq!(config.lanes["plan"].effort, Some(Effort::Medium));
         assert_eq!(config.roles.planner, ["plan"]);
     }
 
@@ -2387,8 +2416,80 @@ model = "deepseek-flash"
             1,
         );
         let cfg = parse(&ok, false).unwrap();
-        assert_eq!(cfg.lanes["plan"].effort, Effort::Xhigh);
+        assert_eq!(cfg.lanes["plan"].effort, Some(Effort::Xhigh));
         assert!(cfg.lanes["plan"].ultracode);
+    }
+
+    const CODEX_OPENAI: &str =
+        "\n[lanes.openai]\nharness = \"codex\"\nprovider = \"openai\"\nmodel = \"gpt-6-sol\"\n";
+
+    #[test]
+    fn an_openai_codex_lane_reads_and_writes_an_effort() {
+        let config = parse(&with(&format!("{CODEX_OPENAI}effort = \"high\"")), false).unwrap();
+
+        assert_eq!(config.lanes["openai"].effort, Some(Effort::High));
+        let written = to_toml(&config);
+        assert!(written.contains("effort = \"high\""), "{written}");
+        assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn a_deepseek_or_provider_less_codex_lane_refuses_an_effort() {
+        let deepseek = with("effort = \"high\"");
+        let no_provider = BASE.replace(
+            "harness = \"codex\"\nmodel = \"deepseek-flash\"",
+            "harness = \"codex\"\nmodel = \"deepseek-flash\"\neffort = \"high\"",
+        );
+
+        for text in [deepseek, no_provider] {
+            assert_eq!(invalid_key(&text), "lanes.deepseek.effort");
+            assert!(
+                invalid_message(&text).contains("effort applies to OpenAI codex lanes only"),
+                "{}",
+                invalid_message(&text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_lane_without_an_effort_loads_medium_and_writes_it() {
+        let config = parse(BASE, false).unwrap();
+
+        assert_eq!(config.lanes["plan"].effort, Some(Effort::Medium));
+        let written = to_toml(&config);
+        assert!(written.contains("effort = \"medium\""), "{written}");
+        assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn an_openai_codex_lane_without_an_effort_loads_none_and_writes_no_effort() {
+        let config = parse(&with(CODEX_OPENAI), false).unwrap();
+
+        assert_eq!(config.lanes["openai"].effort, None);
+        let written = to_toml(&config);
+        let section = written
+            .split("[lanes.openai]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(!section.contains("effort"), "{section}");
+        assert_eq!(parse(&written, false).unwrap(), config);
+    }
+
+    #[test]
+    fn session_models_accept_an_openai_codex_lane_with_an_effort() {
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"codex\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.codex]\nharness = \"codex\"\nprovider = \"openai\"\n\
+             model = \"gpt-6-sol\"\neffort = \"high\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(models.lanes["codex"].effort, Some(Effort::High));
     }
 
     #[test]
@@ -2852,7 +2953,7 @@ script = "s.json"
             model: Some("gpt-5.4".into()),
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -2874,7 +2975,7 @@ script = "s.json"
             model: Some("opencode-go/deepseek-v4.1-flash".into()),
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -2896,7 +2997,7 @@ script = "s.json"
             model: None,
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -2917,9 +3018,9 @@ script = "s.json"
         config.lanes.insert("local".into(), command_lane);
         config.roles.worker.push("local".into());
 
-        config.lanes.get_mut("plan").unwrap().effort = Effort::Xhigh;
+        config.lanes.get_mut("plan").unwrap().effort = Some(Effort::Xhigh);
         config.lanes.get_mut("plan").unwrap().ultracode = true;
-        config.lanes.get_mut("review").unwrap().effort = Effort::Max;
+        config.lanes.get_mut("review").unwrap().effort = Some(Effort::Max);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
         save(&path, &config).unwrap();

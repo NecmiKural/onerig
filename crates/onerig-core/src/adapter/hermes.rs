@@ -274,7 +274,7 @@ mod tests {
     //! for an HTTP 429.
 
     use super::*;
-    use crate::config::{Effort, HarnessKind, Mode};
+    use crate::config::{HarnessKind, Mode};
     use crate::plan::VERDICT_SCHEMA;
     use crate::prompt::REVIEWER_ROLE;
     use crate::runner::{FailureKind, Role};
@@ -307,7 +307,7 @@ mod tests {
             model: Some("deepseek-v4-flash".into()),
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

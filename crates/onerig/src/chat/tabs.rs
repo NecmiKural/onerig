@@ -1878,7 +1878,7 @@ mod tests {
                 model: Some("haiku".into()),
                 base_url: None,
                 account: None,
-                effort: onerig_core::config::Effort::Low,
+                effort: Some(onerig_core::config::Effort::Low),
                 ultracode: false,
                 mode: onerig_core::config::Mode::Direct,
                 quota_group: None,

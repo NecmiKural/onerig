@@ -18,7 +18,7 @@ const PARSER: TagParser = TagParser {
     step_payload_key: "item",
     parse_step: item_event,
 };
-use crate::config::{CodexProvider, HarnessKind, Lane};
+use crate::config::{CodexProvider, Effort, HarnessKind, Lane};
 use crate::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage};
 
 /// DeepSeek documents its Codex integration for this version and later.
@@ -60,14 +60,17 @@ pub struct Codex {
     home: PathBuf,
     /// An OpenAI lane's account folder, kept apart from `home` (step 13).
     account_home: Option<PathBuf>,
+    /// The lane's reasoning effort; only an OpenAI lane takes one.
+    effort: Option<Effort>,
 }
 
 impl Codex {
     /// `data_home` is onerig's data directory; the lane's Codex home goes below it.
     pub fn new(name: &str, lane: &Lane, data_home: &Path) -> Codex {
+        let provider = lane.provider.unwrap_or(CodexProvider::Deepseek);
         Codex {
             bin: lane.bin.clone(),
-            provider: lane.provider.unwrap_or(CodexProvider::Deepseek),
+            provider,
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
             gateway_key: crate::gateway::lane_key(lane, data_home),
@@ -76,6 +79,11 @@ impl Codex {
                 .account
                 .as_deref()
                 .map(|account| crate::config::account_home(data_home, HarnessKind::Codex, account)),
+            effort: if provider == CodexProvider::Openai {
+                lane.effort
+            } else {
+                None
+            },
         }
     }
 
@@ -158,6 +166,12 @@ impl Codex {
         args.extend(["--json".to_string(), "--skip-git-repo-check".to_string()]);
         if self.provider == CodexProvider::Openai {
             args.push("--ignore-user-config".to_string());
+            if let Some(effort) = self.effort {
+                args.extend([
+                    "-c".to_string(),
+                    format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+                ]);
+            }
             if !keeps_session(job) {
                 args.push("--ephemeral".to_string());
             }
@@ -337,7 +351,13 @@ impl Adapter for Codex {
         session: Option<&str>,
         prompt: &str,
     ) -> Option<Spawn> {
+        let effort_arg = self
+            .effort
+            .map(|effort| format!("model_reasoning_effort=\"{}\"", effort.as_str()));
         let mut args: Vec<&str> = Vec::new();
+        if let Some(value) = &effort_arg {
+            args.extend(["-c", value.as_str()]);
+        }
         match session {
             // `codex resume <id> "<prompt>"` takes the message after the id.
             Some(id) => args.extend(["resume", id]),
@@ -485,6 +505,47 @@ pub fn parse_models(stdout: &[String]) -> Vec<(String, String)> {
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
+/// Parses the same `codex debug models` output as [`parse_models`] into each
+/// listed model's reasoning levels and default. Unknown words (`ultra`,
+/// `persistent`) are dropped; a model left with no known level is left out.
+pub fn parse_model_efforts(
+    stdout: &[String],
+) -> std::collections::BTreeMap<String, crate::catalog::ModelEffort> {
+    use crate::catalog::{ModelEffort, parse_effort};
+    let mut efforts = std::collections::BTreeMap::new();
+    let Ok(value) = serde_json::from_str::<Value>(&stdout.join("\n")) else {
+        return efforts;
+    };
+    let Some(models) = value["models"].as_array() else {
+        return efforts;
+    };
+    for model in models {
+        if model["visibility"].as_str() != Some("list") {
+            continue;
+        }
+        let Some(slug) = model["slug"].as_str().filter(|slug| !slug.is_empty()) else {
+            continue;
+        };
+        let levels: Vec<Effort> = model["supported_reasoning_levels"]
+            .as_array()
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|level| parse_effort(level["effort"].as_str()?))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if levels.is_empty() {
+            continue;
+        }
+        let default = model["default_reasoning_level"]
+            .as_str()
+            .and_then(parse_effort);
+        efforts.insert(slug.to_string(), ModelEffort { levels, default });
+    }
+    efforts
+}
+
 /// `codex-cli 0.171.0` to `(0, 171)`.
 fn parse_version(line: &str) -> Option<(u64, u64)> {
     let version = line.split_whitespace().last()?;
@@ -556,6 +617,10 @@ mod tests {
     const AUTH: &str = include_str!("../../tests/fixtures/codex/deepseek-auth-failure.jsonl");
 
     fn codex_with(provider: CodexProvider, model: &str) -> Codex {
+        codex_with_effort(provider, model, None)
+    }
+
+    fn codex_with_effort(provider: CodexProvider, model: &str, effort: Option<Effort>) -> Codex {
         let lane = Lane {
             harness: HarnessKind::Codex,
             bin: "codex".into(),
@@ -563,7 +628,7 @@ mod tests {
             model: Some(model.into()),
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -595,7 +660,7 @@ mod tests {
             model: Some("group/gpt-anywhere".into()),
             base_url: Some("http://127.0.0.1:3425/v1".into()),
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -619,7 +684,7 @@ mod tests {
             model: Some("gpt-5.4".into()),
             base_url: None,
             account: Some(account.into()),
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,
@@ -1212,6 +1277,139 @@ mod tests {
         assert_eq!(
             parse_models(&model_lines(json!({ "error": { "message": "no" } }))),
             Vec::new()
+        );
+    }
+
+    const EFFORT_OVERRIDE: [&str; 2] = ["-c", "model_reasoning_effort=\"high\""];
+
+    fn has_effort_override(args: &[String]) -> bool {
+        args.windows(2).any(|w| w == EFFORT_OVERRIDE)
+    }
+
+    #[test]
+    fn an_openai_lanes_effort_rides_on_fresh_resumed_and_lead_exec_spawns() {
+        let adapter = codex_with_effort(CodexProvider::Openai, "gpt-6.3-astra", Some(Effort::High));
+        let fresh = adapter.spawn(&job());
+        let resumed = adapter.spawn(&job_with(Some("th_123"), true));
+        let lead = adapter.spawn(&lead_job(Path::new("/r")));
+
+        for spawn in [&fresh, &resumed, &lead] {
+            assert!(has_effort_override(&spawn.args), "{:?}", spawn.args);
+        }
+    }
+
+    #[test]
+    fn an_openai_lanes_effort_comes_before_resume_or_model_in_interactive() {
+        let adapter = codex_with_effort(CodexProvider::Openai, "gpt-6.3-astra", Some(Effort::High));
+
+        let fresh = adapter.interactive(Some("o3"), None, "hello").unwrap();
+        let resumed = adapter
+            .interactive(Some("o3"), Some("th_1"), "hello")
+            .unwrap();
+
+        assert_eq!(
+            fresh.args,
+            [
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "--model",
+                "o3",
+                "hello"
+            ]
+        );
+        assert_eq!(
+            resumed.args,
+            [
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "resume",
+                "th_1",
+                "hello"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_effort_never_appears_for_none_deepseek_or_gateway_lanes() {
+        for adapter in [
+            codex_with_effort(CodexProvider::Openai, "gpt-6.3-astra", None),
+            codex_with_effort(
+                CodexProvider::Deepseek,
+                "deepseek-flash",
+                Some(Effort::High),
+            ),
+            codex_with_effort(
+                CodexProvider::Gateway,
+                "group/gpt-anywhere",
+                Some(Effort::High),
+            ),
+        ] {
+            let spawn = adapter.spawn(&job());
+            assert!(!has_effort_override(&spawn.args), "{:?}", spawn.args);
+            let interactive = adapter.interactive(Some("m"), None, "hello").unwrap();
+            assert!(
+                !interactive
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("model_reasoning_effort")),
+                "{:?}",
+                interactive.args
+            );
+        }
+    }
+
+    #[test]
+    fn parse_model_efforts_reads_listed_levels_and_drops_unknown_words() {
+        let lines = model_lines(json!({ "models": [
+            {
+                "slug": "gpt-6.3-astra",
+                "visibility": "list",
+                "supported_reasoning_levels": [
+                    { "effort": "low" },
+                    { "effort": "medium" },
+                    { "effort": "high" },
+                    { "effort": "xhigh" },
+                    { "effort": "max" },
+                    { "effort": "ultra" },
+                    { "effort": "persistent" }
+                ],
+                "default_reasoning_level": "low"
+            },
+            {
+                "slug": "gpt-hidden",
+                "visibility": "hide",
+                "supported_reasoning_levels": [{ "effort": "high" }]
+            },
+            {
+                "slug": "gpt-ultra",
+                "visibility": "list",
+                "supported_reasoning_levels": [{ "effort": "ultra" }]
+            }
+        ] }));
+
+        let efforts = parse_model_efforts(&lines);
+
+        assert_eq!(efforts.len(), 1, "{efforts:?}");
+        let known = &efforts["gpt-6.3-astra"];
+        assert_eq!(
+            known.levels,
+            [
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Xhigh,
+                Effort::Max
+            ]
+        );
+        assert_eq!(known.default, Some(Effort::Low));
+    }
+
+    #[test]
+    fn parse_model_efforts_reads_garbage_and_empty_output_as_empty() {
+        assert!(parse_model_efforts(&["not json".to_string()]).is_empty());
+        assert!(parse_model_efforts(&[]).is_empty());
+        assert!(
+            parse_model_efforts(&model_lines(json!({ "error": { "message": "no" } }))).is_empty()
         );
     }
 

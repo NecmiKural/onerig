@@ -3538,7 +3538,7 @@ mod tests {
         let tab = &screen.tabs[0].config;
         let lane = &tab.lanes[&tab.roles.planner[0]];
         assert_eq!(lane.model.as_deref(), Some("sonnet"));
-        assert_eq!(lane.effort, onerig_core::config::Effort::Xhigh);
+        assert_eq!(lane.effort, Some(onerig_core::config::Effort::Xhigh));
         assert!(lane.ultracode);
 
         let _ = out.try_iter().count();
@@ -3856,7 +3856,7 @@ mod tests {
         let tab = &screen.tabs[0].config;
         let lane = &tab.lanes[&tab.roles.planner[0]];
         assert_eq!(lane.model.as_deref(), Some("sonnet"));
-        assert_eq!(lane.effort, onerig_core::config::Effort::High);
+        assert_eq!(lane.effort, Some(onerig_core::config::Effort::High));
         assert!(lane.ultracode);
     }
 

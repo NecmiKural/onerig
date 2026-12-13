@@ -64,7 +64,7 @@ fn phone_lane_spec(provider: ProviderId, model: &str, effort: Effort, ultracode:
     LaneSpec {
         provider,
         model: model.to_string(),
-        effort,
+        effort: Some(effort),
         ultracode,
         accept_vendor_terms_risk: provider == ProviderId::AgyDirect,
     }

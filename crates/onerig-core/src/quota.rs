@@ -312,7 +312,7 @@ fn local_offset_seconds(_at_ms: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Effort, Mode};
+    use crate::config::Mode;
 
     fn lane(harness: HarnessKind) -> Lane {
         Lane {
@@ -322,7 +322,7 @@ mod tests {
             model: Some("m".into()),
             base_url: None,
             account: None,
-            effort: Effort::Low,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

@@ -565,7 +565,7 @@ fn is_context_overflow(error_type: &str, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Effort, HarnessKind, Mode};
+    use crate::config::{HarnessKind, Mode};
     use crate::runner::FailureKind;
     use serde_json::json;
 
@@ -589,7 +589,7 @@ mod tests {
                 model: Some(model.into()),
                 base_url: None,
                 account: None,
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,
@@ -619,7 +619,7 @@ mod tests {
                 model: Some(model.into()),
                 base_url: Some("http://127.0.0.1:3425/v1".into()),
                 account: None,
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,
@@ -645,7 +645,7 @@ mod tests {
                 model: Some("opencode-go/deepseek-v4.1-flash".into()),
                 base_url: None,
                 account: Some(account.into()),
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,

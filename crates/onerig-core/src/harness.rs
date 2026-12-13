@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_lane_idle_timeout_overrides_the_runners_idle_limit() {
-        use crate::config::{Effort, HarnessKind, Lane, Mode};
+        use crate::config::{HarnessKind, Lane, Mode};
 
         let dir = tempfile::tempdir().unwrap();
         let lane = Lane {
@@ -613,7 +613,7 @@ mod tests {
             model: None,
             base_url: None,
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

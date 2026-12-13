@@ -771,7 +771,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 base_url: None,
                 account: None,
-                effort: Effort::Low,
+                effort: Some(Effort::Low),
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,

@@ -451,7 +451,7 @@ mod tests {
             model: Some("group/opus".into()),
             base_url: base_url.map(str::to_string),
             account: None,
-            effort: crate::config::Effort::Low,
+            effort: Some(crate::config::Effort::Low),
             ultracode: false,
             mode: crate::config::Mode::Direct,
             quota_group: None,

@@ -943,7 +943,7 @@ impl ModelPicker {
         let spec = LaneSpec {
             provider,
             model: model.clone(),
-            effort,
+            effort: Some(effort),
             ultracode,
             accept_vendor_terms_risk: accept_risk,
         };
@@ -1372,9 +1372,13 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
     let model = lane.model.as_deref().unwrap_or("fake");
     let detail = match lane.harness {
         HarnessKind::Claude if lane.ultracode => {
-            format!("claude · {model} ({}, ultracode)", lane.effort.as_str())
+            let effort = lane.effort.unwrap_or(Effort::Medium);
+            format!("claude · {model} ({}, ultracode)", effort.as_str())
         }
-        HarnessKind::Claude => format!("claude · {model} ({})", lane.effort.as_str()),
+        HarnessKind::Claude => {
+            let effort = lane.effort.unwrap_or(Effort::Medium);
+            format!("claude · {model} ({})", effort.as_str())
+        }
         HarnessKind::Codex => format!("codex/{} · {model}", codex_provider(lane)),
         HarnessKind::Agy => format!("agy/{} · {model}", agy_mode(lane)),
         HarnessKind::OpenCode if lane.base_url.is_some() => {
@@ -1419,7 +1423,7 @@ pub fn role_chain_summary(config: &Config, lanes: &[String]) -> String {
 /// own values when it is a Claude lane, else the defaults.
 pub(crate) fn initial_effort(current: Option<&Lane>) -> (Effort, bool) {
     match current.filter(|lane| lane.harness == HarnessKind::Claude) {
-        Some(lane) => (lane.effort, lane.ultracode),
+        Some(lane) => (lane.effort.unwrap_or(Effort::Medium), lane.ultracode),
         None => (Effort::Medium, false),
     }
 }
@@ -1753,7 +1757,7 @@ mod tests {
                 model: Some("m".into()),
                 base_url: None,
                 account: None,
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 provider: None,
                 quota_group: None,
@@ -1903,7 +1907,7 @@ mod tests {
             panic!("expected Claude Apply");
         };
         let planner_lane = &claude_saved.lanes[&claude_saved.roles.planner[0]];
-        assert_eq!(planner_lane.effort, Effort::Xhigh);
+        assert_eq!(planner_lane.effort, Some(Effort::Xhigh));
         assert!(planner_lane.ultracode);
 
         // OpenCode harness -> dynamic group -> model -> lane summary.

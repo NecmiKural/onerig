@@ -25,6 +25,20 @@ commit as the work it describes, so any agent can pick up from here.
   resolves the program with `process::which` (PATHEXT on Windows) first,
   as harness spawns do.
 
+- An OpenAI codex lane takes a reasoning effort (design
+  `docs/designs/effort/design_draft.md`, slice 1 of 2: core only, no
+  `/model` step yet). `effort = "high"` on a codex lane with
+  `provider = "openai"` runs codex with `-c model_reasoning_effort="high"`
+  (fresh, resumed, lead and interactive spawns). A DeepSeek, gateway or
+  provider-less codex lane refuses the key as `lanes.<name>.effort`, and a
+  codex lane without it keeps codex's own default and writes no key.
+  `Lane.effort` is now `Option<Effort>`: a claude lane still loads `medium`
+  when the key is missing and writes it back. `codex::parse_model_efforts`
+  reads each listed model's levels and default from `codex debug models`
+  (it drops `ultra` and `persistent`, which onerig has no word for), and
+  `catalog::effort_choices` says which efforts a provider and model offer.
+  Slice 2 puts the step in `/model` on the screen and on Telegram.
+
 ## In 0.2.14 (released 2026-12-13)
 
 - A lead lane that is in no other role now gets its harness adapter. Every

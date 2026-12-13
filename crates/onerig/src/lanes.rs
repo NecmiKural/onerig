@@ -296,7 +296,7 @@ impl Runner for Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onerig_core::config::{self, CodexProvider, Effort, Mode};
+    use onerig_core::config::{self, CodexProvider, Mode};
     use onerig_core::gateway;
     use onerig_core::runner::Role;
 
@@ -550,7 +550,7 @@ command = ["llm", "-m", "qwen-coder"]
             model: Some("m".into()),
             base_url: None,
             account: account.map(str::to_string),
-            effort: Effort::Low,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

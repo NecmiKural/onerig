@@ -357,7 +357,7 @@ fn is_context_overflow(answer: &Value, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Effort, HarnessKind, Lane, Mode};
+    use crate::config::{HarnessKind, Lane, Mode};
     use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, Role};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
@@ -374,7 +374,7 @@ mod tests {
             provider: None,
             model: Some("gpt-5.5-think-deeper".into()),
             account: None,
-            effort: Effort::Medium,
+            effort: None,
             ultracode: false,
             mode: Mode::Direct,
             quota_group: None,

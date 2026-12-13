@@ -244,9 +244,37 @@ impl ProviderId {
 pub struct LaneSpec {
     pub provider: ProviderId,
     pub model: String,
-    pub effort: Effort,
+    pub effort: Option<Effort>,
     pub ultracode: bool,
     pub accept_vendor_terms_risk: bool,
+}
+
+/// One model's reasoning levels, as `codex debug models` reports them: the
+/// levels the model takes (in the output's order) and its own default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEffort {
+    pub levels: Vec<Effort>,
+    pub default: Option<Effort>,
+}
+
+/// The efforts a provider and model offer, in picker order; an empty result
+/// means the provider has no effort step. `default` is `None`, which stands
+/// for the harness's own default and comes first for codex. `known` is the
+/// model's levels from the live list; without them codex offers low, medium
+/// and high, which every model codex listed on 2026-12-13 takes.
+pub fn effort_choices(provider: ProviderId, known: Option<&ModelEffort>) -> Vec<Option<Effort>> {
+    match provider {
+        ProviderId::Claude => ALL_EFFORTS.into_iter().map(Some).collect(),
+        ProviderId::CodexOpenai => {
+            let mut choices = vec![None];
+            match known {
+                Some(known) => choices.extend(known.levels.iter().copied().map(Some)),
+                None => choices.extend([Effort::Low, Effort::Medium, Effort::High].map(Some)),
+            }
+            choices
+        }
+        _ => Vec::new(),
+    }
 }
 
 const SINGLE_ROLE_PROVIDERS: [ProviderId; 5] = [
@@ -377,7 +405,12 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         model: Some(spec.model.clone()),
         base_url: None,
         account: None,
-        effort: spec.effort,
+        // As `config.toml` would load it, so a saved lane compares equal.
+        effort: match spec.provider {
+            ProviderId::Claude => Some(spec.effort.unwrap_or(Effort::Medium)),
+            ProviderId::CodexOpenai => spec.effort,
+            _ => None,
+        },
         ultracode: harness == HarnessKind::Claude && spec.ultracode,
         mode,
         quota_group,
@@ -591,7 +624,7 @@ mod tests {
         LaneSpec {
             provider: ProviderId::Claude,
             model: model.into(),
-            effort: Effort::Medium,
+            effort: Some(Effort::Medium),
             ultracode: false,
             accept_vendor_terms_risk: false,
         }
@@ -692,7 +725,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "haiku".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -719,7 +752,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexDeepseek,
                 model: "deepseek-chat".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -744,7 +777,7 @@ mod tests {
                 model: Some("group/coder-anywhere".into()),
                 base_url: Some(gateway.into()),
                 account: None,
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,
@@ -767,7 +800,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::OpenCode,
                 model: "group/coder-next".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -789,7 +822,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "haiku".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -808,7 +841,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "o3".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -827,7 +860,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -846,7 +879,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexDeepseek,
                 model: "deepseek-chat".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -865,7 +898,7 @@ mod tests {
         let spec = |model: &str| LaneSpec {
             provider: ProviderId::CodexDeepseek,
             model: model.into(),
-            effort: Effort::Medium,
+            effort: Some(Effort::Medium),
             ultracode: false,
             accept_vendor_terms_risk: false,
         };
@@ -906,7 +939,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -928,7 +961,7 @@ mod tests {
         let spec = |provider, model: &str, effort, accept| LaneSpec {
             provider,
             model: model.into(),
-            effort,
+            effort: Some(effort),
             ultracode: false,
             accept_vendor_terms_risk: accept,
         };
@@ -999,7 +1032,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexDeepseek,
                 model: "deepseek-chat".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -1017,7 +1050,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "haiku".into(),
-                effort: Effort::Low,
+                effort: Some(Effort::Low),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -1034,7 +1067,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::Claude,
                 model: "sonnet".into(),
-                effort: Effort::Xhigh,
+                effort: Some(Effort::Xhigh),
                 ultracode: true,
                 accept_vendor_terms_risk: false,
             },
@@ -1048,7 +1081,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::CodexOpenai,
                 model: "gpt-5.4".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: false,
             },
@@ -1089,7 +1122,7 @@ mod tests {
                 &LaneSpec {
                     provider,
                     model: default_models(provider)[0].into(),
-                    effort: Effort::Medium,
+                    effort: Some(Effort::Medium),
                     ultracode: false,
                     accept_vendor_terms_risk: provider == ProviderId::AgyDirect,
                 },
@@ -1107,7 +1140,7 @@ mod tests {
             LaneSpec {
                 provider: ProviderId::AgyDirect,
                 model: "gemini-4-carbon-high".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: true,
             },
@@ -1128,7 +1161,7 @@ mod tests {
             &LaneSpec {
                 provider: ProviderId::AgyHandover,
                 model: "gemini-4-carbon-high".into(),
-                effort: Effort::Medium,
+                effort: Some(Effort::Medium),
                 ultracode: false,
                 accept_vendor_terms_risk: true,
             },
@@ -1165,7 +1198,7 @@ mod tests {
                 model: Some("m".into()),
                 base_url: None,
                 account: None,
-                effort: Effort::Medium,
+                effort: None,
                 ultracode: false,
                 mode: Mode::Direct,
                 quota_group: None,
@@ -1263,6 +1296,78 @@ mod tests {
         }
         assert_eq!(parse_effort("extra"), Some(Effort::Xhigh));
         assert_eq!(parse_effort("none"), None);
+    }
+
+    #[test]
+    fn effort_choices_offer_only_what_each_provider_takes() {
+        assert_eq!(
+            effort_choices(ProviderId::Claude, None),
+            [
+                Some(Effort::Low),
+                Some(Effort::Medium),
+                Some(Effort::High),
+                Some(Effort::Xhigh),
+                Some(Effort::Max)
+            ]
+        );
+
+        let known = ModelEffort {
+            levels: vec![Effort::Low, Effort::Xhigh],
+            default: Some(Effort::Low),
+        };
+        assert_eq!(
+            effort_choices(ProviderId::CodexOpenai, Some(&known)),
+            [None, Some(Effort::Low), Some(Effort::Xhigh)]
+        );
+        assert_eq!(
+            effort_choices(ProviderId::CodexOpenai, None),
+            [
+                None,
+                Some(Effort::Low),
+                Some(Effort::Medium),
+                Some(Effort::High)
+            ]
+        );
+        for provider in [
+            ProviderId::CodexDeepseek,
+            ProviderId::AgyDirect,
+            ProviderId::OpenCode,
+        ] {
+            assert!(effort_choices(provider, None).is_empty(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn a_spec_keeps_its_effort_only_where_config_would_load_one() {
+        let lane = |provider, effort| {
+            let spec = LaneSpec {
+                provider,
+                model: "m".to_string(),
+                effort,
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            };
+            lane_from_spec(&spec, None).effort
+        };
+
+        assert_eq!(lane(ProviderId::Claude, None), Some(Effort::Medium));
+        assert_eq!(
+            lane(ProviderId::Claude, Some(Effort::Max)),
+            Some(Effort::Max)
+        );
+        assert_eq!(lane(ProviderId::CodexOpenai, None), None);
+        assert_eq!(
+            lane(ProviderId::CodexOpenai, Some(Effort::High)),
+            Some(Effort::High)
+        );
+        for provider in [
+            ProviderId::CodexDeepseek,
+            ProviderId::AgyDirect,
+            ProviderId::AgyHandover,
+            ProviderId::OpenCode,
+        ] {
+            assert_eq!(lane(provider, Some(Effort::High)), None, "{provider:?}");
+        }
     }
 
     #[test]
