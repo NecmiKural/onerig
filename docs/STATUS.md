@@ -49,7 +49,25 @@ commit as the work it describes, so any agent can pick up from here.
   costs about 1.6 s on the owner's Mac). Key names stay 1.x while 2.x
   migrates them. Rules are last-match-wins, so a worker's `bash` `*` allow
   also re-allows the owner's own `rm -rf *` deny (onerig leaves `rm` to its
-  guard). Open: a live opencode lead and worker turn.
+  guard). Live checks (2026-12-14, owner's go-ahead, in a toy
+  repository under `target/live-opencode`): `onerig doctor` with an
+  OpenCode lane answered `oc ok opencode v2.4.6` with no model call, so
+  the probe's private server works. An `onerig run` (command planner and
+  reviewer, OpenCode worker on `opencode/deepseek-v4.1-flash-free`,
+  $0.00) attempted `git push origin HEAD`; OpenCode refused it by a
+  permission rule, `result.txt` read `push: blocked` and the bare remote
+  stayed empty. A second turn ran `rm -rf scratch.txt` and it executed
+  (`result2.txt` `rm: ran`): the owner's own file denies `rm -rf *`, so
+  only onerig's later `*` allow could have let it through — the inline
+  config reaches the private server, and the owner's `rm -rf` deny is
+  overridden as described above. A direct lead-shaped turn (`run
+  --format json --archived --standalone --agent plan`, the lead's
+  permissions, a stand-in stdio server in `mcp.onerig`) started the
+  server, listed `status` and called it; the model answered
+  `live-lead-ok`. The owner has no MCP servers of their own in
+  `~/.config/opencode/opencode.json`, so none could load beside onerig's.
+  Open: a lead turn through onerig's chat (the stand-in was not `onerig
+  mcp`); the last-match-wins decision stays the owner's.
   Gates: fmt, clippy, `cargo test --workspace` green, crapper with
   `--threshold 10` exits 0 (`interactive` 4, `spawn` 7, `probe_spawns` 1),
   no dryer duplicate. Mutator has no operator for the new lines (0 mutants

@@ -522,6 +522,16 @@ migrates these 1.x keys on load (`mcp.servers.onerig`, `permissions` rules
 with `shell` and `subagent`, `timeout` into `startup`, `catalog` and
 `execution`) and appends the rules after the owner's own, last match wins.
 
+A live lead-shaped turn on 2.4.6 (2026-12-14, owner's go-ahead,
+`opencode run --format json --archived --standalone --agent plan` with the
+lead's permissions and a stand-in stdio server in `mcp.onerig`) started
+the server, listed `status` and called it; the model answered its text.
+The owner has no MCP servers of their own in
+`~/.config/opencode/opencode.json`, so whether one still loads beside
+onerig's is unseen. A live worker turn the same day had `git push`
+refused by a permission rule and `rm -rf` allowed by the last matching
+rule even though the owner's file denies it.
+
 ### 5.4 Which harnesses can lead
 
 | Harness | Lead | Why |
