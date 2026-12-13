@@ -1067,6 +1067,50 @@ mod tests {
         }
     }
 
+    fn copilot_step(args: &[&str]) -> RemoteModelCmd {
+        RemoteModelCmd::Step {
+            scope: RemoteModelScope::Default,
+            role: RoleSlot::Worker,
+            harness: HarnessChoice::Copilot,
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_phone_copilot_model_saves_with_or_without_an_effort() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+
+        screen.handle_remote_model(
+            0,
+            "/model worker copilot auto default",
+            false,
+            copilot_step(&["auto", "default"]),
+        );
+        assert_eq!(worker_lane(&screen).harness, HarnessKind::Copilot);
+        assert_eq!(worker_lane(&screen).model.as_deref(), Some("auto"));
+        assert_eq!(worker_lane(&screen).effort, None);
+        assert!(
+            lines(&screen).contains("copilot auto"),
+            "{}",
+            lines(&screen)
+        );
+
+        screen.handle_remote_model(
+            0,
+            "/model worker copilot auto high",
+            false,
+            copilot_step(&["auto", "high"]),
+        );
+        assert_eq!(worker_lane(&screen).effort, Some(Effort::High));
+        assert!(
+            lines(&screen).contains("copilot auto (high)"),
+            "{}",
+            lines(&screen)
+        );
+    }
+
     fn known_efforts(screen: &mut Screen) {
         screen.tabs[0].chat.efforts.insert(
             MODEL.to_string(),

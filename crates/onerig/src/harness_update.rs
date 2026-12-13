@@ -268,11 +268,15 @@ fn brew_version(method: &InstallMethod, json: &str) -> Result<String, String> {
         .ok_or_else(no_version)
 }
 
-/// The first `x.y.z` in a probe's version text.
+/// The first `x.y.z` in a probe's version text; a sentence-ending dot is not
+/// a fourth version part (Copilot prints `GitHub Copilot CLI 1.0.105.`).
 pub fn installed_version(probe_text: &str) -> Option<String> {
     probe_text
         .split(|character: char| !(character.is_ascii_digit() || character == '.'))
-        .find_map(|token| parse_version(token).map(|_| token.to_string()))
+        .find_map(|token| {
+            let token = token.trim_end_matches('.');
+            parse_version(token).map(|_| token.to_string())
+        })
 }
 
 /// Resolves and canonicalises `bin`, then reads a small shim and a Cellar
@@ -843,6 +847,10 @@ mod tests {
         assert_eq!(
             installed_version("opencode 2.4.1").as_deref(),
             Some("2.4.1")
+        );
+        assert_eq!(
+            installed_version("GitHub Copilot CLI 1.0.105.").as_deref(),
+            Some("1.0.105")
         );
         assert_eq!(installed_version("no version here"), None);
         assert_eq!(installed_version("1.2"), None);

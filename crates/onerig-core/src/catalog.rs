@@ -1374,9 +1374,21 @@ mod tests {
                 Some(Effort::High)
             ]
         );
+        assert_eq!(
+            effort_choices(ProviderId::Copilot, None),
+            [
+                None,
+                Some(Effort::Low),
+                Some(Effort::Medium),
+                Some(Effort::High),
+                Some(Effort::Xhigh),
+                Some(Effort::Max)
+            ]
+        );
         for provider in [
             ProviderId::CodexDeepseek,
             ProviderId::AgyDirect,
+            ProviderId::AgyHandover,
             ProviderId::OpenCode,
         ] {
             assert!(effort_choices(provider, None).is_empty(), "{provider:?}");
