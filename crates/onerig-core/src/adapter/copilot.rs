@@ -268,7 +268,10 @@ impl Adapter for Copilot {
         let lines = json_lines(&output.stdout);
         let error = lines.iter().rev().find(|v| v["type"] == "session.error");
         let Some(result) = lines.iter().rev().find(|v| v["type"] == "result") else {
-            return classify_failure(error, no_result(output));
+            let message = error
+                .and_then(error_message)
+                .unwrap_or_else(|| no_result(output));
+            return classify_failure(error, message);
         };
         let code = result["exitCode"]
             .as_i64()
@@ -424,20 +427,22 @@ fn error_message(error: &Value) -> Option<String> {
 /// The stream's `session.error` decides quota and auth; the stderr text is the
 /// fallback for a run that wrote no JSON at all.
 fn classify_failure(error: Option<&Value>, message: String) -> Outcome {
-    let Some(error) = error else {
-        return classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message);
-    };
-    let data = &error["data"];
-    let kind = match data["errorType"].as_str() {
-        Some("rate_limit") => Some(FailureKind::Quota),
-        Some("auth" | "authentication" | "not_logged_in") => Some(FailureKind::Auth),
-        _ if data["statusCode"].as_i64() == Some(429) => Some(FailureKind::Quota),
-        _ if data["statusCode"].as_i64() == Some(401) => Some(FailureKind::Auth),
-        _ => None,
-    };
-    match kind {
+    match error.and_then(|error| error_kind(&error["data"])) {
         Some(kind) => Outcome::failed(kind, message),
         None => classify_error_text(&QUOTA_SIGNS, &AUTH_SIGNS, message),
+    }
+}
+
+/// The kind a structured `session.error` names, before any text is read.
+fn error_kind(data: &Value) -> Option<FailureKind> {
+    match data["errorType"].as_str() {
+        Some("rate_limit") => Some(FailureKind::Quota),
+        Some("auth" | "authentication" | "not_logged_in") => Some(FailureKind::Auth),
+        _ => match data["statusCode"].as_i64() {
+            Some(429) => Some(FailureKind::Quota),
+            Some(401) => Some(FailureKind::Auth),
+            _ => None,
+        },
     }
 }
 
@@ -977,6 +982,42 @@ mod tests {
 
         assert_eq!(kind, FailureKind::Auth);
         assert!(message.contains("401"), "{message}");
+    }
+
+    #[test]
+    fn a_structured_auth_error_is_auth_and_a_401_is_too() {
+        let auth =
+            r#"{"type":"session.error","data":{"errorType":"auth","message":"sign in first"}}"#;
+        let status = r#"{"type":"session.error","data":{"statusCode":401,"message":"bad token"}}"#;
+
+        assert_eq!(
+            failed(copilot().outcome(&worker(), &out(auth, Some(1), ""))).0,
+            FailureKind::Auth
+        );
+        assert_eq!(
+            failed(copilot().outcome(&worker(), &out(status, Some(1), ""))).0,
+            FailureKind::Auth
+        );
+    }
+
+    #[test]
+    fn an_unstructured_error_falls_back_to_its_text() {
+        let quota = r#"{"type":"session.error","data":{"message":"you reached your limit"}}"#;
+        let auth = r#"{"type":"session.error","data":{"message":"please authenticate"}}"#;
+        let unknown = r#"{"type":"session.error","data":{"message":"something odd"}}"#;
+
+        assert_eq!(
+            failed(copilot().outcome(&worker(), &out(quota, Some(1), ""))).0,
+            FailureKind::Quota
+        );
+        assert_eq!(
+            failed(copilot().outcome(&worker(), &out(auth, Some(1), ""))).0,
+            FailureKind::Auth
+        );
+        assert_eq!(
+            failed(copilot().outcome(&worker(), &out(unknown, Some(1), ""))).0,
+            FailureKind::Unknown
+        );
     }
 
     #[test]
