@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use onerig_core::projects::{self, Projects};
 use onerig_core::worktree::Git;
 
+use crate::chat::Folder;
 use crate::chat::tabs::Screen;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,9 +104,35 @@ impl Screen {
             ProjectCmd::Add { name, folder } => self.add_project(index, projects, name, folder),
             ProjectCmd::Rename { old, new } => self.rename_project(index, projects, &old, &new),
             ProjectCmd::Remove { name } => self.remove_project(index, projects, &name),
-            ProjectCmd::Open { .. } => {
-                self.say_to(index, "opening a session in a project is not built yet")
+            ProjectCmd::Open { name, title } => {
+                self.open_project(index, &projects, &name, title.as_deref())
             }
+        }
+    }
+
+    /// `/project <name> [<title>]`: opens a tab in the registered folder.
+    fn open_project(&mut self, index: usize, projects: &Projects, name: &str, title: Option<&str>) {
+        let Some((stored, folder)) = projects.find(name) else {
+            let err = projects::ProjectsError::NotFound(name.to_string());
+            self.say_to(index, &err.to_string());
+            return;
+        };
+        let stored = stored.to_string();
+        let path = folder.to_path_buf();
+        let (repo, is_git) = match crate::chat::ensure_session_repo(&path) {
+            Ok(found) => found,
+            Err(err) => {
+                self.say_to(index, &format!("cannot open a tab in {stored}: {err}"));
+                return;
+            }
+        };
+        let folder = Folder {
+            repo,
+            plain_folder: !is_git,
+            project: Some(stored.clone()),
+        };
+        if let Err(text) = self.new_tab_in(folder, title) {
+            self.say_to(index, &format!("cannot open a tab in {stored}: {text}"));
         }
     }
 
@@ -207,30 +234,57 @@ impl Screen {
     }
 
     fn rename_project(&mut self, index: usize, mut projects: Projects, old: &str, new: &str) {
+        let folder = projects.find(old).map(|(_, folder)| folder.to_path_buf());
         match projects.rename(old, new) {
-            Ok(stored) => self.save_and_say(index, &projects, format!("renamed {stored} to {new}")),
+            Ok(stored) => {
+                if self.save_and_say(index, &projects, format!("renamed {stored} to {new}"))
+                    && let Some(folder) = folder
+                {
+                    self.relabel_folder(&folder, Some(new.to_string()));
+                }
+            }
             Err(err) => self.say_to(index, &err.to_string()),
         }
     }
 
     fn remove_project(&mut self, index: usize, mut projects: Projects, name: &str) {
         match projects.remove(name) {
-            Ok((stored, folder)) => self.save_and_say(
-                index,
-                &projects,
-                format!(
+            Ok((stored, folder)) => {
+                let line = format!(
                     "removed {stored} (its sessions stay in {}/.onerig/sessions)",
                     folder.display()
-                ),
-            ),
+                );
+                if self.save_and_say(index, &projects, line) {
+                    self.relabel_folder(&folder, None);
+                }
+            }
             Err(err) => self.say_to(index, &err.to_string()),
         }
     }
 
-    fn save_and_say(&mut self, index: usize, projects: &Projects, line: String) {
+    /// Points the tabs of `folder` at its new project name, or at none after
+    /// the project was removed (design projects 4.1).
+    fn relabel_folder(&mut self, folder: &Path, project: Option<String>) {
+        for tab in self.tabs.iter_mut() {
+            if tab.main_repo.as_path() == folder {
+                tab.project.clone_from(&project);
+            }
+        }
+        if self.base.main_repo.as_path() == folder {
+            self.base.launch_project = project;
+        }
+    }
+
+    fn save_and_say(&mut self, index: usize, projects: &Projects, line: String) -> bool {
         match projects.save(&self.base.projects_path) {
-            Ok(()) => self.say_to(index, &line),
-            Err(err) => self.say_to(index, &err.to_string()),
+            Ok(()) => {
+                self.say_to(index, &line);
+                true
+            }
+            Err(err) => {
+                self.say_to(index, &err.to_string());
+                false
+            }
         }
     }
 }
@@ -241,13 +295,52 @@ mod tests {
     use crate::chat::Tab;
     use crate::chat::tabs::Screen;
     use crate::chat::test_support::fixture;
-    use onerig_core::session::SessionDir;
+    use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::path::Path;
+    use std::process::Command;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// A second git repository in the fixture's temp root, with one commit.
+    fn git_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        std::fs::write(repo.join("README"), "hi\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-q", "-m", "init"]);
+        onerig_core::worktree::canonical(&repo).unwrap()
+    }
+
+    /// Registers a second repository as `other` and opens a tab in it.
+    fn screen_in_other_project(
+        case: &crate::chat::test_support::Fixture,
+    ) -> (Screen, Terminal<TestBackend>, PathBuf) {
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        type_line(&mut screen, &mut terminal, "/project other");
+        (screen, terminal, other)
     }
 
     fn screen_with(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Screen {
@@ -506,17 +599,215 @@ mod tests {
     }
 
     #[test]
-    fn open_says_it_is_not_built_yet() {
+    fn a_project_opens_a_tab_in_its_folder() {
+        let case = fixture(vec![]);
+        let (screen, _terminal, other) = screen_in_other_project(&case);
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 1);
+        let tab = &screen.tabs[1];
+        assert_eq!(tab.main_repo, other);
+        assert_eq!(tab.project.as_deref(), Some("other"));
+        assert!(!tab.plain_folder);
+        assert_eq!(
+            tab.session.path().parent().unwrap(),
+            other.join(".onerig").join("sessions")
+        );
+    }
+
+    #[test]
+    fn a_plain_folder_opens_as_a_plain_folder() {
+        let case = fixture(vec![]);
+        let plain_tmp = tempfile::tempdir().unwrap();
+        let plain = onerig_core::worktree::canonical(plain_tmp.path()).unwrap();
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add plain {}", plain.display()),
+        );
+
+        type_line(&mut screen, &mut terminal, "/project plain");
+
+        assert_eq!(screen.tabs.len(), 2);
+        let tab = &screen.tabs[1];
+        assert_eq!(tab.main_repo, plain);
+        assert!(tab.plain_folder);
+    }
+
+    #[test]
+    fn new_in_a_project_tab_opens_in_the_projects_folder() {
+        let case = fixture(vec![]);
+        let (mut screen, mut terminal, other) = screen_in_other_project(&case);
+
+        type_line(&mut screen, &mut terminal, "/new");
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.active, 2);
+        assert_eq!(screen.tabs[2].main_repo, other);
+    }
+
+    #[test]
+    fn opening_with_a_title_titles_the_new_tab() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+
+        type_line(&mut screen, &mut terminal, "/project other fix login");
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].title(), "fix login");
+    }
+
+    #[test]
+    fn an_unknown_project_is_named() {
         let case = fixture(vec![]);
         let mut screen = screen_with(&case, &["s1"]);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
-        type_line(&mut screen, &mut terminal, "/project pms");
+        type_line(&mut screen, &mut terminal, "/project nope");
 
         assert_eq!(
             last(&screen),
-            "onerig  opening a session in a project is not built yet"
+            "onerig  no project named nope; /project lists them"
         );
+    }
+
+    #[test]
+    fn a_registered_folder_that_is_gone_cannot_open() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        std::fs::remove_dir_all(&other).unwrap();
+
+        type_line(&mut screen, &mut terminal, "/project other");
+
+        assert!(
+            last(&screen).starts_with("onerig  cannot open a tab in other: "),
+            "{:?}",
+            last(&screen)
+        );
+        assert_eq!(screen.tabs.len(), 1);
+    }
+
+    #[test]
+    fn renaming_and_removing_the_launch_folders_project_updates_the_base() {
+        let case = fixture(vec![]);
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(&mut screen, &mut terminal, "/project add here");
+
+        type_line(&mut screen, &mut terminal, "/project rename here renamed");
+
+        assert_eq!(screen.base.launch_project.as_deref(), Some("renamed"));
+
+        let other = git_repo(case._tmp.path(), "other");
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        type_line(
+            &mut screen,
+            &mut terminal,
+            "/project rename other elsewhere",
+        );
+
+        assert_eq!(
+            screen.base.launch_project.as_deref(),
+            Some("renamed"),
+            "renaming another project leaves the launch folder's name"
+        );
+
+        type_line(&mut screen, &mut terminal, "/project remove renamed");
+
+        assert_eq!(screen.base.launch_project, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_the_open_tabs_project_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let case = fixture(vec![]);
+        let (mut screen, mut terminal, _other) = screen_in_other_project(&case);
+        let dir = case.base.projects_path.parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        type_line(&mut screen, &mut terminal, "/project rename other renamed");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        let answer = screen.tabs[1].chat.lines.last().unwrap();
+        assert!(
+            answer.starts_with("onerig  cannot write "),
+            "the save error is said: {answer}"
+        );
+        assert_eq!(screen.tabs[1].project.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn rename_and_remove_follow_open_tabs() {
+        let case = fixture(vec![]);
+        let (mut screen, mut terminal, other) = screen_in_other_project(&case);
+
+        type_line(&mut screen, &mut terminal, "/project rename other renamed");
+
+        assert_eq!(screen.tabs[1].project.as_deref(), Some("renamed"));
+        assert_eq!(screen.tabs[1].project_label(), "renamed");
+
+        type_line(&mut screen, &mut terminal, "/project remove renamed");
+
+        assert_eq!(screen.tabs[1].project, None);
+        assert_eq!(screen.tabs[1].project_label(), "other");
+        assert_eq!(
+            screen.tabs[1].main_repo, other,
+            "the tab keeps working in the folder"
+        );
+    }
+
+    #[test]
+    fn sessions_in_a_project_tab_list_and_open_that_folder() {
+        let case = fixture(vec![]);
+        let (mut screen, mut terminal, other) = screen_in_other_project(&case);
+        let older = SessionDir::create(&other, "20260101-000000-aaaa").unwrap();
+        older
+            .append(&TranscriptRecord {
+                ts: 1,
+                entry: TranscriptEntry::Owner {
+                    text: "older work".into(),
+                    btw: false,
+                    remote: false,
+                },
+            })
+            .unwrap();
+        drop(older);
+
+        type_line(&mut screen, &mut terminal, "/sessions");
+
+        let title = screen.sessions.as_ref().unwrap().view().title;
+        assert!(title.contains("other"), "{title}");
+        screen
+            .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Enter))))
+            .unwrap();
+
+        assert_eq!(screen.tabs.len(), 3);
+        let opened = screen.tabs.last().unwrap();
+        assert_eq!(opened.main_repo, other);
+        assert_eq!(opened.session_id(), "20260101-000000-aaaa");
     }
 
     #[test]

@@ -76,7 +76,7 @@ pub(super) fn undo(tab: &mut Tab) -> ConfigOutcome {
             return ConfigOutcome::Handled;
         }
     };
-    if is_project(tab) && !project_config::is_approved(&tab.data_home, &tab.main_repo, &bytes) {
+    if is_project(tab) && !project_config::is_approved(&tab.data_home, &tab.launch_repo, &bytes) {
         tab.chat.push_system(&format!(
             "config revision from {}:",
             local_time_text(revision.time)
@@ -250,7 +250,7 @@ fn restore(tab: &mut Tab, config: Config, bytes: Vec<u8>, time: u64) -> ConfigOu
         return ConfigOutcome::Handled;
     }
     if is_project(tab)
-        && let Err(error) = project_config::approve(&tab.data_home, &tab.main_repo, &bytes)
+        && let Err(error) = project_config::approve(&tab.data_home, &tab.launch_repo, &bytes)
     {
         tab.chat.push_system(&format!(
             "cannot record the restored project configuration as approved: {error}"
@@ -264,7 +264,7 @@ fn restore(tab: &mut Tab, config: Config, bytes: Vec<u8>, time: u64) -> ConfigOu
 }
 
 fn is_project(tab: &Tab) -> bool {
-    tab.config_path == project_config::local_path(&tab.main_repo)
+    tab.config_path == project_config::local_path(&tab.launch_repo)
 }
 
 #[cfg(test)]
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn a_project_revision_that_differs_from_the_approved_copy_asks_then_restores() {
         let mut c = case();
-        let local = project_config::local_path(&c.tab.main_repo);
+        let local = project_config::local_path(&c.tab.launch_repo);
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         c.tab.config_path = local.clone();
 
@@ -544,8 +544,12 @@ mod tests {
         current.run.max_attempts = 4;
         let current_bytes = config::to_toml(&current);
         std::fs::write(&local, &current_bytes).unwrap();
-        project_config::approve(&c.tab.data_home, &c.tab.main_repo, current_bytes.as_bytes())
-            .unwrap();
+        project_config::approve(
+            &c.tab.data_home,
+            &c.tab.launch_repo,
+            current_bytes.as_bytes(),
+        )
+        .unwrap();
         c.tab.config = current;
 
         assert!(matches!(undo(&mut c.tab), ConfigOutcome::Handled));
@@ -563,7 +567,7 @@ mod tests {
         assert_eq!(std::fs::read(&local).unwrap(), old_bytes.as_bytes());
         assert!(project_config::is_approved(
             &c.tab.data_home,
-            &c.tab.main_repo,
+            &c.tab.launch_repo,
             old_bytes.as_bytes()
         ));
     }
@@ -571,7 +575,7 @@ mod tests {
     #[test]
     fn a_project_revision_equal_to_the_approved_copy_restores_at_once() {
         let mut c = case();
-        let local = project_config::local_path(&c.tab.main_repo);
+        let local = project_config::local_path(&c.tab.launch_repo);
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         c.tab.config_path = local.clone();
 
@@ -582,7 +586,7 @@ mod tests {
         config_history::keep(&c.tab.data_home, &local, "approved").unwrap();
         project_config::approve(
             &c.tab.data_home,
-            &c.tab.main_repo,
+            &c.tab.launch_repo,
             approved_bytes.as_bytes(),
         )
         .unwrap();
@@ -678,5 +682,30 @@ mod tests {
             "{}",
             lines(&c.tab)
         );
+    }
+
+    #[test]
+    fn a_project_tab_keeps_its_configuration_approval_on_the_launch_folder() {
+        let Fixture { _tmp, mut base } = fixture(vec![]);
+        let elsewhere_tmp = tempfile::tempdir().unwrap();
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
+        let launch_repo = base.main_repo.clone();
+        base.config_path = onerig_core::project_config::local_path(&launch_repo);
+        let folder = crate::chat::Folder {
+            repo: elsewhere.clone(),
+            plain_folder: false,
+            project: Some("other".into()),
+        };
+        let session = SessionDir::create(&elsewhere, "s1").unwrap();
+
+        let mut tab = Tab::open_in(&base, folder, session, false).unwrap();
+
+        assert_eq!(tab.launch_repo, launch_repo);
+        assert_eq!(tab.main_repo, elsewhere);
+        assert!(tab.is_project_config());
+
+        tab.config_path = onerig_core::project_config::local_path(&elsewhere);
+
+        assert!(!tab.is_project_config());
     }
 }

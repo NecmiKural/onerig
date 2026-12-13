@@ -23,8 +23,8 @@ use super::sessions::{SessionPick, SessionPicker, list_sessions};
 use super::state::CommandAction;
 use super::terminal::TerminalGuard;
 use super::{
-    ChatExit, Tab, TabBase, TerminalEvent, classify_event, config_cmd, join_thread, new_session_id,
-    read_terminal_event, render,
+    ChatExit, Folder, Tab, TabBase, TerminalEvent, classify_event, config_cmd, join_thread,
+    new_session_id, read_terminal_event, render,
 };
 use crate::raw;
 use crate::update;
@@ -90,6 +90,14 @@ pub(super) struct PendingMemoryEdit {
     pub(super) parts: Vec<String>,
 }
 
+/// The sanitised title a new tab is saved with, before the session is made,
+/// so an invalid title opens no tab.
+fn cleaned_title(raw_title: Option<&str>) -> Result<Option<String>, String> {
+    raw_title
+        .map(|raw| onerig_core::session::sanitize_title(raw).map_err(|err| err.to_string()))
+        .transpose()
+}
+
 pub(super) struct Screen {
     pub(super) base: TabBase,
     pub(super) tabs: Vec<Tab>,
@@ -105,6 +113,8 @@ pub(super) struct Screen {
     /// The line an update's restart handed to this screen.
     pub(super) update_result: Option<String>,
     pub(super) sessions: Option<SessionPicker>,
+    /// The folder `/sessions` listed, so a pick opens there.
+    sessions_folder: Option<Folder>,
     pub(super) remote: Option<RemoteControl>,
     pub(super) remote_target: usize,
     /// The thread of the Telegram update being handled (design 11.3).
@@ -140,6 +150,7 @@ impl Screen {
             update_note: None,
             update_result: None,
             sessions: None,
+            sessions_folder: None,
             remote: None,
             remote_target: active,
             remote_reply: None,
@@ -365,11 +376,16 @@ impl Screen {
             SessionPick::None => false,
             SessionPick::Close => {
                 self.sessions = None;
+                self.sessions_folder = None;
                 false
             }
             SessionPick::Open(id) => {
                 self.sessions = None;
-                if let Err(err) = self.open_session(&id) {
+                let folder = self
+                    .sessions_folder
+                    .take()
+                    .unwrap_or_else(|| self.base.launch_folder());
+                if let Err(err) = self.open_session_in(folder, &id) {
                     self.say(&err);
                 }
                 false
@@ -556,13 +572,25 @@ impl Screen {
     /// The tab commands that move between, open, or rename tabs.
     fn tab_move_on(&mut self, index: usize, action: &CommandAction) {
         match action {
-            CommandAction::NewTab(title) => self.open_new_tab_with_title(title.as_deref()),
+            CommandAction::NewTab(title) => {
+                let folder = self.tabs[index].folder();
+                if let Err(err) = self.new_tab_in(folder, title.as_deref()) {
+                    self.say_to(index, &err);
+                }
+            }
+            CommandAction::Title(title) => self.handle_title_on(index, title.as_deref()),
+            CommandAction::Remote(remote) => self.handle_remote_action_on(index, *remote),
+            other => self.tab_cycle_on(other),
+        }
+    }
+
+    /// The tab commands that only move between tabs.
+    fn tab_cycle_on(&mut self, action: &CommandAction) {
+        match action {
             CommandAction::NextTab => self.cycle_tab(1),
             CommandAction::PrevTab => self.cycle_tab(-1),
             CommandAction::SwitchTab(number) => self.switch_tab(*number),
             CommandAction::OpenSessions => self.open_sessions(),
-            CommandAction::Title(title) => self.handle_title_on(index, title.as_deref()),
-            CommandAction::Remote(remote) => self.handle_remote_action_on(index, *remote),
             _ => {}
         }
     }
@@ -592,26 +620,27 @@ impl Screen {
         self.open_new_tab_with_title(None);
     }
 
+    /// `/new`, Ctrl-T and the tab bar's `+ New`: the new session opens in the
+    /// active tab's folder.
     fn open_new_tab_with_title(&mut self, raw_title: Option<&str>) {
-        if let Err(err) = self.new_tab_with_title(raw_title) {
+        let folder = self.tabs[self.active].folder();
+        if let Err(err) = self.new_tab_in(folder, raw_title) {
             self.say(&err);
         }
     }
 
     pub(super) fn new_tab_with_title(&mut self, raw_title: Option<&str>) -> Result<usize, String> {
-        let cleaned = match raw_title {
-            Some(raw) => {
-                Some(onerig_core::session::sanitize_title(raw).map_err(|err| err.to_string())?)
-            }
-            None => None,
-        };
-        let session =
-            match SessionDir::create(&self.base.main_repo, &new_session_id(std::process::id())) {
-                Ok(session) => session,
-                Err(err) => return Err(format!("cannot open a new tab: {err}")),
-            };
-        let mut tab = Tab::new(&self.base, session, false)
-            .map_err(|err| format!("cannot open a new tab: {err}"))?;
+        self.new_tab_in(self.base.launch_folder(), raw_title)
+    }
+
+    /// Opens a new session tab in `folder`; `/project <name>` and `/new` use it.
+    pub(super) fn new_tab_in(
+        &mut self,
+        folder: Folder,
+        raw_title: Option<&str>,
+    ) -> Result<usize, String> {
+        let cleaned = cleaned_title(raw_title)?;
+        let mut tab = self.open_tab_in(folder)?;
         if let Some(title) = cleaned {
             tab.session
                 .write_title(&title)
@@ -619,6 +648,14 @@ impl Screen {
             tab.custom_title = Some(title);
         }
         self.push_tab(Ok(tab), "cannot open a new tab")
+    }
+
+    /// A new session in `folder`, without a title yet.
+    fn open_tab_in(&self, folder: Folder) -> Result<Tab, String> {
+        let session = SessionDir::create(&folder.repo, &new_session_id(std::process::id()))
+            .map_err(|err| format!("cannot open a new tab: {err}"))?;
+        Tab::open_in(&self.base, folder, session, false)
+            .map_err(|err| format!("cannot open a new tab: {err}"))
     }
 
     fn handle_title_on(&mut self, index: usize, raw: Option<&str>) {
@@ -637,18 +674,23 @@ impl Screen {
     }
 
     pub(super) fn open_session(&mut self, id: &str) -> Result<usize, String> {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == id) {
+        self.open_session_in(self.base.launch_folder(), id)
+    }
+
+    /// Opens the session `id` of `folder`, or switches to its open tab.
+    pub(super) fn open_session_in(&mut self, folder: Folder, id: &str) -> Result<usize, String> {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.is(&folder.repo, id)) {
             self.active = index;
             return Ok(index);
         }
-        let session = match SessionDir::open(&self.base.main_repo, id) {
+        let session = match SessionDir::open(&folder.repo, id) {
             Ok(session) => session,
             Err(err) => return Err(format!("cannot open session {id}: {err}")),
         };
         // One lock attempt, by the tab itself: locking, unlocking and locking
         // again races with children other threads fork, which inherit the
         // lock file for a moment.
-        match Tab::new(&self.base, session, true) {
+        match Tab::open_in(&self.base, folder, session, true) {
             Err(err) if matches!(err.downcast_ref(), Some(LockError::Held { .. })) => {
                 Err(format!("session {id} is open in another onerig"))
             }
@@ -749,7 +791,13 @@ impl Screen {
     }
 
     fn open_sessions(&mut self) {
-        self.sessions = Some(SessionPicker::new(list_sessions(&self.base.main_repo)));
+        let folder = self.tabs[self.active].folder();
+        let mut picker = SessionPicker::new(list_sessions(&folder.repo));
+        if folder.repo != self.base.main_repo {
+            picker = picker.with_project(&self.tabs[self.active].project_label());
+        }
+        self.sessions_folder = Some(folder);
+        self.sessions = Some(picker);
     }
 
     fn provider_fetched(&self, provider: ProviderId) -> bool {
@@ -831,10 +879,10 @@ impl Screen {
             .map(|(other, _)| other + 1)
     }
 
-    /// True when a plain folder's only run is in another tab; the message
-    /// names it and the action is dropped.
+    /// True when a plain folder's only run is in another tab of the same
+    /// folder; the message names it and the action is dropped.
     fn folder_in_use(&mut self, index: usize) -> bool {
-        if !self.base.plain_folder {
+        if !self.tabs[index].plain_folder {
             return false;
         }
         match self.other_run_tab(index) {
@@ -850,11 +898,13 @@ impl Screen {
     }
 
     fn other_run_tab(&self, index: usize) -> Option<usize> {
+        let repo = &self.tabs[index].main_repo;
         self.tabs
             .iter()
             .enumerate()
             .find(|(other, tab)| {
                 *other != index
+                    && &tab.main_repo == repo
                     && matches!(tab.chat.main_busy.as_deref(), Some("run" | "resuming run"))
             })
             .map(|(other, _)| other + 1)
@@ -980,8 +1030,9 @@ impl Screen {
             self.say_to(index, &line);
             return;
         }
-        let path = onerig_core::memory::path(&self.base.main_repo);
-        if let Err(error) = onerig_core::memory::ensure(&self.base.main_repo) {
+        let repo = self.tabs[index].main_repo.clone();
+        let path = onerig_core::memory::path(&repo);
+        if let Err(error) = onerig_core::memory::ensure(&repo) {
             self.say_to(index, &format!("cannot create {}: {error}", path.display()));
             return;
         }
@@ -1006,7 +1057,7 @@ impl Screen {
         pending: PendingMemoryEdit,
     ) {
         let PendingMemoryEdit { index, parts } = pending;
-        let path = onerig_core::memory::path(&self.base.main_repo);
+        let path = onerig_core::memory::path(&self.tabs[index].main_repo);
         control.suspend();
         let outcome = super::memory_cmd::run_editor(&parts, &path);
         control.resume();
@@ -1110,14 +1161,31 @@ impl Screen {
             self.tabs[index].chat.push_system(&message);
             return false;
         }
-        let mut sessions: Vec<String> = self.tabs.iter().map(Tab::session_id).collect();
-        let target_id = sessions.remove(index);
-        sessions.push(target_id);
+        let sessions = self.restart_sessions(index);
         self.exit = ChatExit::Update {
             sessions,
             from_remote,
         };
         true
+    }
+
+    /// The sessions the restart reopens, the target last when it is one of
+    /// them. Only the launch folder's tabs: `--session` opens every id there,
+    /// and slice 3 reopens project tabs (a project tab's session stays on disk
+    /// in its folder until then).
+    fn restart_sessions(&self, target: usize) -> Vec<String> {
+        let mut sessions: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| *index != target && tab.main_repo == self.base.main_repo)
+            .map(|(_, tab)| tab.session_id())
+            .collect();
+        let target_tab = &self.tabs[target];
+        if target_tab.main_repo == self.base.main_repo {
+            sessions.push(target_tab.session_id());
+        }
+        sessions
     }
 
     /// Tells the reopened screen how its update went, and shows the phone and
@@ -1155,12 +1223,22 @@ impl Screen {
         // flight, and they see the quit flag before their next request.
     }
 
+    /// A tab's bar label: launch-folder tabs show their title alone, a
+    /// project tab shows `<project>·<title>` (design projects 4.5).
+    fn tab_label(&self, tab: &Tab) -> String {
+        if tab.main_repo == self.base.main_repo {
+            tab.title()
+        } else {
+            format!("{}·{}", tab.project_label(), tab.title())
+        }
+    }
+
     fn view(&self, width: u16) -> (View<'_>, Vec<(Range<u16>, TabTarget)>) {
         let labels: Vec<TabLabel> = self
             .tabs
             .iter()
             .map(|tab| TabLabel {
-                title: tab.title(),
+                title: self.tab_label(tab),
                 working: tab.works(),
             })
             .collect();
@@ -1368,6 +1446,88 @@ mod tests {
         );
     }
 
+    /// A fake `cargo install` root, so `request_update` passes its check.
+    fn installed_exe(case: &mut crate::chat::test_support::Fixture) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("onerig");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            root.path().join(".crates2.json"),
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+        case.base.exe = exe;
+        root
+    }
+
+    /// A project tab in a folder of its own, beside the launch-folder tabs.
+    fn screen_with_a_project_tab(
+        case: &crate::chat::test_support::Fixture,
+    ) -> (Screen, tempfile::TempDir) {
+        let elsewhere_tmp = tempfile::tempdir().unwrap();
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
+        let folder = Folder {
+            repo: elsewhere.clone(),
+            plain_folder: false,
+            project: Some("other".into()),
+        };
+        let project_tab = Tab::open_in(
+            &case.base,
+            folder,
+            SessionDir::create(&elsewhere, "project1").unwrap(),
+            false,
+        )
+        .unwrap();
+        let mut tabs = open(case, &["s1", "s2"]);
+        tabs.push(project_tab);
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        screen.active = 0;
+        (screen, elsewhere_tmp)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn update_reopens_only_the_launch_folders_tabs() {
+        let mut case = fixture(vec![]);
+        let _root = installed_exe(&mut case);
+        let (mut screen, elsewhere_tmp) = screen_with_a_project_tab(&case);
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
+
+        assert!(screen.request_update(0, false));
+
+        assert_eq!(
+            screen.exit,
+            ChatExit::Update {
+                sessions: vec!["s2".into(), "s1".into()],
+                from_remote: false,
+            }
+        );
+        assert!(
+            elsewhere.join(".onerig/sessions/project1").exists(),
+            "the project tab's session stays in its folder"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn update_from_a_project_tab_keeps_the_launch_tabs() {
+        let mut case = fixture(vec![]);
+        let _root = installed_exe(&mut case);
+        let (mut screen, _elsewhere) = screen_with_a_project_tab(&case);
+
+        assert!(screen.request_update(2, false));
+
+        assert_eq!(
+            screen.exit,
+            ChatExit::Update {
+                sessions: vec!["s1".into(), "s2".into()],
+                from_remote: false,
+            }
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn the_screens_own_update_tells_a_paired_phone_before_it_closes() {
@@ -1561,7 +1721,8 @@ mod tests {
         let case = fixture(vec![]);
         let mut base = case.base.clone();
         base.plain_folder = true;
-        let mut screen = Screen::new(base, open(&case, &["s1", "s2"]));
+        let tabs = open_from(&base, &["s1", "s2"]);
+        let mut screen = Screen::new(base, tabs);
         screen.active = 0;
         screen.tabs[0].chat.waiting_plan = Some(proposal());
         screen.tabs[1].chat.main_busy = Some("run".into());
@@ -1577,6 +1738,92 @@ mod tests {
                 .unwrap()
                 .contains("the folder is in use by tab 2's run")
         );
+    }
+
+    #[test]
+    fn a_plain_folder_only_blocks_plain_tabs_in_the_same_folder() {
+        let case = fixture(vec![]);
+        let mut base = case.base.clone();
+        base.plain_folder = true;
+        let launch_folder = base.launch_folder();
+        let first = Tab::open_in(
+            &base,
+            launch_folder.clone(),
+            SessionDir::create(&base.main_repo, "s1").unwrap(),
+            false,
+        )
+        .unwrap();
+        let elsewhere_tmp = tempfile::tempdir().unwrap();
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
+        let elsewhere_folder = Folder {
+            repo: elsewhere.clone(),
+            plain_folder: true,
+            project: None,
+        };
+        let second = Tab::open_in(
+            &base,
+            elsewhere_folder,
+            SessionDir::create(&elsewhere, "s2").unwrap(),
+            false,
+        )
+        .unwrap();
+        let third = Tab::open_in(
+            &base,
+            launch_folder,
+            SessionDir::create(&base.main_repo, "s3").unwrap(),
+            false,
+        )
+        .unwrap();
+        let mut screen = Screen::new(base, vec![first, second, third]);
+        screen.active = 0;
+        screen.tabs[1].chat.main_busy = Some("run".into());
+
+        assert!(
+            !screen.folder_in_use(0),
+            "a run in another folder must not block this one"
+        );
+
+        screen.tabs[1].chat.main_busy = None;
+        screen.tabs[0].chat.waiting_plan = Some(proposal());
+        screen.tabs[2].chat.main_busy = Some("run".into());
+
+        screen.handle_action(CommandAction::Go).unwrap();
+
+        assert!(screen.tabs[0].chat.waiting_plan.is_some());
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .last()
+                .unwrap()
+                .contains("the folder is in use by tab 3's run")
+        );
+    }
+
+    #[test]
+    fn a_project_tab_label_names_its_project() {
+        let case = fixture(vec![]);
+        let elsewhere_tmp = tempfile::tempdir().unwrap();
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
+        let folder = Folder {
+            repo: elsewhere.clone(),
+            plain_folder: false,
+            project: Some("other".into()),
+        };
+        let mut launch = open(&case, &["s1"]).remove(0);
+        launch.custom_title = Some("work".into());
+        let mut project = Tab::open_in(
+            &case.base,
+            folder,
+            SessionDir::create(&elsewhere, "s2").unwrap(),
+            false,
+        )
+        .unwrap();
+        project.custom_title = Some("fix login".into());
+        let screen = Screen::new(case.base.clone(), vec![launch, project]);
+
+        assert_eq!(screen.tab_label(&screen.tabs[0]), "work");
+        assert_eq!(screen.tab_label(&screen.tabs[1]), "other·fix login");
     }
 
     #[test]

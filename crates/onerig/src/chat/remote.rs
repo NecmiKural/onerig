@@ -18,7 +18,7 @@ use super::render::RemoteBadge;
 use super::sessions::{SessionEntry, SessionResolve, list_recent_sessions, resolve_session_target};
 use super::state::RemoteAction;
 use super::tabs::Screen;
-use super::{OutboundTap, Tab, config_cmd, now_ms};
+use super::{OutboundTap, Tab, config_cmd, folder_name, now_ms};
 use crate::remote::pairing::{PairResult, Pairing};
 use crate::remote::telegram::{
     RealClock, STATE_POLLING, STATE_RETRYING, UreqBot, run_poller, run_sender,
@@ -253,14 +253,6 @@ fn made_topic_line(number: usize, what: &str, link: Option<String>) -> String {
 /// The answer for a tab the bot could not give a topic (design 11.4).
 fn no_topic_line(number: usize, what: &str) -> String {
     format!("tab {number}: {what}, without a topic; /tab {number} reaches it outside topics")
-}
-
-/// The last component of a folder's path, for a message naming a folder.
-fn folder_name(path: &Path) -> String {
-    match path.file_name() {
-        Some(name) => name.to_string_lossy().into_owned(),
-        None => path.display().to_string(),
-    }
 }
 
 impl Screen {

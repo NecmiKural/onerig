@@ -94,6 +94,27 @@ enum BgEvent {
     LeadTurnPanicked(String),
 }
 
+/// Where a tab works (design projects 4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    /// As `ensure_session_repo` resolved it: a main checkout or a plain folder.
+    pub repo: PathBuf,
+    pub plain_folder: bool,
+    /// The registered project name the tab was opened under.
+    pub project: Option<String>,
+}
+
+impl Folder {
+    /// A folder with the registered project name it was opened under.
+    fn new(repo: &Path, plain_folder: bool, project: Option<&str>) -> Folder {
+        Folder {
+            repo: repo.to_path_buf(),
+            plain_folder,
+            project: project.map(str::to_string),
+        }
+    }
+}
+
 /// What every tab is built from: the configuration and its path, the folder
 /// the sessions live in, the root halt (signals set its quit flag), and the
 /// binary `/update` installs.
@@ -108,8 +129,22 @@ struct TabBase {
     stop: Halt,
     exe: PathBuf,
     plain_folder: bool,
+    /// The launch folder's registered project name, looked up when the screen
+    /// opens.
+    launch_project: Option<String>,
     allow_fake: bool,
     installed_harnesses: Vec<HarnessKind>,
+}
+
+impl TabBase {
+    /// The folder the screen was started in.
+    fn launch_folder(&self) -> Folder {
+        Folder::new(
+            &self.main_repo,
+            self.plain_folder,
+            self.launch_project.as_deref(),
+        )
+    }
 }
 
 pub fn run(ctx: ChatContext) -> anyhow::Result<ChatExit> {
@@ -126,6 +161,9 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
             .values()
             .any(|lane| lane.harness == HarnessKind::Fake);
     let installed_harnesses = detect_installed_harnesses();
+    let launch_project = onerig_core::projects::Projects::load(&ctx.projects_path)
+        .ok()
+        .and_then(|projects| projects.name_of(&ctx.main_repo).map(str::to_string));
     let base = TabBase {
         config: ctx.config,
         config_path: ctx.config_path,
@@ -136,6 +174,7 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         stop: ctx.stop,
         exe: ctx.exe,
         plain_folder: ctx.plain_folder,
+        launch_project,
         allow_fake,
         installed_harnesses,
     };
@@ -228,6 +267,11 @@ struct Tab {
     _lock: Lock,
     /// The folder is not a git repository.
     plain_folder: bool,
+    /// The registered project name this tab was opened under.
+    project: Option<String>,
+    /// The launch folder, which keys the screen's project-configuration
+    /// approval.
+    launch_repo: PathBuf,
     session_models: Option<SessionModels>,
     transcript: Vec<TranscriptRecord>,
     raw_seq: u64,
@@ -276,43 +320,70 @@ fn load_valid_session_models(
     Ok(Some(models))
 }
 
+/// The session's models, with the warning when its `models.toml` is not
+/// trusted.
+fn load_session_models(
+    base: &TabBase,
+    session: &SessionDir,
+) -> (Option<SessionModels>, Option<String>) {
+    match load_valid_session_models(base, session) {
+        Ok(models) => (models, None),
+        Err(err) => (None, Some(err)),
+    }
+}
+
+/// The lanes for a tab: the session's `models.toml` applied over the base
+/// configuration, else the base configuration. A session file whose lanes
+/// cannot be built is dropped with a warning.
+fn session_lanes(
+    base: &TabBase,
+    folder: &Folder,
+    main_halt: &Halt,
+    session_models: &mut Option<SessionModels>,
+    session_warning: &mut Option<String>,
+) -> anyhow::Result<(Config, Lanes)> {
+    let Some(models) = session_models.as_ref() else {
+        let runner = Lanes::build(&base.config, main_halt, &folder.repo, &base.data_home)?;
+        return Ok((base.config.clone(), runner));
+    };
+    let candidate = config::apply_session_models(&base.config, models);
+    match Lanes::build(&candidate, main_halt, &folder.repo, &base.data_home) {
+        Ok(runner) => Ok((candidate, runner)),
+        Err(err) => {
+            *session_models = None;
+            *session_warning = Some(format!(
+                "ignoring session models.toml (cannot build lanes): {err}"
+            ));
+            let runner = Lanes::build(&base.config, main_halt, &folder.repo, &base.data_home)?;
+            Ok((base.config.clone(), runner))
+        }
+    }
+}
+
 impl Tab {
     fn new(base: &TabBase, session: SessionDir, resume: bool) -> anyhow::Result<Tab> {
+        Tab::open_in(base, base.launch_folder(), session, resume)
+    }
+
+    /// Opens `session` in `folder`; the tab keeps the launch folder only for
+    /// the configuration approval.
+    fn open_in(
+        base: &TabBase,
+        folder: Folder,
+        session: SessionDir,
+        resume: bool,
+    ) -> anyhow::Result<Tab> {
         let lock = session.lock()?;
         let main_halt = base.stop.with_shared_quit();
         let (tx, rx) = mpsc::channel();
-        let (mut session_models, mut session_warning) =
-            match load_valid_session_models(base, &session) {
-                Ok(models) => (models, None),
-                Err(err) => (None, Some(err)),
-            };
-        let (effective_config, runner) = match &session_models {
-            Some(models) => {
-                let candidate = config::apply_session_models(&base.config, models);
-                match Lanes::build(&candidate, &main_halt, &base.main_repo, &base.data_home) {
-                    Ok(runner) => (candidate, runner),
-                    Err(err) => {
-                        session_models = None;
-                        session_warning = Some(format!(
-                            "ignoring session models.toml (cannot build lanes): {err}"
-                        ));
-                        (
-                            base.config.clone(),
-                            Lanes::build(
-                                &base.config,
-                                &main_halt,
-                                &base.main_repo,
-                                &base.data_home,
-                            )?,
-                        )
-                    }
-                }
-            }
-            None => (
-                base.config.clone(),
-                Lanes::build(&base.config, &main_halt, &base.main_repo, &base.data_home)?,
-            ),
-        };
+        let (mut session_models, mut session_warning) = load_session_models(base, &session);
+        let (effective_config, runner) = session_lanes(
+            base,
+            &folder,
+            &main_halt,
+            &mut session_models,
+            &mut session_warning,
+        )?;
         let guard_warning = runner.guard_warning().map(str::to_string);
         let raw_seq = session.next_raw_log_seq();
         let session_usage = session.read_usage()?;
@@ -323,12 +394,14 @@ impl Tab {
             chat,
             config: effective_config,
             config_path: base.config_path.clone(),
-            main_repo: base.main_repo.clone(),
+            main_repo: folder.repo,
             data_home: base.data_home.clone(),
             main_halt,
             session,
             _lock: lock,
-            plain_folder: base.plain_folder,
+            plain_folder: folder.plain_folder,
+            project: folder.project,
+            launch_repo: base.main_repo.clone(),
             session_models,
             transcript: Vec::new(),
             raw_seq,
@@ -350,24 +423,32 @@ impl Tab {
             lead_notice: false,
         };
         tab.chat.session_usage = session_usage;
-        tab.chat
-            .refresh_quota(&tab.config, &tab.data_home, now_ms());
-        if resume {
-            tab.replay_session()?;
-        }
-        if let Some(warning) = session_warning {
-            tab.chat.push_system(&warning);
-        }
-        if let Some(warning) = vendor_terms_warning(&tab.config) {
-            tab.chat.push_system(&warning);
-        }
-        if let Some(warning) = crate::lanes::cost_warning(&tab.config, &tab.data_home) {
-            tab.chat.push_system(&warning);
-        }
-        if let Some(warning) = guard_warning {
-            tab.chat.push_system(&warning);
-        }
+        tab.finish_open(resume, session_warning, guard_warning)?;
         Ok(tab)
+    }
+
+    /// The start-up lines every tab gets: quota, a replay, and the warnings.
+    fn finish_open(
+        &mut self,
+        resume: bool,
+        session_warning: Option<String>,
+        guard_warning: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.chat
+            .refresh_quota(&self.config, &self.data_home, now_ms());
+        if resume {
+            self.replay_session()?;
+        }
+        let warnings = [
+            session_warning,
+            vendor_terms_warning(&self.config),
+            crate::lanes::cost_warning(&self.config, &self.data_home),
+            guard_warning,
+        ];
+        for warning in warnings.into_iter().flatten() {
+            self.chat.push_system(&warning);
+        }
+        Ok(())
     }
 
     fn replay_session(&mut self) -> anyhow::Result<()> {
@@ -664,7 +745,7 @@ impl Tab {
         }
         if self.is_project_config() {
             let approved = std::fs::read(&self.config_path).and_then(|bytes| {
-                onerig_core::project_config::approve(&self.data_home, &self.main_repo, &bytes)
+                onerig_core::project_config::approve(&self.data_home, &self.launch_repo, &bytes)
             });
             if let Err(err) = approved {
                 self.chat.push_system(&format!(
@@ -757,7 +838,7 @@ impl Tab {
     }
 
     fn is_project_config(&self) -> bool {
-        self.config_path == onerig_core::project_config::local_path(&self.main_repo)
+        self.config_path == onerig_core::project_config::local_path(&self.launch_repo)
     }
 
     /// Takes a configuration this tab wrote: no file write, just this tab's
@@ -1160,6 +1241,23 @@ impl Tab {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     }
 
+    /// Where this tab works, and the project it was opened under.
+    fn folder(&self) -> Folder {
+        Folder::new(&self.main_repo, self.plain_folder, self.project.as_deref())
+    }
+
+    /// Whether this tab is the session `id` in `repo` (design projects 4.4).
+    fn is(&self, repo: &Path, id: &str) -> bool {
+        self.main_repo == repo && self.session_id() == id
+    }
+
+    /// The name a tab bar label shows for this tab's folder.
+    fn project_label(&self) -> String {
+        self.project
+            .clone()
+            .unwrap_or_else(|| folder_name(&self.main_repo))
+    }
+
     /// Plans a raw session in this tab's latest run (or in the repository),
     /// with the run or folder lock already held.
     fn prepare_raw(&self, lane: Option<&str>, copass: bool) -> Result<crate::raw::RawRun, String> {
@@ -1287,6 +1385,14 @@ pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {
     Ok((main, is_git))
 }
 
+/// The last component of a folder's path, for a message naming a folder.
+pub(super) fn folder_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    }
+}
+
 fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
     let mut text = String::new();
     if !answer.trim().is_empty() {
@@ -1370,6 +1476,7 @@ pub(super) mod test_support {
             stop: Halt::new(),
             exe: PathBuf::from("/nonexistent/onerig"),
             plain_folder: false,
+            launch_project: None,
             allow_fake: true,
             installed_harnesses: Vec::new(),
         };
@@ -1882,7 +1989,7 @@ mod tests {
     #[test]
     fn saving_a_project_local_config_records_it_as_approved() {
         let mut h = make_harness(vec![], false, "s4");
-        let local = onerig_core::project_config::local_path(&h.tab.main_repo);
+        let local = onerig_core::project_config::local_path(&h.tab.launch_repo);
         h.tab.config_path = local.clone();
         let mut updated = h.tab.config.clone();
         updated.run.max_attempts = 5;
@@ -1894,7 +2001,7 @@ mod tests {
         let bytes = std::fs::read(&local).unwrap();
         assert!(onerig_core::project_config::is_approved(
             &h.tab.data_home,
-            &h.tab.main_repo,
+            &h.tab.launch_repo,
             &bytes
         ));
     }

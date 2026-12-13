@@ -183,6 +183,9 @@ fn id_stamp(id: &str) -> Option<String> {
 pub struct SessionPicker {
     entries: Vec<SessionEntry>,
     selected: usize,
+    /// The project the listed folder belongs to, when it is not the launch
+    /// folder.
+    project: Option<String>,
 }
 
 impl SessionPicker {
@@ -190,7 +193,14 @@ impl SessionPicker {
         SessionPicker {
             entries,
             selected: 0,
+            project: None,
         }
+    }
+
+    /// Names the project the listed folder is registered as.
+    pub fn with_project(mut self, label: &str) -> SessionPicker {
+        self.project = Some(label.to_string());
+        self
     }
 
     pub fn view(&self) -> PickerView {
@@ -209,8 +219,12 @@ impl SessionPicker {
                 })
                 .collect()
         };
+        let title = match &self.project {
+            Some(label) => format!(" Sessions · {label} "),
+            None => " Sessions ".to_string(),
+        };
         PickerView {
-            title: " Sessions ".to_string(),
+            title,
             lines,
             footer: "Enter open · Esc close".to_string(),
         }
