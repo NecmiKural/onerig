@@ -23,6 +23,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use onerig_core::config::{self, Config, ConfigError};
 use onerig_core::halt::Halt;
+use onerig_core::projects::Projects;
 use onerig_core::run::{self, Exit, Finished};
 use onerig_core::session::SessionDir;
 use onerig_core::store::LogRecord;
@@ -372,12 +373,12 @@ fn run_chat(
         update_result,
     } = launch;
     let (main_repo, is_git) = chat::ensure_session_repo(cwd)?;
-    let sessions = open_chat_session(&main_repo, &reopen)?;
+    let global_config = default_config_path()?;
+    let projects_path = onerig_core::projects::path(&global_config);
+    let opened = open_chat_session(&main_repo, is_git, &projects_path, &reopen)?;
     ensure_interactive_terminal()?;
     let resume = reopen.is_resume();
-    let global_config = default_config_path()?;
     let remote_path = remote::remote_path(&global_config);
-    let projects_path = onerig_core::projects::path(&global_config);
     let exit = chat::run(chat::ChatContext {
         config,
         config_path,
@@ -388,7 +389,8 @@ fn run_chat(
         stop,
         exe: exe.clone(),
         plain_folder: !is_git,
-        sessions,
+        sessions: opened.sessions,
+        start_notes: opened.notes,
         resume,
         update_result,
     })?;
@@ -417,12 +419,39 @@ fn ensure_interactive_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_chat_session(main_repo: &Path, reopen: &Reopen) -> anyhow::Result<Vec<SessionDir>> {
+/// The sessions the screen opens as tabs, and the notes a failed reopen left
+/// for it.
+struct OpenedSessions {
+    /// One per tab, the last one active; never empty.
+    sessions: Vec<(chat::Folder, SessionDir)>,
+    /// Said on the active tab once the screen is built.
+    notes: Vec<String>,
+}
+
+fn open_chat_session(
+    main_repo: &Path,
+    is_git: bool,
+    projects_path: &Path,
+    reopen: &Reopen,
+) -> anyhow::Result<OpenedSessions> {
+    let projects = load_projects(projects_path);
+    let launch = chat::Folder::new(main_repo, !is_git, projects.name_of(main_repo));
     match reopen {
-        Reopen::New => Ok(vec![new_session(main_repo)?]),
-        Reopen::Latest => Ok(vec![latest_session(main_repo)?]),
-        Reopen::Ids(ids) => opened_sessions(main_repo, ids),
+        Reopen::New => Ok(OpenedSessions {
+            sessions: vec![(launch, new_session(main_repo)?)],
+            notes: Vec::new(),
+        }),
+        Reopen::Latest => Ok(OpenedSessions {
+            sessions: vec![(launch, latest_session(main_repo)?)],
+            notes: Vec::new(),
+        }),
+        Reopen::Ids(values) => reopened_sessions(values, &launch, &projects),
     }
+}
+
+/// A missing or broken `projects.toml` means no names, never a failed start.
+fn load_projects(path: &Path) -> Projects {
+    Projects::load(path).unwrap_or_default()
 }
 
 fn new_session(main_repo: &Path) -> anyhow::Result<SessionDir> {
@@ -436,14 +465,78 @@ fn latest_session(main_repo: &Path) -> anyhow::Result<SessionDir> {
     Ok(SessionDir::open(main_repo, &id)?)
 }
 
-/// Every id `--session` gave, in order; the last one opens as the active tab.
-fn opened_sessions(main_repo: &Path, ids: &[String]) -> anyhow::Result<Vec<SessionDir>> {
-    if ids.is_empty() {
+/// A `--session` value split on its first `@`: the id, and the folder after it
+/// when the value names one. A session id never contains `@`.
+fn split_session_value(value: &str) -> (&str, Option<&Path>) {
+    match value.split_once('@') {
+        Some((id, folder)) => (id, Some(Path::new(folder))),
+        None => (value, None),
+    }
+}
+
+/// Every `--session` value reopens its own tab, in order; the last one is the
+/// active tab. A value that cannot be opened is skipped with a note, and when
+/// every value fails one new launch-folder session opens so the screen still
+/// starts (design projects 7).
+fn reopened_sessions(
+    values: &[String],
+    launch: &chat::Folder,
+    projects: &Projects,
+) -> anyhow::Result<OpenedSessions> {
+    if values.is_empty() {
         bail!("--session needs a session id");
     }
-    ids.iter()
-        .map(|id| Ok(SessionDir::open(main_repo, id)?))
-        .collect()
+    let (mut sessions, notes) = reopen_each(values, launch, projects);
+    if sessions.is_empty() {
+        sessions.push((launch.clone(), new_session(&launch.repo)?));
+    }
+    Ok(OpenedSessions { sessions, notes })
+}
+
+fn reopen_each(
+    values: &[String],
+    launch: &chat::Folder,
+    projects: &Projects,
+) -> (Vec<(chat::Folder, SessionDir)>, Vec<String>) {
+    let mut sessions = Vec::new();
+    let mut notes = Vec::new();
+    for value in values {
+        match reopen_value(value, launch, projects) {
+            Ok(opened) => sessions.push(opened),
+            Err(error) => notes.push(reopen_note(value, &error)),
+        }
+    }
+    (sessions, notes)
+}
+
+/// One value as a tab: a plain id opens in the launch folder, `<id>@<folder>`
+/// in that folder, under the name `projects.toml` gives it.
+fn reopen_value(
+    value: &str,
+    launch: &chat::Folder,
+    projects: &Projects,
+) -> Result<(chat::Folder, SessionDir), String> {
+    let (id, folder) = split_session_value(value);
+    let Some(folder) = folder else {
+        let session = SessionDir::open(&launch.repo, id).map_err(|error| error.to_string())?;
+        return Ok((launch.clone(), session));
+    };
+    let (repo, is_git) = chat::ensure_session_repo(folder).map_err(|error| error.to_string())?;
+    let session = SessionDir::open(&repo, id).map_err(|error| error.to_string())?;
+    let opened = chat::Folder::new(&repo, !is_git, projects.name_of(&repo));
+    Ok((opened, session))
+}
+
+/// The line a value that could not be reopened leaves on the screen.
+fn reopen_note(value: &str, error: &str) -> String {
+    let (id, folder) = split_session_value(value);
+    match folder {
+        Some(folder) => format!(
+            "cannot reopen session {id} in {}: {error}",
+            folder.display()
+        ),
+        None => format!("cannot reopen session {id}: {error}"),
+    }
 }
 
 fn run_doctor(config: &Config, runner: &mut lanes::Lanes, data: &Path, stop: &Halt) -> ExitCode {
@@ -1265,9 +1358,19 @@ model = "deepseek-flash"
         SessionDir::create(dir.path(), "s1").unwrap();
         SessionDir::create(dir.path(), "s2").unwrap();
 
-        let sessions = open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into()])).unwrap();
+        let opened = open_chat_session(
+            dir.path(),
+            false,
+            &dir.path().join("projects.toml"),
+            &Reopen::Ids(vec!["s1".into()]),
+        )
+        .unwrap();
 
-        assert_eq!(sessions[0].path().file_name().unwrap(), "s1");
+        assert_eq!(opened.sessions[0].1.path().file_name().unwrap(), "s1");
+        assert!(
+            opened.sessions[0].0.plain_folder,
+            "a folder with no git repository"
+        );
     }
 
     #[test]
@@ -1276,12 +1379,18 @@ model = "deepseek-flash"
         SessionDir::create(dir.path(), "s1").unwrap();
         SessionDir::create(dir.path(), "s2").unwrap();
 
-        let sessions =
-            open_chat_session(dir.path(), &Reopen::Ids(vec!["s1".into(), "s2".into()])).unwrap();
+        let opened = open_chat_session(
+            dir.path(),
+            false,
+            &dir.path().join("projects.toml"),
+            &Reopen::Ids(vec!["s1".into(), "s2".into()]),
+        )
+        .unwrap();
 
-        let names: Vec<String> = sessions
+        let names: Vec<String> = opened
+            .sessions
             .iter()
-            .map(|session| {
+            .map(|(_, session)| {
                 session
                     .path()
                     .file_name()
@@ -1291,6 +1400,117 @@ model = "deepseek-flash"
             })
             .collect();
         assert_eq!(names, ["s1", "s2"]);
+    }
+
+    /// The sessions the command line's `--session` values reopen, for tests
+    /// that start in a plain folder.
+    fn opened_from(launch: &Path, projects_path: &Path, values: &[&str]) -> OpenedSessions {
+        let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        open_chat_session(launch, false, projects_path, &Reopen::Ids(values)).unwrap()
+    }
+
+    #[test]
+    fn a_plain_id_and_an_id_with_a_folder_both_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let second_tmp = tempfile::tempdir().unwrap();
+        let launch = onerig_core::worktree::canonical(dir.path()).unwrap();
+        let second = onerig_core::worktree::canonical(second_tmp.path()).unwrap();
+        SessionDir::create(&launch, "s1").unwrap();
+        SessionDir::create(&second, "p1").unwrap();
+        let with_folder = format!("p1@{}", second.display());
+
+        let opened = opened_from(
+            &launch,
+            &dir.path().join("projects.toml"),
+            &["s1", &with_folder],
+        );
+
+        assert_eq!(opened.sessions.len(), 2);
+        assert_eq!(opened.sessions[0].0.repo, launch);
+        assert_eq!(opened.sessions[0].1.path().file_name().unwrap(), "s1");
+        assert_eq!(opened.sessions[1].0.repo, second);
+        assert!(
+            opened.sessions[1].0.plain_folder,
+            "the second folder is no repository"
+        );
+        assert_eq!(opened.sessions[1].1.path().file_name().unwrap(), "p1");
+        assert!(opened.notes.is_empty(), "{:?}", opened.notes);
+    }
+
+    #[test]
+    fn a_registered_folder_reopens_with_its_project_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let second_tmp = tempfile::tempdir().unwrap();
+        let launch = onerig_core::worktree::canonical(dir.path()).unwrap();
+        let second = onerig_core::worktree::canonical(second_tmp.path()).unwrap();
+        SessionDir::create(&second, "p1").unwrap();
+        let projects_path = dir.path().join("projects.toml");
+        let mut projects = Projects::default();
+        projects.add("other", second.clone()).unwrap();
+        projects.save(&projects_path).unwrap();
+        let with_folder = format!("p1@{}", second.display());
+
+        let opened = opened_from(&launch, &projects_path, &[&with_folder]);
+
+        assert_eq!(opened.sessions.len(), 1);
+        assert_eq!(opened.sessions[0].0.project.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_missing_folder_is_skipped_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = onerig_core::worktree::canonical(dir.path()).unwrap();
+        SessionDir::create(&launch, "s1").unwrap();
+        let missing = dir.path().join("missing");
+        let with_folder = format!("p1@{}", missing.display());
+
+        let opened = opened_from(
+            &launch,
+            &dir.path().join("projects.toml"),
+            &["s1", &with_folder],
+        );
+
+        assert_eq!(opened.sessions.len(), 1);
+        assert_eq!(opened.sessions[0].1.path().file_name().unwrap(), "s1");
+        assert_eq!(opened.notes.len(), 1);
+        let note = &opened.notes[0];
+        assert!(note.starts_with("cannot reopen session p1 in "), "{note:?}");
+        assert!(note.contains(&missing.display().to_string()), "{note:?}");
+    }
+
+    #[test]
+    fn when_every_value_fails_a_new_launch_session_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = onerig_core::worktree::canonical(dir.path()).unwrap();
+
+        let opened = opened_from(&launch, &dir.path().join("projects.toml"), &["nope"]);
+
+        assert_eq!(opened.sessions.len(), 1);
+        assert_eq!(opened.sessions[0].0.repo, launch);
+        let id = opened.sessions[0]
+            .1
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(id, "nope");
+        assert_eq!(opened.notes.len(), 1);
+        let note = &opened.notes[0];
+        assert!(note.starts_with("cannot reopen session nope: "), "{note:?}");
+    }
+
+    #[test]
+    fn the_first_at_splits_the_value() {
+        assert_eq!(split_session_value("id"), ("id", None));
+        assert_eq!(
+            split_session_value("id@/a/b"),
+            ("id", Some(Path::new("/a/b")))
+        );
+        assert_eq!(
+            split_session_value("id@/a@b"),
+            ("id", Some(Path::new("/a@b")))
+        );
     }
 
     #[test]

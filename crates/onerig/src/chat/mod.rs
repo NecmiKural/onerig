@@ -62,7 +62,10 @@ pub struct ChatContext {
     /// The folder is not a git repository, so a run locks it while it works.
     pub plain_folder: bool,
     /// One session per tab, the last one active; never empty.
-    pub sessions: Vec<SessionDir>,
+    pub sessions: Vec<(Folder, SessionDir)>,
+    /// What the command line could not reopen, said on the active tab once the
+    /// screen is built (design projects 7).
+    pub start_notes: Vec<String>,
     pub resume: bool,
     /// The line `update::result_line` gave when an update restarted onerig.
     pub update_result: Option<String>,
@@ -106,7 +109,7 @@ pub struct Folder {
 
 impl Folder {
     /// A folder with the registered project name it was opened under.
-    fn new(repo: &Path, plain_folder: bool, project: Option<&str>) -> Folder {
+    pub(crate) fn new(repo: &Path, plain_folder: bool, project: Option<&str>) -> Folder {
         Folder {
             repo: repo.to_path_buf(),
             plain_folder,
@@ -180,6 +183,9 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
     };
     let tabs = open_tabs(&base, ctx.sessions, ctx.resume)?;
     let mut screen = Screen::new(base, tabs);
+    for note in &ctx.start_notes {
+        screen.say(note);
+    }
     screen.update_result = ctx.update_result;
     Ok(screen)
 }
@@ -200,10 +206,15 @@ fn harness_candidates() -> Vec<HarnessKind> {
         .collect()
 }
 
-fn open_tabs(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> anyhow::Result<Vec<Tab>> {
+/// One tab per session, each in the folder it was opened under.
+fn open_tabs(
+    base: &TabBase,
+    sessions: Vec<(Folder, SessionDir)>,
+    resume: bool,
+) -> anyhow::Result<Vec<Tab>> {
     sessions
         .into_iter()
-        .map(|session| Tab::new(base, session, resume))
+        .map(|(folder, session)| Tab::open_in(base, folder, session, resume))
         .collect()
 }
 
@@ -361,6 +372,9 @@ fn session_lanes(
 }
 
 impl Tab {
+    /// A launch-folder tab: how the tests build the tabs they do not open
+    /// through `open_screen`.
+    #[cfg(test)]
     fn new(base: &TabBase, session: SessionDir, resume: bool) -> anyhow::Result<Tab> {
         Tab::open_in(base, base.launch_folder(), session, resume)
     }
@@ -1526,6 +1540,50 @@ mod tests {
             ]
         );
         assert!(!harness_candidates().contains(&HarnessKind::Hermes));
+    }
+
+    /// The context `open_screen` takes, with one launch-folder tab per
+    /// session and the notes a failed restart left for it.
+    fn context_with_notes(
+        base: &TabBase,
+        sessions: Vec<(Folder, SessionDir)>,
+        start_notes: Vec<String>,
+    ) -> ChatContext {
+        ChatContext {
+            config: base.config.clone(),
+            config_path: base.config_path.clone(),
+            remote_path: base.remote_path.clone(),
+            projects_path: base.projects_path.clone(),
+            main_repo: base.main_repo.clone(),
+            data_home: base.data_home.clone(),
+            stop: base.stop.clone(),
+            exe: base.exe.clone(),
+            plain_folder: false,
+            sessions,
+            resume: false,
+            start_notes,
+            update_result: None,
+        }
+    }
+
+    #[test]
+    fn start_notes_are_said_on_the_active_tab() {
+        let case = fixture(vec![]);
+        let launch = case.base.launch_folder();
+        let s1 = SessionDir::create(&case.base.main_repo, "s1").unwrap();
+        let s2 = SessionDir::create(&case.base.main_repo, "s2").unwrap();
+        let note = "cannot reopen session gone: there is no such session";
+
+        let screen = open_screen(context_with_notes(
+            &case.base,
+            vec![(launch.clone(), s1), (launch, s2)],
+            vec![note.to_string()],
+        ))
+        .unwrap();
+
+        assert_eq!(screen.active, 1);
+        let lines = &screen.tabs[screen.active].chat.lines;
+        assert!(lines.iter().any(|line| line.contains(note)), "{lines:?}");
     }
 
     /// A planner script step that only answers, with no proposal.

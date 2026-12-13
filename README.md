@@ -294,7 +294,7 @@ Inside interactive chat:
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
-  of this project in a tab.
+  of the current tab's folder in a tab (see Projects below).
 - The tab bar at the top takes the mouse: click a tab to switch to it, its
   `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
@@ -316,6 +316,37 @@ Inside interactive chat:
   hand-over, built from the last worker's session log.
 - `/stop` (or `Ctrl-C`) stops the current action; `/quit` (or `Ctrl-D`) exits
   every tab.
+
+### Projects
+
+Register a repository once under a short name, then open sessions in it from
+any onerig screen, whichever folder you started onerig in:
+
+```text
+/project                          list the projects; the current tab's is marked
+/project add pms ~/work/pms       register a folder (a folder inside a repository
+                                  registers the repository's top folder)
+/project add pms                  register the current tab's folder
+/project pms [<title>]            open a new tab working in pms's folder
+/project rename pms pms_backend
+/project remove pms_backend       forget the name; its sessions stay in its folder
+```
+
+A project tab's planner, lead and workers work in the project's folder and its
+worktrees, with this screen's configuration. `/new` from a project tab opens
+another tab in the same project, `/sessions` there lists that project's
+sessions, the tab bar shows `<project>·<title>`, and `/update` reopens project
+tabs in their folders. Names ignore case (`/project PMS` finds `pms`). The list
+is `projects.toml` beside the global `config.toml`: the commands write it, and
+you can edit it by hand:
+
+```toml
+[projects]
+pms = "/Users/me/work/pms"
+```
+
+To open a new tab in the folder you started onerig in from a project tab,
+register that folder too.
 
 In a terminal, `run` and `resume` show a live screen with the tasks, the lanes
 and the activity; `q` stops the run so that `resume` can continue it later.

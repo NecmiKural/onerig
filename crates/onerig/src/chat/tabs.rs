@@ -1169,23 +1169,29 @@ impl Screen {
         true
     }
 
-    /// The sessions the restart reopens, the target last when it is one of
-    /// them. Only the launch folder's tabs: `--session` opens every id there,
-    /// and slice 3 reopens project tabs (a project tab's session stays on disk
-    /// in its folder until then).
+    /// The sessions the restart reopens, the target last, so after a restart
+    /// the phone's target is the active tab. A launch-folder tab goes as its id
+    /// alone; any other tab as `<id>@<main_repo>` (design projects 7).
     fn restart_sessions(&self, target: usize) -> Vec<String> {
         let mut sessions: Vec<String> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(index, tab)| *index != target && tab.main_repo == self.base.main_repo)
-            .map(|(_, tab)| tab.session_id())
+            .filter(|(index, _)| *index != target)
+            .map(|(_, tab)| self.reopen_value(tab))
             .collect();
-        let target_tab = &self.tabs[target];
-        if target_tab.main_repo == self.base.main_repo {
-            sessions.push(target_tab.session_id());
-        }
+        sessions.push(self.reopen_value(&self.tabs[target]));
         sessions
+    }
+
+    /// How `/update` hands one tab to the restarted onerig: a launch-folder
+    /// tab by id alone, a project tab as `<id>@<folder>`.
+    fn reopen_value(&self, tab: &Tab) -> String {
+        if tab.main_repo == self.base.main_repo {
+            tab.session_id()
+        } else {
+            format!("{}@{}", tab.session_id(), tab.main_repo.display())
+        }
     }
 
     /// Tells the reopened screen how its update went, and shows the phone and
@@ -1329,6 +1335,7 @@ mod tests {
     }
 
     fn context(base: &TabBase, sessions: Vec<SessionDir>, resume: bool) -> ChatContext {
+        let launch = base.launch_folder();
         ChatContext {
             config: base.config.clone(),
             config_path: base.config_path.clone(),
@@ -1339,7 +1346,11 @@ mod tests {
             stop: base.stop.clone(),
             exe: base.exe.clone(),
             plain_folder: false,
-            sessions,
+            sessions: sessions
+                .into_iter()
+                .map(|session| (launch.clone(), session))
+                .collect(),
+            start_notes: Vec::new(),
             resume,
             update_result: None,
         }
@@ -1489,7 +1500,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn update_reopens_only_the_launch_folders_tabs() {
+    fn update_writes_a_project_tab_as_id_at_folder() {
         let mut case = fixture(vec![]);
         let _root = installed_exe(&mut case);
         let (mut screen, elsewhere_tmp) = screen_with_a_project_tab(&case);
@@ -1500,7 +1511,11 @@ mod tests {
         assert_eq!(
             screen.exit,
             ChatExit::Update {
-                sessions: vec!["s2".into(), "s1".into()],
+                sessions: vec![
+                    "s2".into(),
+                    format!("project1@{}", elsewhere.display()),
+                    "s1".into(),
+                ],
                 from_remote: false,
             }
         );
@@ -1512,17 +1527,22 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn update_from_a_project_tab_keeps_the_launch_tabs() {
+    fn update_from_a_project_tab_puts_it_last() {
         let mut case = fixture(vec![]);
         let _root = installed_exe(&mut case);
-        let (mut screen, _elsewhere) = screen_with_a_project_tab(&case);
+        let (mut screen, elsewhere_tmp) = screen_with_a_project_tab(&case);
+        let elsewhere = onerig_core::worktree::canonical(elsewhere_tmp.path()).unwrap();
 
         assert!(screen.request_update(2, false));
 
         assert_eq!(
             screen.exit,
             ChatExit::Update {
-                sessions: vec!["s1".into(), "s2".into()],
+                sessions: vec![
+                    "s1".into(),
+                    "s2".into(),
+                    format!("project1@{}", elsewhere.display()),
+                ],
                 from_remote: false,
             }
         );
