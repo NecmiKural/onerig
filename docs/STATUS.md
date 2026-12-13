@@ -1,19 +1,9 @@
 # Status: where the work stands
 
-Last updated 2026-12-14 (v0.2.16). Update this file in the same
+Last updated 2026-12-14 (v0.2.17). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
-
-- GitHub Copilot CLI is a native harness (step 57, details in its row):
-  `harness = "copilot"` drives `copilot --output-format json` with the
-  prompt on stdin for planner, reviewer, worker and lead jobs, with the
-  shapes taken from CLI 1.0.105's captured output. A live scratch run with
-  three copilot lanes planned, worked, reviewed, retried and committed. The
-  new `Adapter::job_usage` reads `--usage-output-file`, so a resumed
-  session's usage is not counted twice. `/model` and the phone list Copilot
-  with `auto` first and an effort step; accounts, BYOK and a live model
-  list stay out (design section 6).
 
 - Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
   request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
@@ -31,6 +21,20 @@ commit as the work it describes, so any agent can pick up from here.
   with the session passed in the environment, which changes the owner's
   global agy configuration; (c) drive `agy acp`, the largest build.
   `HarnessKind::can_lead` still names claude, codex and opencode only.
+
+## In 0.2.17 (released 2026-12-14)
+
+- GitHub Copilot CLI is a native harness (step 57, details in its row):
+  `harness = "copilot"` drives `copilot --output-format json` with the
+  prompt on stdin for planner, reviewer, worker and lead jobs, with the
+  shapes taken from CLI 1.0.105's captured output. A live scratch run with
+  three copilot lanes planned, worked, reviewed, retried and committed. The
+  new `Adapter::job_usage` reads `--usage-output-file`, so a resumed
+  session's usage is not counted twice. `/model` and the phone list Copilot
+  with `auto` first and an effort step; on the owner's student plan the
+  CLI offers only Copilot Fusion (`auto`), so the catalog's other Copilot
+  models are a fallback for plans that offer them; accounts, BYOK and a
+  live model list stay out (design section 6).
 
 - OpenCode 2.4.6 still honours `OPENCODE_CONFIG_CONTENT`, but only in a
   server started with the client's environment. Every `opencode` command
@@ -282,6 +286,11 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.17 is on crates.io, adding GitHub Copilot CLI as a native
+  harness for planner, reviewer, worker and lead lanes with per-run token
+  usage (step 57), and OpenCode 2.4.6's private server so inline config and
+  an account lane's environment reach every job and `/raw` (details in the
+  sections above).
 - onerig 0.2.16 is on crates.io, adding `[lead] yolo` (on by default:
   the lead may merge and push when the owner asks; `/yolo` on the screen
   and the phone), Claude jobs that load the owner's customizations

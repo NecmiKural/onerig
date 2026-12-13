@@ -246,8 +246,9 @@ sessions stay unsaved); runs in a plain folder never do. Set
   Each run's own tokens are read from `--usage-output-file`, so a resumed
   session is not billed twice; no USD cost is reported, so use `price` to
   price it. `/model` offers Copilot from a static list (`auto` first), not a
-  live one. Accounts, BYOK/gateway lanes and quota probes are not there yet
-  (`docs/designs/copilot/design_draft.md`).
+  live one; a plan with only Copilot Fusion runs `auto`, and an explicit
+  model it lacks is refused by the CLI. Accounts, BYOK/gateway lanes and
+  quota probes are not there yet (`docs/designs/copilot/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through

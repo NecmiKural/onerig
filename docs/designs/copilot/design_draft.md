@@ -156,8 +156,11 @@ last non-empty assistant message.
   out of a copilot lane.
 - **A live model list.** There is no `copilot models` command. The picker
   shows the catalog defaults (`auto` first), and `--model auto` works on
-  every plan; a live list needs the CLI's own catalog route and is a later
-  slice.
+  every plan; on the owner's student plan the CLI offers only Copilot
+  Fusion (`auto`), and an explicit model the plan lacks answers `Model
+  "…" from --model flag is not available`. The other catalog entries are
+  a fallback for plans that offer them; a live list needs the CLI's own
+  catalog route and is a later slice.
 - **Quota probes and reset times.** The CLI reports the weekly limit only
   when a call is refused; the message names the reset in prose and no
   structured reset field was recorded.
