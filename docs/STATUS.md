@@ -39,6 +39,23 @@ commit as the work it describes, so any agent can pick up from here.
   Gates: fmt, clippy, the `onerig` tests, new functions at CRAP 7 or
   below, no duplicate, mutation 9 of 9 killed on the new lines.
 
+- Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
+  request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
+  without a model call: stream-json `init` carries `conversation_id` and
+  `--conversation <id>` resumes it; `--settings` refuses `mcpServers`
+  ("unknown setting"), and MCP servers live in the global
+  `~/.gemini/config/mcp_config.json` (`agy mcp add`); a plugin in a
+  customization root (`.agents/plugins/<name>/plugin.json` and
+  `mcp_config.json`) is enabled by default per the embedded docs, but a
+  scratch workspace plugin did not show in `agy mcp list` or
+  `agy plugin list` (with the folder as cwd or through `--add-dir`);
+  `agy acp` exists, and ACP takes MCP servers per session. Routes, lightest
+  first: (a) a per-session plugin folder passed with `--add-dir`, which
+  needs one live agy turn to see whether it loads; (b) `agy mcp add onerig`
+  with the session passed in the environment, which changes the owner's
+  global agy configuration; (c) drive `agy acp`, the largest build.
+  `HarnessKind::can_lead` still names claude, codex and opencode only.
+
 ## In 0.2.15 (released 2026-12-13)
 
 - Registered projects (step 54, five slices; details in its row of the
