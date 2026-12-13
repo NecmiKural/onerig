@@ -49,6 +49,10 @@ const QUOTA_SIGNS: [&str; 4] = [
 /// Stops Claude from picking up a caller's global `CLAUDE.md` subagent delegation rules.
 const STANDALONE_NOTE: &str = "You are running inside onerig as a standalone job. Complete your role directly with your allowed tools; never delegate to subagents or external worker CLIs.";
 
+/// Hooks stay off, but settings files, `CLAUDE.md`, skills, plugins and MCP
+/// servers load, as in the owner's own sessions (design section 2).
+const HOOKS_OFF: &str = r#"{"disableAllHooks":true}"#;
+
 /// Bash rules a worker gets on top of the user-question denial. `rm` is left
 /// to the shared guard, whose rule depends on the targets.
 const WORKER_DISALLOWED: [&str; 4] = [
@@ -61,12 +65,14 @@ const WORKER_DISALLOWED: [&str; 4] = [
 fn tool_args(role: Role) -> Vec<&'static str> {
     match role {
         // dontAsk denies whatever is not pre-approved; some Claude Code versions
-        // deny even read-only tools, so they are approved explicitly.
+        // deny even read-only tools, so they are approved explicitly. `Skill`
+        // needs no rule; `ToolSearch` defers the MCP tool schemas until a call.
         Role::Planner | Role::Reviewer => vec![
             "--tools",
             "Read",
             "Glob",
             "Grep",
+            "Skill",
             "--allowedTools",
             "Read",
             "Glob",
@@ -80,6 +86,8 @@ fn tool_args(role: Role) -> Vec<&'static str> {
             "Glob",
             "Grep",
             "Bash",
+            "Skill",
+            "ToolSearch",
             "--allowedTools",
             "Read",
             "Edit",
@@ -98,6 +106,8 @@ fn tool_args(role: Role) -> Vec<&'static str> {
             "Bash",
             "WebSearch",
             "WebFetch",
+            "Skill",
+            "ToolSearch",
             "--allowedTools",
             "Read",
             "Glob",
@@ -129,7 +139,36 @@ fn disallowed_args(role: Role) -> Vec<&'static str> {
     values
 }
 
+/// The role's instructions plus the standalone note, and the folder's
+/// `AGENTS.md`, which Claude Code never reads itself.
+fn system_note(job: &Job) -> String {
+    let mut note = match role_prompt(job.role) {
+        Some(role) => format!("{role}\n\n{STANDALONE_NOTE}"),
+        None => STANDALONE_NOTE.to_string(),
+    };
+    if let Some(agents) = agents_note(&job.cwd) {
+        note.push_str("\n\n");
+        note.push_str(&agents);
+    }
+    note
+}
+
+/// The MCP flags a role adds after its tool lists; a worker takes the owner's
+/// servers as they are.
+fn mcp_args(role: Role, mcp_path: &str) -> Vec<&str> {
+    match role {
+        // The owner's servers must not reach a read-only role.
+        Role::Planner | Role::Reviewer => vec!["--strict-mcp-config"],
+        // Only onerig's own server, beside the owner's; `lead::turn` writes
+        // the file.
+        Role::Lead => vec!["--mcp-config", mcp_path],
+        Role::Worker => Vec::new(),
+    }
+}
+
 use std::path::{Path, PathBuf};
+
+use super::claude_context::{ClaudeHome, agents_note, mcp_allow_rules};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claude {
@@ -142,6 +181,8 @@ pub struct Claude {
     gateway_key: String,
     /// The lane's own `CLAUDE_CONFIG_DIR` on an account lane.
     account_home: Option<PathBuf>,
+    /// Where Claude Code's configuration lives, when it can be found.
+    home: Option<ClaudeHome>,
 }
 
 impl Claude {
@@ -149,6 +190,13 @@ impl Claude {
     pub fn new(lane: &Lane, data_home: &Path) -> Claude {
         let (bin, model, base_url, gateway_key, account_home) =
             lane_fields(HarnessKind::Claude, lane, data_home);
+        let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home = ClaudeHome::resolve(
+            account_home.as_deref(),
+            env_dir.as_deref(),
+            home_dir.as_deref(),
+        );
         Claude {
             bin,
             model,
@@ -157,6 +205,16 @@ impl Claude {
             base_url,
             gateway_key,
             account_home,
+            home,
+        }
+    }
+
+    /// One `mcp__<server>` rule per server a worker or a lead would load; the
+    /// other roles stay on onerig's own configuration.
+    fn server_rules(&self, job: &Job) -> Vec<String> {
+        match (&self.home, job.role) {
+            (Some(home), Role::Worker | Role::Lead) => mcp_allow_rules(home, &job.cwd),
+            _ => Vec::new(),
         }
     }
 
@@ -237,17 +295,16 @@ impl Adapter for Claude {
         } else {
             self.effort.as_str()
         };
-        // A lead job must load MCP servers, which `--safe-mode` disables; it
-        // passes `--restricted` instead, which keeps settings-file hooks out.
+        // Hooks stay off, but the owner's CLAUDE.md, skills, plugins and MCP
+        // servers load as in the owner's own sessions; a worker or a lead also
+        // gets one allow rule per server onerig can name.
+        let server_rules = self.server_rules(job);
         let mcp_path = job.run_dir.join("mcp-client.json");
         let mcp_path = mcp_path.to_string_lossy();
-        let mut args = vec!["-p"];
-        args.push(if job.role == Role::Lead {
-            "--restricted"
-        } else {
-            "--safe-mode"
-        });
-        args.extend([
+        let mut args = vec![
+            "-p",
+            "--settings",
+            HOOKS_OFF,
             "--model",
             &self.model,
             "--effort",
@@ -255,14 +312,11 @@ impl Adapter for Claude {
             "--output-format",
             "stream-json",
             "--verbose",
-        ]);
+        ];
         if let Some(schema) = job.schema {
             args.extend(["--json-schema", schema]);
         }
-        let system_note = match role_prompt(job.role) {
-            Some(role) => format!("{role}\n\n{STANDALONE_NOTE}"),
-            None => STANDALONE_NOTE.to_string(),
-        };
+        let system_note = system_note(job);
         args.extend(["--permission-mode", "dontAsk"]);
         // Only a worker or a lead may keep a session; every other role is
         // pinned fresh even if a caller passes `persist`.
@@ -271,11 +325,9 @@ impl Adapter for Claude {
         }
         args.extend(["--append-system-prompt", &system_note]);
         args.extend(tool_args(job.role));
+        args.extend(server_rules.iter().map(String::as_str));
         args.extend(disallowed_args(job.role));
-        if job.role == Role::Lead {
-            // Only onerig's own server; the file is written by `lead::turn`.
-            args.extend(["--mcp-config", &mcp_path, "--strict-mcp-config"]);
-        }
+        args.extend(mcp_args(job.role, &mcp_path));
         if let Some(id) = job.resume.as_deref() {
             args.extend(["--resume", id]);
         }
@@ -564,8 +616,9 @@ mod tests {
         include_str!("../../tests/fixtures/claude/gateway-first-error.jsonl");
     const OVERFLOW: &str = include_str!("../../tests/fixtures/claude/overflow.jsonl");
 
+    /// A test Claude never reads the owner's real `~/.claude`.
     fn claude() -> Claude {
-        Claude::new(
+        let mut adapter = Claude::new(
             &Lane {
                 harness: HarnessKind::Claude,
                 bin: "claude".into(),
@@ -587,7 +640,9 @@ mod tests {
                 price: None,
             },
             Path::new("/data"),
-        )
+        );
+        adapter.home = None;
+        adapter
     }
 
     fn gateway() -> Claude {
@@ -595,7 +650,7 @@ mod tests {
     }
 
     fn gateway_in(data_home: &Path) -> Claude {
-        Claude::new(
+        let mut adapter = Claude::new(
             &Lane {
                 harness: HarnessKind::Claude,
                 bin: "claude".into(),
@@ -617,11 +672,13 @@ mod tests {
                 price: None,
             },
             data_home,
-        )
+        );
+        adapter.home = None;
+        adapter
     }
 
     fn account(account: &str) -> Claude {
-        Claude::new(
+        let mut adapter = Claude::new(
             &Lane {
                 harness: HarnessKind::Claude,
                 bin: "claude".into(),
@@ -643,7 +700,9 @@ mod tests {
                 price: None,
             },
             Path::new("/data"),
-        )
+        );
+        adapter.home = None;
+        adapter
     }
 
     #[test]
@@ -787,12 +846,14 @@ mod tests {
             idle_timeout: None,
             price: None,
         };
-        let xhigh = Claude::new(&lane(Effort::Xhigh, false), Path::new("/data"))
-            .spawn(&job(Role::Planner, None));
-        let max = Claude::new(&lane(Effort::Max, false), Path::new("/data"))
-            .spawn(&job(Role::Planner, None));
-        let ultra = Claude::new(&lane(Effort::Medium, true), Path::new("/data"))
-            .spawn(&job(Role::Planner, None));
+        let spawn = |effort, ultracode| {
+            let mut adapter = Claude::new(&lane(effort, ultracode), Path::new("/data"));
+            adapter.home = None;
+            adapter.spawn(&job(Role::Planner, None))
+        };
+        let xhigh = spawn(Effort::Xhigh, false);
+        let max = spawn(Effort::Max, false);
+        let ultra = spawn(Effort::Medium, true);
         assert!(xhigh.args.windows(2).any(|w| w == ["--effort", "xhigh"]));
         assert!(max.args.windows(2).any(|w| w == ["--effort", "max"]));
         assert!(
@@ -852,12 +913,17 @@ mod tests {
     fn a_lead_gets_the_read_only_tools_the_mcp_server_and_its_session() {
         let spawn = claude().spawn(&job_with(Role::Lead, None, Some("ses_1"), true));
         let args = spawn.args.join(" ");
-        assert!(args.starts_with("-p --restricted "), "{args}");
+        assert!(
+            args.starts_with(r#"-p --settings {"disableAllHooks":true} --model sonnet"#),
+            "{args}"
+        );
         assert!(!args.contains("--safe-mode"), "{args}");
+        assert!(!args.contains("--restricted"), "{args}");
         assert!(!args.contains("--no-session-persistence"), "{args}");
         assert!(args.contains("--mcp-config "), "{args}");
         assert!(args.contains("mcp-client.json"), "{args}");
-        assert!(args.contains("--strict-mcp-config"), "{args}");
+        // The owner's servers load beside onerig's own.
+        assert!(!args.contains("--strict-mcp-config"), "{args}");
         let tools = [
             "--tools",
             "Read",
@@ -866,6 +932,8 @@ mod tests {
             "Bash",
             "WebSearch",
             "WebFetch",
+            "Skill",
+            "ToolSearch",
             "--allowedTools",
             "Read",
             "Glob",
@@ -901,14 +969,19 @@ mod tests {
 
         let args = spawn.args.join(" ");
         assert_eq!(spawn.program, std::path::PathBuf::from("claude"));
-        assert!(args.starts_with("-p --safe-mode --model sonnet --effort low --output-format stream-json --verbose --json-schema "));
+        assert!(args.starts_with(
+            r#"-p --settings {"disableAllHooks":true} --model sonnet --effort low --output-format stream-json --verbose --json-schema "#
+        ));
+        assert!(!args.contains("--safe-mode"), "{args}");
+        assert!(!args.contains("--restricted"), "{args}");
         assert!(args.contains("--permission-mode dontAsk --no-session-persistence --append-system-prompt You are the planner"));
         assert!(args.contains("never delegate to subagents"));
         // dontAsk denies whatever is not pre-approved, read-only tools included
         // in some Claude Code versions, so the planner's tools are allowed too.
+        // A planner gets no MCP server: only onerig's configuration counts.
         assert!(args.ends_with(
-            "--tools Read Glob Grep --allowedTools Read Glob Grep \
-             --disallowedTools AskUserQuestion Agent"
+            "--tools Read Glob Grep Skill --allowedTools Read Glob Grep \
+             --disallowedTools AskUserQuestion Agent --strict-mcp-config"
         ));
         assert_eq!(spawn.stdin.as_deref(), Some("the prompt"));
         assert_eq!(
@@ -929,12 +1002,121 @@ mod tests {
         assert!(!spawn.args.iter().any(|a| a == "--json-schema"));
         let args = spawn.args.join(" ");
         assert!(args.contains("--append-system-prompt You are running inside onerig"));
-        assert!(args.contains("--tools Read Edit Write Glob Grep Bash"));
+        assert!(args.contains("--tools Read Edit Write Glob Grep Bash Skill ToolSearch"));
         assert!(args.contains("--allowedTools Read Edit Write Glob Grep Bash"));
+        // A worker gets no MCP flags of its own; the owner's servers load and
+        // their tools are deferred by `ToolSearch`.
+        assert!(!args.contains("--strict-mcp-config"), "{args}");
+        assert!(!args.contains("--mcp-config"), "{args}");
         assert!(args.ends_with(
             "--disallowedTools AskUserQuestion Agent Bash(sudo:*) Bash(git push:*) \
              Bash(git reset --hard:*) Bash(git clean -f:*)"
         ));
+    }
+
+    #[test]
+    fn an_interactive_session_takes_the_model_the_session_and_then_the_prompt() {
+        let spawn = claude()
+            .interactive(Some("opus"), Some("abc"), "hi")
+            .unwrap();
+
+        assert_eq!(spawn.args, ["--model", "opus", "--resume", "abc", "hi"]);
+        assert_eq!(claude().interactive(None, None, "hi").unwrap().args, ["hi"]);
+    }
+
+    #[test]
+    fn each_role_gets_its_own_mcp_flags() {
+        assert_eq!(
+            mcp_args(Role::Planner, "/r/mcp-client.json"),
+            ["--strict-mcp-config"]
+        );
+        assert_eq!(
+            mcp_args(Role::Reviewer, "/r/mcp-client.json"),
+            ["--strict-mcp-config"]
+        );
+        assert_eq!(
+            mcp_args(Role::Lead, "/r/mcp-client.json"),
+            ["--mcp-config", "/r/mcp-client.json"]
+        );
+        assert!(mcp_args(Role::Worker, "/r/mcp-client.json").is_empty());
+    }
+
+    /// A Claude whose owner configuration names one user server and one
+    /// server of an enabled plugin.
+    fn owner_configuration(root: &Path) -> Claude {
+        let folder = root.join("plugin-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(root.join(".claude/plugins")).unwrap();
+        let write = |path: std::path::PathBuf, value: Value| {
+            std::fs::write(path, value.to_string()).unwrap();
+        };
+        write(
+            root.join(".claude.json"),
+            json!({ "mcpServers": { "docs": { "command": "docs" } } }),
+        );
+        write(
+            root.join(".claude/settings.json"),
+            json!({ "enabledPlugins": { "mem@market": true } }),
+        );
+        write(
+            root.join(".claude/plugins/installed_plugins.json"),
+            json!({ "plugins": { "mem@market": [{ "installPath": folder }] } }),
+        );
+        write(
+            folder.join(".mcp.json"),
+            json!({ "mcpServers": { "mem-search": { "command": "mem" } } }),
+        );
+        let mut adapter = claude();
+        adapter.home = ClaudeHome::resolve(None, None, Some(root));
+        adapter
+    }
+
+    #[test]
+    fn a_worker_gets_an_allow_rule_for_every_server_the_owners_configuration_names() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = owner_configuration(root.path());
+
+        let args = adapter.spawn(&job(Role::Worker, None)).args.join(" ");
+
+        assert!(
+            args.contains(
+                "--allowedTools Read Edit Write Glob Grep Bash mcp__docs \
+                 mcp__plugin_mem_mem-search --disallowedTools"
+            ),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn a_planner_gets_no_server_rule_even_with_the_owners_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = owner_configuration(root.path());
+
+        // A planner stays on onerig's own configuration: no server, no rule.
+        let args = adapter.spawn(&job(Role::Planner, None)).args.join(" ");
+
+        assert!(!args.contains("mcp__"), "{args}");
+        assert!(args.contains("--strict-mcp-config"), "{args}");
+    }
+
+    #[test]
+    fn a_jobs_system_prompt_carries_the_folders_agents_md() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("AGENTS.md"), "Always run the gates.").unwrap();
+        let mut planner = job(Role::Planner, None);
+        planner.cwd = cwd.path().to_path_buf();
+
+        let spawn = claude().spawn(&planner);
+        let at = spawn
+            .args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .unwrap();
+        let note = &spawn.args[at + 1];
+
+        assert!(note.starts_with("You are the planner"), "{note}");
+        assert!(note.contains("never delegate to subagents"), "{note}");
+        assert!(note.contains("Always run the gates."), "{note}");
     }
 
     #[test]

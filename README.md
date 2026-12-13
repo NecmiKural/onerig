@@ -188,6 +188,10 @@ sessions stay unsaved); runs in a plain folder never do. Set
 `[run] resume_sessions = false` to turn it off.
 
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
+  Its jobs see what your own sessions see, with your hooks off: your and the
+  project's `CLAUDE.md`, the project's `AGENTS.md` (which Claude Code does not
+  read itself) and your skills and plugins. Workers and the lead also load
+  your MCP servers and may call their tools; planner and reviewer do not.
 - **DeepSeek / OpenAI (`codex`)** runs through `codex exec` with its own
   `CODEX_HOME`, so your `~/.codex` and its login are left alone (`provider = "deepseek"`
   reads `DEEPSEEK_API_KEY`; `provider = "openai"` uses your OpenAI Codex sign-in).

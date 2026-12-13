@@ -13,11 +13,13 @@ const MAX_TITLE_CHARS: usize = 100;
 /// It only shapes the answer; `parse_plan` is what decides.
 pub const PLAN_SCHEMA: &str = r#"{
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "tasks": {
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "id": { "type": "string", "description": "lowercase letters, digits, '-' and '_'; at most 32 characters; unique" },
           "title": { "type": "string", "description": "one line, at most 100 characters" },
@@ -35,6 +37,7 @@ pub const PLAN_SCHEMA: &str = r#"{
 /// It only shapes the answer; `parse_verdict` is what decides.
 pub const VERDICT_SCHEMA: &str = r#"{
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "verdict": { "type": "string", "enum": ["approve", "revise"] },
     "summary": { "type": "string" },
@@ -42,6 +45,7 @@ pub const VERDICT_SCHEMA: &str = r#"{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "file": { "type": "string" },
           "note": { "type": "string" }
@@ -50,7 +54,7 @@ pub const VERDICT_SCHEMA: &str = r#"{
       }
     }
   },
-  "required": ["verdict", "summary"]
+  "required": ["verdict", "summary", "issues"]
 }"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +363,46 @@ mod tests {
         for schema in [PLAN_SCHEMA, VERDICT_SCHEMA] {
             let value: Value = serde_json::from_str(schema).unwrap();
             assert_eq!(value["type"], "object");
+        }
+    }
+
+    /// Visits every object that declares itself one, at any depth.
+    fn walk_objects(value: &Value, visit: &mut impl FnMut(&Value)) {
+        if value["type"] == "object" {
+            visit(value);
+        }
+        match value {
+            Value::Object(map) => map.values().for_each(|child| walk_objects(child, visit)),
+            Value::Array(items) => items.iter().for_each(|item| walk_objects(item, visit)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_schema_object_is_strict() {
+        // OpenAI's strict mode rejects a schema whose objects allow extra keys
+        // or leave a property out of `required`.
+        for schema in [PLAN_SCHEMA, VERDICT_SCHEMA] {
+            let value: Value = serde_json::from_str(schema).unwrap();
+            let mut objects = 0;
+            walk_objects(&value, &mut |object| {
+                objects += 1;
+                assert_eq!(object["additionalProperties"], false, "{object}");
+                let properties = object["properties"]
+                    .as_object()
+                    .expect("an object with properties")
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>();
+                let required = object["required"]
+                    .as_array()
+                    .expect("a required list")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<HashSet<_>>();
+                assert_eq!(properties, required, "{object}");
+            });
+            assert!(objects >= 2, "{schema}");
         }
     }
 

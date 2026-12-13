@@ -182,6 +182,7 @@ pub trait Adapter: Send {
 
 pub mod agy;
 pub mod claude;
+mod claude_context;
 pub mod codex;
 pub mod command;
 pub mod hermes;
