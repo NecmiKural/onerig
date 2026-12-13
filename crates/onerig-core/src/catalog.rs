@@ -36,16 +36,18 @@ pub enum HarnessChoice {
     Codex,
     Agy,
     OpenCode,
+    Copilot,
 }
 
-pub const ALL_HARNESSES: [HarnessChoice; 4] = [
+pub const ALL_HARNESSES: [HarnessChoice; 5] = [
     HarnessChoice::Claude,
     HarnessChoice::Codex,
     HarnessChoice::Agy,
     HarnessChoice::OpenCode,
+    HarnessChoice::Copilot,
 ];
 
-const HARNESS_META: [(HarnessChoice, HarnessKind, &str, &[&str]); 4] = [
+const HARNESS_META: [(HarnessChoice, HarnessKind, &str, &[&str]); 5] = [
     (
         HarnessChoice::Claude,
         HarnessKind::Claude,
@@ -69,6 +71,12 @@ const HARNESS_META: [(HarnessChoice, HarnessKind, &str, &[&str]); 4] = [
         HarnessKind::OpenCode,
         "OpenCode",
         &["opencode"],
+    ),
+    (
+        HarnessChoice::Copilot,
+        HarnessKind::Copilot,
+        "GitHub Copilot",
+        &["copilot"],
     ),
 ];
 
@@ -112,6 +120,7 @@ pub fn harness_choice_of(lane: &Lane) -> Option<HarnessChoice> {
         HarnessKind::Codex => Some(HarnessChoice::Codex),
         HarnessKind::Agy => Some(HarnessChoice::Agy),
         HarnessKind::OpenCode => Some(HarnessChoice::OpenCode),
+        HarnessKind::Copilot => Some(HarnessChoice::Copilot),
         HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
@@ -215,6 +224,7 @@ pub enum ProviderId {
     AgyDirect,
     OpenCode,
     AgyHandover,
+    Copilot,
 }
 
 impl ProviderId {
@@ -226,6 +236,7 @@ impl ProviderId {
             ProviderId::AgyDirect => "Antigravity (direct)",
             ProviderId::OpenCode => "OpenCode (Go / CLI)",
             ProviderId::AgyHandover => "Antigravity (manual handover)",
+            ProviderId::Copilot => "GitHub Copilot (CLI)",
         }
     }
 
@@ -236,6 +247,7 @@ impl ProviderId {
             ProviderId::CodexDeepseek => "deepseek",
             ProviderId::OpenCode => "opencode",
             ProviderId::AgyDirect | ProviderId::AgyHandover => "gemini",
+            ProviderId::Copilot => "copilot",
         }
     }
 }
@@ -265,6 +277,11 @@ pub struct ModelEffort {
 pub fn effort_choices(provider: ProviderId, known: Option<&ModelEffort>) -> Vec<Option<Effort>> {
     match provider {
         ProviderId::Claude => ALL_EFFORTS.into_iter().map(Some).collect(),
+        ProviderId::Copilot => {
+            let mut choices = vec![None];
+            choices.extend(ALL_EFFORTS.iter().copied().map(Some));
+            choices
+        }
         ProviderId::CodexOpenai => {
             let mut choices = vec![None];
             match known {
@@ -277,21 +294,23 @@ pub fn effort_choices(provider: ProviderId, known: Option<&ModelEffort>) -> Vec<
     }
 }
 
-const SINGLE_ROLE_PROVIDERS: [ProviderId; 5] = [
+const SINGLE_ROLE_PROVIDERS: [ProviderId; 6] = [
     ProviderId::Claude,
     ProviderId::CodexOpenai,
     ProviderId::CodexDeepseek,
     ProviderId::AgyDirect,
     ProviderId::OpenCode,
+    ProviderId::Copilot,
 ];
 
-const WORKER_PROVIDERS: [ProviderId; 6] = [
+const WORKER_PROVIDERS: [ProviderId; 7] = [
     ProviderId::Claude,
     ProviderId::CodexOpenai,
     ProviderId::CodexDeepseek,
     ProviderId::AgyDirect,
     ProviderId::AgyHandover,
     ProviderId::OpenCode,
+    ProviderId::Copilot,
 ];
 
 const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
@@ -317,6 +336,13 @@ const AGY_MODELS: [&str; 8] = [
     "claude-sonnet-5-5-medium",
     "gpt-oss-120b-medium",
 ];
+const COPILOT_MODELS: [&str; 5] = [
+    "auto",
+    "mai-code-2-flash",
+    "gpt-5.4",
+    "claude-sonnet-4.5",
+    "claude-haiku-4.5",
+];
 const OPENCODE_MODELS: [&str; 6] = [
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/deepseek-v4-pro",
@@ -341,6 +367,7 @@ pub fn default_models(provider: ProviderId) -> &'static [&'static str] {
         ProviderId::CodexDeepseek => &DEEPSEEK_MODELS,
         ProviderId::AgyDirect | ProviderId::AgyHandover => &AGY_MODELS,
         ProviderId::OpenCode => &OPENCODE_MODELS,
+        ProviderId::Copilot => &COPILOT_MODELS,
     }
 }
 
@@ -367,6 +394,7 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Agy if lane.mode == Mode::Direct => Some(ProviderId::AgyDirect),
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
+        HarnessKind::Copilot => Some(ProviderId::Copilot),
         HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
@@ -387,6 +415,7 @@ fn harness_tuple(provider: ProviderId) -> (HarnessKind, Option<CodexProvider>, M
         ProviderId::AgyDirect => (HarnessKind::Agy, None, Mode::Direct),
         ProviderId::AgyHandover => (HarnessKind::Agy, None, Mode::Handover),
         ProviderId::OpenCode => (HarnessKind::OpenCode, None, Mode::Direct),
+        ProviderId::Copilot => (HarnessKind::Copilot, None, Mode::Direct),
     }
 }
 
@@ -408,7 +437,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         // As `config.toml` would load it, so a saved lane compares equal.
         effort: match spec.provider {
             ProviderId::Claude => Some(spec.effort.unwrap_or(Effort::Medium)),
-            ProviderId::CodexOpenai => spec.effort,
+            ProviderId::CodexOpenai | ProviderId::Copilot => spec.effort,
             _ => None,
         },
         ultracode: harness == HarnessKind::Claude && spec.ultracode,
@@ -507,6 +536,7 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
+        | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => false,
     };
@@ -1178,16 +1208,18 @@ mod tests {
                 HarnessChoice::Claude,
                 HarnessChoice::Codex,
                 HarnessChoice::Agy,
-                HarnessChoice::OpenCode
+                HarnessChoice::OpenCode,
+                HarnessChoice::Copilot
             ]
         );
         assert_eq!(HarnessChoice::Claude.label(), "Claude Code");
         assert_eq!(HarnessChoice::Codex.label(), "Codex");
         assert_eq!(HarnessChoice::Agy.label(), "Antigravity");
         assert_eq!(HarnessChoice::OpenCode.label(), "OpenCode");
+        assert_eq!(HarnessChoice::Copilot.label(), "GitHub Copilot");
         assert_eq!(
             ALL_HARNESSES.map(HarnessChoice::token),
-            ["claude", "codex", "antigravity", "opencode"]
+            ["claude", "codex", "antigravity", "opencode", "copilot"]
         );
         for choice in ALL_HARNESSES {
             assert_eq!(HarnessChoice::from_token(choice.token()), Some(choice));
@@ -1254,7 +1286,21 @@ mod tests {
         );
         assert_eq!(
             available_harnesses(&config, &[HarnessKind::OpenCode]),
-            ALL_HARNESSES
+            [
+                HarnessChoice::Claude,
+                HarnessChoice::Codex,
+                HarnessChoice::Agy,
+                HarnessChoice::OpenCode
+            ]
+        );
+        assert_eq!(
+            available_harnesses(&config, &[HarnessKind::Copilot]),
+            [
+                HarnessChoice::Claude,
+                HarnessChoice::Codex,
+                HarnessChoice::Agy,
+                HarnessChoice::Copilot
+            ]
         );
         let fake = parse(
             "[roles]\nplanner = [\"f\"]\nreviewer = [\"f\"]\nworker = [\"f\"]\n\n\

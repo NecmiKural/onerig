@@ -1571,6 +1571,7 @@ mod tests {
                 HarnessKind::Codex,
                 HarnessKind::Agy,
                 HarnessKind::OpenCode,
+                HarnessKind::Copilot,
             ]
         );
         assert!(!harness_candidates().contains(&HarnessKind::Hermes));

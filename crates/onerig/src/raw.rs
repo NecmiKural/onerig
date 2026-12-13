@@ -9,6 +9,7 @@ use std::process::Command;
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::copilot::Copilot;
 use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
@@ -437,6 +438,7 @@ fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::OpenCode => Some("opencode"),
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Agy => Some("antigravity"),
+        HarnessKind::Copilot => Some("copilot-cli"),
         HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
@@ -563,6 +565,7 @@ fn interactive_spawn(
         HarnessKind::Pi => Pi::new(name, lane, data_home).interactive(model, session, prompt),
         HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
         HarnessKind::Hermes => Hermes::new(lane).interactive(model, session, prompt),
+        HarnessKind::Copilot => Copilot::new(lane).interactive(model, session, prompt),
         HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
@@ -1183,6 +1186,7 @@ command = ["/bin/true"]
         assert_eq!(copass_agent(HarnessKind::Command), None);
         assert_eq!(copass_agent(HarnessKind::Fake), None);
         assert_eq!(copass_agent(HarnessKind::Hermes), None);
+        assert_eq!(copass_agent(HarnessKind::Copilot), Some("copilot-cli"));
     }
 
     #[test]

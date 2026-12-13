@@ -117,6 +117,9 @@ impl Runner for HarnessRunner {
                 adapter.parse(line).into_iter().for_each(&mut *on_event);
             },
         );
+        if let Some(usage) = adapter.job_usage(job) {
+            on_event(HarnessEvent::Usage(usage));
+        }
         let (outcome, output) = judge(adapter.as_ref(), job, ended, limits);
         let failed = matches!(&outcome, Outcome::Failed { .. });
         if let Some(output) = &output
@@ -231,6 +234,7 @@ mod tests {
         script: &'static str,
         probes: Vec<&'static str>,
         quota: Option<&'static str>,
+        usage: Option<crate::runner::Usage>,
     }
 
     fn sh(script: &str) -> Spawn {
@@ -288,6 +292,10 @@ mod tests {
                 _ => Outcome::failed(FailureKind::Unknown, "exit".to_string()),
             }
         }
+
+        fn job_usage(&self, _job: &Job) -> Option<crate::runner::Usage> {
+            self.usage
+        }
     }
 
     fn runner(adapter: Shell, limits: Limits) -> HarnessRunner {
@@ -312,6 +320,7 @@ mod tests {
             script,
             probes: vec![],
             quota: None,
+            usage: None,
         }
     }
 
@@ -357,6 +366,35 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 2);
         assert_eq!(groups.len(), 1);
         assert!(!dir.path().join("raw-1.log").exists());
+    }
+
+    #[test]
+    fn a_job_reports_the_usage_its_adapter_reads_after_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = crate::runner::Usage {
+            input: 5,
+            output: 2,
+            cache_read: 3,
+            cache_write: 0,
+            cost_micros: None,
+        };
+        let adapter = Shell {
+            usage: Some(usage),
+            ..shell("echo one")
+        };
+        let events = Mutex::new(Vec::new());
+
+        runner(adapter, ROOMY).run("lane", &job(dir.path()), &mut |_| {}, &mut |event| {
+            events.lock().unwrap().push(event)
+        });
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                HarnessEvent::Text { text: "one".into() },
+                HarnessEvent::Usage(usage),
+            ]
+        );
     }
 
     #[test]

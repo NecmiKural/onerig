@@ -3788,7 +3788,7 @@ mod tests {
         assert_eq!(screen.base.config, before);
         let sent = outbound_text(&out).join("\n");
         assert!(
-            sent.contains("only claude, codex or opencode can lead"),
+            sent.contains("only claude, codex, opencode or copilot can lead"),
             "{sent}"
         );
     }

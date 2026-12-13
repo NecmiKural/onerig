@@ -548,6 +548,7 @@ impl ModelPicker {
     fn select_harness(&mut self, target: EditTarget, harness: HarnessChoice) {
         match harness {
             HarnessChoice::Claude => self.enter_model(target, ProviderId::Claude, None, None),
+            HarnessChoice::Copilot => self.enter_model(target, ProviderId::Copilot, None, None),
             HarnessChoice::Agy => self.enter_agy_model(target),
             HarnessChoice::Codex => {
                 if self.is_gateway_codex(target) {
@@ -1482,6 +1483,10 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::OpenCode if lane.base_url.is_some() => {
             format!("opencode/gateway · {model}")
         }
+        HarnessKind::Copilot => match lane.effort {
+            Some(effort) => format!("copilot · {model} ({})", effort.as_str()),
+            None => format!("copilot · {model}"),
+        },
         HarnessKind::OpenCode | HarnessKind::Pi | HarnessKind::Hermes => {
             format!("{} · {model}", lane.harness.name())
         }
@@ -2122,7 +2127,10 @@ mod tests {
         );
         let view = picker.view();
         let harnesses: Vec<&str> = view.lines.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(harnesses, ["Claude Code", "Codex", "OpenCode"]);
+        assert_eq!(
+            harnesses,
+            ["Claude Code", "Codex", "OpenCode", "GitHub Copilot"]
+        );
     }
 
     #[test]
@@ -2216,7 +2224,7 @@ mod tests {
         );
         empty.handle_key(key(KeyCode::Enter));
         empty.handle_key(key(KeyCode::Enter));
-        assert_eq!(empty.view().lines.len(), 4);
+        assert_eq!(empty.view().lines.len(), 5);
     }
 
     #[test]

@@ -221,7 +221,7 @@ When `mode = "lead"` and no lane in `roles.lead` can lead:
   lane is `direct`; drop the rest.
 - If none is left, run today's planner turn for this message and push
   one line, once per session:
-  `lead mode: no lane in roles.lead can lead (claude, codex or opencode can);
+  `lead mode: no lane in roles.lead can lead (claude, codex, opencode or copilot can);
   running the planner for this message. Set mode = "pipeline" to make that the
   default.`
 - If at least one can lead but it fails (quota, auth, missing binary),

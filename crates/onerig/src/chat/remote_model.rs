@@ -117,19 +117,34 @@ fn choice_words(choices: &[Option<Effort>]) -> String {
         .join(", ")
 }
 
-/// Claude's effort buttons: the five levels `effort_choices` gives it.
-fn claude_effort_buttons(prefix: &str, role: RoleSlot, model: &str) -> Vec<(String, String)> {
-    effort_choices(ProviderId::Claude, None)
+/// The effort buttons for a harness whose model list is a plain list: each
+/// level `effort_choices` gives it, and `default` when the harness may run
+/// without one (Copilot). Claude always names a level.
+fn effort_buttons(
+    prefix: &str,
+    role: RoleSlot,
+    word: &str,
+    model: &str,
+    provider: ProviderId,
+) -> Vec<(String, String)> {
+    effort_choices(provider, None)
         .into_iter()
-        .flatten()
-        .map(|effort| {
-            let word = effort.as_str();
+        .map(|choice| {
+            let (label, effort) = match choice {
+                Some(effort) => (effort.as_str().to_string(), effort.as_str()),
+                None => ("default".to_string(), "default"),
+            };
             (
-                word.to_string(),
-                format!("{prefix} {} claude {model} {word}", role.label()),
+                label,
+                format!("{prefix} {} {word} {model} {effort}", role.label()),
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+fn claude_effort_buttons(prefix: &str, role: RoleSlot, model: &str) -> Vec<(String, String)> {
+    effort_buttons(prefix, role, "claude", model, ProviderId::Claude)
 }
 
 impl Screen {
@@ -316,6 +331,7 @@ impl Screen {
         }
         match harness {
             HarnessChoice::Claude => self.remote_model_claude(index, raw, scope, role, args),
+            HarnessChoice::Copilot => self.remote_model_copilot(index, raw, scope, role, args),
             HarnessChoice::Codex => self.remote_model_codex(index, raw, scope, role, args),
             HarnessChoice::Agy => self.remote_model_agy(index, raw, scope, &config, role, args),
             HarnessChoice::OpenCode => self.remote_model_opencode(index, raw, scope, role, args),
@@ -330,59 +346,109 @@ impl Screen {
         role: RoleSlot,
         args: &[String],
     ) {
+        self.remote_model_direct(index, raw, scope, role, args, ProviderId::Claude, "claude");
+    }
+
+    fn remote_model_copilot(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        args: &[String],
+    ) {
+        self.remote_model_direct(
+            index,
+            raw,
+            scope,
+            role,
+            args,
+            ProviderId::Copilot,
+            "copilot",
+        );
+    }
+
+    /// A harness with a plain model list and an effort step, Claude and
+    /// Copilot: `… <word> <model>` offers the efforts, and
+    /// `… <word> <model> <effort>|default` saves.
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_direct(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        args: &[String],
+        provider: ProviderId,
+        word: &str,
+    ) {
         let prefix = scope_prefix(scope);
-        let models = self.listed_remote_models(index, ProviderId::Claude);
+        let models = self.listed_remote_models(index, provider);
         match args {
             [] => {
                 let choices = models
                     .into_iter()
-                    .map(|(id, label)| (label, format!("{prefix} {} claude {id}", role.label())))
+                    .map(|(id, label)| (label, format!("{prefix} {} {word} {id}", role.label())))
                     .collect();
                 self.remote_offer(
                     index,
                     raw,
-                    &format!("{} claude: which model?", role.label()),
+                    &format!("{} {word}: which model?", role.label()),
                     choices,
                 );
             }
-            [model] => self.remote_model_claude_efforts(index, raw, prefix, role, &models, model),
-            [model, effort_word] => {
-                self.remote_model_claude_save(index, raw, scope, role, &models, model, effort_word)
-            }
+            [model] => self.remote_model_direct_efforts(
+                index, raw, scope, role, &models, model, provider, word,
+            ),
+            [model, effort_word] => self.remote_model_direct_save(
+                index,
+                raw,
+                scope,
+                role,
+                &models,
+                model,
+                effort_word,
+                provider,
+                word,
+            ),
             _ => {}
         }
     }
 
-    fn remote_model_claude_efforts(
+    #[allow(clippy::too_many_arguments)]
+    fn remote_model_direct_efforts(
         &mut self,
         index: usize,
         raw: &str,
-        prefix: &str,
+        scope: ModelScope,
         role: RoleSlot,
         models: &[(String, String)],
         model: &str,
+        provider: ProviderId,
+        word: &str,
     ) {
         if !models.iter().any(|(id, _)| id == model) {
+            let prefix = scope_prefix(scope);
             self.remote_missing_model(
                 index,
                 raw,
-                &format!("{prefix} {} claude", role.label()),
-                "claude",
+                &format!("{prefix} {} {word}", role.label()),
+                word,
                 model,
             );
             return;
         }
-        let choices = claude_effort_buttons(prefix, role, model);
+        let choices = effort_buttons(scope_prefix(scope), role, word, model, provider);
         self.remote_offer(
             index,
             raw,
-            &format!("{} claude {model}: which effort?", role.label()),
+            &format!("{} {word} {model}: which effort?", role.label()),
             choices,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn remote_model_claude_save(
+    fn remote_model_direct_save(
         &mut self,
         index: usize,
         raw: &str,
@@ -391,36 +457,40 @@ impl Screen {
         models: &[(String, String)],
         model: &str,
         effort_word: &str,
+        provider: ProviderId,
+        word: &str,
     ) {
         if !models.iter().any(|(id, _)| id == model) {
             let prefix = scope_prefix(scope);
             self.remote_missing_model(
                 index,
                 raw,
-                &format!("{prefix} {} claude", role.label()),
-                "claude",
+                &format!("{prefix} {} {word}", role.label()),
+                word,
                 model,
             );
             return;
         }
-        let Some(effort) = parse_effort(effort_word) else {
-            self.remote_record_and_answer(
-                index,
-                raw,
-                &format!("unknown effort {effort_word}; use low, medium, high, xhigh or max"),
-            );
-            return;
+        let effort = match effort_word {
+            "default" if effort_choices(provider, None).contains(&None) => None,
+            other => match parse_effort(other) {
+                Some(effort) => Some(effort),
+                None => {
+                    let choices = choice_words(&effort_choices(provider, None));
+                    self.remote_record_and_answer(
+                        index,
+                        raw,
+                        &format!("unknown effort {other}; use {choices}"),
+                    );
+                    return;
+                }
+            },
         };
-        self.remote_model_save(
-            index,
-            raw,
-            scope,
-            role,
-            ProviderId::Claude,
-            model,
-            Some(effort),
-            &format!("claude {model} ({})", effort.as_str()),
-        );
+        let desc = match effort {
+            Some(effort) => format!("{word} {model} ({})", effort.as_str()),
+            None => format!("{word} {model}"),
+        };
+        self.remote_model_save(index, raw, scope, role, provider, model, effort, &desc);
     }
 
     fn remote_model_codex(
@@ -942,7 +1012,12 @@ mod tests {
         let cfg = config();
         assert_eq!(
             remote_harnesses(&cfg, &[HarnessKind::Codex, HarnessKind::Agy]),
-            ALL_HARNESSES
+            [
+                HarnessChoice::Claude,
+                HarnessChoice::Codex,
+                HarnessChoice::Agy,
+                HarnessChoice::OpenCode
+            ]
         );
         let fake = parse(
             "[roles]\nplanner = [\"f\"]\nreviewer = [\"f\"]\nworker = [\"f\"]\n\

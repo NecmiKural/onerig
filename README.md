@@ -11,7 +11,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `agy`, `pi`, `hermes`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -43,8 +43,8 @@ In the chat screen, a message goes by default to one lead agent that decides
 for itself: it answers, reads the repository, or hands a task to a worker
 and waits for it, through onerig's own tools. Each handed-over task is still
 worked in a worktree and reviewed before it is committed. The lead is the
-first lane of `roles.lead` that can lead (today `claude`, `codex` or
-`opencode`); without `roles.lead` it is the planner chain. With no such lane,
+first lane of `roles.lead` that can lead (today `claude`, `codex`,
+`opencode` or `copilot`); without `roles.lead` it is the planner chain. With no such lane,
 messages go to the planner as before.
 
 ```toml
@@ -227,6 +227,27 @@ sessions stay unsaved); runs in a plain folder never do. Set
   onerig neither starts the proxy nor sees its sign-in. Routing work through a
   work account's Copilot with an unofficial proxy may be against your
   employer's policy or Microsoft's terms, hence the explicit flag.
+- **GitHub Copilot (`copilot`)** drives the
+  [GitHub Copilot CLI](https://docs.github.com/copilot/concepts/agents/about-copilot-cli)
+  with `copilot --output-format json`, the prompt on stdin, and the CLI's
+  own login. Planner and reviewer lanes are read-only (no shell, writes or
+  URLs); a worker gets every tool; a non-yolo lead reads, runs the same five
+  read-only git commands Claude Code gets, and uses onerig's MCP tools, and
+  a `yolo` lead may run anything. `model = "auto"` lets Copilot pick, and
+  `effort` becomes `--reasoning-effort`:
+
+  ```toml
+  [lanes.copilot]
+  harness = "copilot"
+  model = "auto"
+  effort = "high"
+  ```
+
+  Each run's own tokens are read from `--usage-output-file`, so a resumed
+  session is not billed twice; no USD cost is reported, so use `price` to
+  price it. `/model` offers Copilot from a static list (`auto` first), not a
+  live one. Accounts, BYOK/gateway lanes and quota probes are not there yet
+  (`docs/designs/copilot/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through
@@ -269,7 +290,7 @@ cargo install onerig
 ```
 
 onerig needs git (optional for plain/office directories) and the harness CLIs
-your lanes use (`claude`, `codex`, `opencode`, `agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
+your lanes use (`claude`, `codex`, `opencode`, `copilot`, `agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
 (or `--config <file>`); when the default config is missing at a terminal, onerig
 creates it from the example automatically (`--config` offers `[Y/n]`, and
 non-terminals print the example).
@@ -298,10 +319,11 @@ Inside interactive chat:
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
 - `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)
-  over planner, reviewer, worker and lead, lead taking only claude, codex or
-  opencode. After the model, claude and OpenAI codex lanes get an effort
-  step: claude `low`..`max` with `u` for `ultracode`, codex `default` plus
-  the levels the model takes (`low`, `medium`, `high` when unknown). It also
+  over planner, reviewer, worker and lead, lead taking only claude, codex,
+  opencode or copilot. After the model, claude, copilot and OpenAI codex
+  lanes get an effort step: claude `low`..`max` with `u` for `ultracode`,
+  copilot `default` plus `low`..`max`, codex `default` plus the levels the
+  model takes (`low`, `medium`, `high` when unknown). It also
   offers Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`),
   OpenCode groups, and ordered fail-over chains. Press `s` in Roles to switch
   between `default config` (`config.toml`) and `this session`
@@ -323,7 +345,7 @@ Inside interactive chat:
   short entry after each finished run, `/memory add <text>` adds a note,
   `/memory edit` opens it in your editor, and the planner reads it.
 - `/raw [<lane>]` opens that lane's own harness screen (Claude Code, Codex,
-  OpenCode, pi, Antigravity) in the run's worktree with the hand-over as its
+  OpenCode, Copilot, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the
   shell.
   With [copass](https://github.com/NecmiKural/copass) installed, `/raw --copass`

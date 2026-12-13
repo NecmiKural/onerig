@@ -194,6 +194,8 @@ pub enum HarnessKind {
     Pi,
     /// Hermes Agent's one-shot `stream-json` chat; workers only.
     Hermes,
+    /// GitHub Copilot CLI's `-p --output-format json`; a full harness.
+    Copilot,
     /// Any program that reads a prompt on stdin and writes its answer to
     /// stdout, run directly without a shell.
     Command,
@@ -204,17 +206,18 @@ pub enum HarnessKind {
 impl HarnessKind {
     /// Whether this harness can serve as the lead (step 46): it must take an
     /// MCP server and resume a session. `claude` since slice 1; `codex` and
-    /// `opencode` since slice 4 of `docs/designs/lead/design_draft.md`.
+    /// `opencode` since slice 4 of `docs/designs/lead/design_draft.md`;
+    /// `copilot` when its harness landed.
     pub fn can_lead(self) -> bool {
         matches!(
             self,
-            HarnessKind::Claude | HarnessKind::Codex | HarnessKind::OpenCode
+            HarnessKind::Claude | HarnessKind::Codex | HarnessKind::OpenCode | HarnessKind::Copilot
         )
     }
 
     /// The harnesses that can lead, spelled for a sentence ("only … can lead").
     pub fn lead_names() -> &'static str {
-        "claude, codex or opencode"
+        "claude, codex, opencode or copilot"
     }
 
     /// The name used in the configuration file.
@@ -226,6 +229,7 @@ impl HarnessKind {
             HarnessKind::OpenCode => "opencode",
             HarnessKind::Pi => "pi",
             HarnessKind::Hermes => "hermes",
+            HarnessKind::Copilot => "copilot",
             HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
@@ -241,6 +245,7 @@ impl HarnessKind {
                 | HarnessKind::OpenCode
                 | HarnessKind::Pi
                 | HarnessKind::Hermes
+                | HarnessKind::Copilot
         )
     }
 }
@@ -1009,13 +1014,14 @@ fn normalise_gateway_v1(url: &str) -> String {
 }
 
 /// The harnesses a config file may name; `fake` is apart, for tests only.
-const NAMED_HARNESSES: [HarnessKind; 7] = [
+const NAMED_HARNESSES: [HarnessKind; 8] = [
     HarnessKind::Claude,
     HarnessKind::Agy,
     HarnessKind::Codex,
     HarnessKind::OpenCode,
     HarnessKind::Pi,
     HarnessKind::Hermes,
+    HarnessKind::Copilot,
     HarnessKind::Command,
 ];
 
@@ -1032,24 +1038,24 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         )),
         _ => Err(invalid(
             key,
-            "use claude, agy, codex, opencode, pi, hermes or command",
+            "use claude, agy, codex, opencode, pi, hermes, copilot or command",
         )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Command, Fake, Hermes, OpenCode, Pi};
+    use HarnessKind::{Agy, Claude, Codex, Command, Copilot, Fake, Hermes, OpenCode, Pi};
     let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
             raw.bin.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Fake],
+            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Fake],
         ),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes],
+            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot],
         ),
         (
             "base_url",
@@ -1057,7 +1063,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             &[Claude, Codex, OpenCode, Pi],
         ),
         ("account", raw.account.is_some(), &[Claude, Codex, OpenCode]),
-        ("effort", raw.effort.is_some(), &[Claude, Codex]),
+        ("effort", raw.effort.is_some(), &[Claude, Codex, Copilot]),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
         ("quota_group", raw.quota_group.is_some(), &[Agy]),
@@ -1504,9 +1510,11 @@ pub fn check_session_models(
 fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<(), ConfigError> {
     let key = || format!("lanes.{name}.harness");
     match lane.harness {
-        HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy | HarnessKind::OpenCode => {
-            Ok(())
-        }
+        HarnessKind::Claude
+        | HarnessKind::Codex
+        | HarnessKind::Agy
+        | HarnessKind::OpenCode
+        | HarnessKind::Copilot => Ok(()),
         HarnessKind::Fake if allow_fake => Ok(()),
         HarnessKind::Fake => Err(invalid(
             key(),
@@ -1515,7 +1523,7 @@ fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<()
         HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command => Err(invalid(
             key(),
             format!(
-                "models.toml may not use a {} lane; use claude, codex, agy or opencode",
+                "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
                 lane.harness.name()
             ),
         )),
@@ -1940,12 +1948,13 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
     }
 }
 
-/// The effort `out_lane` writes: a claude lane's, or an OpenAI codex lane's
-/// when set; never another harness's.
+/// The effort `out_lane` writes: a claude lane's, an OpenAI codex lane's when
+/// set, or a copilot lane's when set; never another harness's.
 fn out_effort(lane: &Lane) -> Option<Effort> {
     match lane.harness {
         HarnessKind::Claude => Some(lane.effort.unwrap_or(Effort::Medium)),
         HarnessKind::Codex if lane.provider == Some(CodexProvider::Openai) => lane.effort,
+        HarnessKind::Copilot => lane.effort,
         _ => None,
     }
 }
@@ -3022,6 +3031,28 @@ script = "s.json"
         };
         config.lanes.insert("opencode".into(), opencode_lane);
         config.roles.worker.push("opencode".into());
+        let copilot_lane = Lane {
+            harness: HarnessKind::Copilot,
+            bin: "copilot".into(),
+            provider: None,
+            model: Some("auto".into()),
+            base_url: None,
+            account: None,
+            effort: Some(Effort::High),
+            ultracode: false,
+            mode: Mode::Direct,
+            quota_group: None,
+            accept_vendor_terms_risk: false,
+            script: None,
+            command: Vec::new(),
+            probe: None,
+            quota_signs: Vec::new(),
+            auth_signs: Vec::new(),
+            idle_timeout: None,
+            price: None,
+        };
+        config.lanes.insert("copilot".into(), copilot_lane);
+        config.roles.worker.push("copilot".into());
         let command_lane = Lane {
             harness: HarnessKind::Command,
             bin: "/opt/llm".into(),
@@ -3367,7 +3398,7 @@ script = "s.json"
 
         assert!(
             invalid_message(&text)
-                .contains("use claude, agy, codex, opencode, pi, hermes or command")
+                .contains("use claude, agy, codex, opencode, pi, hermes, copilot or command")
         );
     }
 
@@ -3410,6 +3441,105 @@ script = "s.json"
         let text = to_toml(&own);
         assert!(text.contains("bin = \"/opt/hermes\""), "{text}");
         assert_eq!(parse(&text, false).unwrap(), own);
+    }
+
+    const COPILOT: &str = "\n[lanes.c]\nharness = \"copilot\"\nmodel = \"auto\"\n";
+
+    /// BASE with a copilot worker lane named `c`; `extra` lands in its table.
+    fn with_copilot(extra: &str) -> String {
+        with(&format!("{COPILOT}{extra}"))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "c"]"#)
+    }
+
+    #[test]
+    fn a_copilot_lane_parses_as_a_worker_with_its_model_effort_and_bin() {
+        let config = parse(&with_copilot("effort = \"high\""), false).unwrap();
+        let lane = &config.lanes["c"];
+
+        assert_eq!(lane.harness, HarnessKind::Copilot);
+        assert_eq!(lane.harness.name(), "copilot");
+        assert_eq!(lane.bin, "copilot");
+        assert_eq!(lane.model.as_deref(), Some("auto"));
+        assert_eq!(lane.effort, Some(Effort::High));
+        assert_eq!(config.roles.worker, ["deepseek", "c"]);
+
+        let own = parse(&with_copilot("bin = \"/opt/copilot\""), false).unwrap();
+        assert_eq!(own.lanes["c"].bin, "/opt/copilot");
+    }
+
+    #[test]
+    fn a_copilot_lane_needs_a_model() {
+        let text = with_copilot("").replace("model = \"auto\"\n", "");
+
+        assert_eq!(invalid_key(&text), "lanes.c.model");
+    }
+
+    #[test]
+    fn only_bin_model_effort_and_price_apply_to_a_copilot_lane() {
+        for extra in [
+            "provider = \"deepseek\"",
+            "base_url = \"http://127.0.0.1:3425\"",
+            "account = \"work\"",
+            "ultracode = true",
+            "mode = \"direct\"",
+            "quota_group = \"g\"",
+            "accept_vendor_terms_risk = true",
+            "command = [\"copilot\"]",
+            "idle_timeout = \"5m\"",
+        ] {
+            let key = extra.split(' ').next().unwrap();
+            let text = with_copilot(extra);
+
+            assert_eq!(invalid_key(&text), format!("lanes.c.{key}"), "{extra}");
+            assert!(
+                invalid_message(&text).contains("does not apply to a copilot lane"),
+                "{extra}"
+            );
+        }
+
+        let priced = parse(&with_copilot("price = { input = 0.2 }"), false).unwrap();
+        assert_eq!(priced.lanes["c"].price.unwrap().input, Some(0.2));
+    }
+
+    #[test]
+    fn a_copilot_lane_round_trips_through_to_toml_with_its_effort() {
+        let plain = parse(&with_copilot("effort = \"max\""), false).unwrap();
+        let text = to_toml(&plain);
+        let section = &text[text.find("[lanes.c]").unwrap()..];
+        let section = &section[..section[1..]
+            .find("\n[")
+            .map_or(section.len(), |end| end + 1)];
+
+        assert_eq!(
+            section.trim(),
+            "[lanes.c]\nharness = \"copilot\"\nmodel = \"auto\"\neffort = \"max\""
+        );
+        assert_eq!(parse(&text, false).unwrap(), plain);
+    }
+
+    #[test]
+    fn models_toml_may_use_a_copilot_lane() {
+        let base = parse(EXAMPLE, false).unwrap();
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"c\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.c]\nharness = \"copilot\"\nmodel = \"auto\"\n",
+            false,
+        )
+        .unwrap();
+
+        validate_session_models(&models, &base).unwrap();
+    }
+
+    #[test]
+    fn a_copilot_lane_may_serve_as_the_lead() {
+        let text = with_copilot("").replace(
+            "worker = [\"deepseek\", \"c\"]",
+            "worker = [\"deepseek\", \"c\"]\nlead = [\"c\"]",
+        );
+        let config = parse(&text, false).unwrap();
+
+        assert_eq!(config.roles.lead, ["c"]);
     }
 
     #[test]
@@ -4086,11 +4216,12 @@ model = \"deepseek-flash\"
     }
 
     #[test]
-    fn claude_codex_and_opencode_can_lead_and_the_rest_cannot() {
+    fn claude_codex_opencode_and_copilot_can_lead_and_the_rest_cannot() {
         for harness in [
             HarnessKind::Claude,
             HarnessKind::Codex,
             HarnessKind::OpenCode,
+            HarnessKind::Copilot,
         ] {
             assert!(harness.can_lead(), "{harness:?}");
         }
@@ -4107,7 +4238,10 @@ model = \"deepseek-flash\"
 
     #[test]
     fn lead_names_lists_the_harnesses_that_can_lead() {
-        assert_eq!(HarnessKind::lead_names(), "claude, codex or opencode");
+        assert_eq!(
+            HarnessKind::lead_names(),
+            "claude, codex, opencode or copilot"
+        );
     }
 
     #[test]

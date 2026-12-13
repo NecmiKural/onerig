@@ -170,6 +170,12 @@ pub trait Adapter: Send {
     fn parse(&self, line: &str) -> Vec<HarnessEvent>;
     /// The outcome of a job that ended by itself.
     fn outcome(&self, job: &Job, output: &Output) -> Outcome;
+    /// Tokens and cost the harness wrote to a file, read after the process
+    /// ends. A harness whose stream only carries a cumulative figure reports
+    /// the run's own count here instead.
+    fn job_usage(&self, _job: &Job) -> Option<crate::runner::Usage> {
+        None
+    }
     /// Whether a job's stream carries what it cost, in the harness's own currency.
     fn reports_cost(&self) -> bool {
         false
@@ -185,6 +191,7 @@ pub mod claude;
 mod claude_context;
 pub mod codex;
 pub mod command;
+pub mod copilot;
 pub mod hermes;
 pub mod opencode;
 pub(crate) mod overflow;
@@ -199,6 +206,7 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
+        | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => None,
     }
@@ -217,6 +225,7 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
+        | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => &[],
     }
@@ -292,13 +301,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_hermes_lane_has_no_account_variable_and_removes_nothing() {
-        assert_eq!(account_variable(HarnessKind::Hermes), None);
-        assert!(account_removals(HarnessKind::Hermes).is_empty());
+    fn a_hermes_or_copilot_lane_has_no_account_variable_and_removes_nothing() {
+        for harness in [HarnessKind::Hermes, HarnessKind::Copilot] {
+            assert_eq!(account_variable(harness), None);
+            assert!(account_removals(harness).is_empty());
 
-        let mut spawn = Spawn::default();
-        add_account_env(&mut spawn, HarnessKind::Hermes, Some(Path::new("/a")));
-        assert_eq!(spawn, Spawn::default());
+            let mut spawn = Spawn::default();
+            add_account_env(&mut spawn, harness, Some(Path::new("/a")));
+            assert_eq!(spawn, Spawn::default());
+        }
     }
 
     #[test]

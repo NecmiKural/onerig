@@ -343,7 +343,7 @@ mod tests {
         c.tab.config.run.mode = config::WorkMode::Lead;
         assert_eq!(
             mode_text(&c.tab),
-            "mode: lead, but no lane in roles.lead can lead (claude, codex or opencode can), so \
+            "mode: lead, but no lane in roles.lead can lead (claude, codex, opencode or copilot can), so \
              messages go to the planner"
         );
 
