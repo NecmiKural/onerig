@@ -515,6 +515,13 @@ which would cut `wait` and `ask_owner`. OpenCode merges this with the
 owner's own configuration, so their own MCP servers may still load; to be
 seen in the live turn.
 
+Checked again on 2.4.6 (2026-12-14, no model call): only a server started
+with the caller's environment reads `OPENCODE_CONFIG_CONTENT`, which the
+job's `--standalone` gives it; the background service does not. 2.4.6
+migrates these 1.x keys on load (`mcp.servers.onerig`, `permissions` rules
+with `shell` and `subagent`, `timeout` into `startup`, `catalog` and
+`execution`) and appends the rules after the owner's own, last match wins.
+
 ### 5.4 Which harnesses can lead
 
 | Harness | Lead | Why |

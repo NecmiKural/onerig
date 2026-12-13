@@ -159,8 +159,10 @@ fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value
 /// 900 s maximum. A lead without yolo reads and runs five read-only git
 /// commands like the claude lead; with yolo it may run any command, a merge
 /// or a push included, and still makes changes only through `delegate`.
-/// `edit`, `task` and `todowrite` stay denied either way. Built with
-/// `serde_json` so no command or argument can break it.
+/// `edit`, `task` and `todowrite` stay denied either way. These are 1.x key
+/// names; OpenCode 2.4.6 still migrates them on load (`mcp.servers`,
+/// `permissions` with `shell` and `subagent`). Built with `serde_json` so no
+/// command or argument can break it.
 fn lead_config(command: &str, args: &[String], yolo: bool) -> Value {
     let command: Vec<&str> = std::iter::once(command)
         .chain(args.iter().map(String::as_str))
@@ -352,6 +354,7 @@ impl Adapter for OpenCode {
             "--format",
             "json",
             "--archived",
+            // Only a private server reads OPENCODE_CONFIG_CONTENT (see `interactive`).
             "--standalone",
             "--agent",
             agent,
@@ -390,7 +393,10 @@ impl Adapter for OpenCode {
         session: Option<&str>,
         prompt: &str,
     ) -> Option<Spawn> {
-        let mut args: Vec<String> = Vec::new();
+        // OpenCode 2 reads OPENCODE_CONFIG_CONTENT in its server: without a
+        // private server the screen joins the background service, which never
+        // sees this process's environment (the worker's denials, the gateway).
+        let mut args = vec!["--standalone".to_string()];
         if let Some(model) = model {
             args.extend(["-m".to_string(), self.requested_model(model)]);
         }
@@ -884,6 +890,7 @@ mod tests {
         assert_eq!(
             spawn.args,
             [
+                "--standalone",
                 "-m",
                 "opencode-go/deepseek-v4.1-flash",
                 "--session",
@@ -910,6 +917,7 @@ mod tests {
         assert_eq!(
             spawn.args,
             [
+                "--standalone",
                 "-m",
                 "onerig-gateway/group/coder-anywhere",
                 "--prompt",
@@ -925,7 +933,7 @@ mod tests {
     fn interactive_without_a_model_or_session_sends_only_the_prompt() {
         let spawn = opencode().interactive(None, None, "hello").unwrap();
 
-        assert_eq!(spawn.args, ["--prompt", "hello"]);
+        assert_eq!(spawn.args, ["--standalone", "--prompt", "hello"]);
         assert_eq!(spawn.stdin, None);
         let config = config_of(&spawn);
         assert_eq!(config["permission"]["bash"]["*"], "allow");

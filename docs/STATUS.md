@@ -22,6 +22,38 @@ commit as the work it describes, so any agent can pick up from here.
   global agy configuration; (c) drive `agy acp`, the largest build.
   `HarnessKind::can_lead` still names claude, codex and opencode only.
 
+- OpenCode 2.4.6 still honours `OPENCODE_CONFIG_CONTENT`, but only in a
+  server started with the client's environment. Every `opencode` command
+  talks to the background service (`opencode serve --service`) unless given
+  `--standalone`, and that service never sees the caller's environment;
+  probes without the flag showed no inline config, which looked like 2.x
+  ignoring it (2026-12-13). With `--standalone`, 2.4.6 migrates onerig's
+  1.x keys on load: `permission.bash` becomes `permissions` rules with
+  action `shell`, `task` becomes `subagent`, `mcp.<name>` becomes
+  `mcp.servers.<name>` (the millisecond `timeout` fills `startup`,
+  `catalog` and `execution`), and `provider`, `enabled_providers` and
+  `small_model` become `providers`, `provider.use` policies and
+  `agents.title.model`. Checked without a model call: `debug config`
+  prints the normalized document, `debug agents` shows onerig's rules
+  appended after the owner's file, `models` lists `onerig-gateway/<model>`,
+  and a foreground `opencode serve` started a stand-in stdio server from a
+  1.x `mcp.onerig` entry and reported it `connected`. (`opencode mcp list`
+  is no probe: a cold location answers before its MCP plugin loads, so it
+  printed "No MCP servers configured" even for a 2.x project file.) Jobs
+  already passed `--standalone`; `OpenCode::interactive` (`onerig raw` and
+  `/raw` on the screen) did not, so its worker denials, a gateway lane's
+  provider and an account lane's `XDG_DATA_HOME` never reached a server.
+  It now passes `--standalone` first. Key names stay 1.x while 2.x
+  migrates them. Rules are last-match-wins, so a worker's `bash` `*` allow
+  also re-allows the owner's own `rm -rf *` deny (onerig leaves `rm` to its
+  guard). Open: a live opencode lead and worker turn; the probe's
+  `opencode models` still asks the background service, so an account lane
+  is checked against the service's login.
+  Gates: fmt, clippy, `cargo test --workspace` green, crapper with
+  `--threshold 10` exits 0 (`interactive` 4, `spawn` 7), no dryer
+  duplicate. Mutator has no operator for the new line (0 mutants on it);
+  the three adapter tests that pin `--standalone` failed before the change.
+
 ## In 0.2.16 (released 2026-12-14)
 
 - Claude jobs see the owner's customizations (step 56, details in its row
@@ -57,7 +89,9 @@ commit as the work it describes, so any agent can pick up from here.
   for a worker, and only a lead reads it), and a `--test-command true`
   control survives. Open: a live lead turn that merges and pushes on
   claude, codex and opencode (the owner's own OpenCode configuration
-  denies `git push*` for every agent on the Mac).
+  denies `git push*` for every agent on the Mac, but OpenCode 2.4.6 applies
+  the last matching rule and onerig's inline rules come after that file, so
+  a yolo lead's `bash` `*` allow wins; see the next entry).
 
 - Telegram shows `**bold**` and `` `code` `` as bold and monospace. Messages
   went out with no `parse_mode`, so a lead's Markdown arrived with its

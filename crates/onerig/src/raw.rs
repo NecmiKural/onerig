@@ -973,7 +973,7 @@ model = "deepseek-flash"
         let codex = plan_for("codex");
         assert_eq!(codex.args, ["--model", "gpt", "hello"]);
         let oc = plan_for("oc");
-        assert_eq!(oc.args, ["-m", "m", "--prompt", "hello"]);
+        assert_eq!(oc.args, ["--standalone", "-m", "m", "--prompt", "hello"]);
         let pi = plan_for("pi");
         assert_eq!(pi.args[0], "--session-dir");
         assert_eq!(pi.args[2], "--provider");
@@ -1039,11 +1039,19 @@ model = "deepseek-flash"
         let oc = OpenCode::new(&cfg.lanes["oc"], data.path());
         assert_eq!(
             oc.interactive(None, None, "hi").unwrap().args,
-            ["--prompt", "hi"]
+            ["--standalone", "--prompt", "hi"]
         );
         assert_eq!(
             oc.interactive(Some("m"), Some("s"), "hi").unwrap().args,
-            ["-m", "m", "--session", "s", "--prompt", "hi"]
+            [
+                "--standalone",
+                "-m",
+                "m",
+                "--session",
+                "s",
+                "--prompt",
+                "hi"
+            ]
         );
         let pi = Pi::new("pi", &cfg.lanes["pi"], data.path());
         let args = pi.interactive(None, Some("s"), "hi").unwrap().args;
