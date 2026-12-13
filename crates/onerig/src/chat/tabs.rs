@@ -1458,6 +1458,7 @@ mod tests {
     }
 
     /// A fake `cargo install` root, so `request_update` passes its check.
+    #[cfg(not(windows))]
     fn installed_exe(case: &mut crate::chat::test_support::Fixture) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
@@ -1474,6 +1475,7 @@ mod tests {
     }
 
     /// A project tab in a folder of its own, beside the launch-folder tabs.
+    #[cfg(not(windows))]
     fn screen_with_a_project_tab(
         case: &crate::chat::test_support::Fixture,
     ) -> (Screen, tempfile::TempDir) {

@@ -251,8 +251,8 @@ impl Screen {
         match projects.remove(name) {
             Ok((stored, folder)) => {
                 let line = format!(
-                    "removed {stored} (its sessions stay in {}/.onerig/sessions)",
-                    folder.display()
+                    "removed {stored} (its sessions stay in {})",
+                    folder.join(".onerig").join("sessions").display()
                 );
                 if self.save_and_say(index, &projects, line) {
                     self.relabel_folder(&folder, None);
@@ -528,8 +528,12 @@ mod tests {
         assert_eq!(
             last(&screen),
             format!(
-                "onerig  removed other (its sessions stay in {}/.onerig/sessions)",
-                case.base.main_repo.display()
+                "onerig  removed other (its sessions stay in {})",
+                case.base
+                    .main_repo
+                    .join(".onerig")
+                    .join("sessions")
+                    .display()
             )
         );
         let text = std::fs::read_to_string(&case.base.projects_path).unwrap();

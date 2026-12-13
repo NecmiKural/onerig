@@ -97,6 +97,21 @@ fn first_worktree(listing: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The folder in the platform's own form: `canonical` when it is still there,
+/// and the path's own components otherwise (which writes `\` on Windows).
+fn native(path: PathBuf) -> PathBuf {
+    native_from(canonical(&path).ok(), path)
+}
+
+/// The canonical answer unless it failed or kept a verbatim prefix (a network
+/// share), which git may not take back; then the path's own components.
+fn native_from(canonical: Option<PathBuf>, path: PathBuf) -> PathBuf {
+    match canonical {
+        Some(found) if !found.to_string_lossy().starts_with(VERBATIM_PREFIX) => found,
+        _ => path.components().collect(),
+    }
+}
+
 fn command_line(dir: &Path, args: &[&str]) -> String {
     format!("git -C {} {}", dir.display(), args.join(" "))
 }
@@ -248,10 +263,12 @@ impl Git {
                 }
                 _ => err,
             })?;
-        first_worktree(&listing).ok_or_else(|| GitError::Failed {
-            command: command_line(cwd, &["worktree", "list", "--porcelain"]),
-            stderr: "no worktree listed".into(),
-        })
+        first_worktree(&listing)
+            .map(native)
+            .ok_or_else(|| GitError::Failed {
+                command: command_line(cwd, &["worktree", "list", "--porcelain"]),
+                stderr: "no worktree listed".into(),
+            })
     }
 
     /// Returns `(root, is_git)`. Outside a git repository, falls back to `cwd`
@@ -551,6 +568,49 @@ mod tests {
 
         assert_eq!(repo.git.main_checkout(&worktree).unwrap(), repo.main);
         assert_eq!(repo.git.main_checkout(&repo.main).unwrap(), repo.main);
+    }
+
+    // Compared as text, not as paths: a `Path` comparison ignores the
+    // separator on Windows, which is what hid git's forward slashes there.
+    #[test]
+    fn main_checkout_writes_the_folder_as_canonical_does() {
+        let repo = repo();
+
+        let main = repo.git.main_checkout(&repo.main).unwrap();
+
+        assert_eq!(
+            main.to_string_lossy(),
+            canonical(&repo.main).unwrap().to_string_lossy()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_writes_backslashes_for_a_missing_folder() {
+        assert_eq!(
+            native(PathBuf::from("C:/onerig-no-such/dir")).to_string_lossy(),
+            r"C:\onerig-no-such\dir"
+        );
+    }
+
+    #[test]
+    fn native_keeps_canonical_unless_it_failed_or_is_verbatim() {
+        assert_eq!(
+            native_from(
+                Some(PathBuf::from("/real/repo")),
+                PathBuf::from("/link/repo")
+            ),
+            PathBuf::from("/real/repo")
+        );
+        assert_eq!(
+            native_from(None, PathBuf::from("/gone//repo")),
+            PathBuf::from("/gone/repo")
+        );
+        let share = native_from(
+            Some(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from("/server/share/repo"),
+        );
+        assert!(!share.to_string_lossy().starts_with(r"\\?\"), "{share:?}");
     }
 
     #[test]
