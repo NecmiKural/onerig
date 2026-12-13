@@ -294,37 +294,14 @@ mod tests {
     use super::*;
     use crate::chat::Tab;
     use crate::chat::tabs::Screen;
-    use crate::chat::test_support::fixture;
+    use crate::chat::test_support::{fixture, git_repo, type_line};
     use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use std::path::Path;
-    use std::process::Command;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    /// A second git repository in the fixture's temp root, with one commit.
-    fn git_repo(root: &Path, name: &str) -> PathBuf {
-        let repo = root.join(name);
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "t@example.invalid"]);
-        std::fs::write(repo.join("README"), "hi\n").unwrap();
-        git(&["add", "README"]);
-        git(&["commit", "-q", "-m", "init"]);
-        onerig_core::worktree::canonical(&repo).unwrap()
     }
 
     /// Registers a second repository as `other` and opens a tab in it.
@@ -352,17 +329,6 @@ mod tests {
             })
             .collect();
         Screen::new(case.base.clone(), tabs)
-    }
-
-    fn type_line(screen: &mut Screen, terminal: &mut Terminal<TestBackend>, line: &str) {
-        for ch in line.chars() {
-            screen
-                .apply_frame(terminal, Some(Event::Key(key(KeyCode::Char(ch)))))
-                .unwrap();
-        }
-        screen
-            .apply_frame(terminal, Some(Event::Key(key(KeyCode::Enter))))
-            .unwrap();
     }
 
     fn last(screen: &Screen) -> &str {

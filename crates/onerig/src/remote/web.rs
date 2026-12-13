@@ -352,6 +352,8 @@ pub(crate) struct WebLine {
 pub(crate) struct VillageTab {
     pub id: String,
     pub title: String,
+    /// The project the tab was opened under, or its folder's name.
+    pub project: String,
     pub target: bool,
     pub mode: &'static str,
     pub leads: Vec<String>,
@@ -1000,7 +1002,7 @@ fn to_tiny(response: WebResponse) -> tiny_http::Response<std::io::Cursor<Vec<u8>
     out
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64)

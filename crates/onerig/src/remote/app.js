@@ -73,6 +73,11 @@
     return ROLES[role] || "Worker";
   }
 
+  // A tab's displayed name: its project, then its title.
+  function tabName(t) {
+    return t.project ? t.project + " · " + t.title : t.title;
+  }
+
   function agentName(agent) {
     const lane = agent.lane === agent.harness ? "" : " (" + agent.lane + ")";
     return roleWord(agent.role) + " · " + agent.harness + lane;
@@ -142,13 +147,13 @@
   function house(t) {
     const button = document.createElement("button");
     const title = document.createElement("span");
-    title.textContent = t.title;
+    title.textContent = tabName(t);
     title.className = "dot " + t.state;
     button.append(title);
     button.className = "entry";
     button.setAttribute("aria-pressed", t.id === selected);
-    button.setAttribute("aria-label", "Tab " + t.n + ", " + t.title + ", " + t.activity);
-    button.title = t.title + " · " + t.activity;
+    button.setAttribute("aria-label", "Tab " + t.n + ", " + tabName(t) + ", " + t.activity);
+    button.title = tabName(t) + " · " + t.activity;
     const detail = document.createElement("small");
     detail.textContent = (t.target ? "Target · " : "") + t.activity;
     if (t.lane && !t.waiting) detail.textContent += " · " + t.lane;
@@ -161,11 +166,11 @@
     const button = document.createElement("button");
     const sign = document.createElement("span");
     sign.className = "sign dot " + t.state;
-    sign.textContent = t.title;
+    sign.textContent = tabName(t);
     button.className = "plot";
     button.dataset.key = t.id + "|hall";
     button.setAttribute("aria-pressed", t.id === selected);
-    button.setAttribute("aria-label", "Tab " + t.n + ", " + t.title + ", " + t.activity);
+    button.setAttribute("aria-label", "Tab " + t.n + ", " + tabName(t) + ", " + t.activity);
     button.append(sign);
     button.addEventListener("click", () => {
       chosen.delete(t.id);
@@ -190,7 +195,7 @@
       const agent = roleAgent(t, role);
       if (!agent) return [];
       const button = document.createElement("button");
-      const label = name + " in " + t.title + ": " + agentName(agent) + ", " + stateWord(agent.state);
+      const label = name + " in " + tabName(t) + ": " + agentName(agent) + ", " + stateWord(agent.state);
       button.className = "bldg";
       button.dataset.key = t.id + "|" + slot;
       button.setAttribute("aria-label", label);
@@ -212,7 +217,7 @@
     tag.textContent = agent.harness;
     button.className = "robot";
     button.dataset.key = key;
-    const label = t.title + ": " + agentName(agent) + ", " + stateWord(agent.state) +
+    const label = tabName(t) + ": " + agentName(agent) + ", " + stateWord(agent.state) +
       (agent.task ? ": " + agent.task : "");
     button.setAttribute("aria-label", label);
     button.title = label;
@@ -340,7 +345,7 @@
     const head = document.createElement("button");
     head.className = "node";
     head.dataset.key = "session";
-    head.textContent = "Tab " + t.n + " · " + t.title;
+    head.textContent = "Tab " + t.n + " · " + tabName(t);
     if (!chosen.get(t.id)) head.setAttribute("aria-current", "true");
     head.addEventListener("click", () => {
       chosen.delete(t.id);
@@ -374,7 +379,7 @@
     if (!agent) chosen.delete(t.id);
     crew(t);
     text("tab", "Tab " + t.n + " · " + t.mode + (t.target ? " · Target" : ""));
-    text("name", t.title);
+    text("name", tabName(t));
     text("activity", t.activity);
     el("activity").className = "dot " + t.state;
     const info = [];
@@ -394,7 +399,7 @@
     hidden("report", !t.target);
     hidden("stop", !t.target || !t.busy);
     hidden("go", !t.target || !t.proposal || !!t.question);
-    text("destination", t.target ? "Send to tab " + t.n + " · " + t.title : "Select this house as target to send");
+    text("destination", t.target ? "Send to tab " + t.n + " · " + tabName(t) : "Select this house as target to send");
     el("text").disabled = !t.target;
     el("send").querySelector("button").disabled = !t.target;
     showAgent(t, agent);
@@ -541,7 +546,7 @@
   el("target").addEventListener("click", () => send("/tab " + current().n));
   el("report").addEventListener("click", () => send("/status"));
   el("stop").addEventListener("click", () => {
-    if (confirm("Stop work in " + current().title + "?")) send("/stop");
+    if (confirm("Stop work in " + tabName(current()) + "?")) send("/stop");
   });
   el("go").addEventListener("click", () => send("/go " + current().plan));
   el("map").addEventListener("click", () => { list = false; showMap(); });

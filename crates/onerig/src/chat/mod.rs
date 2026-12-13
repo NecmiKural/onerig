@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use onerig_core::catalog::ProviderId;
 use onerig_core::config::{self, Config, HarnessKind, SessionModels};
@@ -1421,15 +1421,14 @@ fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
     text
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::remote::web::now_ms;
 
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use serde_json::json;
     use std::process::Command;
 
@@ -1438,6 +1437,40 @@ pub(super) mod test_support {
     pub(super) struct Fixture {
         pub _tmp: tempfile::TempDir,
         pub base: TabBase,
+    }
+
+    /// A second git repository in the fixture's temp root, with one commit.
+    pub(crate) fn git_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        std::fs::write(repo.join("README"), "hi\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-q", "-m", "init"]);
+        onerig_core::worktree::canonical(&repo).unwrap()
+    }
+
+    /// Types `line` into the screen as keys, then Enter.
+    pub(super) fn type_line(screen: &mut Screen, terminal: &mut Terminal<TestBackend>, line: &str) {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for ch in line.chars() {
+            screen
+                .apply_frame(terminal, Some(Event::Key(key(KeyCode::Char(ch)))))
+                .unwrap();
+        }
+        screen
+            .apply_frame(terminal, Some(Event::Key(key(KeyCode::Enter))))
+            .unwrap();
     }
 
     pub(super) fn fixture(steps: Vec<serde_json::Value>) -> Fixture {

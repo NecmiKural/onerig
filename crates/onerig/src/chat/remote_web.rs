@@ -239,6 +239,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
     web::VillageTab {
         id: tab.session_id(),
         title: tab.title().chars().take(80).collect(),
+        project: tab.project_label(),
         target,
         mode: tab.config.run.mode.name(),
         workers: tab.config.roles.worker.clone(),
@@ -360,7 +361,7 @@ mod tests {
     use super::*;
     use crate::chat::render::RemoteBadge;
     use crate::chat::state::{CommandAction, RemoteAction};
-    use crate::chat::test_support::fixture;
+    use crate::chat::test_support::{fixture, git_repo, type_line};
     use crate::remote::TelegramConfig;
     use crate::remote::web::{WebRequest, route};
     use onerig_core::session::SessionDir;
@@ -442,6 +443,39 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&response.body)
         );
+    }
+
+    #[test]
+    fn the_village_names_each_tabs_project() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let other = git_repo(case._tmp.path(), "other");
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        type_line(&mut screen, &mut terminal, "/project other");
+        assert_eq!(screen.tabs.len(), 2, "the launch tab and the project tab");
+
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let session = state.lock().unwrap().test_session(now_ms());
+        let response = request(
+            &state,
+            "GET",
+            "/events?after=0&view=",
+            Some(&format!("onerig_session={session}")),
+            "",
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let tabs = &body["village"];
+        assert_eq!(tabs[0]["project"], "repo", "the launch folder's name");
+        assert_eq!(tabs[1]["project"], "other", "the project's name");
     }
 
     fn events_texts(state: &Arc<Mutex<WebState>>, session: &str) -> Vec<String> {

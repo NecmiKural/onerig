@@ -2449,7 +2449,7 @@ mod tests {
     use super::*;
     use crate::chat::state::CommandAction;
     use crate::chat::tabs::CloseOutcome;
-    use crate::chat::test_support::fixture;
+    use crate::chat::test_support::{fixture, git_repo};
     use onerig_core::plan::{Plan, VerdictKind};
     use onerig_core::runner::HarnessEvent;
     use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord};
@@ -2489,27 +2489,6 @@ mod tests {
     fn saved_session(case: &crate::chat::test_support::Fixture, id: &str, title: &str) {
         SessionDir::create(&case.base.main_repo, id).unwrap();
         write_entry(case, id, title);
-    }
-
-    /// A second git repository in the fixture's temp root, with one commit.
-    fn git_repo(root: &Path, name: &str) -> PathBuf {
-        let repo = root.join(name);
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "t@example.invalid"]);
-        std::fs::write(repo.join("README"), "hi\n").unwrap();
-        git(&["add", "README"]);
-        git(&["commit", "-q", "-m", "init"]);
-        onerig_core::worktree::canonical(&repo).unwrap()
     }
 
     /// A `projects.toml` holding `name = folder`.

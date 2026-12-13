@@ -468,7 +468,8 @@ within five minutes; the phone keeps a session for 30 days, and
 `/remote unpair web` ends every session. The page takes the same commands as
 the bot. Both can run at once.
 
-The paired page opens **Village**. Each open chat tab has a house. Choose
+The paired page opens **Village**. Each open chat tab has a house, signed
+with its project (or its folder's name) and its title. Choose
 **New session** to open another one. Use **List** to see every tab at once.
 The map shows four houses per area, with gardens on unused plots.
 
