@@ -1,9 +1,38 @@
 # Status: where the work stands
 
-Last updated 2026-12-13 (v0.2.15). Update this file in the same
+Last updated 2026-12-14 (v0.2.16). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
+
+- Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
+  request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
+  without a model call: stream-json `init` carries `conversation_id` and
+  `--conversation <id>` resumes it; `--settings` refuses `mcpServers`
+  ("unknown setting"), and MCP servers live in the global
+  `~/.gemini/config/mcp_config.json` (`agy mcp add`); a plugin in a
+  customization root (`.agents/plugins/<name>/plugin.json` and
+  `mcp_config.json`) is enabled by default per the embedded docs, but a
+  scratch workspace plugin did not show in `agy mcp list` or
+  `agy plugin list` (with the folder as cwd or through `--add-dir`);
+  `agy acp` exists, and ACP takes MCP servers per session. Routes, lightest
+  first: (a) a per-session plugin folder passed with `--add-dir`, which
+  needs one live agy turn to see whether it loads; (b) `agy mcp add onerig`
+  with the session passed in the environment, which changes the owner's
+  global agy configuration; (c) drive `agy acp`, the largest build.
+  `HarnessKind::can_lead` still names claude, codex and opencode only.
+
+## In 0.2.16 (released 2026-12-14)
+
+- Claude jobs see the owner's customizations (step 56, details in its row
+  of the table below): planner, reviewer, worker and lead jobs load the
+  owner's and the project's `CLAUDE.md`, skills and plugins, with hooks off
+  (`--settings '{"disableAllHooks":true}'` replaces `--safe-mode` and the
+  lead's `--restricted`); a project's `AGENTS.md` is appended to the
+  system prompt unless `CLAUDE.md` imports it; workers and the lead also
+  see the owner's MCP servers, deferred through `ToolSearch`. `PLAN_SCHEMA`
+  and `VERDICT_SCHEMA` now meet OpenAI's strict mode, so an OpenAI
+  reviewer no longer fails with HTTP 400.
 
 - The lead may merge and push when the owner asks (`[lead] yolo`, owner's
   decision 2026-12-13, design `docs/designs/lead/design_draft.md` 3.3a). The
@@ -38,23 +67,6 @@ commit as the work it describes, so any agent can pick up from here.
   an unmatched marker (`src/**/*.rs`) and fenced blocks stay as written.
   Gates: fmt, clippy, the `onerig` tests, new functions at CRAP 7 or
   below, no duplicate, mutation 9 of 9 killed on the new lines.
-
-- Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
-  request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
-  without a model call: stream-json `init` carries `conversation_id` and
-  `--conversation <id>` resumes it; `--settings` refuses `mcpServers`
-  ("unknown setting"), and MCP servers live in the global
-  `~/.gemini/config/mcp_config.json` (`agy mcp add`); a plugin in a
-  customization root (`.agents/plugins/<name>/plugin.json` and
-  `mcp_config.json`) is enabled by default per the embedded docs, but a
-  scratch workspace plugin did not show in `agy mcp list` or
-  `agy plugin list` (with the folder as cwd or through `--add-dir`);
-  `agy acp` exists, and ACP takes MCP servers per session. Routes, lightest
-  first: (a) a per-session plugin folder passed with `--add-dir`, which
-  needs one live agy turn to see whether it loads; (b) `agy mcp add onerig`
-  with the session passed in the environment, which changes the owner's
-  global agy configuration; (c) drive `agy acp`, the largest build.
-  `HarnessKind::can_lead` still names claude, codex and opencode only.
 
 ## In 0.2.15 (released 2026-12-13)
 
@@ -206,6 +218,11 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Shipped
 
+- onerig 0.2.16 is on crates.io, adding `[lead] yolo` (on by default:
+  the lead may merge and push when the owner asks; `/yolo` on the screen
+  and the phone), Claude jobs that load the owner's customizations
+  (step 56), bold and code on Telegram, and plan and verdict schemas an
+  OpenAI reviewer accepts (details in the section above).
 - onerig 0.2.15 is on crates.io, adding registered projects with
   `/project` on the screen and the phone (step 54), the reasoning effort as
   a `/model` step for claude and OpenAI codex lanes, `gpt-6.3-astra` in the
