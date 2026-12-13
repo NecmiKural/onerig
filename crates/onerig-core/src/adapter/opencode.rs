@@ -288,10 +288,12 @@ fn with_lead(base: Option<Value>, command: &str, args: &[String], yolo: bool) ->
 
 impl Adapter for OpenCode {
     fn probe_spawns(&self) -> Vec<Spawn> {
+        // Without `--standalone`, `models` answers from the background service,
+        // which never sees this process's environment or an account's data home.
         probe_with(
             |args| self.command(args),
             self.base_url.is_some(),
-            &["models"],
+            &["models", "--standalone"],
         )
     }
 
@@ -739,7 +741,9 @@ mod tests {
     #[test]
     fn probe_checks_version_and_configured_model_including_variants() {
         let adapter = opencode_with("opencode-go/deepseek-v4.1-flash#high");
-        assert_eq!(adapter.probe_spawns().len(), 2);
+        let spawns = adapter.probe_spawns();
+        assert_eq!(spawns.len(), 2);
+        assert_eq!(spawns[1].args, ["models", "--standalone"]);
         assert!(adapter.quota_spawn().is_none());
         assert!(adapter.quota_result(&out("", Some(0))).is_none());
 

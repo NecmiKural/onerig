@@ -115,7 +115,9 @@ needs a terminal. It runs the lane's `bin`, so it reads the same
 configuration a run would, and a project's own configuration only after
 the owner approved it, as for a run. `onerig doctor` probes each account lane with its
 variable, so a lane that is not signed in says "not logged in; run
-`onerig login <lane>`". For OpenCode this is weak: `opencode models` can
+`onerig login <lane>`". OpenCode's probe passes `--standalone`, so the
+variable reaches a private server instead of the background service. For
+OpenCode this is weak: `opencode models` can
 list free or key-based models without a login; the doctor line says the
 models it found, and a missing login shows at the first job.
 

@@ -43,16 +43,18 @@ commit as the work it describes, so any agent can pick up from here.
   already passed `--standalone`; `OpenCode::interactive` (`onerig raw` and
   `/raw` on the screen) did not, so its worker denials, a gateway lane's
   provider and an account lane's `XDG_DATA_HOME` never reached a server.
-  It now passes `--standalone` first. Key names stay 1.x while 2.x
+  It now passes `--standalone` first, and the startup probe's `models`
+  call does too: `doctor` checks an account lane with that lane's
+  `XDG_DATA_HOME`, not the background service's login (a private server
+  costs about 1.6 s on the owner's Mac). Key names stay 1.x while 2.x
   migrates them. Rules are last-match-wins, so a worker's `bash` `*` allow
   also re-allows the owner's own `rm -rf *` deny (onerig leaves `rm` to its
-  guard). Open: a live opencode lead and worker turn; the probe's
-  `opencode models` still asks the background service, so an account lane
-  is checked against the service's login.
+  guard). Open: a live opencode lead and worker turn.
   Gates: fmt, clippy, `cargo test --workspace` green, crapper with
-  `--threshold 10` exits 0 (`interactive` 4, `spawn` 7), no dryer
-  duplicate. Mutator has no operator for the new line (0 mutants on it);
-  the three adapter tests that pin `--standalone` failed before the change.
+  `--threshold 10` exits 0 (`interactive` 4, `spawn` 7, `probe_spawns` 1),
+  no dryer duplicate. Mutator has no operator for the new lines (0 mutants
+  on either); the adapter tests that pin `--standalone` failed before each
+  change (three for `interactive`, one for the probe).
 
 ## In 0.2.16 (released 2026-12-14)
 
