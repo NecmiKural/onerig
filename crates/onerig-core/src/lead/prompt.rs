@@ -5,6 +5,12 @@ use serde_json::Value;
 
 use super::LeadLimits;
 
+/// The `shell:` line of the message's prompt with `[lead] yolo` on.
+const SHELL_YOLO: &str = "shell: any command (yolo is on); merge a task's branch or push only when the owner asks; the owner's checkout is the first path of git worktree list\n";
+
+/// The `shell:` line with `[lead] yolo` off.
+const SHELL_READ_ONLY: &str = "shell: read-only git only (git log, git diff, git status, git show, git grep); you cannot merge or push; the owner can allow it with /yolo on\n";
+
 /// The one transcript line a tool call shows before its answer exists.
 pub fn describe_call(tool: &str, args: &Value) -> String {
     match tool {
@@ -56,6 +62,11 @@ pub fn turn_prompt(
     }
     out.push_str("\n# This message\n");
     out.push_str(&format!("delegations allowed: {}\n", limits.delegations));
+    out.push_str(if limits.yolo {
+        SHELL_YOLO
+    } else {
+        SHELL_READ_ONLY
+    });
     if let Some(cap) = limits.token_cap {
         out.push_str(&format!("token cap: {cap}, used {tokens_used}\n"));
     }

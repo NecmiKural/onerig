@@ -244,6 +244,7 @@ mod tests {
             schema,
             resume: None,
             persist: false,
+            yolo: false,
         }
     }
 

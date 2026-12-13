@@ -330,6 +330,7 @@ mod tests {
             schema: None,
             resume: None,
             persist: false,
+            yolo: false,
         }
     }
 

@@ -128,6 +128,54 @@ ask_seconds = 300    # how long one ask_owner may wait
   `idle: Option<Duration>` for this one case; every other job keeps the
   lane's limit.
 
+### 3.3a `yolo`: the owner lets the lead merge and push (step 46, 2026-12-13)
+
+The owner asked the lead (over Telegram) to merge its tasks' branches and
+push, and it could not: its only shell was the five read-only git
+commands, and the role prompt said it cannot merge or push. The owner's
+decision (2026-12-13): "if I allow it, it must be able to do it"; a yolo
+switch, on by default.
+
+```toml
+[lead]
+yolo = true          # default; false keeps the read-only git allowlist
+```
+
+- `/yolo` shows it and `/yolo on` / `/yolo off` saves it, on the screen
+  and on the phone (buttons, as `/mode`); `/config undo` puts it back. It
+  takes effect from the next lead turn. `to_toml` writes `yolo = false`
+  only, so a default config stays as it was.
+- What yolo grants is the lead's **shell**: any command, merge and push
+  included. Code changes still go through `delegate`, and every delegated
+  diff is still reviewed before onerig commits it to the task's branch;
+  yolo changes nothing in the run machinery and nothing is merged or
+  pushed unless the lead runs it.
+- The rule is in the per-turn prompt, not in `LEAD_ROLE`: Claude Code
+  records the system prompt on a conversation's first request and replays
+  it on every resume (`--system-prompt-snapshot`, on by default), so a
+  switch mid-session would never reach a resumed lead through
+  `LEAD_ROLE`. `LEAD_ROLE` now says the shell is "the one this turn's
+  prompt allows"; `# This message` gains one `shell:` line. With yolo on
+  it says the lead may merge a task's branch or push when the owner asks,
+  not unasked, and that the owner's checkout is the first path of
+  `git worktree list` (the lead's cwd is usually a task's worktree,
+  section 4.4).
+- `runner::Job` gains `yolo: bool`, set only by `lead::turn` from
+  `[lead] yolo`; every other job passes `false`, and adapters read it on
+  `Role::Lead` only.
+
+Per harness, yolo on:
+
+| Harness | Off (unchanged) | On |
+|---------|-----------------|----|
+| `claude` | `--permission-mode dontAsk` | `--permission-mode bypassPermissions`. Step 56 (same day) already replaced `--restricted` with `--settings '{"disableAllHooks":true}'` for every Claude job, so the owner's CLAUDE.md, skills, plugins and MCP load with hooks off; `--restricted` would have refused bypassPermissions and git-file writes (claude 2.1.346 `--help`), so a merge could never have passed it. Checked 2026-12-13 against a dead endpoint: `init` showed `permissionMode: bypassPermissions`, the named tools and no hook events. The tool and MCP flags are unchanged. |
+| `codex` | `--sandbox read-only` | `--sandbox danger-full-access` (or `-c sandbox_mode="danger-full-access"` after `exec resume`): `workspace-write` blocks the network a push needs. |
+| `opencode` | `bash`: `*` denied, five git patterns allowed | `bash`: `{"*": "allow"}`; `edit`, `task` and `todowrite` stay denied. The owner's own OpenCode configuration still applies on top (on the owner's Mac it denies `git push*` for every agent). |
+
+Risk: with yolo on, a prompt injected into a file the lead reads can run
+any command as the owner (section 12). That is what the owner chose; `/yolo
+off` brings back the allowlist.
+
 ### 3.4 Profiles
 
 Profiles are "named sets of the chains" today. They become named sets of
@@ -982,6 +1030,7 @@ an approved review.
 | Risk | Bound by | Residual |
 |------|----------|----------|
 | The lead reads too much or runs commands | `--restricted`, `--tools`, `--allowedTools` with five `git` patterns, `dontAsk` (5.1) | `CLAUDE.md` may still load as text; live check owed (17) |
+| `[lead] yolo` (default on) lets the lead run any command | The owner's choice (3.3a); `/yolo off` restores the row above; code changes still go through `delegate` and review | A prompt injected into a file the lead reads can run commands as the owner |
 | A same-user process starts workers | worker guard, enforced review, one task at a time (7.6, 9.1) | Accepted; the endpoint file is the owner's |
 | Another user reaches the link | socket owner/mode (Unix), endpoint ACL and token (Windows) (7.2, 7.3) | A shared data home is out of scope |
 | The user's own hooks or plugins run | `--restricted` ignores user, project and local settings files (5.1) | Managed settings still apply; live check owed |

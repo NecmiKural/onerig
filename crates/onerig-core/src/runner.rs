@@ -34,6 +34,9 @@ pub struct Job {
     pub resume: Option<String>,
     /// Whether the harness may keep this job's session for a later job.
     pub persist: bool,
+    /// A lead job run with the owner's `[lead] yolo`: any shell command,
+    /// merge and push included. Adapters read it on `Role::Lead` only.
+    pub yolo: bool,
 }
 
 /// The tokens a job reported and, when the harness says, what it cost.

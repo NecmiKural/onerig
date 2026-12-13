@@ -348,6 +348,7 @@ mod tests {
             schema: None,
             resume: None,
             persist: false,
+            yolo: false,
         };
 
         for (base_url, expected) in [

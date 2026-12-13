@@ -177,6 +177,37 @@ pub(super) fn mode(tab: &mut Tab, base_config: &Config, wanted: Option<WorkMode>
     ConfigOutcome::Save(config, format!("mode {}", wanted.name()))
 }
 
+/// `/yolo`: show whether the lead may run any command, or switch it.
+pub(super) fn yolo_text(tab: &Tab) -> String {
+    if tab.config.lead.yolo {
+        "yolo: on (the lead may run any command, merge and push included)".to_string()
+    } else {
+        "yolo: off (the lead runs read-only git only)".to_string()
+    }
+}
+
+/// `/yolo`: show the switch, or save `base_config` with the one named.
+pub(super) fn yolo(tab: &mut Tab, base_config: &Config, wanted: Option<bool>) -> ConfigOutcome {
+    let Some(wanted) = wanted else {
+        tab.chat.push_system(&yolo_text(tab));
+        tab.chat.push_system("switch with /yolo on or /yolo off");
+        return ConfigOutcome::Handled;
+    };
+    if wanted == base_config.lead.yolo {
+        tab.chat.push_system(&format!(
+            "yolo is already {}",
+            if wanted { "on" } else { "off" }
+        ));
+        return ConfigOutcome::Handled;
+    }
+    let mut config = base_config.clone();
+    config.lead.yolo = wanted;
+    ConfigOutcome::Save(
+        config,
+        format!("yolo {}", if wanted { "on" } else { "off" }),
+    )
+}
+
 /// `/profile <name>`: copy the profile's chains over `[roles]` in `base_config` and save.
 pub(super) fn apply(tab: &mut Tab, base_config: &Config, name: &str) -> ConfigOutcome {
     match config::apply_profile(base_config, name) {
@@ -385,6 +416,68 @@ mod tests {
         assert_eq!(summary, "mode pipeline");
         assert_eq!(saved.run.mode, config::WorkMode::Pipeline);
         assert_eq!(saved.roles, base.roles);
+    }
+
+    #[test]
+    fn a_bare_yolo_shows_the_switch_and_how_to_change_it() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+        assert!(base.lead.yolo);
+        let text = yolo_text(&c.tab);
+
+        assert!(matches!(
+            yolo(&mut c.tab, &base, None),
+            ConfigOutcome::Handled
+        ));
+
+        let lines = &c.tab.chat.lines;
+        assert!(
+            lines[lines.len() - 2].contains(&text),
+            "{:?}",
+            &lines[lines.len() - 2..]
+        );
+        assert_eq!(
+            text,
+            "yolo: on (the lead may run any command, merge and push included)"
+        );
+        assert!(
+            lines[lines.len() - 1].contains("switch with /yolo on or /yolo off"),
+            "{:?}",
+            &lines[lines.len() - 2..]
+        );
+    }
+
+    #[test]
+    fn the_yolo_it_already_has_is_not_saved_again() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+
+        assert!(matches!(
+            yolo(&mut c.tab, &base, Some(true)),
+            ConfigOutcome::Handled
+        ));
+
+        assert!(lines(&c.tab).contains("yolo is already on"));
+    }
+
+    #[test]
+    fn a_different_yolo_saves_the_base_config_with_its_summary() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+
+        let ConfigOutcome::Save(saved, summary) = yolo(&mut c.tab, &base, Some(false)) else {
+            panic!("expected a save");
+        };
+
+        assert_eq!(summary, "yolo off");
+        assert!(!saved.lead.yolo);
+        assert_eq!(saved.roles, base.roles);
+        let mut off = case();
+        off.tab.config.lead.yolo = false;
+        assert_eq!(
+            yolo_text(&off.tab),
+            "yolo: off (the lead runs read-only git only)"
+        );
     }
 
     #[test]

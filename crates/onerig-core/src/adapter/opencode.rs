@@ -156,13 +156,27 @@ fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value
 /// from its configuration, so the lead gets onerig here. `timeout` is in
 /// milliseconds and OpenCode 2.4.1 defaults an MCP request to 5000, which
 /// would cut `wait` and `ask_owner`, so 960000 covers `ask_owner` up to its
-/// 900 s maximum. The lead reads and runs five read-only git commands like the
-/// claude lead, and makes changes only through `delegate`. Built with
+/// 900 s maximum. A lead without yolo reads and runs five read-only git
+/// commands like the claude lead; with yolo it may run any command, a merge
+/// or a push included, and still makes changes only through `delegate`.
+/// `edit`, `task` and `todowrite` stay denied either way. Built with
 /// `serde_json` so no command or argument can break it.
-fn lead_config(command: &str, args: &[String]) -> Value {
+fn lead_config(command: &str, args: &[String], yolo: bool) -> Value {
     let command: Vec<&str> = std::iter::once(command)
         .chain(args.iter().map(String::as_str))
         .collect();
+    let bash = if yolo {
+        json!({ "*": "allow" })
+    } else {
+        json!({
+            "*": "deny",
+            "git log*": "allow",
+            "git diff*": "allow",
+            "git status*": "allow",
+            "git show*": "allow",
+            "git grep*": "allow"
+        })
+    };
     json!({
         "mcp": {
             "onerig": {
@@ -178,14 +192,7 @@ fn lead_config(command: &str, args: &[String]) -> Value {
             "todowrite": "deny",
             "webfetch": "allow",
             "websearch": "allow",
-            "bash": {
-                "*": "deny",
-                "git log*": "allow",
-                "git diff*": "allow",
-                "git status*": "allow",
-                "git show*": "allow",
-                "git grep*": "allow"
-            }
+            "bash": bash
         }
     })
 }
@@ -244,7 +251,12 @@ impl OpenCode {
     /// The `OPENCODE_CONFIG_CONTENT` for `role`: every role on a gateway lane,
     /// only the worker's permissions otherwise, and the lead's MCP server plus
     /// permissions when `lead` names it.
-    fn config_content(&self, role: Role, lead: Option<&(String, Vec<String>)>) -> Option<String> {
+    fn config_content(
+        &self,
+        role: Role,
+        lead: Option<&(String, Vec<String>)>,
+        yolo: bool,
+    ) -> Option<String> {
         let base = match &self.base_url {
             Some(url) => Some(gateway_config(
                 url,
@@ -256,7 +268,7 @@ impl OpenCode {
             None => None,
         };
         let config = match (role, lead) {
-            (Role::Lead, Some((command, args))) => Some(with_lead(base, command, args)),
+            (Role::Lead, Some((command, args))) => Some(with_lead(base, command, args, yolo)),
             _ => base,
         };
         config.map(|config| config.to_string())
@@ -264,9 +276,9 @@ impl OpenCode {
 }
 
 /// `base`, or an empty object, with the lead's MCP server and permissions.
-fn with_lead(base: Option<Value>, command: &str, args: &[String]) -> Value {
+fn with_lead(base: Option<Value>, command: &str, args: &[String], yolo: bool) -> Value {
     let mut config = base.unwrap_or_else(|| json!({}));
-    let lead = lead_config(command, args);
+    let lead = lead_config(command, args, yolo);
     config["mcp"] = lead["mcp"].clone();
     config["permission"] = lead["permission"].clone();
     config
@@ -364,7 +376,7 @@ impl Adapter for OpenCode {
             stdin: Some(prompt),
             ..self.command(&args)
         };
-        if let Some(config) = self.config_content(job.role, lead.as_ref()) {
+        if let Some(config) = self.config_content(job.role, lead.as_ref(), job.yolo) {
             spawn
                 .env_set
                 .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
@@ -388,7 +400,7 @@ impl Adapter for OpenCode {
         args.extend(["--prompt".to_string(), prompt.to_string()]);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut spawn = self.command(&borrowed);
-        if let Some(config) = self.config_content(Role::Worker, None) {
+        if let Some(config) = self.config_content(Role::Worker, None, false) {
             spawn
                 .env_set
                 .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
@@ -693,6 +705,7 @@ mod tests {
             schema,
             resume: resume.map(str::to_string),
             persist: false,
+            yolo: false,
         }
     }
 
@@ -958,6 +971,22 @@ mod tests {
         assert_eq!(config["permission"]["bash"]["git log*"], "allow");
         assert!(spawn.args.windows(2).any(|w| w == ["--agent", "plan"]));
         assert!(!spawn.args.iter().any(|a| a == "--auto"));
+    }
+
+    #[test]
+    fn a_yolo_lead_may_run_any_bash_command_but_still_edits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+        let mut job = lead_job(dir.path(), None);
+        job.yolo = true;
+
+        let spawn = opencode().spawn(&job);
+
+        let config = config_of(&spawn);
+        assert_eq!(config["permission"]["bash"], json!({ "*": "allow" }));
+        assert_eq!(config["permission"]["edit"], "deny");
+        assert_eq!(config["permission"]["task"], "deny");
+        assert_eq!(config["permission"]["todowrite"], "deny");
     }
 
     #[test]

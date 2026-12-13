@@ -200,10 +200,12 @@ impl Codex {
     }
 }
 
-/// The sandbox a role may write in; only the worker writes.
-fn sandbox_for(role: Role) -> &'static str {
-    match role {
+/// The sandbox a job may write in; only the worker writes, and a yolo lead
+/// needs the whole machine for a merge or a push.
+fn sandbox_for(job: &Job) -> &'static str {
+    match job.role {
         Role::Worker => "workspace-write",
+        Role::Lead if job.yolo => "danger-full-access",
         Role::Lead | Role::Planner | Role::Reviewer => "read-only",
     }
 }
@@ -329,7 +331,7 @@ impl Adapter for Codex {
 
     fn spawn(&self, job: &Job) -> Spawn {
         let mut args = self.head_args(job);
-        args.extend(sandbox_args(job, sandbox_for(job.role)));
+        args.extend(sandbox_args(job, sandbox_for(job)));
         args.extend(lead_args(job));
         args.extend(["--model".to_string(), self.model.clone()]);
         let mut files = self.config_files();
@@ -723,6 +725,7 @@ mod tests {
             schema: None,
             resume: resume.map(str::to_string),
             persist,
+            yolo: false,
         }
     }
 
@@ -1582,6 +1585,58 @@ mod tests {
         }
         expected.extend(["--model", "deepseek-flash", "-"]);
         assert_eq!(spawn.args, expected);
+    }
+
+    #[test]
+    fn a_yolo_lead_gets_the_full_access_sandbox_fresh_and_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let fresh = codex().spawn(&Job {
+            yolo: true,
+            ..lead_job(dir.path())
+        });
+        assert!(
+            fresh
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "danger-full-access"]),
+            "{:?}",
+            fresh.args
+        );
+
+        let resumed = codex().spawn(&Job {
+            yolo: true,
+            resume: Some("th_123".to_string()),
+            ..lead_job(dir.path())
+        });
+        assert!(
+            resumed
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"danger-full-access\""]),
+            "{:?}",
+            resumed.args
+        );
+        assert!(
+            !resumed.args.iter().any(|a| a == "--sandbox"),
+            "{:?}",
+            resumed.args
+        );
+
+        // A worker with the flag keeps its workspace sandbox.
+        let worker = codex().spawn(&Job {
+            yolo: true,
+            ..job_with(None, false)
+        });
+        assert!(
+            worker
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"]),
+            "{:?}",
+            worker.args
+        );
     }
 
     #[test]

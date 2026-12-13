@@ -3,6 +3,24 @@
 Last updated 2026-12-13 (v0.2.15). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
+## Unreleased
+
+- The lead may merge and push when the owner asks (`[lead] yolo`, owner's
+  decision 2026-12-13, design `docs/designs/lead/design_draft.md` 3.3a). The
+  owner asked a lead over Telegram to bring its tasks' branches into the
+  session branch and push, and it refused: its only shell was five
+  read-only git commands. `yolo` is on by default; `/yolo`, `/yolo on` and
+  `/yolo off` show and switch it on the screen and from Telegram (buttons),
+  saved in `config.toml` (`yolo = false` is the only key ever written).
+  With it on, a claude lead runs with `--permission-mode bypassPermissions`
+  instead of `dontAsk` (on top of step 56's hooks-off settings), a codex
+  lead with `--sandbox danger-full-access`, and an
+  opencode lead with `bash` allowed; code changes still go through
+  `delegate` and review. The shell rule moved from `LEAD_ROLE` into the
+  per-turn prompt's `shell:` line, because Claude Code replays a
+  conversation's first system prompt on every resume. `runner::Job` and
+  `LeadLimits` gain `yolo`.
+
 ## In 0.2.15 (released 2026-12-13)
 
 - Registered projects (step 54, five slices; details in its row of the

@@ -298,6 +298,7 @@ mod tests {
                 schema: None,
                 resume: resume.map(str::to_string),
                 persist,
+                yolo: false,
             }
         }
     }

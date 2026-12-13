@@ -1487,6 +1487,7 @@ command = ["/bin/true"]
             schema: None,
             resume: None,
             persist: false,
+            yolo: false,
         };
         let lane = onerig_core::adapter::claude::Claude::new(&cfg.lanes["acct"], data.path());
         let lane_spawn = lane.spawn(&job);
@@ -1563,6 +1564,7 @@ command = ["/bin/true"]
             schema: None,
             resume: None,
             persist: false,
+            yolo: false,
         };
         for lane_name in ["gw", "acct"] {
             let plan = plan(Some(lane_name), &base).unwrap();

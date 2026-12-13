@@ -1016,6 +1016,7 @@ impl<'a> Machine<'a> {
             schema,
             resume,
             persist,
+            yolo: false,
         };
         let (task, attempt) = (self.state.task_index, self.state.attempt);
         let mut events = JobEvents::default();

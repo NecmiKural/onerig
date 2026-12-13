@@ -231,6 +231,7 @@ fn is_unmapped_global(command: &RemoteCommand) -> bool {
             | RemoteCommand::Status
             | RemoteCommand::Profile(_)
             | RemoteCommand::Mode(_)
+            | RemoteCommand::Yolo(_)
             | RemoteCommand::Update { .. }
             | RemoteCommand::Pair(_)
             | RemoteCommand::Tab(_)
@@ -1403,6 +1404,7 @@ impl Screen {
             | RemoteCommand::Project(_)) => self.dispatch_open_command(index, raw, command),
             command @ (RemoteCommand::Profile(_)
             | RemoteCommand::Mode(_)
+            | RemoteCommand::Yolo(_)
             | RemoteCommand::Model(_)
             | RemoteCommand::Update { .. }) => {
                 self.dispatch_change_command(index, raw, in_mapped_topic, command)
@@ -1446,6 +1448,7 @@ impl Screen {
         match command {
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
             RemoteCommand::Mode(mode) => self.handle_remote_mode_command(index, raw, mode),
+            RemoteCommand::Yolo(wanted) => self.handle_remote_yolo_command(index, raw, wanted),
             RemoteCommand::Model(cmd) => self.handle_remote_model(index, raw, in_mapped_topic, cmd),
             RemoteCommand::Update { now } => self.handle_remote_update_command(index, raw, now),
             _ => {}
@@ -1755,11 +1758,7 @@ impl Screen {
     }
 
     fn handle_remote_profile(&mut self, index: usize, raw: &str, name: &str) {
-        if let Some(line) = self.remote_change_refusal(index) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        self.remote_submit(index, raw, &format!("/profile {name}"));
+        self.remote_change(index, raw, format!("/profile {name}"));
     }
 
     /// A bare `/profile`: a button for each saved profile, the current one marked.
@@ -1801,11 +1800,7 @@ impl Screen {
     }
 
     fn handle_remote_mode(&mut self, index: usize, raw: &str, mode: WorkMode) {
-        if let Some(line) = self.remote_change_refusal(index) {
-            self.remote_record_and_answer(index, raw, &line);
-            return;
-        }
-        self.remote_submit(index, raw, &format!("/mode {}", mode.name()));
+        self.remote_change(index, raw, format!("/mode {}", mode.name()));
     }
 
     /// A bare `/mode`: one button per mode, the current one marked.
@@ -1820,6 +1815,43 @@ impl Screen {
                     format!("{}{marker}", mode.name()),
                     format!("/mode {}", mode.name()),
                 )
+            })
+            .collect();
+        self.remote_offer(index, raw, &text, choices);
+    }
+
+    /// `/yolo`: show or switch whether the lead may run any command.
+    fn handle_remote_yolo_command(&mut self, index: usize, raw: &str, wanted: Option<bool>) {
+        match wanted {
+            Some(wanted) => self.handle_remote_yolo(index, raw, wanted),
+            None => self.remote_yolo_offer(index, raw),
+        }
+    }
+
+    fn handle_remote_yolo(&mut self, index: usize, raw: &str, wanted: bool) {
+        let word = if wanted { "on" } else { "off" };
+        self.remote_change(index, raw, format!("/yolo {word}"));
+    }
+
+    /// Submits the line a phone command stands for, after the tab's refusals.
+    fn remote_change(&mut self, index: usize, raw: &str, line: String) {
+        if let Some(line) = self.remote_change_refusal(index) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        self.remote_submit(index, raw, &line);
+    }
+
+    /// A bare `/yolo`: two buttons, the current one marked.
+    fn remote_yolo_offer(&mut self, index: usize, raw: &str) {
+        let current = self.base.config.lead.yolo;
+        let text = format!("{}\nswitch to:", config_cmd::yolo_text(&self.tabs[index]));
+        let choices: Vec<(String, String)> = [true, false]
+            .into_iter()
+            .map(|wanted| {
+                let word = if wanted { "on" } else { "off" };
+                let marker = if wanted == current { " *" } else { "" };
+                (format!("{word}{marker}"), format!("/yolo {word}"))
             })
             .collect();
         self.remote_offer(index, raw, &text, choices);
@@ -2402,6 +2434,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Profile(_)
         | RemoteCommand::Project(_)
         | RemoteCommand::Mode(_)
+        | RemoteCommand::Yolo(_)
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
@@ -3811,6 +3844,53 @@ mod tests {
         );
         let lines = screen.tabs[0].chat.lines.join("\n");
         assert!(lines.contains("you (remote): /mode pipeline"), "{lines}");
+    }
+
+    #[test]
+    fn a_bare_yolo_offers_on_and_off_with_the_current_one_marked() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/yolo"));
+        screen.drain_all();
+
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["on *", "off"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("yolo: on (the lead may run any command, merge and push included)"),
+            "{text}"
+        );
+        assert!(text.contains("switch to:"), "{text}");
+    }
+
+    #[test]
+    fn a_phone_yolo_switch_changes_the_screen_base_config() {
+        let mut case = fixture(vec![]);
+        case.base.config.lead.yolo = true;
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.active = 0;
+        screen.remote_target = 0;
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/yolo off"));
+        screen.drain_all();
+
+        assert!(!screen.base.config.lead.yolo);
+        assert!(!screen.tabs[0].config.lead.yolo);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /yolo off"), "{lines}");
     }
 
     #[test]

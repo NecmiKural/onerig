@@ -100,6 +100,7 @@ fn tools(dir: &Path) -> std::sync::Arc<LeadTools> {
             delegations: 2,
             token_cap: None,
             ask_seconds: 60,
+            yolo: true,
         },
         0,
         queue,

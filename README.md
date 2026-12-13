@@ -53,10 +53,19 @@ mode = "pipeline"        # lead (default) | pipeline: planner, /go, workers
 
 [roles]
 lead = ["plan"]          # optional; the planner chain when absent
+
+[lead]
+yolo = false             # default true: the lead may run any command
 ```
 
 `/mode` shows the mode, and `/mode lead` or `/mode pipeline` switches it
 (saved in `config.toml`; `/config undo` puts it back).
+
+The lead may run any shell command by default (`yolo`), so when you ask it to
+merge a finished task's branch or push, it does. Code changes still go to the
+workers and through review. `/yolo off` limits the lead to read-only git
+(`log`, `diff`, `status`, `show`, `grep`) and `/yolo on` lifts that limit
+again, on the screen and from Telegram.
 
 When a worker's quota runs out, the task moves to the next worker lane with a
 hand-over: the task, the diff so far, the previous agent's last output and any
@@ -283,6 +292,8 @@ Inside interactive chat:
 - Type freely: in lead mode the lead answers or hands work to the workers; in
   pipeline mode you talk with the planner until it proposes a plan.
 - `/mode [lead|pipeline]` shows or switches the mode.
+- `/yolo [on|off]` shows or switches whether the lead may run any command
+  (merge and push included) or only read-only git.
 - `/go` approves a waiting plan (or resumes a paused run).
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.

@@ -33,7 +33,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 19] = [
+const SLASH_COMMANDS: [SlashCommand; 20] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -68,6 +68,12 @@ const SLASH_COMMANDS: [SlashCommand; 19] = [
         name: "/mode",
         usage: "/mode [lead|pipeline]",
         description: "show or switch lead and pipeline mode",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/yolo",
+        usage: "/yolo [on|off]",
+        description: "show or switch whether the lead may run any command (merge, push)",
         takes_arg: false,
     },
     SlashCommand {
@@ -205,6 +211,8 @@ pub enum CommandAction {
     ProfileSave(String),
     /// `/mode`: show the mode, or switch to the one named.
     Mode(Option<WorkMode>),
+    /// `/yolo`: show whether the lead may run any command, or switch it.
+    Yolo(Option<bool>),
     Project(crate::chat::project_cmd::ProjectCmd),
     StopMain,
     Update,
@@ -859,17 +867,25 @@ impl Chat {
             "/go" => CommandAction::Go,
             "/model" => CommandAction::OpenModelPicker,
             "/update" => CommandAction::Update,
-            _ if raw == "/raw" || raw.starts_with("/raw ") => self.raw_line(raw),
-            _ if raw == "/memory" || raw.starts_with("/memory ") => self.memory_line(raw),
-            _ if raw == "/config" || raw.starts_with("/config ") => self.config_line(raw),
-            _ if raw == "/profile" || raw.starts_with("/profile ") => self.profile_line(raw),
-            _ if raw == "/mode" || raw.starts_with("/mode ") => self.mode_line(raw),
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
-            _ if raw.starts_with('/') => {
+            _ if raw.starts_with('/') => self.dispatch_with_args(raw),
+            _ => CommandAction::SendPlanner(raw.to_string()),
+        }
+    }
+
+    /// A slash command that may take words after its name, keyed on the name.
+    fn dispatch_with_args(&mut self, raw: &str) -> CommandAction {
+        match raw.split(' ').next().unwrap_or(raw) {
+            "/raw" => self.raw_line(raw),
+            "/memory" => self.memory_line(raw),
+            "/config" => self.config_line(raw),
+            "/profile" => self.profile_line(raw),
+            "/mode" => self.mode_line(raw),
+            "/yolo" => self.yolo_line(raw),
+            _ => {
                 self.push_system(&format!("unknown command: {raw}"));
                 CommandAction::None
             }
-            _ => CommandAction::SendPlanner(raw.to_string()),
         }
     }
 
@@ -963,6 +979,20 @@ impl Chat {
             Some(mode) => CommandAction::Mode(Some(mode)),
             None => {
                 self.push_system("usage: /mode [lead|pipeline]");
+                CommandAction::None
+            }
+        }
+    }
+
+    /// `/yolo`, `/yolo on` and `/yolo off`.
+    fn yolo_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/yolo").unwrap_or(raw).trim();
+        match rest {
+            "" => CommandAction::Yolo(None),
+            "on" => CommandAction::Yolo(Some(true)),
+            "off" => CommandAction::Yolo(Some(false)),
+            _ => {
+                self.push_system("usage: /yolo [on|off]");
                 CommandAction::None
             }
         }
@@ -1629,6 +1659,48 @@ mod tests {
         assert_eq!(
             type_line(&mut chat, &cfg, "/mode pipeline"),
             CommandAction::Mode(Some(WorkMode::Pipeline))
+        );
+    }
+
+    #[test]
+    fn yolo_parses_bare_on_and_off_and_refuses_the_rest() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(chat.submit_text("/yolo", &cfg), CommandAction::Yolo(None));
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/yolo on"),
+            CommandAction::Yolo(Some(true))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/yolo off"),
+            CommandAction::Yolo(Some(false))
+        );
+        for bad in ["/yolo yes", "/yolo on now", "/yolo 1"] {
+            assert_eq!(
+                type_line(&mut chat, &cfg, bad),
+                CommandAction::None,
+                "{bad}"
+            );
+            assert!(
+                chat.lines.last().unwrap().contains("usage: /yolo"),
+                "{bad}: {:?}",
+                chat.lines.last()
+            );
+        }
+    }
+
+    #[test]
+    fn the_slash_menu_lists_yolo_right_after_mode() {
+        let mode = SLASH_COMMANDS
+            .iter()
+            .position(|command| command.name == "/mode")
+            .unwrap();
+        assert_eq!(SLASH_COMMANDS[mode + 1].name, "/yolo");
+        assert_eq!(SLASH_COMMANDS[mode + 1].usage, "/yolo [on|off]");
+        assert_eq!(
+            SLASH_COMMANDS[mode + 1].description,
+            "show or switch whether the lead may run any command (merge, push)"
         );
     }
 

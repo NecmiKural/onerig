@@ -38,6 +38,8 @@ pub struct LeadSettings {
     pub token_cap: Option<u64>,
     /// How long one `ask_owner` waits for the owner, in seconds.
     pub ask_seconds: u64,
+    /// Whether the lead may run any shell command, merge and push included.
+    pub yolo: bool,
 }
 
 /// A named set of chains and the mode it switches to (step 22).
@@ -597,6 +599,7 @@ struct RawLead {
     delegations: Option<i64>,
     token_cap: Option<u64>,
     ask_seconds: Option<u64>,
+    yolo: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -722,6 +725,7 @@ fn lead_settings(raw: &RawLead) -> Result<LeadSettings, ConfigError> {
         delegations: delegations as usize,
         token_cap: raw.token_cap.filter(|cap| *cap > 0),
         ask_seconds,
+        yolo: raw.yolo.unwrap_or(true),
     })
 }
 
@@ -1648,11 +1652,13 @@ pub fn to_toml(config: &Config) -> String {
                 delegations: 6,
                 token_cap: None,
                 ask_seconds: 300,
+                yolo: true,
             })
         .then_some(OutLead {
             delegations: config.lead.delegations,
             token_cap: config.lead.token_cap,
             ask_seconds: config.lead.ask_seconds,
+            yolo: (!config.lead.yolo).then_some(false),
         }),
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -1779,6 +1785,9 @@ struct OutLead {
     #[serde(skip_serializing_if = "Option::is_none")]
     token_cap: Option<u64>,
     ask_seconds: u64,
+    /// Written only when it is off, so a default config keeps no key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yolo: Option<bool>,
 }
 
 /// A profile table: its mode (when set) and its chains, flat as it is read.
@@ -2074,6 +2083,29 @@ model = "deepseek-flash"
 
         let one = parse(&with("\n[lead]\ntoken_cap = 1"), false).unwrap();
         assert_eq!(one.lead.token_cap, Some(1));
+    }
+
+    #[test]
+    fn the_lead_runs_any_command_by_default_and_yolo_false_turns_that_off() {
+        let default = parse(&with("\n[lead]\ndelegations = 3"), false).unwrap();
+        assert!(default.lead.yolo, "a missing yolo key means on");
+
+        let off = parse(&with("\n[lead]\nyolo = false"), false).unwrap();
+        assert!(!off.lead.yolo);
+
+        let text = to_toml(&off);
+        assert!(text.contains("yolo = false"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), off);
+    }
+
+    #[test]
+    fn a_default_lead_writes_neither_the_table_nor_the_yolo_key() {
+        let default = parse(BASE, false).unwrap();
+        assert!(default.lead.yolo);
+
+        let text = to_toml(&default);
+        assert!(!text.contains("[lead]"), "{text}");
+        assert!(!text.contains("yolo"), "{text}");
     }
 
     #[test]

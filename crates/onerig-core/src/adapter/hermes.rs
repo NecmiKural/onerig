@@ -336,6 +336,7 @@ mod tests {
             schema,
             resume: resume.map(str::to_string),
             persist: true,
+            yolo: false,
         }
     }
 

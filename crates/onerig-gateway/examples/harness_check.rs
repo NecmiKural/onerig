@@ -409,6 +409,7 @@ fn job_for(args: &Args, work: &Path) -> Job {
         schema: None,
         resume: None,
         persist: false,
+        yolo: false,
     }
 }
 

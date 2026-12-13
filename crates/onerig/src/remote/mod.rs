@@ -669,6 +669,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "show or switch lead and pipeline mode",
     },
     PhoneCommand {
+        name: "yolo",
+        usage: "/yolo",
+        description: "show or switch whether the lead may merge and push",
+    },
+    PhoneCommand {
         name: "update",
         usage: "/update",
         description: "check for a newer onerig and install it",
@@ -716,6 +721,7 @@ pub(crate) enum RemoteCommand {
     Profile(Option<String>),
     Project(crate::chat::project_cmd::ProjectCmd),
     Mode(Option<onerig_core::config::WorkMode>),
+    Yolo(Option<bool>),
     Update { now: bool },
     Lane { lane: String, task: String },
     Planner(String),
@@ -770,6 +776,7 @@ fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
         "/profile" => Some(parse_profile(rest)),
         "/project" => Some(parse_project_remote(rest)),
         "/mode" => Some(parse_mode(rest)),
+        "/yolo" => Some(parse_yolo(rest)),
         "/model" => Some(parse_model(rest)),
         "/update" => Some(parse_update(rest)),
         _ => None,
@@ -792,6 +799,16 @@ fn parse_mode(rest: &str) -> RemoteCommand {
     match onerig_core::config::WorkMode::from_name(rest) {
         Some(mode) => RemoteCommand::Mode(Some(mode)),
         None => refused(),
+    }
+}
+
+/// `/yolo [on|off]`.
+fn parse_yolo(rest: &str) -> RemoteCommand {
+    match rest {
+        "" => RemoteCommand::Yolo(None),
+        "on" => RemoteCommand::Yolo(Some(true)),
+        "off" => RemoteCommand::Yolo(Some(false)),
+        _ => refused(),
     }
 }
 
@@ -2030,6 +2047,35 @@ mod tests {
     }
 
     #[test]
+    fn yolo_lists_bare_on_and_off_and_refuses_the_rest() {
+        let lanes = vec!["work".to_string()];
+        let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
+
+        assert_eq!(parse_command("/yolo", &lanes), RemoteCommand::Yolo(None));
+        assert_eq!(
+            parse_command("/yolo on", &lanes),
+            RemoteCommand::Yolo(Some(true))
+        );
+        assert_eq!(
+            parse_command("/yolo off", &lanes),
+            RemoteCommand::Yolo(Some(false))
+        );
+        for text in ["/yolo yes", "/yolo on now", "/yolo 1"] {
+            assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
+        }
+
+        let names: Vec<&str> = PHONE_COMMANDS.iter().map(|command| command.name).collect();
+        let mode = names.iter().position(|name| *name == "mode").unwrap();
+        assert_eq!(names[mode + 1], "yolo");
+        assert_eq!(PHONE_COMMANDS[mode + 1].usage, "/yolo");
+        assert_eq!(
+            PHONE_COMMANDS[mode + 1].description,
+            "show or switch whether the lead may merge and push"
+        );
+        assert!(help_text().contains("/yolo  show or switch whether the lead may merge and push"));
+    }
+
+    #[test]
     fn update_parses_bare_and_now_and_refuses_the_rest() {
         let lanes = vec!["work".to_string()];
         let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
@@ -2046,11 +2092,11 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 14);
-        assert_eq!(PHONE_COMMANDS[13].name, "update");
-        assert_eq!(PHONE_COMMANDS[13].usage, "/update");
+        assert_eq!(PHONE_COMMANDS.len(), 15);
+        assert_eq!(PHONE_COMMANDS[14].name, "update");
+        assert_eq!(PHONE_COMMANDS[14].usage, "/update");
         assert_eq!(
-            PHONE_COMMANDS[13].description,
+            PHONE_COMMANDS[14].description,
             "check for a newer onerig and install it"
         );
         assert!(help_text().contains("/update  check for a newer onerig and install it"));

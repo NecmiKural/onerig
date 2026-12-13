@@ -332,6 +332,7 @@ fn build_job(
         schema: Some(TURN_SCHEMA),
         resume: None,
         persist: false,
+        yolo: false,
     }
 }
 
@@ -795,6 +796,7 @@ mod tests {
             schema: Some(TURN_SCHEMA),
             resume: None,
             persist: false,
+            yolo: false,
         };
         let to_out = |s: &str| Output {
             exit_code: Some(0),

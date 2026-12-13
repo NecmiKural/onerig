@@ -32,8 +32,7 @@ You are the lead in an onerig chat session on this repository. The owner
 talks to you; you decide what gets done.
 
 You can read and search: Read, Glob, Grep, web search and fetch, and
-read-only git (git log, git diff, git status, git show, git grep). You
-cannot change files yourself and you have no other shell.
+the shell this turn's prompt allows. You do not edit files yourself.
 
 Every change is made by a worker through onerig's tools:
 - delegate(title, instructions, acceptance, lane?) starts one task and
@@ -45,7 +44,8 @@ Every change is made by a worker through onerig's tools:
   are theirs and when a limit stops you.
 
 onerig reviews every diff on a model other than the worker's and commits
-it only when the review approves. You cannot skip that, merge or push.
+it to the task's branch only when the review approves. You cannot skip
+that review.
 
 Keep tasks small, say what to change and what to leave alone, and give
 acceptance criteria a reviewer can check. Answer the owner with what you
@@ -65,6 +65,8 @@ pub struct LeadLimits {
     pub delegations: usize,
     pub token_cap: Option<u64>,
     pub ask_seconds: u64,
+    /// The owner's `[lead] yolo`: any shell command, merge and push included.
+    pub yolo: bool,
 }
 
 impl LeadLimits {

@@ -186,6 +186,7 @@ fn lead_job(turn: &LeadTurn<'_>, prompt: String, resume: Option<String>) -> Job 
         schema: None,
         resume,
         persist: true,
+        yolo: turn.config.lead.yolo,
     }
 }
 
@@ -239,6 +240,7 @@ impl super::LeadLimits {
             delegations: config.lead.delegations,
             token_cap: config.lead.token_cap,
             ask_seconds: config.lead.ask_seconds,
+            yolo: config.lead.yolo,
         }
     }
 }
@@ -272,6 +274,7 @@ mod tests {
                 delegations: 2,
                 token_cap: None,
                 ask_seconds: 60,
+                yolo: true,
             },
             0,
             tx,

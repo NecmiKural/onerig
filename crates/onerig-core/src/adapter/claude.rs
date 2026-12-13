@@ -126,6 +126,16 @@ fn tool_args(role: Role) -> Vec<&'static str> {
     }
 }
 
+/// `dontAsk`, or `bypassPermissions` for a yolo lead, which may run any
+/// command, a merge or a push included (lead design 3.3a).
+fn permission_mode(job: &Job) -> &'static str {
+    if job.role == Role::Lead && job.yolo {
+        "bypassPermissions"
+    } else {
+        "dontAsk"
+    }
+}
+
 fn disallowed_args(role: Role) -> Vec<&'static str> {
     let mut values = vec!["--disallowedTools", "AskUserQuestion", "Agent"];
     if role == Role::Worker {
@@ -317,7 +327,7 @@ impl Adapter for Claude {
             args.extend(["--json-schema", schema]);
         }
         let system_note = system_note(job);
-        args.extend(["--permission-mode", "dontAsk"]);
+        args.extend(["--permission-mode", permission_mode(job)]);
         // Only a worker or a lead may keep a session; every other role is
         // pinned fresh even if a caller passes `persist`.
         if !(job.persist && matches!(job.role, Role::Worker | Role::Lead)) {
@@ -883,6 +893,7 @@ mod tests {
             schema,
             resume: resume.map(str::to_string),
             persist,
+            yolo: false,
         }
     }
 
@@ -961,6 +972,36 @@ mod tests {
         );
         assert!(args.ends_with("--resume ses_1"), "{args}");
         assert!(!args.contains("--json-schema"), "{args}");
+    }
+
+    #[test]
+    fn only_a_yolo_lead_bypasses_permissions() {
+        let mut job = job_with(Role::Lead, None, Some("ses_1"), true);
+        job.yolo = true;
+        let args = claude().spawn(&job).args;
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "bypassPermissions"]),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "dontAsk"), "{args:?}");
+        assert!(
+            args.windows(2).any(|w| w == ["--settings", HOOKS_OFF]),
+            "{args:?}"
+        );
+        // A lead without yolo, and a worker with the flag, keep dontAsk.
+        let mut off = job_with(Role::Lead, None, Some("ses_1"), true);
+        off.yolo = false;
+        let mut worker = job_with(Role::Worker, None, None, true);
+        worker.yolo = true;
+        for job in [off, worker] {
+            let args = claude().spawn(&job).args;
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--permission-mode", "dontAsk"]),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

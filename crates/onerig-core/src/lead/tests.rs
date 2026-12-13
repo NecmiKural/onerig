@@ -8,6 +8,7 @@ fn limits() -> LeadLimits {
         delegations: 2,
         token_cap: None,
         ask_seconds: 60,
+        yolo: true,
     }
 }
 
@@ -55,6 +56,7 @@ fn a_refused_task_starts_no_run() {
         delegations: 1,
         token_cap: None,
         ask_seconds: 60,
+        yolo: true,
     });
     tools.begin_message(None);
     delegate(&tools, "One").unwrap();
@@ -247,6 +249,7 @@ fn delegate_refuses_a_stopped_screen_a_full_cap_and_a_gone_runner() {
             delegations: 2,
             token_cap: Some(0),
             ask_seconds: 60,
+            yolo: true,
         },
         0,
         tx,
@@ -336,6 +339,38 @@ fn the_prompt_names_the_message_and_the_task_table() {
     assert!(prompt.contains("# Owner message\nMake it faster"));
     assert!(prompt.contains("t1  committed  Speed"));
     assert!(prompt.contains("delegations allowed: 2"));
+}
+
+#[test]
+fn the_prompt_says_which_shell_this_turn_allows() {
+    let yolo = turn_prompt("Go", &[], limits(), 0, None);
+    assert!(
+        yolo.contains(
+            "delegations allowed: 2\nshell: any command (yolo is on); merge a task's branch or \
+             push only when the owner asks; the owner's checkout is the first path of git \
+             worktree list\n"
+        ),
+        "{yolo}"
+    );
+
+    let read_only = turn_prompt(
+        "Go",
+        &[],
+        LeadLimits {
+            yolo: false,
+            ..limits()
+        },
+        0,
+        None,
+    );
+    assert!(
+        read_only.contains(
+            "shell: read-only git only (git log, git diff, git status, git show, git grep); you \
+             cannot merge or push; the owner can allow it with /yolo on\n"
+        ),
+        "{read_only}"
+    );
+    assert!(!read_only.contains("any command"), "{read_only}");
 }
 
 fn task(state: TaskState) -> TaskRecord {
@@ -473,6 +508,7 @@ fn the_token_cap_counts_the_session_and_the_message_together() {
         delegations: 2,
         token_cap: Some(10),
         ask_seconds: 60,
+        yolo: true,
     });
     inner.session_tokens = 6;
     inner.message_tokens = 4;
