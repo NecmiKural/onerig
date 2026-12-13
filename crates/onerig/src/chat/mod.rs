@@ -7,6 +7,7 @@ mod lead_mode;
 mod memory_cmd;
 pub mod models;
 pub mod picker;
+mod project_cmd;
 mod remote;
 mod remote_model;
 mod remote_web;
@@ -52,6 +53,8 @@ pub struct ChatContext {
     /// `remote.toml` beside the global configuration, whatever file the
     /// screen's own configuration came from.
     pub remote_path: PathBuf,
+    /// `projects.toml` beside the global configuration (design projects 2.1).
+    pub projects_path: PathBuf,
     pub main_repo: PathBuf,
     pub data_home: PathBuf,
     pub stop: Halt,
@@ -99,6 +102,7 @@ struct TabBase {
     config: Config,
     config_path: PathBuf,
     remote_path: PathBuf,
+    projects_path: PathBuf,
     main_repo: PathBuf,
     data_home: PathBuf,
     stop: Halt,
@@ -126,6 +130,7 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         config: ctx.config,
         config_path: ctx.config_path,
         remote_path: ctx.remote_path,
+        projects_path: ctx.projects_path,
         main_repo: ctx.main_repo,
         data_home: ctx.data_home,
         stop: ctx.stop,
@@ -575,6 +580,7 @@ impl Tab {
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_)
             | CommandAction::Mode(_)
+            | CommandAction::Project(_)
             | CommandAction::StopMain
             | CommandAction::Update
             | CommandAction::Quit
@@ -1358,6 +1364,7 @@ pub(super) mod test_support {
             config: config::load(&cfg_path, true).unwrap(),
             config_path: cfg_path,
             remote_path: root.join("remote.toml"),
+            projects_path: root.join("projects.toml"),
             main_repo: repo,
             data_home: data,
             stop: Halt::new(),

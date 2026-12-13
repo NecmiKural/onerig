@@ -375,11 +375,14 @@ fn run_chat(
     let sessions = open_chat_session(&main_repo, &reopen)?;
     ensure_interactive_terminal()?;
     let resume = reopen.is_resume();
-    let remote_path = remote::remote_path(&default_config_path()?);
+    let global_config = default_config_path()?;
+    let remote_path = remote::remote_path(&global_config);
+    let projects_path = onerig_core::projects::path(&global_config);
     let exit = chat::run(chat::ChatContext {
         config,
         config_path,
         remote_path,
+        projects_path,
         main_repo,
         data_home: data_home.clone(),
         stop,

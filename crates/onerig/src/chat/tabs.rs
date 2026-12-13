@@ -532,6 +532,10 @@ impl Screen {
         match action {
             CommandAction::Quit => Some(true),
             CommandAction::CloseTab => Some(self.close_tab(index).quits()),
+            CommandAction::Project(cmd) => {
+                self.project_command_on(index, cmd.clone());
+                Some(false)
+            }
             CommandAction::NewTab(_)
             | CommandAction::NextTab
             | CommandAction::PrevTab
@@ -1231,6 +1235,7 @@ mod tests {
             config: base.config.clone(),
             config_path: base.config_path.clone(),
             remote_path: base.remote_path.clone(),
+            projects_path: base.projects_path.clone(),
             main_repo: base.main_repo.clone(),
             data_home: base.data_home.clone(),
             stop: base.stop.clone(),

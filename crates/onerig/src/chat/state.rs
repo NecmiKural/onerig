@@ -33,7 +33,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 18] = [
+const SLASH_COMMANDS: [SlashCommand; 19] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -56,6 +56,12 @@ const SLASH_COMMANDS: [SlashCommand; 18] = [
         name: "/profile",
         usage: "/profile [<name>|save <name>]",
         description: "list profiles, switch to one or save the current roles",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/project",
+        usage: "/project [<name>|add|rename|remove]",
+        description: "list projects, open a session in one, or edit the list",
         takes_arg: false,
     },
     SlashCommand {
@@ -199,6 +205,7 @@ pub enum CommandAction {
     ProfileSave(String),
     /// `/mode`: show the mode, or switch to the one named.
     Mode(Option<WorkMode>),
+    Project(crate::chat::project_cmd::ProjectCmd),
     StopMain,
     Update,
     Quit,
@@ -1056,12 +1063,25 @@ fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
         None => (raw, None),
     };
     match name {
-        "/new" => Some(Ok(CommandAction::NewTab(optional_arg(rest)))),
         "/close" => Some(Ok(CommandAction::CloseTab)),
         "/sessions" => Some(Ok(CommandAction::OpenSessions)),
         "/title" => Some(Ok(CommandAction::Title(optional_arg(rest)))),
         "/tab" => Some(switch_command(rest)),
-        _ => screen_toggle_command(name, rest),
+        _ => open_command(name, rest).or_else(|| screen_toggle_command(name, rest)),
+    }
+}
+
+/// The commands that open a tab: `/new`, and `/project` (which also edits the
+/// project list); `None` for any other name.
+fn open_command(name: &str, rest: Option<&str>) -> Option<Result<CommandAction, &'static str>> {
+    if name == "/new" {
+        Some(Ok(CommandAction::NewTab(optional_arg(rest))))
+    } else if name == "/project" {
+        Some(
+            crate::chat::project_cmd::parse_project(rest.unwrap_or("")).map(CommandAction::Project),
+        )
+    } else {
+        None
     }
 }
 
@@ -1643,7 +1663,7 @@ mod tests {
             chat.handle_key(key(KeyCode::Char(ch)), &cfg);
         }
         let names: Vec<&str> = chat.slash_matches().iter().map(|cmd| cmd.name).collect();
-        assert_eq!(names, ["/profile"]);
+        assert_eq!(names, ["/profile", "/project"]);
     }
 
     #[test]
@@ -1723,6 +1743,34 @@ mod tests {
         chat.clear_input();
         chat.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &cfg);
         assert_eq!(chat.input, "t");
+    }
+
+    #[test]
+    fn project_commands_parse_and_work_while_the_tab_works() {
+        use crate::chat::project_cmd::{PROJECT_USAGE, ProjectCmd};
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.main_busy = Some("run".into());
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/project"),
+            CommandAction::Project(ProjectCmd::List)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/project add x"),
+            CommandAction::Project(ProjectCmd::Add {
+                name: "x".into(),
+                folder: None,
+            })
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/project rename a"),
+            CommandAction::None
+        );
+        assert_eq!(
+            chat.lines.last().unwrap(),
+            &format!("onerig  {PROJECT_USAGE}")
+        );
     }
 
     #[test]
