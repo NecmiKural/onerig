@@ -60,6 +60,8 @@ pub(super) struct PendingTopic {
     what: String,
     /// The name the topic is created with.
     name: String,
+    /// The folder of the tab the topic is for (design projects 5.3).
+    repo: PathBuf,
 }
 
 /// The screen's side of remote control: the paired configuration, the two
@@ -195,8 +197,9 @@ enum TopicRoute {
     Outside,
     /// A tab of this folder has the topic's session.
     Tab(usize),
-    /// The topic's session is in this folder but no tab holds it.
-    Closed(i64, String),
+    /// The topic's session is in this folder but no tab holds it; the folder
+    /// is the one `open_topic_session` opens it in.
+    Closed(i64, String, Folder),
     /// The topic is a session of another folder.
     OtherFolder(PathBuf),
     /// No entry for the thread.
@@ -578,13 +581,10 @@ impl Screen {
             .and_then(|remote| remote.topic_map.as_ref().ok())
             .and_then(|map| map.get(thread))?
             .clone();
-        let tab = (entry.repo == self.base.main_repo)
-            .then(|| {
-                self.tabs
-                    .iter()
-                    .position(|tab| tab.session_id() == entry.session)
-            })
-            .flatten();
+        let tab = self
+            .tabs
+            .iter()
+            .position(|tab| tab.is(&entry.repo, &entry.session));
         Some((entry, tab))
     }
 
@@ -635,8 +635,9 @@ impl Screen {
     /// 11.4).
     fn on_topic_made(&mut self, session: &str, thread: i64) {
         let link = self.topic_link(thread);
+        let repo = self.pending_repo(session);
         let entry = TopicEntry {
-            repo: self.base.main_repo.clone(),
+            repo: repo.clone(),
             session: session.to_string(),
         };
         self.change_topic(|map| map.insert(thread, entry));
@@ -645,12 +646,24 @@ impl Screen {
             .as_ref()
             .and_then(|remote| remote.pending_topics.get(session))
             .map(|pending| pending.name.clone());
-        if let Some(index) = self.tabs.iter().position(|tab| tab.session_id() == session) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.is(&repo, session)) {
             self.name_made_topic(index, thread, created.as_deref());
         }
         self.answer_pending(session, |number, what| {
             made_topic_line(number, what, link.clone())
         });
+    }
+
+    /// The folder of the tab waiting for `session`'s topic; the launch folder
+    /// when no tab is waiting for it.
+    fn pending_repo(&self, session: &str) -> PathBuf {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.pending_topics.get(session))
+            .map_or_else(
+                || self.base.main_repo.clone(),
+                |pending| pending.repo.clone(),
+            )
     }
 
     /// The bot could not make the pending session's topic: answer outside
@@ -950,8 +963,8 @@ impl Screen {
             TopicRoute::Target => self.handle_remote_command(command, raw),
             TopicRoute::Outside => self.handle_outside_topics(command, raw),
             TopicRoute::Tab(index) => self.handle_in_topic(index, command, raw),
-            TopicRoute::Closed(thread, session) => {
-                self.open_topic_session(thread, &session, command, raw);
+            TopicRoute::Closed(thread, session, folder) => {
+                self.open_topic_session(thread, &session, folder, command, raw);
             }
             TopicRoute::OtherFolder(repo) => self.answer_other_folder(&repo),
             TopicRoute::NotMapped(thread) => self.handle_unmapped_topic(thread, command, raw),
@@ -1087,24 +1100,36 @@ impl Screen {
         let Some(entry) = map.get(thread) else {
             return TopicRoute::NotMapped(thread);
         };
-        if entry.repo != self.base.main_repo {
-            return TopicRoute::OtherFolder(entry.repo.clone());
-        }
-        match self
+        if let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.session_id() == entry.session)
+            .position(|tab| tab.is(&entry.repo, &entry.session))
         {
-            Some(index) => TopicRoute::Tab(index),
-            None => TopicRoute::Closed(thread, entry.session.clone()),
+            return TopicRoute::Tab(index);
         }
+        match self.reopenable_folder(&entry.repo) {
+            Some(folder) => TopicRoute::Closed(thread, entry.session.clone(), folder),
+            None => TopicRoute::OtherFolder(entry.repo.clone()),
+        }
+    }
+
+    /// The folder a topic of `repo` may reopen its session in: the launch
+    /// folder, or a registered project's folder; `None` when neither, or when
+    /// the registry cannot be read (design projects 5.3).
+    fn reopenable_folder(&self, repo: &Path) -> Option<Folder> {
+        if repo == self.base.main_repo {
+            return Some(self.base.launch_folder());
+        }
+        let projects = onerig_core::projects::Projects::load(&self.base.projects_path).ok()?;
+        let (name, _) = projects.iter().find(|(_, folder)| *folder == repo)?;
+        self.project_folder(&projects, name).ok()
     }
 
     /// The topic of the tab at `index`, when it has one.
     fn tab_thread(&self, index: usize) -> Option<i64> {
         let map = self.topic_routing()?;
         let tab = self.tabs.get(index)?;
-        map.thread_of(&self.base.main_repo, &tab.session_id())
+        map.thread_of(&tab.main_repo, &tab.session_id())
     }
 
     /// Whether answers should stay out of "your messages go to tab N" lines
@@ -1117,8 +1142,15 @@ impl Screen {
                 None => remote
                     .topic_map
                     .as_ref()
-                    .is_ok_and(|map| map.has_repo(&self.base.main_repo)),
+                    .is_ok_and(|map| self.map_in_use(map)),
             })
+    }
+
+    /// Whether `map` has a topic of the launch folder or of an open tab.
+    fn map_in_use(&self, map: &TopicMap) -> bool {
+        map.has_repo_where(|repo| {
+            repo == self.base.main_repo || self.tabs.iter().any(|tab| tab.main_repo == repo)
+        })
     }
 
     /// A message outside topics: still the target tab in 26c, unless that tab
@@ -1144,22 +1176,23 @@ impl Screen {
         self.run_remote_command(index, command, raw, true);
     }
 
-    /// A topic of a session no tab holds: open it there, then handle the
-    /// message in that tab (design section 11.3).
+    /// A topic of a session no tab holds: open it in the entry's folder, then
+    /// handle the message in that tab (design section 11.3).
     fn open_topic_session(
         &mut self,
         thread: i64,
         session: &str,
+        folder: Folder,
         command: RemoteCommand,
         raw: &str,
     ) {
         let active = self.active;
-        let opened = self.open_session(session);
+        let opened = self.open_session_in(folder.clone(), session);
         self.active = active;
         match opened {
             Ok(index) => self.handle_in_topic(index, command, raw),
             Err(err) => {
-                if onerig_core::session::SessionDir::open(&self.base.main_repo, session).is_err() {
+                if onerig_core::session::SessionDir::open(&folder.repo, session).is_err() {
                     self.unmap_topic(thread);
                 }
                 self.tell_phone(&err);
@@ -1658,6 +1691,7 @@ impl Screen {
             origin: self.tabs[index].session_id(),
             what: what.to_string(),
             name: name.clone(),
+            repo: self.tabs[new].main_repo.clone(),
         };
         if title.is_none() {
             self.tabs[new].auto_title_topic = true;
@@ -5849,6 +5883,180 @@ mod tests {
             "{sent}"
         );
         assert_eq!(screen.tabs.len(), 1);
+    }
+
+    #[test]
+    fn project_in_a_topic_maps_its_made_topic_under_the_projects_folder() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s1");
+
+        screen.inject_remote_update(update_in_topic("/project other", 55));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].main_repo, other);
+        let session = screen.tabs[1].session_id();
+        assert!(
+            created_topics(&outbound_all(&out))
+                .iter()
+                .any(|(_, _, made)| made == &session),
+            "the bot is asked for the new session's topic"
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session: session.clone(),
+            thread: 56,
+        });
+        screen.drain_all();
+
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        let entry = saved.get(56).expect("the made topic is mapped");
+        assert_eq!(entry.repo, other, "mapped under the project's folder");
+        assert_eq!(entry.session, session);
+
+        screen.inject_remote_update(update_in_topic("/status", 56));
+        screen.drain_all();
+
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+        let launch = screen.tabs[0].chat.lines.join("\n");
+        assert!(!launch.contains("you (remote): /status"), "{launch}");
+    }
+
+    #[test]
+    fn a_topic_of_a_registered_projects_closed_session_reopens_it_there() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let id = "20261201-101500-ab12";
+        saved_session_in(&other, id, "work");
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &other, 77, id);
+
+        screen.inject_remote_update(update_in_topic("/status", 77));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 2);
+        let tab = &screen.tabs[1];
+        assert_eq!(tab.main_repo, other, "opened in the project's folder");
+        assert_eq!(tab.project.as_deref(), Some("other"));
+        assert_eq!(tab.session_id(), id);
+        let lines = tab.chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+    }
+
+    #[test]
+    fn an_unregistered_folders_closed_session_topic_is_answered_as_another_folder() {
+        let case = fixture(vec![]);
+        let elsewhere = case.base.main_repo.parent().unwrap().join("unregistered");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &elsewhere, 79, "gone");
+
+        screen.inject_remote_update(update_in_topic("/status", 79));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 1, "nothing is opened");
+        let sent = phone(&out);
+        assert!(
+            sent.contains("this topic is a session in unregistered; onerig runs in repo"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn after_a_project_is_removed_its_open_tabs_topic_still_works() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let closed = "20261201-101500-cdef";
+        saved_session_in(&other, closed, "older work");
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2);
+        let open = screen.tabs[1].session_id();
+        map_topic_on(&mut screen, &other, 70, &open);
+        map_topic_on(&mut screen, &other, 71, closed);
+        let _ = outbound_all(&out);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/project remove other"));
+        screen.drain_all();
+        let saved = onerig_core::projects::Projects::load(&case.base.projects_path).unwrap();
+        assert!(saved.is_empty(), "the project is gone");
+
+        screen.inject_remote_update(update_in_topic("/status", 70));
+        screen.drain_all();
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): /status"), "{lines}");
+
+        screen.inject_remote_update(update_in_topic("/status", 71));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2, "the closed session opens nothing");
+        let sent = phone(&out);
+        assert!(
+            sent.contains("this topic is a session in other; onerig runs in repo"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn new_in_a_project_tabs_topic_opens_there_and_maps_its_made_topic() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        screen.inject_remote_update(update_text(700, 800, "private", "/project other"));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2);
+        let project_session = screen.tabs[1].session_id();
+        map_topic_on(&mut screen, &other, 60, &project_session);
+        let _ = outbound_all(&out);
+
+        screen.inject_remote_update(update_in_topic("/new", 60));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.tabs[2].main_repo, other);
+        assert_eq!(screen.tabs[2].project.as_deref(), Some("other"));
+        let session = screen.tabs[2].session_id();
+        assert!(
+            created_topics(&outbound_all(&out))
+                .iter()
+                .any(|(_, _, made)| made == &session),
+            "the bot is asked for the new session's topic"
+        );
+
+        screen.inject_bot_event(BotEvent::TopicMade {
+            session: session.clone(),
+            thread: 61,
+        });
+        screen.drain_all();
+
+        let saved = remote::load_topics(&remote::topics_path(&case.base.remote_path), 700).unwrap();
+        let entry = saved.get(61).expect("the made topic is mapped");
+        assert_eq!(entry.repo, other, "mapped with the project's folder");
+        assert_eq!(entry.session, session);
+    }
+
+    #[test]
+    fn topics_in_use_counts_a_topic_of_an_open_project_tab() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+        let folder = Folder::new(&other, false, Some("other"));
+        let index = screen.new_tab_in(folder, None).unwrap();
+        let session = screen.tabs[index].session_id();
+        map_topic_on(&mut screen, &other, 66, &session);
+        screen.remote.as_mut().unwrap().topics = None;
+
+        assert!(
+            screen.topics_in_use(),
+            "an open project tab's topic counts, the mode is unknown"
+        );
     }
 
     #[test]

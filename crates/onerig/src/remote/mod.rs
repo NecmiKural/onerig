@@ -175,9 +175,9 @@ impl TopicMap {
             .map(|(thread, _)| *thread)
     }
 
-    /// Whether any topic belongs to `repo`.
-    pub(crate) fn has_repo(&self, repo: &Path) -> bool {
-        self.topics.values().any(|entry| entry.repo == repo)
+    /// Whether any topic belongs to a repo `wanted` accepts.
+    pub(crate) fn has_repo_where(&self, wanted: impl Fn(&Path) -> bool) -> bool {
+        self.topics.values().any(|entry| wanted(&entry.repo))
     }
 
     /// Maps `thread`; false, changing nothing, when the thread or the session

@@ -437,7 +437,9 @@ tab, while `/new`, `/project <name>` and `/resume <id>` claim the topic
 directly. Inside a mapped topic, `/model` defaults to `this session`
 (saved independently per topic in `models.toml` even while other tabs work);
 outside mapped topics it defaults to `default config`. Writing in the topic of
-a session that is closed opens it again with its overrides intact; `/tab` is
+a session that is closed opens it again with its overrides intact, in its own
+folder when it is a registered project's session (a topic of a folder that is
+neither onerig's nor registered answers that it belongs to another folder); `/tab` is
 refused in a topic, since the topic is the tab. Each tab answers in its own
 topic, so you can switch topics to talk to different tabs. When you delete a
 topic, its tab's next message comes outside topics with a note, and
