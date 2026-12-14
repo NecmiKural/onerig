@@ -26,6 +26,8 @@ commit as the work it describes, so any agent can pick up from here.
   the box's height and its cap, the scrolled box that keeps the caret, the
   caret on a wrapped row, both spinner surfaces, the minute roll-over, and a
   timed-out frame that turns a busy spinner and leaves an idle screen alone.
+  The tab bar's working marker turns too: it is the tab's own frame, so two
+  tabs working together do not turn in step (a yellow `●` before).
   `cargo test --workspace` is green but one `onerig-core` test, and `clippy`
   reports 27 `unnecessary_to_owned` errors in test code, both from this
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where

@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::chat::picker::PickerView;
-use crate::chat::state::{Chat, SlashCommand};
+use crate::chat::state::{Chat, SlashCommand, spinner_frame};
 use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
@@ -43,6 +43,8 @@ const RIG_WIDTH: usize = 11;
 pub struct TabLabel {
     pub title: String,
     pub working: bool,
+    /// The frame a working tab's spinner has turned to.
+    pub spin: u8,
 }
 
 /// The remote state the status bar shows, if any.
@@ -161,7 +163,10 @@ fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool)
         )]
     };
     if label.working {
-        spans.push(Span::styled(" ●", Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled(
+            format!(" {}", spinner_frame(label.spin)),
+            Style::new().fg(Color::Yellow),
+        ));
     }
     BarPart {
         spans,
@@ -881,6 +886,7 @@ mod tests {
         TabLabel {
             title: title.into(),
             working,
+            spin: 0,
         }
     }
 
@@ -1363,7 +1369,7 @@ mod tests {
         let row = row_text(&buffer, 0);
 
         assert!(row.contains("1 add retries to th…"), "row: {row}");
-        assert!(row.contains("2 fix login ●"), "row: {row}");
+        assert!(row.contains("2 fix login ⠋"), "row: {row}");
         assert!(row.contains("│ 3 new session"), "row: {row}");
         assert!(!row.contains("v0."), "row: {row}");
         let number = column_of(&row, "2 fix login");
@@ -1373,8 +1379,8 @@ mod tests {
         assert!(buffer[(title, 0)].modifier.contains(Modifier::BOLD));
         let inactive = column_of(&row, "1 add retries");
         assert_eq!(buffer[(inactive, 0)].fg, MUTED);
-        let dot = column_of(&row, "●");
-        assert_eq!(buffer[(dot, 0)].fg, Color::Yellow);
+        let spinner = column_of(&row, "⠋");
+        assert_eq!(buffer[(spinner, 0)].fg, Color::Yellow);
     }
 
     #[test]
@@ -1443,7 +1449,7 @@ mod tests {
 
         assert_eq!(
             bar_text(&bar),
-            " 1 add retries to th… × │ 2 fix login ● × │ 3 new session ×   + New"
+            " 1 add retries to th… × │ 2 fix login ⠋ × │ 3 new session ×   + New"
         );
 
         let mut column = cols(" ");
@@ -1475,6 +1481,20 @@ mod tests {
         push_target(&mut expected, &mut column, "+ New", TabTarget::New);
 
         assert_eq!(bar.targets, expected);
+    }
+
+    #[test]
+    fn a_working_tabs_marker_turns_with_its_own_frame() {
+        let mut working = label("s1", true);
+        working.spin = 3;
+        let bar = tab_bar(&[working], 0, 40);
+        let text = bar_text(&bar);
+        assert!(text.contains("⠸"), "the bar shows the tab's frame: {text}");
+        assert!(!text.contains('●'), "the still dot is gone: {text}");
+
+        // An idle tab has no marker at all.
+        let idle = tab_bar(&[label("s1", false)], 0, 40);
+        assert!(!bar_text(&idle).contains("⠸"));
     }
 
     #[test]

@@ -1291,6 +1291,7 @@ impl Screen {
             .map(|tab| TabLabel {
                 title: self.tab_label(tab),
                 working: tab.works(),
+                spin: tab.chat.spin,
             })
             .collect();
         let bar = tab_bar(&labels, self.active, width);

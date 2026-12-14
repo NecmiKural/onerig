@@ -418,8 +418,9 @@ and are refused while another tab works ("busy: tab <n> works — wait or
 
 **The tab strip.** With one tab the status bar is exactly section 8a's.
 With two or more, the labels sit between the logo and the active tab's
-state, separated by ` │ `: `<n> <title>`, plus ` ●` in yellow when that tab
-works. Tabs are numbered by position, so numbers shift after a close; there
+state, separated by ` │ `: `<n> <title>`, plus a ⠋-style spinner in yellow when that
+tab works (a still ` ●` before 2026-12-14, and now the tab's own frame, so
+tabs working together do not turn in step). Tabs are numbered by position, so numbers shift after a close; there
 is no limit of nine. The title is the first non-`/btw` owner message, cut
 to 18 characters with `…`, or "new session". The active label is bold with
 its number in cyan; the others are dark grey. When the labels do not fit,
@@ -474,12 +475,12 @@ day after a two-reviewer pass (design, implementation readiness).
 At 80 columns, three tabs, the second active and working:
 
 ```text
- 1 add retries to th… × │ 2 fix login ● × │ 3 new session ×   + New
- ◣ onerig v0.2.6                                               ● run
+ 1 add retries to th… × │ 2 fix login ⠋ × │ 3 new session ×   + New
+ ◣ onerig v0.2.6                                              ⠋ run · 4s
 ```
 
-- One label per tab: `<n> <title>`, ` ●` in yellow when it works, then ` ×`
-  in dark grey. The active label's number is cyan and bold and its title
+- One label per tab: `<n> <title>`, a spinner glyph in yellow when it works,
+  then ` ×` in dark grey. The active label's number is cyan and bold and its title
   bold; the others are dark grey. Labels are separated by ` │ `.
 - The row starts with one space and ends with three spaces and `+ New`
   (`+` cyan, `New` dark grey), which is always shown. The labels get the
@@ -496,7 +497,7 @@ At 80 columns, three tabs, the second active and working:
 returns the row's spans and its targets, each a column range and one of
 `Switch(i)`, `Close(i)` or `New`:
 
-- `Switch(i)` covers `<n> <title>` and ` ●`; `Close(i)` covers ` ×` (two
+- `Switch(i)` covers `<n> <title>` and the spinner; `Close(i)` covers ` ×` (two
   columns); `New` covers `+ New`; `‹<k> ` is `Switch(active − 1)` and
   ` <m>›` is `Switch(active + 1)`. The leading space, the separators and the
   gap before `+ New` hit nothing.

@@ -1820,6 +1820,7 @@ mod tests {
             &[crate::chat::render::TabLabel {
                 title: "s1".into(),
                 working: false,
+                spin: 0,
             }],
             0,
             100,
