@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## In 0.2.19 (released 2026-12-15)
 
+- `LeadMode::start` takes one `LeadStart` struct (config, session, halt,
+  repo, data_home, projects_path) instead of seven arguments: adding
+  `projects_path` as an eighth tripped CI's clippy `too_many_arguments`, which
+  also retired the unused `tx` parameter and its import. The `test` run on
+  b52a614 was red on all three systems for that one lint; the local clippy
+  runs had not passed `-D warnings`.
+
 - `list_projects` (slice 2b, 2026-12-15): the lead's fifth MCP tool answers
   the registry — `{"projects": [{"name": "PMS", "folder": "…"}]}` — read from
   the path `LeadMode::start` hands `LeadTools::set_projects_path` (the

@@ -5,7 +5,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::thread;
 
 use onerig_core::config::Config;
@@ -23,17 +22,29 @@ pub(super) struct LeadMode {
     host: Host,
 }
 
+/// What one tab's lead link is built from: the tab's config, session and
+/// folders, its root halt, and the `projects.toml` `list_projects` reads.
+pub(super) struct LeadStart<'a> {
+    pub config: &'a Config,
+    pub session_dir: &'a Path,
+    pub session_id: &'a str,
+    pub halt: &'a Halt,
+    pub repo: &'a Path,
+    pub data_home: &'a Path,
+    pub projects_path: &'a Path,
+}
+
 impl LeadMode {
-    pub fn start(
-        config: &Config,
-        session_dir: &Path,
-        session_id: &str,
-        halt: &Halt,
-        repo: &Path,
-        data_home: &Path,
-        projects_path: &Path,
-        tx: Sender<BgEvent>,
-    ) -> Result<LeadMode, String> {
+    pub fn start(start: LeadStart<'_>) -> Result<LeadMode, String> {
+        let LeadStart {
+            config,
+            session_dir,
+            session_id,
+            halt,
+            repo,
+            data_home,
+            projects_path,
+        } = start;
         let build_halt = halt.clone();
         let build_repo = repo.to_path_buf();
         let build_data = data_home.to_path_buf();
@@ -53,11 +64,7 @@ impl LeadMode {
             },
             make_runner,
         )?;
-        // `list_projects` reads the registry by the path the screen knows.
         host.tools.set_projects_path(projects_path.to_path_buf());
-        // The tab polls the host's events itself; this channel is kept so a
-        // later slice can send questions from the host without a new API.
-        let _ = tx;
         Ok(LeadMode { host })
     }
 
@@ -98,16 +105,15 @@ impl Tab {
             return true;
         }
         let session_id = self.session_id();
-        match LeadMode::start(
-            &self.config,
-            self.session.path(),
-            &session_id,
-            &self.main_halt,
-            &self.main_repo,
-            &self.data_home,
-            &onerig_core::projects::path(&self.config_path),
-            self.tx.clone(),
-        ) {
+        match LeadMode::start(LeadStart {
+            config: &self.config,
+            session_dir: self.session.path(),
+            session_id: &session_id,
+            halt: &self.main_halt,
+            repo: &self.main_repo,
+            data_home: &self.data_home,
+            projects_path: &onerig_core::projects::path(&self.config_path),
+        }) {
             Ok(mode) => {
                 self.lead = Some(mode);
                 true
