@@ -163,6 +163,9 @@ for is done.", and the owner's text as the run's goal.
 | `/go` | Section 6.2. |
 | `/btw <text>` | A side question to the planner, answered while an action works (section 6.6). When nothing works, the same as plain text. |
 | `/model` | Open the role, provider, model, and worker-chain picker (section 6.7). Refused while an action works. |
+| `/copy [<n>\|all]` | Puts the last `n` conversation lines (30 by default) or all of them on the clipboard (2026-12-14). |
+| `/lanes` | Every lane whole — name, harness, model, state — and the three role chains, printed into the conversation (2026-12-14). |
+| `/resume [<id>]` | Reopens that session by id in its tab; a bare `/resume` is `/sessions` (2026-12-14). |
 | `/stop`, Ctrl-C | Sets the action's `stop` flag. A planner turn ends; a run pauses `interrupted`. |
 | `/quit`, Ctrl-D | Stop the action, wait for its worker thread (the driver kills the harness's process group), restore the terminal, exit 0. |
 | Up / Down | Previous / next own message into the input line. |
@@ -690,7 +693,10 @@ Rows, top to bottom:
     bold, the rest dark grey, `/stop to cancel` only for the main action), so
     the turn is seen the moment Enter is pressed. Added 2026-12-14.
   - When scrolled up, the last row says `↓ more below · PgDn` in dark grey.
-- **Panel** (36 columns, from 80 columns up), two rounded frames in dark
+- **Panel** (36 columns from 80 columns up, 50 from 110 since 2026-12-14,
+  since a 36-column role line ended inside the harness and model the owner
+  reads; a lane's name gets 12 columns instead of 10 in the wide one), two
+  rounded frames in dark
   grey with bold titles:
   - ` Tasks `, with `<done>/<total>` on the right of the top edge during a
     run and `proposed` while a plan waits. Rows: `✓` green with the title in

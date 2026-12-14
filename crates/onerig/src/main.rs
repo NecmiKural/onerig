@@ -2,6 +2,7 @@
 //! `run` starts a one-shot run, `resume` continues one, `doctor` checks lanes.
 
 mod chat;
+mod clipboard;
 mod doctor;
 mod gateway_cmd;
 mod harness_update;

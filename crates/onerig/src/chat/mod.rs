@@ -686,6 +686,8 @@ impl Tab {
             | CommandAction::SwitchTab(_)
             | CommandAction::CloseTab
             | CommandAction::OpenSessions
+            | CommandAction::Resume(_)
+            | CommandAction::Copy { .. }
             | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }

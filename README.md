@@ -332,7 +332,14 @@ Inside interactive chat:
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
-  of the current tab's folder in a tab (see Projects below).
+  of the current tab's folder in a tab (see Projects below); `/resume <id>`
+  opens one directly when you know its id, and a bare `/resume` is `/sessions`.
+- `/copy [<n>|all]` puts the conversation on the clipboard — the last 30
+  lines by default — through `clip` on Windows, `pbcopy` on macOS and the
+  OSC 52 escape elsewhere, so a long transcript can leave the terminal
+  without dragging the mouse over it.
+- `/lanes` prints every lane whole: its name, harness, model and state, then
+  the three role chains. The panel has no room for that and ends in `…`.
 - The tab bar at the top takes the mouse: click a tab to switch to it, its
   `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`

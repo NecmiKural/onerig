@@ -61,6 +61,23 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- Three screen commands and a wider panel (owner's asks, 2026-12-14: the
+  panel's lines ended in `…`, the conversation could not be copied, and no
+  command reopened a session by id). `/copy [<n>|all]` puts the last 30 lines
+  (or `n`, or all of them) on the clipboard through `clip` on Windows,
+  `pbcopy` on macOS and OSC 52 (base64, 100 KB cap) elsewhere, and says how
+  many lines went. `/lanes` prints every lane whole — name, harness, model
+  and the panel's state — then the three role chains, since the panel cannot
+  hold them. `/resume <id>` opens that session in its tab (a bare `/resume`
+  is `/sessions`; a wrong id is refused with the reason). The panel is 50
+  columns from 110 columns of terminal (36 below that) and a lane's name gets
+  12 columns in the wide one, so a role line no longer ends inside the
+  model. Tests: `copy` (default, a number, all, a usage error, an empty
+  chat), `lanes` (every lane, harness and model, and the chains), `resume`
+  (an id, bare, and `/sessions`), the clipboard's base64 padding and the
+  OSC 52 size cap, and the wide panel's role row carrying the model whole
+  while the narrow one is cut.
+
 - The kibitzer (owner's choice, 2026-12-14, step 58; design
   `docs/designs/kibitzer/design_draft.md`, the idea is OmO's): one cheap call
   per run on the lane named by `[run] kibitzer`, run with `Role::Reviewer` so

@@ -340,11 +340,14 @@ pub fn quota_cells(percent: u32) -> (String, Color) {
 
 pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
     let dot = lane_dot(lane);
+    // A wide panel gives the lane's name two more columns: names like
+    // `opencode-deepseek` are what the owner reads first.
+    let name_width = if width >= 42 { 12 } else { 10 };
     let mut spans = vec![
         Span::styled("●", Style::new().fg(dot)),
         Span::raw(" "),
         Span::styled(
-            format!("{:<10}", fit(&lane.name, 10)),
+            format!("{:<name_width$}", fit(&lane.name, name_width)),
             Style::new().fg(color),
         ),
         Span::raw(" "),
@@ -354,12 +357,10 @@ pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
         ),
         Span::raw(" "),
     ];
+    let rest = width.saturating_sub(name_width + 10);
     match &lane.quota {
-        Some(quota) => spans.push(Span::styled(
-            fit(quota, width.saturating_sub(20)),
-            Style::new().fg(MUTED),
-        )),
-        None => spans.extend(state_spans(&lane.status, width.saturating_sub(20))),
+        Some(quota) => spans.push(Span::styled(fit(quota, rest), Style::new().fg(MUTED))),
+        None => spans.extend(state_spans(&lane.status, rest)),
     }
     Line::from(spans)
 }

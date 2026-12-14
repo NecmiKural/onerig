@@ -15,6 +15,10 @@ use crate::chat::state::{Chat, SlashCommand, spinner_frame};
 use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
+/// The panel on a wide screen: at 36 columns a role line ends in ``…`` inside
+/// the harness and model the owner asked to read (owner's report, 2026-12-14).
+const WIDE_PANEL_WIDTH: u16 = 50;
+const WIDE_PANEL_COLS: u16 = 110;
 const MIN_PANEL_COLS: u16 = 80;
 
 /// The input box shows one row per wrapped row of text and stops growing here,
@@ -285,8 +289,13 @@ pub fn render(view: &View, frame: &mut Frame) -> ScrollBounds {
     frame.render_widget(Paragraph::new(view.bar.clone()), bar);
     render_title(view, frame, title);
     let bounds = if body.width >= MIN_PANEL_COLS && body.height >= 8 {
+        let panel = if full.width >= WIDE_PANEL_COLS {
+            WIDE_PANEL_WIDTH
+        } else {
+            PANEL_WIDTH
+        };
         let [left, right] =
-            Layout::horizontal([Constraint::Min(20), Constraint::Length(PANEL_WIDTH)]).areas(body);
+            Layout::horizontal([Constraint::Min(20), Constraint::Length(panel)]).areas(body);
         let bounds = render_conversation(chat, frame, left);
         render_panel(chat, frame, right);
         bounds
@@ -1083,6 +1092,29 @@ mod tests {
 
         chat.scroll_from_bottom = 0;
         assert!(!screen_text(&chat, 100, 30).contains("↓ more below"));
+    }
+
+    #[test]
+    fn a_wide_screen_gives_the_panel_room_to_show_the_model() {
+        let model = "gemini-4-hydrogen-medium";
+        let text = EXAMPLE.replace("model = \"opus\"", &format!("model = \"{model}\""));
+        let cfg = parse(&text, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let role_row = |screen: &str| -> Option<String> {
+            screen
+                .lines()
+                .find(|row| row.trim_start().starts_with("│ plan: "))
+                .map(str::to_string)
+        };
+
+        let narrow = role_row(&screen_text(&chat, 100, 30)).expect("the panel's role row");
+        assert!(narrow.contains('…'), "36 columns cut it: {narrow}");
+
+        let wide = role_row(&screen_text(&chat, 120, 30)).expect("the panel's role row");
+        assert!(
+            wide.contains(model),
+            "50 columns show the model whole: {wide}"
+        );
     }
 
     #[test]

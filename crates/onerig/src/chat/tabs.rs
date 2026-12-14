@@ -550,6 +550,14 @@ impl Screen {
                 self.request_memory_edit(index);
                 Ok(false)
             }
+            CommandAction::Copy { text, lines } => {
+                let said = match crate::clipboard::copy(&text) {
+                    Ok(()) => format!("copied {lines} line(s) to the clipboard"),
+                    Err(error) => format!("cannot copy: {error}"),
+                };
+                self.say_to(index, &said);
+                Ok(false)
+            }
             other => self.run_tab_action(index, other),
         }
     }
@@ -612,6 +620,7 @@ impl Screen {
             | CommandAction::PrevTab
             | CommandAction::SwitchTab(_)
             | CommandAction::OpenSessions
+            | CommandAction::Resume(_)
             | CommandAction::Title(_)
             | CommandAction::Remote(_) => {
                 self.tab_move_on(index, action);
@@ -643,7 +652,17 @@ impl Screen {
             CommandAction::PrevTab => self.cycle_tab(-1),
             CommandAction::SwitchTab(number) => self.switch_tab(*number),
             CommandAction::OpenSessions => self.open_sessions(),
+            CommandAction::Resume(None) => self.open_sessions(),
+            CommandAction::Resume(Some(id)) => self.resume_session(id),
             _ => {}
+        }
+    }
+
+    /// `/resume <id>`: reopen that session in its tab, or say why it cannot.
+    fn resume_session(&mut self, id: &str) {
+        match self.open_session(id) {
+            Ok(index) => self.active = index,
+            Err(err) => self.say(&err),
         }
     }
 

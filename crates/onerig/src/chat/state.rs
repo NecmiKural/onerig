@@ -20,6 +20,9 @@ use crate::remote::proposal_id;
 
 const MAX_CHAT_LINES: usize = 2_000;
 
+/// The lines a bare `/copy` takes: one screenful and a little more.
+const COPY_DEFAULT_LINES: usize = 30;
+
 /// The busy spinner's frames, the braille set a terminal agent turns while a
 /// turn runs.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -44,7 +47,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 20] = [
+const SLASH_COMMANDS: [SlashCommand; 23] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -115,6 +118,24 @@ const SLASH_COMMANDS: [SlashCommand; 20] = [
         name: "/sessions",
         usage: "/sessions",
         description: "open an earlier session in a tab",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/resume",
+        usage: "/resume [<session id>]",
+        description: "reopen a session by id, or pick one",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/copy",
+        usage: "/copy [<n>|all]",
+        description: "copy the conversation to the clipboard",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/lanes",
+        usage: "/lanes",
+        description: "print every lane, its harness and its model",
         takes_arg: false,
     },
     SlashCommand {
@@ -234,6 +255,13 @@ pub enum CommandAction {
     SwitchTab(usize),
     CloseTab,
     OpenSessions,
+    /// `/resume [<id>]`: reopen a session by its id, or pick one.
+    Resume(Option<String>),
+    /// `/copy`: the text for the clipboard and how many lines it is.
+    Copy {
+        text: String,
+        lines: usize,
+    },
     Title(Option<String>),
     ToggleMouse,
     Remote(RemoteAction),
@@ -956,14 +984,16 @@ impl Chat {
             "/model" => CommandAction::OpenModelPicker,
             "/update" => CommandAction::Update,
             _ if raw.starts_with('@') => self.parse_direct_lane(raw, config),
-            _ if raw.starts_with('/') => self.dispatch_with_args(raw),
+            _ if raw.starts_with('/') => self.dispatch_with_args(raw, config),
             _ => CommandAction::SendPlanner(raw.to_string()),
         }
     }
 
     /// A slash command that may take words after its name, keyed on the name.
-    fn dispatch_with_args(&mut self, raw: &str) -> CommandAction {
+    fn dispatch_with_args(&mut self, raw: &str, config: &Config) -> CommandAction {
         match raw.split(' ').next().unwrap_or(raw) {
+            "/copy" => self.copy_line(raw),
+            "/lanes" => self.lanes_line(config),
             "/raw" => self.raw_line(raw),
             "/memory" => self.memory_line(raw),
             "/config" => self.config_line(raw),
@@ -975,6 +1005,83 @@ impl Chat {
                 CommandAction::None
             }
         }
+    }
+
+    /// `/copy [<n>|all]`: the last `n` conversation lines (30 by default) or
+    /// all of them, for the screen to put on the clipboard.
+    fn copy_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/copy").unwrap_or(raw).trim();
+        let take = match rest {
+            "" => COPY_DEFAULT_LINES,
+            "all" => usize::MAX,
+            other => match other.parse::<usize>() {
+                Ok(count) if count >= 1 => count,
+                _ => {
+                    self.push_system("usage: /copy [<n>|all]");
+                    return CommandAction::None;
+                }
+            },
+        };
+        if self.lines.is_empty() {
+            self.push_system("nothing to copy yet");
+            return CommandAction::None;
+        }
+        let start = self.lines.len().saturating_sub(take);
+        let text = format!("{}\n", self.lines[start..].join("\n"));
+        CommandAction::Copy {
+            text,
+            lines: self.lines.len() - start,
+        }
+    }
+
+    /// `/lanes`: every lane with its harness, its model and its state, and the
+    /// three role chains, whole — the panel has no room for this and ends in
+    /// `…` (owner's report, 2026-12-14).
+    fn lanes_line(&mut self, config: &Config) -> CommandAction {
+        if config.lanes.is_empty() {
+            self.push_system("no lanes configured");
+            return CommandAction::None;
+        }
+        let width = config
+            .lanes
+            .keys()
+            .map(|name| name.chars().count())
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        let mut lines = vec![format!("onerig  {} lanes", config.lanes.len())];
+        for (name, lane) in &config.lanes {
+            let model = lane.model.as_deref().unwrap_or("fake");
+            let state = self
+                .lanes
+                .iter()
+                .find(|row| &row.name == name)
+                .map(|row| match &row.quota {
+                    Some(quota) => format!("{} · {quota}", row.status),
+                    None => row.status.clone(),
+                })
+                // The panel writes `…` while a probe has not answered; here
+                // there is room to say so.
+                .filter(|state| state != "…")
+                .unwrap_or_else(|| "not probed".to_string());
+            lines.push(format!(
+                "  {name:<width$}  {:<8}  {model:<24}  {state}",
+                lane.harness.name()
+            ));
+        }
+        lines.push("onerig  roles".to_string());
+        for (role, chain) in [
+            ("plan", &config.roles.planner),
+            ("rev ", &config.roles.reviewer),
+            ("work", &config.roles.worker),
+        ] {
+            lines.push(format!(
+                "  {role}: {}",
+                crate::chat::picker::role_chain_summary(config, chain)
+            ));
+        }
+        self.push_lines(lines);
+        CommandAction::None
     }
 
     /// `/raw`, `/raw --copass` and their optional lane name.
@@ -1190,6 +1297,7 @@ fn tab_command(raw: &str) -> Option<Result<CommandAction, &'static str>> {
     match name {
         "/close" => Some(Ok(CommandAction::CloseTab)),
         "/sessions" => Some(Ok(CommandAction::OpenSessions)),
+        "/resume" => Some(Ok(CommandAction::Resume(optional_arg(rest)))),
         "/title" => Some(Ok(CommandAction::Title(optional_arg(rest)))),
         "/tab" => Some(switch_command(rest)),
         _ => open_command(name, rest).or_else(|| screen_toggle_command(name, rest)),
@@ -1995,6 +2103,94 @@ mod tests {
         // yet can still be scrolled; a draw raises this to the wrapped rows.
         chat.scroll_by(1000, true);
         assert_eq!(chat.scroll_from_bottom, chat.lines.len());
+    }
+
+    #[test]
+    fn copy_takes_the_last_lines_the_number_asked_or_all_of_them() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        for i in 0..50 {
+            chat.push_system(&format!("line {i}"));
+        }
+
+        match chat.copy_line("/copy") {
+            CommandAction::Copy { text, lines } => {
+                assert_eq!(lines, COPY_DEFAULT_LINES);
+                assert_eq!(text.lines().count(), 30);
+                assert!(text.contains("line 49"), "the newest line is there");
+                assert!(!text.contains("line 19"), "and only the newest thirty");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        match chat.copy_line("/copy 5") {
+            CommandAction::Copy { text, lines } => {
+                assert_eq!(lines, 5);
+                assert_eq!(text.lines().count(), 5);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        match chat.copy_line("/copy all") {
+            CommandAction::Copy { lines, .. } => assert_eq!(lines, 50),
+            other => panic!("{other:?}"),
+        }
+
+        let before = chat.lines.len();
+        assert_eq!(chat.copy_line("/copy none"), CommandAction::None);
+        assert_eq!(chat.lines.len(), before + 1);
+        assert!(chat.lines.last().unwrap().contains("usage: /copy"));
+
+        let mut empty = Chat::new(&cfg);
+        assert_eq!(empty.copy_line("/copy"), CommandAction::None);
+    }
+
+    #[test]
+    fn lanes_lists_every_lane_its_harness_its_model_and_the_chains() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(type_line(&mut chat, &cfg, "/lanes"), CommandAction::None);
+
+        let text = chat.lines.join("\n");
+        assert!(text.contains("4 lanes"), "{text}");
+        for expected in [
+            "plan",
+            "claude",
+            "opus",
+            "deepseek",
+            "codex",
+            "deepseek-flash",
+            "gemini",
+            "agy",
+            "gemini-4-hydrogen-medium",
+        ] {
+            assert!(text.contains(expected), "{expected} missing: {text}");
+        }
+        assert!(text.contains("work: "), "the role chains are there: {text}");
+        // Whole lines: the panel's `…` is what this command exists to replace.
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn resume_takes_a_session_id_or_opens_the_picker() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/resume 20261214-031005-ab12"),
+            CommandAction::Resume(Some("20261214-031005-ab12".into()))
+        );
+        // A bare name completes from the popup first, so the space is what a
+        // second Enter submits.
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/resume "),
+            CommandAction::Resume(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/sessions"),
+            CommandAction::OpenSessions
+        );
     }
 
     #[test]
