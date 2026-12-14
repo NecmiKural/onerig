@@ -1,7 +1,21 @@
 # Status: where the work stands
 
-Last updated 2026-12-15 (v0.2.21). Update this file in the same
+Last updated 2026-12-15 (v0.2.22). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
+
+## Unreleased
+
+- The lead's tools are the lead's own when yolo is on (owner's ask,
+  2026-12-15): `LEAD_ROLE` says the tools are there to reach for — delegate
+  a change the message needs instead of asking whether to, look a project's
+  name up with `list_projects` and `ask_project` it when the answer or the
+  change lives in that project instead of guessing or asking the owner — and
+  `# This message` gains a `tools:` line beside the `shell:` one: yolo on
+  says delegate, list_projects and ask_project are the lead's to call on its
+  own judgement without asking the owner first; yolo off says to name the
+  tool it would use and wait for the owner's answer. Same split, same reason:
+  Claude Code replays `LEAD_ROLE` on resume, so the per-message rule lives in
+  the prompt. Tests pin both lines and every tool name in `LEAD_ROLE`.
 
 ## In 0.2.21 (released 2026-12-15)
 

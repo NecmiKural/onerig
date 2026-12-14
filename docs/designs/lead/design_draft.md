@@ -163,6 +163,15 @@ yolo = true          # default; false keeps the read-only git allowlist
 - `runner::Job` gains `yolo: bool`, set only by `lead::turn` from
   `[lead] yolo`; every other job passes `false`, and adapters read it on
   `Role::Lead` only.
+- The same split carries the tools (2026-12-15): `LEAD_ROLE` says the tools
+  are the lead's to reach for — delegate a change the message needs instead
+  of asking whether to, and look a project up with `list_projects` and ask
+  it with `ask_project` when the answer or the change lives there rather
+  than guessing or asking the owner — and `# This message` gains one
+  `tools:` line that depends on yolo. On: delegate, `list_projects` and
+  `ask_project` are the lead's to call on its own judgement without asking
+  the owner first. Off: name the tool it would use and wait for the
+  owner's answer.
 
 Per harness, yolo on:
 
