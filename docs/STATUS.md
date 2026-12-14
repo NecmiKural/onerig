@@ -61,6 +61,23 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- What onerig could take from Freehand (owner's ask, 2026-12-14;
+  `docs/designs/inspirations/freehand.md`): Microsoft's harness read at its
+  README, docs and source (`prompt.md`, `cli.py`, `ui.py`'s `JsonEvents`,
+  `runtime/agent.py`, `meter.py`, `session.py`, `acp.py`), nothing installed.
+  As a harness it fits a **worker** lane exactly — `-p TASK` unattended,
+  `-p --json` with a versioned event stream, `result.usage` carrying onerig's
+  five usage fields, `--resume`, `--model`/`--effort`, `--api-base`, and
+  `FREEHAND_HOME` per account — and nothing else: no schema for a planner or
+  reviewer, no Windows (WSL2 only), and no permission model, so a Freehand
+  worker is guarded less than a Claude or Codex one. As an idea it offers the
+  per-turn meter line (context size, tokens with the cached share, cost,
+  elapsed), per-turn snapshots (onerig's `/rewind` reaches only a task),
+  a context the model may edit, and ACP, which `freehand acp` and `agy acp`
+  both speak. Recommended order: the `freehand` worker lane (step 59, blocked
+  on a machine that can run it), then the meter line for every harness, then
+  per-attempt snapshots. Nothing is built from it; the owner picks.
+
 - `/rewind [<task>] [yes] [--force]` (the last of the five candidates, and the
   one with its own design: `docs/designs/rewind/design_draft.md`, built with
   the owner's four answers of 2026-12-14: preview then `yes`, a dirty worktree
