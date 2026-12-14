@@ -47,7 +47,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 23] = [
+const SLASH_COMMANDS: [SlashCommand; 25] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -137,6 +137,18 @@ const SLASH_COMMANDS: [SlashCommand; 23] = [
         usage: "/lanes",
         description: "print every lane, its harness and its model",
         takes_arg: false,
+    },
+    SlashCommand {
+        name: "/diff",
+        usage: "/diff [<task>]",
+        description: "show the run's changes, or one task's patch",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/export",
+        usage: "/export [<path>]",
+        description: "write this conversation as Markdown",
+        takes_arg: true,
     },
     SlashCommand {
         name: "/title",
@@ -262,6 +274,10 @@ pub enum CommandAction {
         text: String,
         lines: usize,
     },
+    /// `/diff [<task>]`: the run's changes, or one committed task's patch.
+    Diff(Option<usize>),
+    /// `/export [<path>]`: write this conversation as Markdown.
+    Export(Option<String>),
     Title(Option<String>),
     ToggleMouse,
     Remote(RemoteAction),
@@ -1010,6 +1026,8 @@ impl Chat {
         match raw.split(' ').next().unwrap_or(raw) {
             "/copy" => self.copy_line(raw),
             "/lanes" => self.lanes_line(config),
+            "/diff" => self.diff_line(raw),
+            "/export" => export_line(raw),
             "/raw" => self.raw_line(raw),
             "/memory" => self.memory_line(raw),
             "/config" => self.config_line(raw),
@@ -1018,6 +1036,21 @@ impl Chat {
             "/yolo" => self.yolo_line(raw),
             _ => {
                 self.push_system(&format!("unknown command: {raw}"));
+                CommandAction::None
+            }
+        }
+    }
+
+    /// `/diff [<task>]`: no argument, or a task number of one or more.
+    fn diff_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/diff").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Diff(None);
+        }
+        match whole_number(rest) {
+            Some(number) => CommandAction::Diff(Some(number)),
+            None => {
+                self.push_system("usage: /diff [<task>]");
                 CommandAction::None
             }
         }
@@ -1355,6 +1388,12 @@ fn switch_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
         Some(number) => Ok(CommandAction::SwitchTab(number)),
         None => Err("usage: /tab <n>"),
     }
+}
+
+/// `/export`: no argument, or a path.
+fn export_line(raw: &str) -> CommandAction {
+    let rest = raw.strip_prefix("/export").unwrap_or(raw).trim();
+    CommandAction::Export(optional_arg((!rest.is_empty()).then_some(rest)))
 }
 
 /// A whole number of one or more, as `/tab` takes it.
@@ -2186,6 +2225,36 @@ mod tests {
         assert!(text.contains("work: "), "the role chains are there: {text}");
         // Whole lines: the panel's `…` is what this command exists to replace.
         assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn diff_takes_a_task_number_and_export_takes_a_path() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        // The popup completes a bare name first; the space is the second Enter.
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/diff "),
+            CommandAction::Diff(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/diff 2"),
+            CommandAction::Diff(Some(2))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/diff zero"),
+            CommandAction::None
+        );
+        assert!(chat.lines.last().unwrap().contains("usage: /diff"));
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/export "),
+            CommandAction::Export(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/export notes/run.md"),
+            CommandAction::Export(Some("notes/run.md".into()))
+        );
     }
 
     #[test]

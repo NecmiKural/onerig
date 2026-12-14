@@ -11,7 +11,8 @@ pub(crate) mod project_cmd;
 mod remote;
 mod remote_model;
 mod remote_web;
-pub mod render;
+pub(super) mod render;
+pub(super) mod report_cmd;
 pub mod sessions;
 pub mod state;
 mod style;
@@ -688,6 +689,8 @@ impl Tab {
             | CommandAction::OpenSessions
             | CommandAction::Resume(_)
             | CommandAction::Copy { .. }
+            | CommandAction::Diff(_)
+            | CommandAction::Export(_)
             | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }

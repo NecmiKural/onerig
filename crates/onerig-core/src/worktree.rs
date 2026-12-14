@@ -360,6 +360,38 @@ impl Git {
     }
 
     /// Stages everything, so new files are included, and diffs against `base`.
+    /// The worktree's tracked changes against `base`, staging nothing: a
+    /// command that only reports must not touch the run's worktree, which is
+    /// why `/diff` uses this and not [`Git::task_diff`].
+    pub fn diff_against(&self, worktree: &Path, base: &str) -> Result<TaskDiff, GitError> {
+        Ok(TaskDiff {
+            stat: self.run(worktree, &["diff", "--stat", base])?,
+            diff: self.run(worktree, &["diff", base])?,
+        })
+    }
+
+    /// The paths in the worktree that no revision and no index entry has yet;
+    /// `git diff` alone cannot show them.
+    pub fn untracked(&self, worktree: &Path) -> Result<Vec<String>, GitError> {
+        let text = self.run(
+            worktree,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        Ok(text
+            .lines()
+            .filter_map(|line| line.strip_prefix("?? "))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// One commit's message and patch, as `/diff <n>` shows it.
+    pub fn show_commit(&self, worktree: &Path, hash: &str) -> Result<TaskDiff, GitError> {
+        Ok(TaskDiff {
+            stat: self.run(worktree, &["show", "--stat", "--format=%s", hash])?,
+            diff: self.run(worktree, &["show", "--format=%s", hash])?,
+        })
+    }
+
     pub fn task_diff(&self, worktree: &Path, base: &str) -> Result<TaskDiff, GitError> {
         self.run(worktree, &["add", "-A"])?;
         Ok(TaskDiff {

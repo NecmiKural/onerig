@@ -61,6 +61,20 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- `/diff` and `/export` (owner's picks from
+  `docs/designs/inspirations/practical-ux.md` section 3, 2026-12-14).
+  `/diff [<task>]` shows the run's work: the worktree against the current
+  task's base (`Git::diff_against`, which stages nothing, unlike the runner's
+  `task_diff`), the stat, any paths no revision has yet (`Git::untracked`),
+  and the patch cut at 200 lines with the rest named; a task number prints
+  that task's commit (`Git::show_commit`, found through the run log's
+  `state.commit`) instead. `/export [<path>]` writes the conversation as
+  Markdown — a header with the folder, the project and the time, then the
+  screen's own lines — to `<repo>/.onerig/exports/<session id>.md` unless a
+  path is given, and names the file. Tests: the patch's line cap and its
+  "more lines" note, a short patch printed whole, the default export path and
+  its header, an owner's path, and a folder with no run at all.
+
 - What seven terminal agents do for practical work (owner's ask,
   2026-12-14; `docs/designs/inspirations/practical-ux.md`): Claude Code,
   OpenCode, pi, Codex CLI, Copilot CLI, Antigravity CLI and Cline, read at

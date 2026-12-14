@@ -550,6 +550,14 @@ impl Screen {
                 self.request_memory_edit(index);
                 Ok(false)
             }
+            CommandAction::Diff(task) => {
+                super::report_cmd::diff(&mut self.tabs[index], task);
+                Ok(false)
+            }
+            CommandAction::Export(path) => {
+                super::report_cmd::export(&mut self.tabs[index], path.as_deref());
+                Ok(false)
+            }
             CommandAction::Copy { text, lines } => {
                 let said = match crate::clipboard::copy(&text) {
                     Ok(()) => format!("copied {lines} line(s) to the clipboard"),
