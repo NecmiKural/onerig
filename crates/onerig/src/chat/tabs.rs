@@ -606,6 +606,14 @@ impl Screen {
                 self.scroll_pending = Some(PendingScroll { index, text, lines });
                 Ok(false)
             }
+            CommandAction::Rewind {
+                task,
+                confirm,
+                force,
+            } => {
+                super::rewind_cmd::rewind(&mut self.tabs[index], task, confirm, force);
+                Ok(false)
+            }
             CommandAction::Diff(task) => {
                 super::report_cmd::diff(&mut self.tabs[index], task);
                 Ok(false)

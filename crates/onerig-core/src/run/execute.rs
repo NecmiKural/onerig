@@ -20,7 +20,14 @@ impl Machine<'_> {
             let tracked = self.tracked_branch().is_some();
             if tracked {
                 match self.git.head(&self.state.worktree) {
-                    Ok(head) => self.state.task_base = Some(head),
+                    Ok(head) => {
+                        // The first task's base is the run's own base: what
+                        // `/rewind 1` goes back to.
+                        if self.state.base_commit.is_none() {
+                            self.state.base_commit = Some(head.clone());
+                        }
+                        self.state.task_base = Some(head);
+                    }
                     Err(error) => {
                         return self.pause(
                             PauseReason::GitError,

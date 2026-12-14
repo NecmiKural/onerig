@@ -52,7 +52,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 26] = [
+const SLASH_COMMANDS: [SlashCommand; 27] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -153,6 +153,12 @@ const SLASH_COMMANDS: [SlashCommand; 26] = [
         name: "/diff",
         usage: "/diff [<task>]",
         description: "show the run's changes, or one task's patch",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/rewind",
+        usage: "/rewind [<task>] [yes] [--force]",
+        description: "take the run back to before an earlier task",
         takes_arg: true,
     },
     SlashCommand {
@@ -294,6 +300,12 @@ pub enum CommandAction {
     },
     /// Ctrl-K: open the command palette.
     Palette,
+    /// `/rewind [<task>] [yes] [--force]`: back to before an earlier task.
+    Rewind {
+        task: Option<usize>,
+        confirm: bool,
+        force: bool,
+    },
     /// `/export [<path>]`: write this conversation as Markdown.
     Export(Option<String>),
     Title(Option<String>),
@@ -1054,6 +1066,7 @@ impl Chat {
             "/scroll" => self.scroll_line(raw),
             "/lanes" => self.lanes_line(config),
             "/diff" => self.diff_line(raw),
+            "/rewind" => self.rewind_line(raw),
             "/export" => export_line(raw),
             "/raw" => self.raw_line(raw),
             "/memory" => self.memory_line(raw),
@@ -1065,6 +1078,33 @@ impl Chat {
                 self.push_system(&format!("unknown command: {raw}"));
                 CommandAction::None
             }
+        }
+    }
+
+    /// `/rewind [<task>] [yes] [--force]`: the task to go back to, and the two
+    /// words that perform it.
+    fn rewind_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/rewind").unwrap_or(raw).trim();
+        let mut task = None;
+        let mut confirm = false;
+        let mut force = false;
+        for part in rest.split_whitespace() {
+            match part {
+                "yes" => confirm = true,
+                "--force" => force = true,
+                other => match whole_number(other) {
+                    Some(number) => task = Some(number),
+                    None => {
+                        self.push_system("usage: /rewind [<task>] [yes] [--force]");
+                        return CommandAction::None;
+                    }
+                },
+            }
+        }
+        CommandAction::Rewind {
+            task,
+            confirm,
+            force,
         }
     }
 
@@ -1372,7 +1412,8 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
         | PolicyEvent::Handover { .. }
         | PolicyEvent::Resumed { .. }
         | PolicyEvent::Memory { .. }
-        | PolicyEvent::Kibitz { .. } => None,
+        | PolicyEvent::Kibitz { .. }
+        | PolicyEvent::Rewound { .. } => None,
     }
 }
 
@@ -2294,6 +2335,40 @@ mod tests {
         }
         assert_eq!(chat.scroll_line("/scroll none"), CommandAction::None);
         assert!(chat.lines.last().unwrap().contains("usage: /scroll"));
+    }
+
+    #[test]
+    fn rewind_takes_a_task_and_the_two_words_that_perform_it() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/rewind "),
+            CommandAction::Rewind {
+                task: None,
+                confirm: false,
+                force: false
+            }
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/rewind 2 yes --force"),
+            CommandAction::Rewind {
+                task: Some(2),
+                confirm: true,
+                force: true
+            }
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/rewind yes 3"),
+            CommandAction::Rewind {
+                task: Some(3),
+                confirm: true,
+                force: false
+            },
+            "the words come in any order"
+        );
+        assert_eq!(type_line(&mut chat, &cfg, "/rewind x"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /rewind"));
     }
 
     #[test]

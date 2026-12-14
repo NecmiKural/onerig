@@ -89,6 +89,11 @@ pub struct State {
     /// a resumed run does not pay for it twice (kibitzer design section 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kibitz: Option<String>,
+    /// The worktree's `HEAD` when the run's first task started: what `/rewind
+    /// 1` goes back to (rewind design section 3). Absent on a run started
+    /// before it was recorded, and on a plain folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
 /// Tokens by kind, known cost and the number of unpriced jobs.
@@ -210,6 +215,8 @@ pub enum PauseReason {
     Interrupted,
     /// The run's known cost reached its allowance (step 14a).
     CostLimit,
+    /// The owner took the run back to an earlier task (rewind design 4).
+    Rewound,
 }
 
 /// How the last worker attempt ended; gives the next hand-over its reason.
@@ -352,6 +359,13 @@ pub enum PolicyEvent {
     /// The project memory was appended to or changed under a run.
     Memory {
         message: String,
+    },
+    /// The owner rewound the run: the task it is back at, and the commits it
+    /// left behind.
+    Rewound {
+        to_task: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
     },
     /// The kibitzer's one call: its lane and the lines it kept, or why it gave
     /// none (the run goes on either way).
@@ -1270,6 +1284,7 @@ mod tests {
             run_roles: None,
             run_profile: None,
             kibitz: None,
+            base_commit: None,
         }
     }
 

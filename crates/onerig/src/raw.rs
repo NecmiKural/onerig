@@ -860,6 +860,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         run_roles: None,
         run_profile: None,
         kibitz: None,
+        base_commit: None,
     }
 }
 

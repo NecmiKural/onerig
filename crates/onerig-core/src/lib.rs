@@ -24,6 +24,7 @@ pub mod project_config;
 pub mod projects;
 pub mod prompt;
 pub mod quota;
+pub mod rewind;
 pub mod run;
 pub mod runner;
 pub mod session;

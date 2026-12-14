@@ -61,6 +61,27 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- `/rewind [<task>] [yes] [--force]` (the last of the five candidates, and the
+  one with its own design: `docs/designs/rewind/design_draft.md`, built with
+  the owner's four answers of 2026-12-14: preview then `yes`, a dirty worktree
+  refused without `--force`, the memory entry left alone, the run left paused
+  at the task). `rewind::plan` reads the run's `state.commit` records, names
+  the target — the commit before that task, or `State.base_commit` for task 1,
+  which the first task's start now records — the commits it would drop and
+  every path `git status` reports. `rewind::apply` refuses a run that is not
+  paused or done, resets the branch and worktree (`Git::reset_hard`, plus
+  `Git::clean_untracked` under `--force`, which never touches an ignored file),
+  forgets the task's attempt, issues, session, last end and output, and leaves
+  `phase = paused` with the new `PauseReason::Rewound`, one `policy.rewound`
+  log line, and the state written. The screen's `/rewind` previews first and
+  performs on `yes`, and drops the stale run panel. Tests: 8 in `rewind` on
+  real git (the target and the dropped commits, task 1 to the base, a missing
+  base, a plain folder, a task past the plan, a dirty worktree refused then
+  forced, the state and log after a rewind, a working run refused, and task 1
+  leaving no task behind), the screen's parse and its three refusals, and the
+  preview's own formatting. Open: `onerig rewind` on the command line, the
+  phone, and plain folders (a shadow-branch reset, its own slice).
+
 - Ctrl-K's command palette (the fourth candidate of the same note,
   2026-12-14). One overlay over the whole command table
   (`palette::Palette`): the query is matched against each usage *and* its

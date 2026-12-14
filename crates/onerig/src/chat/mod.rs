@@ -14,6 +14,7 @@ mod remote_model;
 mod remote_web;
 pub(super) mod render;
 pub(super) mod report_cmd;
+pub(super) mod rewind_cmd;
 pub mod sessions;
 pub mod state;
 mod style;
@@ -694,6 +695,7 @@ impl Tab {
             | CommandAction::Export(_)
             | CommandAction::Scroll { .. }
             | CommandAction::Palette
+            | CommandAction::Rewind { .. }
             | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }

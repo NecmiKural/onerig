@@ -146,6 +146,10 @@ impl LogFormatter {
                 ..
             } => vec![format!("onerig  kibitzer {lane} skipped: {reason}")],
             PolicyEvent::Kibitz { .. } => Vec::new(),
+            PolicyEvent::Rewound { to_task, dropped } => vec![format!(
+                "onerig  rewound to task {to_task} ({} commit(s) dropped)",
+                dropped.len()
+            )],
             PolicyEvent::Quota { .. }
             | PolicyEvent::Probe { .. }
             | PolicyEvent::LaneSkipped { .. }
@@ -209,6 +213,7 @@ pub(crate) fn pause_reason_word(reason: PauseReason) -> &'static str {
         PauseReason::GitError => "git_error",
         PauseReason::Interrupted => "interrupted",
         PauseReason::CostLimit => "cost_limit",
+        PauseReason::Rewound => "rewound",
     }
 }
 

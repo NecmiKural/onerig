@@ -149,6 +149,7 @@ impl Screen {
             PolicyEvent::Resumed { .. } => return,
             PolicyEvent::Memory { .. } => return,
             PolicyEvent::Kibitz { .. } => return,
+            PolicyEvent::Rewound { .. } => return,
         };
         if let Some(row) = self.lanes.iter_mut().find(|row| &row.name == lane) {
             row.status = status;

@@ -168,6 +168,7 @@ for is done.", and the owner's text as the run's goal.
 | `/resume [<id>]` | Reopens that session by id in its tab; a bare `/resume` is `/sessions` (2026-12-14). |
 | Ctrl-K | The command palette: every command with its usage and description, searched by either, arrows to choose, Enter to run the highlighted one (it lands in the input line, or runs at once when it takes no argument), Esc to close (2026-12-14). Ctrl-P stays the previous tab. |
 | `/scroll [<n>\|all]` | Prints the last `n` lines (30 by default) or all of them to the terminal's own screen, so `Cmd+F`, tmux copy mode and any native tool can search and copy them; onerig comes straight back (2026-12-14). |
+| `/rewind [<task>] [yes] [--force]` | Takes the run back to before task `<task>` (the current one when bare): a preview naming the commits it would drop and the worktree changes it would lose, then the same line with `yes` performs it. The run is left paused at that task, so `/go` continues there (2026-12-14, rewind design). |
 | `/diff [<task>]` | The run's changes in its worktree against the current task's base — stat, new paths, then the patch, cut at 200 lines — or, with a task number, that committed task's patch (2026-12-14). Nothing is staged. |
 | `/export [<path>]` | Writes the conversation as Markdown, under `<repo>/.onerig/exports/<session id>.md` unless a path is given, and names the file (2026-12-14). |
 | `/stop`, Ctrl-C | Sets the action's `stop` flag. A planner turn ends; a run pauses `interrupted`. |

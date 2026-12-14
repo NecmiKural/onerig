@@ -359,7 +359,6 @@ impl Git {
             .to_string())
     }
 
-    /// Stages everything, so new files are included, and diffs against `base`.
     /// The worktree's tracked changes against `base`, staging nothing: a
     /// command that only reports must not touch the run's worktree, which is
     /// why `/diff` uses this and not [`Git::task_diff`].
@@ -368,6 +367,33 @@ impl Git {
             stat: self.run(worktree, &["diff", "--stat", base])?,
             diff: self.run(worktree, &["diff", base])?,
         })
+    }
+
+    /// Moves `worktree`'s checked-out branch to `hash`, discarding every
+    /// change under it: `/rewind`'s one write.
+    pub fn reset_hard(&self, worktree: &Path, hash: &str) -> Result<(), GitError> {
+        self.run(worktree, &["reset", "--hard", hash])?;
+        Ok(())
+    }
+
+    /// Removes the worktree's untracked files, `.gitignore` respected (so a
+    /// build cache and `<repo>/.onerig` stay): what a forced rewind discards.
+    pub fn clean_untracked(&self, worktree: &Path) -> Result<(), GitError> {
+        self.run(worktree, &["clean", "-fd"])?;
+        Ok(())
+    }
+
+    /// Every path `git status` reports as changed, staged or not.
+    pub fn changed_paths(&self, worktree: &Path) -> Result<Vec<String>, GitError> {
+        let text = self.run(
+            worktree,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        Ok(text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     /// The paths in the worktree that no revision and no index entry has yet;
@@ -392,6 +418,7 @@ impl Git {
         })
     }
 
+    /// Stages everything, so new files are included, and diffs against `base`.
     pub fn task_diff(&self, worktree: &Path, base: &str) -> Result<TaskDiff, GitError> {
         self.run(worktree, &["add", "-A"])?;
         Ok(TaskDiff {

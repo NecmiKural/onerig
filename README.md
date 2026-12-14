@@ -348,6 +348,12 @@ Inside interactive chat:
   conversation into the terminal's own buffer, so its search (`Cmd+F`), tmux
   copy mode and any other native tool can reach it; onerig comes back at once
   and the printed lines stay in the scrollback behind the screen.
+- `/rewind [<task>] [yes] [--force]` takes the run back to before a task: it
+  prints what that would drop (the commits, their titles, and any worktree
+  change that would be lost) and does nothing until `/rewind <task> yes`.
+  Afterwards the run is paused at that task and `/go` continues from there.
+  A dirty worktree is refused unless `--force`, which discards it — but never
+  an ignored file.
 - `/diff [<task>]` shows what the run changed: the worktree's changes against
   the current task's base (stat, any new paths, then the patch, cut at 200
   lines), or one committed task's patch when you name it. It stages nothing.
