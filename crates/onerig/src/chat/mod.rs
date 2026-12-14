@@ -246,6 +246,18 @@ impl OutboundTap {
         self.send_web(text);
     }
 
+    /// The phone's one progress line: `Some` shows it or edits it in place,
+    /// `None` removes it. The web page shows its own working state.
+    fn progress(&self, text: Option<&str>) {
+        if let Some((chat_id, tx)) = &self.telegram {
+            let _ = tx.send(crate::remote::Outbound::Progress {
+                chat_id: *chat_id,
+                thread: self.thread,
+                text: text.map(str::to_string),
+            });
+        }
+    }
+
     /// Telegram needs a long text in parts; the web page takes it whole.
     fn send_parts(&self, text: &str) {
         if let Some((chat_id, tx)) = &self.telegram {
@@ -312,6 +324,9 @@ struct Tab {
     owner_recorded: bool,
     /// Set only on the remote target tab; what it does is sent to the phone.
     outbound: Option<OutboundTap>,
+    /// The progress line the phone currently shows for this tab, so a change
+    /// is sent and the same line is not sent twice.
+    progress_text: Option<String>,
     /// A project revision `/config undo` showed and `/config undo yes` restores.
     pending_undo: Option<config_cmd::PendingUndo>,
     /// Explicit custom title persisted in `title.txt` (overrides `owner_title`).
@@ -446,6 +461,7 @@ impl Tab {
             rx,
             owner_recorded: false,
             outbound: None,
+            progress_text: None,
             pending_undo: None,
             custom_title,
             auto_title_topic: false,

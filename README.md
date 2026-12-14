@@ -528,6 +528,15 @@ and a run's milestones, never diffs, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
 
+While a tab works (a lead or planner turn, a run), the chat keeps one
+progress message that is edited in place: `⏳ Working — 24 min — ask_project
+PMS` — the lead's latest tool call when there is one, else the busy label
+(`lead`, `planner`, `run`, `btw`), and which minute the work is in (`under a
+minute` first, then whole minutes, so the message changes at most once a
+minute). It is removed when the tab stops working. A reply longer than one
+Telegram message is split at line boundaries and each part ends with its
+number — `(1/3)`, `(2/3)`, `(3/3)` — so a long answer stays in order.
+
 ### One topic, one session
 
 `/remote topics on` turns on topics in the bot's chat (Threaded Mode in

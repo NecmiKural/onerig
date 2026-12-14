@@ -5,6 +5,43 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A finished harness result is no longer thrown away when the process lingers
+  past it (the lead turn that ended "lead turn failed: no output for 6 min"
+  after 13 minutes in the PMS-Backend session, 2026-12-15): Claude Code
+  printed its `result` line with the whole answer (`subtype: success`,
+  `is_error: false`, `terminal_reason: completed`) and then stayed alive
+  because a background bash task of its own was still running; six minutes
+  later the idle limit killed the process and `judge` turned
+  `Ended::IdleTimeout` into a timeout failure, dropping the answer.
+  `harness.rs`'s `judge` now hands a timed-out job to `timed_out`, which asks
+  the adapter's `outcome` first and takes an `Outcome::Done` as the outcome; a
+  timeout with no finished result fails as before. Tests (cross-platform
+  `timeout_tests`): a printed result survives a timeout, a timeout without one
+  still fails.
+
+- The phone shows one live progress line while a tab works (owner's ask,
+  2026-12-15; Hermes's `Working — 24 min — terminal`): `Chat::progress_text`
+  builds `⏳ Working — 24 min — ask_project PMS` from `busy_for` (`under a
+  minute` first, then whole minutes, so the line changes at most once a
+  minute) and the lead's latest `lead → …` tool line, else the busy label
+  (`lead`, `planner`, `run`, `btw`), clipped to 48 characters on one line.
+  `Screen::drain_remote` ticks it per tab: a changed line sends
+  `Outbound::Progress`, an idle tab sends `Progress { text: None }`. The
+  Telegram sender keeps one message id per (chat, topic): the first line is
+  `sendMessage` (`BotApi::send_message` now returns the id), the next ones
+  `editMessageText` in place, `None` `deleteMessage`; an edit failing with
+  400, ThreadGone or NotModified forgets the id so the next line starts a new
+  message. The web page keeps its own working state. Tests: the text, its
+  fallbacks and its clipping; a progress line sent once, edited, deleted; a
+  lost message starting a new one; and a screen tick sending once, again on
+  a new minute, and removing it when idle.
+
+- Telegram replies that take several messages say which one each is (owner's
+  ask, 2026-12-15): `send_parts` appends `(1/3)`, `(2/3)` … after a blank line
+  at the bottom of every part when `split_outbound` gives more than one; a
+  reply that fits one message is unchanged. Tests: two parts end `(1/2)` and
+  `(2/2)`, a short text carries no number.
+
 - The lead's tools are the lead's own when yolo is on (owner's ask,
   2026-12-15): `LEAD_ROLE` says the tools are there to reach for — delegate
   a change the message needs instead of asking whether to, look a project's

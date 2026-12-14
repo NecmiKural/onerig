@@ -1076,6 +1076,13 @@ pub(crate) enum Outbound {
         offer: String,
         labels: Vec<String>,
     },
+    /// The one progress line of a working tab: `Some` shows it or edits it in
+    /// place (the minutes and the step change), `None` removes it.
+    Progress {
+        chat_id: i64,
+        thread: Option<i64>,
+        text: Option<String>,
+    },
     /// The answer to a tap; `None` just stops the button spinning.
     Answer {
         callback_id: String,
