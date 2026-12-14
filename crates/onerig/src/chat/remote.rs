@@ -513,7 +513,26 @@ impl Screen {
         }
         changed |= self.drain_web();
         self.sync_web_status();
+        self.tick_progress();
         changed
+    }
+
+    /// Keeps each tab's one progress line on the phone in step with what the
+    /// tab is doing: sent when it changes (a new minute, a new step), removed
+    /// when the tab stops working. Nothing is sent while no remote is live.
+    fn tick_progress(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(outbound) = &tab.outbound else {
+                tab.progress_text = None;
+                continue;
+            };
+            let text = tab.chat.progress_text();
+            if text == tab.progress_text {
+                continue;
+            }
+            outbound.progress(text.as_deref());
+            tab.progress_text = text;
+        }
     }
 
     /// Drains the results from the bot threads before the updates, so the
@@ -2633,6 +2652,57 @@ mod tests {
         (screen, out)
     }
 
+    #[test]
+    fn a_working_tab_keeps_one_progress_line_on_the_phone() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        screen.tabs[0].chat.main_busy = Some("lead".into());
+        screen.tabs[0].chat.busy_since = Some(Instant::now() - Duration::from_secs(24 * 60));
+        screen.tabs[0]
+            .chat
+            .push_system("lead → ask_project PMS \"Approved\" — waiting");
+
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let Outbound::Progress {
+            chat_id,
+            thread,
+            text,
+        } = &sent[0]
+        else {
+            panic!("not a progress line: {sent:?}")
+        };
+        assert_eq!(*chat_id, 700);
+        assert_eq!(*thread, None);
+        assert_eq!(
+            text.as_deref(),
+            Some("⏳ Working — 24 min — ask_project PMS \"Approved\" — waiting")
+        );
+
+        // The same line again sends nothing.
+        screen.drain_remote();
+        assert!(outbound_all(&out).is_empty());
+
+        // A new minute is one update.
+        screen.tabs[0].chat.busy_since = Some(Instant::now() - Duration::from_secs(25 * 60));
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(
+            matches!(&sent[0], Outbound::Progress { text: Some(text), .. } if text.contains("25 min")),
+            "{sent:?}"
+        );
+
+        // The tab stops working: the line is removed.
+        screen.tabs[0].chat.main_busy = None;
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(
+            matches!(&sent[0], Outbound::Progress { text: None, .. }),
+            "{sent:?}"
+        );
+    }
+
     fn paired_remote() -> RemoteConfig {
         RemoteConfig {
             telegram: Some(TelegramConfig {
@@ -2686,7 +2756,8 @@ mod tests {
         rx.try_iter()
             .filter_map(|outbound| match outbound {
                 Outbound::Text { text, .. } => Some(text),
-                Outbound::Choices { .. }
+                Outbound::Progress { .. }
+                | Outbound::Choices { .. }
                 | Outbound::Answer { .. }
                 | Outbound::Commands { .. }
                 | Outbound::Settings { .. }

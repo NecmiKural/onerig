@@ -619,7 +619,8 @@ mod tests {
             .try_iter()
             .filter_map(|outbound| match outbound {
                 crate::remote::Outbound::Text { text, .. } => Some(text),
-                crate::remote::Outbound::Choices { .. }
+                crate::remote::Outbound::Progress { .. }
+                | crate::remote::Outbound::Choices { .. }
                 | crate::remote::Outbound::Answer { .. }
                 | crate::remote::Outbound::Commands { .. }
                 | crate::remote::Outbound::Settings { .. }

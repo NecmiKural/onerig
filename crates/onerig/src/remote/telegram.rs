@@ -70,13 +70,24 @@ pub(crate) trait BotApi {
         offset: Option<i64>,
         timeout_secs: u64,
     ) -> Result<Vec<Value>, ApiError>;
+    /// `sendMessage`, with the id of the message it made (the progress line
+    /// is edited in place by that id).
     fn send_message(
         &mut self,
         chat_id: i64,
         thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
+    ) -> Result<i64, ApiError>;
+    /// `editMessageText` for the progress line.
+    fn edit_message_text(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
     ) -> Result<(), ApiError>;
+    /// `deleteMessage` for the progress line of a tab that stopped working.
+    fn delete_message(&mut self, chat_id: i64, message_id: i64) -> Result<(), ApiError>;
     fn answer_callback_query(
         &mut self,
         callback_id: &str,
@@ -283,10 +294,34 @@ impl BotApi for UreqBot {
         thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
-    ) -> Result<(), ApiError> {
-        self.call(
+    ) -> Result<i64, ApiError> {
+        let response = self.call(
             "sendMessage",
             &send_message_payload(chat_id, thread, text, reply_markup),
+        )?;
+        response
+            .pointer("/result/message_id")
+            .and_then(Value::as_i64)
+            .ok_or(ApiError::Network)
+    }
+
+    fn edit_message_text(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+    ) -> Result<(), ApiError> {
+        self.call(
+            "editMessageText",
+            &json!({ "chat_id": chat_id, "message_id": message_id, "text": text }),
+        )
+        .map(|_| ())
+    }
+
+    fn delete_message(&mut self, chat_id: i64, message_id: i64) -> Result<(), ApiError> {
+        self.call(
+            "deleteMessage",
+            &json!({ "chat_id": chat_id, "message_id": message_id }),
         )
         .map(|_| ())
     }
@@ -507,10 +542,19 @@ pub(crate) fn run_sender(
 ) {
     let mut last_sent = None;
     let mut queue: VecDeque<Outbound> = VecDeque::new();
+    let mut statuses: StatusMessages = StatusMessages::new();
 
     loop {
         if quit() {
-            drain_queue(api, clock, &mut last_sent, &mut queue, rx, on_event);
+            drain_queue(
+                api,
+                clock,
+                &mut last_sent,
+                &mut statuses,
+                &mut queue,
+                rx,
+                on_event,
+            );
             return;
         }
         if !fill_queue(rx, &mut queue) {
@@ -524,7 +568,15 @@ pub(crate) fn run_sender(
         let Some(front) = queue.pop_front() else {
             continue;
         };
-        send_round(api, clock, &mut last_sent, &mut queue, front, on_event);
+        send_round(
+            api,
+            clock,
+            &mut last_sent,
+            &mut statuses,
+            &mut queue,
+            front,
+            on_event,
+        );
     }
 }
 
@@ -534,6 +586,7 @@ fn drain_queue(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
     last_sent: &mut Option<u64>,
+    statuses: &mut StatusMessages,
     queue: &mut VecDeque<Outbound>,
     rx: &Receiver<Outbound>,
     on_event: &mut dyn FnMut(BotEvent),
@@ -545,7 +598,7 @@ fn drain_queue(
         let Some(front) = queue.pop_front() else {
             return;
         };
-        send_round(api, clock, last_sent, queue, front, on_event);
+        send_round(api, clock, last_sent, statuses, queue, front, on_event);
     }
 }
 
@@ -583,10 +636,15 @@ struct Dest {
     thread: Option<i64>,
 }
 
+/// The progress message each chat (and topic) currently shows, by id, so the
+/// next progress line edits it in place instead of sending a second one.
+type StatusMessages = std::collections::HashMap<(i64, Option<i64>), i64>;
+
 fn send_round(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
     last_sent: &mut Option<u64>,
+    statuses: &mut StatusMessages,
     queue: &mut VecDeque<Outbound>,
     front: Outbound,
     on_event: &mut dyn FnMut(BotEvent),
@@ -620,6 +678,13 @@ fn send_round(
                 on_event,
             );
         }
+        Outbound::Progress {
+            chat_id,
+            thread,
+            text,
+        } => {
+            send_progress(api, clock, last_sent, statuses, (chat_id, thread), text);
+        }
         Outbound::Answer { callback_id, text } => {
             let _ = api.answer_callback_query(&callback_id, text.as_deref());
         }
@@ -647,6 +712,47 @@ fn send_round(
             session,
         } => {
             on_event(create_topic(api, clock, last_sent, chat_id, &name, session));
+        }
+    }
+}
+
+/// One progress line: the first one is sent and its id kept, the next ones edit
+/// that message, and `None` deletes it. A message that is gone (the owner
+/// deleted it, or the topic with it) is forgotten so the next line starts a
+/// new one instead of failing every minute.
+fn send_progress(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    statuses: &mut StatusMessages,
+    key: (i64, Option<i64>),
+    text: Option<String>,
+) {
+    let (chat_id, thread) = key;
+    match text {
+        Some(text) => match statuses.get(&key).copied() {
+            Some(message_id) => {
+                let result = paced(last_sent, clock, || {
+                    api.edit_message_text(chat_id, message_id, &text)
+                });
+                if matches!(
+                    result,
+                    Err(ApiError::Http(400) | ApiError::ThreadGone | ApiError::NotModified)
+                ) {
+                    statuses.remove(&key);
+                }
+            }
+            None => {
+                let dest = Dest { chat_id, thread };
+                if let Ok(message_id) = send_part(api, clock, last_sent, dest, &text, None) {
+                    statuses.insert(key, message_id);
+                }
+            }
+        },
+        None => {
+            if let Some(message_id) = statuses.remove(&key) {
+                let _ = paced(last_sent, clock, || api.delete_message(chat_id, message_id));
+            }
         }
     }
 }
@@ -733,10 +839,18 @@ fn send_parts(
     on_event: &mut dyn FnMut(BotEvent),
 ) {
     let parts = split_outbound(text);
-    let last = parts.len().saturating_sub(1);
+    let total = parts.len();
+    let last = total.saturating_sub(1);
     for (index, part) in parts.iter().enumerate() {
+        // A reply that takes several messages says which one it is at the
+        // bottom of each, so a long answer stays in order on the phone.
+        let part = if total > 1 {
+            format!("{}\n\n({}/{total})", part.trim_end(), index + 1)
+        } else {
+            part.clone()
+        };
         let markup = if index == last { markup } else { None };
-        let mut send = |dest: Dest| send_part(api, clock, last_sent, dest, part, markup);
+        let mut send = |dest: Dest| send_part(api, clock, last_sent, dest, &part, markup);
         let Err(error) = send(dest) else {
             continue;
         };
@@ -780,7 +894,8 @@ fn prepare_retry(
     true
 }
 
-/// One paced `sendMessage`; the failure is passed back for the retry.
+/// One paced `sendMessage`, with the id of the message it made; the failure is
+/// passed back for the retry.
 fn send_part(
     api: &mut dyn BotApi,
     clock: &dyn Clock,
@@ -788,7 +903,7 @@ fn send_part(
     dest: Dest,
     text: &str,
     markup: Option<&Value>,
-) -> Result<(), ApiError> {
+) -> Result<i64, ApiError> {
     paced(last_sent, clock, || {
         api.send_message(dest.chat_id, dest.thread, text, markup)
     })
@@ -851,6 +966,13 @@ mod tests {
         sent_count: Rc<Cell<usize>>,
         next_on_send: VecDeque<Outbound>,
         outbound: Option<Sender<Outbound>>,
+        /// editMessageText calls: chat, message id, new text.
+        edits: Vec<(i64, i64, String)>,
+        edit_results: VecDeque<Result<(), ApiError>>,
+        /// deleteMessage calls: chat, message id.
+        deleted: Vec<(i64, i64)>,
+        /// The message id the next sendMessage answers with.
+        next_message_id: i64,
     }
 
     impl Default for FakeApi {
@@ -876,6 +998,10 @@ mod tests {
                 sent_count: Rc::new(Cell::new(0)),
                 next_on_send: VecDeque::new(),
                 outbound: None,
+                edits: Vec::new(),
+                edit_results: VecDeque::new(),
+                deleted: Vec::new(),
+                next_message_id: 100,
             }
         }
     }
@@ -897,7 +1023,7 @@ mod tests {
             thread: Option<i64>,
             text: &str,
             reply_markup: Option<&Value>,
-        ) -> Result<(), ApiError> {
+        ) -> Result<i64, ApiError> {
             self.events.push("send");
             self.sent.push((chat_id, text.to_string()));
             self.threads.push(thread);
@@ -914,6 +1040,25 @@ mod tests {
             if let (Some(next), Some(outbound)) = (self.next_on_send.pop_front(), &self.outbound) {
                 outbound.send(next).unwrap();
             }
+            let id = self.next_message_id;
+            self.next_message_id += 1;
+            Ok(id)
+        }
+
+        fn edit_message_text(
+            &mut self,
+            chat_id: i64,
+            message_id: i64,
+            text: &str,
+        ) -> Result<(), ApiError> {
+            self.events.push("edit");
+            self.edits.push((chat_id, message_id, text.to_string()));
+            self.edit_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn delete_message(&mut self, chat_id: i64, message_id: i64) -> Result<(), ApiError> {
+            self.events.push("delete");
+            self.deleted.push((chat_id, message_id));
             Ok(())
         }
 
@@ -1547,6 +1692,118 @@ mod tests {
         assert_eq!(api.sent.len(), 3, "{:?}", api.sent);
         assert_eq!(api.threads, vec![Some(9), None, None]);
         assert_eq!(&*events.borrow(), &[BotEvent::ThreadGone { thread: 9 }]);
+    }
+
+    #[test]
+    fn a_progress_line_is_sent_once_then_edited_in_place_and_deleted() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for text in [
+            Some("⏳ Working — under a minute — lead"),
+            Some("⏳ Working — 1 min — lead"),
+        ] {
+            tx.send(Outbound::Progress {
+                chat_id: 700,
+                thread: Some(9),
+                text: text.map(str::to_string),
+            })
+            .unwrap();
+        }
+        tx.send(Outbound::Progress {
+            chat_id: 700,
+            thread: Some(9),
+            text: None,
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        drop(tx);
+
+        run_sender(&mut api, &rx, &clock, &|| false, &mut |_| {});
+
+        assert_eq!(
+            api.sent,
+            vec![(700, "⏳ Working — under a minute — lead".to_string())],
+            "{:?}",
+            api.sent
+        );
+        assert_eq!(
+            api.edits,
+            vec![(700, 100, "⏳ Working — 1 min — lead".to_string())]
+        );
+        assert_eq!(api.deleted, vec![(700, 100)]);
+    }
+
+    #[test]
+    fn a_progress_line_whose_message_is_gone_starts_a_new_one() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        for text in ["one", "two", "three"] {
+            tx.send(Outbound::Progress {
+                chat_id: 700,
+                thread: None,
+                text: Some(text.to_string()),
+            })
+            .unwrap();
+        }
+        let mut api = FakeApi::default();
+        api.edit_results.push_front(Err(ApiError::Http(400)));
+        drop(tx);
+
+        run_sender(&mut api, &rx, &clock, &|| false, &mut |_| {});
+
+        assert_eq!(
+            api.sent.len(),
+            2,
+            "the second message is a new one: {:?}",
+            api.sent
+        );
+        assert_eq!(api.edits.len(), 1, "{:?}", api.edits);
+        assert_eq!(api.sent[1], (700, "three".to_string()));
+    }
+
+    #[test]
+    fn a_reply_that_takes_several_messages_numbers_each_part() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        let long = "x".repeat(MAX_OUTBOUND_CHARS + 10);
+        tx.send(Outbound::Text {
+            chat_id: 700,
+            thread: None,
+            text: long,
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let sent_count = Rc::clone(&api.sent_count);
+        let events = RefCell::new(Vec::new());
+
+        drop(tx);
+        run_sender(
+            &mut api,
+            &rx,
+            &clock,
+            &|| sent_count.get() >= 2,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.sent.len(), 2, "{:?}", api.sent);
+        assert!(api.sent[0].1.ends_with("\n\n(1/2)"), "{:?}", api.sent[0].1);
+        assert!(api.sent[1].1.ends_with("\n\n(2/2)"), "{:?}", api.sent[1].1);
+
+        // A reply that fits in one message carries no number.
+        let mut api = FakeApi::default();
+        send_parts(
+            &mut api,
+            &clock,
+            &mut None,
+            Dest {
+                chat_id: 700,
+                thread: None,
+            },
+            "hello",
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(api.sent, vec![(700, "hello".to_string())]);
     }
 
     #[test]

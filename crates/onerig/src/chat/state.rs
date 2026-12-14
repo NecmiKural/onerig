@@ -23,6 +23,13 @@ const MAX_CHAT_LINES: usize = 2_000;
 /// The lines a bare `/copy` takes: one screenful and a little more.
 const COPY_DEFAULT_LINES: usize = 30;
 
+/// How many of the newest lines the phone's progress step looks at for the
+/// lead's last tool call.
+const PROGRESS_STEP_LINES: usize = 6;
+
+/// The longest step the phone's progress line carries.
+const PROGRESS_STEP_CHARS: usize = 48;
+
 /// The busy spinner's frames, the braille set a terminal agent turns while a
 /// turn runs.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -427,6 +434,39 @@ impl Chat {
     /// How long the running action has been going.
     pub fn busy_for(&self) -> Option<Duration> {
         self.busy_since.map(|since| since.elapsed())
+    }
+
+    /// The phone's one line while this tab works: what the busy action is
+    /// doing and how long it has been going, like Hermes's `Working — 24 min
+    /// — terminal` — `⏳ Working — 24 min — ask_project PMS`. `None` when the
+    /// tab is idle.
+    pub fn progress_text(&self) -> Option<String> {
+        if !self.is_busy() {
+            return None;
+        }
+        Some(format!(
+            "⏳ Working — {} — {}",
+            progress_elapsed(self.busy_for().unwrap_or_default()),
+            self.progress_step()
+        ))
+    }
+
+    /// What the busy action is doing: the lead's last tool line when there is
+    /// one, else the busy label (`lead`, `planner`, `run`, `btw`).
+    fn progress_step(&self) -> String {
+        let step = self
+            .lines
+            .iter()
+            .rev()
+            .take(PROGRESS_STEP_LINES)
+            .find_map(|line| {
+                line.strip_prefix("onerig  ")
+                    .unwrap_or(line)
+                    .strip_prefix("lead → ")
+                    .map(clip_step)
+            });
+        step.or_else(|| self.main_busy.clone())
+            .unwrap_or_else(|| "btw".to_string())
     }
 
     /// Starts the clock of an action that just began and clears a finished
@@ -1466,6 +1506,27 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
     }
 }
 
+/// The phone's progress line changes no more than once a minute: `under a
+/// minute` first, then the whole minutes.
+fn progress_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        "under a minute".to_string()
+    } else {
+        format!("{} min", seconds / 60)
+    }
+}
+
+/// A progress step cut to one line and `PROGRESS_STEP_CHARS` characters.
+fn clip_step(step: &str) -> String {
+    let line = step.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= PROGRESS_STEP_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(PROGRESS_STEP_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
 fn char_to_byte(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
@@ -2032,6 +2093,52 @@ mod tests {
                 chat.lines.last()
             );
         }
+    }
+
+    #[test]
+    fn the_phone_progress_line_says_what_and_how_long() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        assert_eq!(
+            chat.progress_text(),
+            None,
+            "an idle tab has no progress line"
+        );
+
+        chat.main_busy = Some("lead".into());
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(40));
+        assert_eq!(
+            chat.progress_text().as_deref(),
+            Some("⏳ Working — under a minute — lead")
+        );
+
+        // A side turn alone is named btw.
+        chat.main_busy = None;
+        chat.side_busy = true;
+        assert_eq!(
+            chat.progress_text().as_deref(),
+            Some("⏳ Working — under a minute — btw")
+        );
+
+        // The lead's last tool line is the step, and the minutes count up.
+        chat.side_busy = false;
+        chat.main_busy = Some("lead".into());
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(24 * 60 + 5));
+        chat.push_system("lead → delegate \"Add retry\" · queued");
+        assert_eq!(
+            chat.progress_text().as_deref(),
+            Some("⏳ Working — 24 min — delegate \"Add retry\" · queued")
+        );
+    }
+
+    #[test]
+    fn a_long_progress_step_is_cut_to_one_line() {
+        assert_eq!(clip_step("  first line\nsecond"), "first line");
+
+        let long = "x".repeat(PROGRESS_STEP_CHARS + 10);
+        let cut = clip_step(&long);
+        assert_eq!(cut.chars().count(), PROGRESS_STEP_CHARS + 1);
+        assert!(cut.ends_with('…'), "{cut}");
     }
 
     #[test]
