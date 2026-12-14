@@ -615,6 +615,26 @@ The design, including what is still open, is in
 [`docs/designs/design_draft.md`](docs/designs/design_draft.md). The work in
 progress and the next step are tracked in [`docs/STATUS.md`](docs/STATUS.md).
 
+### CI, auto-merge and releases
+
+Three workflows in `.github/workflows/`:
+
+- `test.yml` runs `cargo fmt --check`, `cargo clippy -- -D warnings` and
+  `cargo test --workspace` on Linux, macOS and Windows for every push to `main`
+  and every pull request.
+- `automerge.yml` merges a pull request from this repository (squash, branch
+  deleted) as soon as `test` finishes green on it. A pull request from a fork is
+  left for a person.
+- `release.yml` runs after `test` finishes green on `main`: it bumps the patch
+  version in `Cargo.toml` and the two `onerig-core` dependency pins, commits
+  `chore: release X.Y.Z`, pushes, and runs `cargo publish --workspace`. A
+  release commit is skipped, so the bump does not release again; it can also be
+  run by hand with **Actions → release → Run workflow**.
+
+One repository secret is needed: **`CARGO_REGISTRY_TOKEN`**, a crates.io API
+token with publish scope for this workspace (Settings → Secrets and variables →
+Actions → New repository secret).
+
 ## License
 
 MIT

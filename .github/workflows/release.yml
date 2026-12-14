@@ -1,0 +1,78 @@
+name: release
+# After `test` finishes green on main, bump the patch version, commit it as
+# `chore: release X.Y.Z`, push, and publish the three crates. A release commit
+# is skipped so the bump does not release again. A push made with the workflow
+# token does not start new workflows, so the bump commit is not re-tested.
+#
+# Needs one repository secret: CARGO_REGISTRY_TOKEN, a crates.io API token with
+# the `publish-scope` for this workspace (Settings -> Secrets and variables ->
+# Actions -> New repository secret).
+on:
+  workflow_run:
+    workflows: [test]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       !startsWith(github.event.workflow_run.head_commit.message, 'chore: release'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Bump the patch version
+        id: bump
+        run: |
+          version=$(python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path("Cargo.toml")
+          text = root.read_text()
+          match = re.search(r'(?m)^version = "(\d+)\.(\d+)\.(\d+)"', text)
+          if not match:
+              raise SystemExit("no version in the workspace Cargo.toml")
+          major, minor, patch = map(int, match.groups())
+          new = f"{major}.{minor}.{patch + 1}"
+          root.write_text(text.replace(match.group(0), f'version = "{new}"', 1))
+          for crate in ("crates/onerig/Cargo.toml", "crates/onerig-gateway/Cargo.toml"):
+              path = pathlib.Path(crate)
+              path.write_text(re.sub(
+                  r'(onerig-core = \{ version = ")[^"]+(")',
+                  lambda m: m.group(1) + new + m.group(2),
+                  path.read_text(),
+              ))
+          print(new)
+          PY
+          )
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Refresh the lockfile
+        run: cargo check --workspace
+      - name: Commit the release
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock crates/onerig/Cargo.toml crates/onerig-gateway/Cargo.toml
+          git commit -m "chore: release $VERSION"
+      # Publishes before the push: a failed upload leaves main at the old
+      # version instead of a bumped one that never reached crates.io.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace
+      - name: Push the release commit
+        run: git push origin "HEAD:main"
