@@ -61,27 +61,27 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
-- Freehand 0.1.5 installed and captured, the first half of step 59
-  (2026-12-14): `pip3 install --user freehand-ai` inside WSL2 Ubuntu (a venv is
-  not available there — `ensurepip` missing — and `uv`'s download fails its TLS
-  handshake, so the user install is the path), no account: the run points at the
-  local Ollama on the Windows host through its OpenAI-compatible endpoint
-  (`--provider openai-chat --api-base http://localhost:11434/v1
-  --api-key-env FH_KEY --model llama3.1:8b`), which is why no credential sits in
-  the capture. The full `--json` stream is the new
-  `crates/onerig-core/tests/fixtures/freehand/` — `session` (schema 1, id,
-  path, version, `resumed`), `model_call`, `tool_start` (with `command`,
-  `description`, `timeout_s`), `tool_end` (`[exit 0, 0.1s]` in the result
-  text), one small `text` delta per token group, and a closing `result` with
-  `status`, `summary`, `session` (a folder), `model` and `usage`
-  (`model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`,
-  `cache_write_tokens`, `output_tokens`, `cost_usd`). Its README separates what
-  was observed from what was read in the installed `ui.py` (schema number, the
-  four statuses, exit codes 0/2/1, `-p -` reading the task from stdin) and names
-  the captures still missing: a usage-limit run, a `--resume` run, and anything
-  schema-shaped. The adapter itself — about 600 lines plus ~20 `HarnessKind`
-  sites in `config.rs`, `catalog.rs`, `lanes.rs`, `raw.rs`, `picker.rs` and
-  `gateway.rs` — is the other half, not built.
+- Freehand as a worker harness (step 59, owner's request, 2026-12-14;
+  `docs/designs/freehand/design_draft.md`): `harness = "freehand"` drives
+  `freehand -p - --json` with the prompt on stdin, `--resume <id>` for a kept
+  session, `--effort`, and a `base_url` as `--provider openai-chat --api-base
+  <url> --api-key-env OPENAI_API_KEY`; text arrives as deltas and is
+  accumulated, each `tool_start` becomes a tool line from its `args.command`,
+  and the closing `result` line supplies both the outcome (`done`, `error`,
+  `interrupted`, `stopped_usage_limit` → `FailureKind::Quota` by name) and the
+  usage, with `cost_usd` turned into `cost_micros`, so the meter row carries a
+  real price and `reports_cost()` is true. Worker only: Freehand has no
+  JSON-schema flag, so `auto_role_lanes` refuses it for the planner and the
+  reviewer with the sentence pi and hermes get, and `models.toml` refuses it
+  too; config takes `bin`, `model`, `base_url`, `account` (`FREEHAND_HOME`),
+  `effort` and `price`, and no `provider`, `mode` or vendor-terms flag. No
+  `/raw` (its screen takes no first message), no `onerig login` (its own
+  `login` is the way in), no quota probe and not on the `/model` picker. Built
+  from a real capture: Freehand 0.1.5 on WSL2 Ubuntu, pointed at a local Ollama
+  (`crates/onerig-core/tests/fixtures/freehand/`), which is why no credential
+  sits in the fixture; open: a `stopped_usage_limit` capture, a `--resume`
+  capture, and the owner's first live lane. Sixteen tests, none needing the
+  harness.
 
 - What onerig could take from the Agentic Context Framework (owner's ask,
   2026-12-14; `docs/designs/inspirations/agentic-context-framework.md`): all 27
@@ -131,8 +131,7 @@ commit as the work it describes, so any agent can pick up from here.
   per-turn meter line (context size, tokens with the cached share, cost,
   elapsed), per-turn snapshots (onerig's `/rewind` reaches only a task),
   a context the model may edit, and ACP, which `freehand acp` and `agy acp`
-  both speak. Recommended order: the `freehand` worker lane (step 59, blocked
-  on a machine that can run it), then the meter line for every harness, then
+  both speak. Recommended order: the `freehand` worker lane (step 59, since built), then the meter line for every harness, then
   per-attempt snapshots. Nothing is built from it; the owner picks.
 
 - `/rewind [<task>] [yes] [--force]` (the last of the five candidates, and the
@@ -726,6 +725,7 @@ independent reviewers). The owner's decisions: `docs/designs/chat/concepts_brief
 | 56 | Claude jobs see the owner's customizations (owner's decision, 2026-12-13, after an A/B of Claude quota use; `docs/designs/customizations/design_draft.md`): planner, reviewer, worker and lead jobs load the owner's and the project's `CLAUDE.md`, skills and plugins, with hooks off (`--settings '{"disableAllHooks":true}'` replaces `--safe-mode` and the lead's `--restricted`); the project's `AGENTS.md`, which Claude Code never reads, is appended to the system prompt unless `CLAUDE.md` imports it (32 KiB, then a pointer); `Skill` joins every role's tools. Workers and the lead also load the owner's MCP servers, deferred through `ToolSearch` (measured: 112.9k first-turn tokens without it, 41.7k with it), with one `mcp__<server>` allow rule per server found in `.claude.json`, `settings.json`, `.mcp.json` and the enabled plugins (`adapter/claude_context.rs`); planner and reviewer get `--strict-mcp-config`; the lead keeps onerig's `--mcp-config` beside the owner's servers. Also: `PLAN_SCHEMA` and `VERDICT_SCHEMA` meet OpenAI's strict mode (`additionalProperties: false`, every property required), after an OpenAI reviewer failed with HTTP 400 on 2026-12-13 | built; gates: fmt, clippy, 2246 workspace tests, `crapper --changed` (highest 8.0), `dryer --changed` clean, mutator 10 of 10 killed in `claude_context.rs` (a control mutant survived); live run with Claude Haiku in every role on a toy repository: the worker's transcript holds the `AGENTS.md` text in the system prompt, the skill listing and the owner's MCP servers as deferred tools; the claude.ai connectors load without an allow rule, so `dontAsk` denies them. open: the owner's next real run shows what the larger first turn costs (the planner's job read 58.5k cached tokens on Haiku, against about 10k under `--safe-mode`) |
 | 57 | GitHub Copilot CLI as a native harness (owner's request, 2026-12-14; `docs/designs/copilot/design_draft.md`): `harness = "copilot"` drives `copilot --output-format json` with the prompt on stdin and `--resume=<id>` for a kept session, parsed from output captured with CLI 1.0.105 on the owner's Mac (`crates/onerig-core/tests/fixtures/copilot/`, `usage.json` and a real `rate_limit` line included); planner and reviewer are read-only (`--deny-tool write/shell/url`), a worker gets `--allow-all-tools`, a non-yolo lead reads, runs the five read-only git commands and uses onerig's MCP server through `--additional-mcp-config`, a yolo lead gets `--allow-all`, and every role excludes `task` subagents and removes `COPILOT_ALLOW_ALL`; the probe checks `--version` and `--help`'s `--output-format` (doctor reads `GitHub Copilot CLI 1.0.105.` after `installed_version` stopped treating the sentence-ending dot as a fourth part); `session.error` gives quota/auth (its own message is kept when there is no `result`), `result.exitCode` the outcome; the new `Adapter::job_usage` reads `--usage-output-file` after the process ends so a resumed session is not billed twice; config takes `bin`, `model`, `effort` and `price` only, `models.toml` may name a copilot lane, and the screen's and the phone's `/model` offer it with `auto` first and an effort step; accounts (the CLI's credential store is shared), BYOK/gateway, quota probes and a live model list stay out. Live 2026-12-14: a scratch repo with three copilot lanes planned, worked, reviewed, retried and committed; a resumed worker's usage showed `in 6 out 56`, not the session total. Gates: fmt, clippy, the workspace tests, `crapper --threshold 10` on the adapter (highest 7.1), no dryer duplicate, and mutation 32 of 32 on the adapter. | done |
 | 58 | The kibitzer (owner's choice, 2026-12-14, from `docs/designs/inspirations/pal-zen-and-omo.md` idea 1; design `docs/designs/kibitzer/design_draft.md` draft 1): one cheap call per run on `[run] kibitzer`'s lane with `Role::Reviewer` (read-only on every harness) reads the lessons against the current task and writes at most five trap lines into `state.json`'s `kibitz` and into the block that closes every worker hand-over after the 32 KiB budget; `NONE`, no lessons, a refused call or a stop only logs `kibitzer <lane> skipped: <why>` and never stops a run, a resumed run reuses the lines, and a missing or off lane is refused as `run.kibitzer` | built: `kibitz` (request and answer, 9 tests), config key with `to_toml` (2), the hand-over block (1); open: lead mode, per-task lines, a timeout knob, a scripted end-to-end run and the owner's live run |
+| 59 | Freehand as a worker harness (owner's request, 2026-12-14; `docs/designs/freehand/design_draft.md`, inspiration note `docs/designs/inspirations/freehand.md`): `harness = "freehand"` drives `freehand -p - --json` with the prompt on stdin (no argument limit), `--resume <id>` for a kept session, `--effort`, and a `base_url` as `--provider openai-chat --api-base <url> --api-key-env OPENAI_API_KEY`; each `text` line is a delta and is accumulated, each `tool_start` becomes a tool line from its `args.command`, and the closing `result` supplies the outcome (`done`, `error`, `interrupted`, and `stopped_usage_limit` → `FailureKind::Quota` by name; an `error` still goes through the sign tables) and the usage, with `cost_usd` turned into `cost_micros`, so the meter row shows a real price and `reports_cost()` is true; worker only, because there is no JSON-schema flag, so `auto_role_lanes` and `models.toml` refuse a Freehand planner or reviewer; config takes `bin`, `model`, `base_url`, `account` (`FREEHAND_HOME`), `effort` and `price` only; no `/raw` (its screen takes no first message), no `onerig login` (its own `login` is the way in), no quota probe, not on the `/model` picker. Built from a real capture — Freehand 0.1.5 in WSL2 Ubuntu, pointed at a local Ollama through an OpenAI-compatible endpoint, so no credential sits in `crates/onerig-core/tests/fixtures/freehand/` — with the wire contract read from the installed `ui.py` for the parts a run did not show (schema number, the four statuses, exit codes 0/2/1, `-p -`). Gates: fmt, clippy, the workspace tests (16 new: 12 in the adapter, 4 in the config). open: a `stopped_usage_limit` capture, a `--resume` capture, and the owner's first live lane | done |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

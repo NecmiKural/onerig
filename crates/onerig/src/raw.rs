@@ -439,7 +439,9 @@ fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Agy => Some("antigravity"),
         HarnessKind::Copilot => Some("copilot-cli"),
-        HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Freehand | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => {
+            None
+        }
     }
 }
 
@@ -566,7 +568,8 @@ fn interactive_spawn(
         HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
         HarnessKind::Hermes => Hermes::new(lane).interactive(model, session, prompt),
         HarnessKind::Copilot => Copilot::new(lane).interactive(model, session, prompt),
-        HarnessKind::Command | HarnessKind::Fake => None,
+        // Freehand's own screen takes no first message on its command line.
+        HarnessKind::Freehand | HarnessKind::Command | HarnessKind::Fake => None,
     }
 }
 

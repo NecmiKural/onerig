@@ -10,6 +10,7 @@ use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::command::Command as CommandAdapter;
 use onerig_core::adapter::copilot::Copilot;
+use onerig_core::adapter::freehand::Freehand;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
@@ -167,6 +168,7 @@ fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<
              worktree (docs/designs/hermes/design_draft.md section 3.10)"
         ),
         HarnessKind::Copilot => Ok(Box::new(Copilot::new(lane))),
+        HarnessKind::Freehand => Ok(Box::new(Freehand::new(lane))),
         HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
@@ -193,6 +195,7 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
+        | HarnessKind::Freehand
         | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => {

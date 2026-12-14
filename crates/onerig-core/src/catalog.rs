@@ -121,7 +121,11 @@ pub fn harness_choice_of(lane: &Lane) -> Option<HarnessChoice> {
         HarnessKind::Agy => Some(HarnessChoice::Agy),
         HarnessKind::OpenCode => Some(HarnessChoice::OpenCode),
         HarnessKind::Copilot => Some(HarnessChoice::Copilot),
-        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Freehand
+        | HarnessKind::Command
+        | HarnessKind::Fake => None,
     }
 }
 
@@ -395,7 +399,11 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Agy => Some(ProviderId::AgyHandover),
         HarnessKind::OpenCode => Some(ProviderId::OpenCode),
         HarnessKind::Copilot => Some(ProviderId::Copilot),
-        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Freehand
+        | HarnessKind::Command
+        | HarnessKind::Fake => None,
     }
 }
 
@@ -536,6 +544,7 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
+        | HarnessKind::Freehand
         | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => false,

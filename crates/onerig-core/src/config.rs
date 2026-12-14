@@ -200,6 +200,9 @@ pub enum HarnessKind {
     Hermes,
     /// GitHub Copilot CLI's `-p --output-format json`; a full harness.
     Copilot,
+    /// Freehand's `-p - --json`: one `bash` tool, a context the model manages
+    /// itself. A worker only; it has no JSON-schema flag (step 59).
+    Freehand,
     /// Any program that reads a prompt on stdin and writes its answer to
     /// stdout, run directly without a shell.
     Command,
@@ -234,6 +237,7 @@ impl HarnessKind {
             HarnessKind::Pi => "pi",
             HarnessKind::Hermes => "hermes",
             HarnessKind::Copilot => "copilot",
+            HarnessKind::Freehand => "freehand",
             HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
@@ -250,6 +254,7 @@ impl HarnessKind {
                 | HarnessKind::Pi
                 | HarnessKind::Hermes
                 | HarnessKind::Copilot
+                | HarnessKind::Freehand
         )
     }
 }
@@ -1101,6 +1106,7 @@ fn base_url_of(
         (HarnessKind::Codex, Some(CodexProvider::Gateway)) => raw.map(normalise_gateway_v1),
         (HarnessKind::OpenCode, _) => raw.map(normalise_gateway_v1),
         (HarnessKind::Pi, _) => raw.map(str::to_string),
+        (HarnessKind::Freehand, _) => raw.map(str::to_string),
         _ => None,
     }
 }
@@ -1123,7 +1129,7 @@ fn normalise_gateway_v1(url: &str) -> String {
 }
 
 /// The harnesses a config file may name; `fake` is apart, for tests only.
-const NAMED_HARNESSES: [HarnessKind; 8] = [
+const NAMED_HARNESSES: [HarnessKind; 9] = [
     HarnessKind::Claude,
     HarnessKind::Agy,
     HarnessKind::Codex,
@@ -1131,6 +1137,7 @@ const NAMED_HARNESSES: [HarnessKind; 8] = [
     HarnessKind::Pi,
     HarnessKind::Hermes,
     HarnessKind::Copilot,
+    HarnessKind::Freehand,
     HarnessKind::Command,
 ];
 
@@ -1147,32 +1154,42 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         )),
         _ => Err(invalid(
             key,
-            "use claude, agy, codex, opencode, pi, hermes, copilot or command",
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command",
         )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Command, Copilot, Fake, Hermes, OpenCode, Pi};
+    use HarnessKind::{Agy, Claude, Codex, Command, Copilot, Fake, Freehand, Hermes, OpenCode, Pi};
     let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
             raw.bin.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Fake],
+            &[
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Fake,
+            ],
         ),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot],
+            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand],
         ),
         (
             "base_url",
             raw.base_url.is_some(),
-            &[Claude, Codex, OpenCode, Pi],
+            &[Claude, Codex, OpenCode, Pi, Freehand],
         ),
-        ("account", raw.account.is_some(), &[Claude, Codex, OpenCode]),
-        ("effort", raw.effort.is_some(), &[Claude, Codex, Copilot]),
+        (
+            "account",
+            raw.account.is_some(),
+            &[Claude, Codex, OpenCode, Freehand],
+        ),
+        (
+            "effort",
+            raw.effort.is_some(),
+            &[Claude, Codex, Copilot, Freehand],
+        ),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
         ("quota_group", raw.quota_group.is_some(), &[Agy]),
@@ -1629,13 +1646,15 @@ fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<()
             key(),
             "fake lanes are for tests and models.toml may not use one",
         )),
-        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Command => Err(invalid(
-            key(),
-            format!(
-                "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
-                lane.harness.name()
-            ),
-        )),
+        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand | HarnessKind::Command => {
+            Err(invalid(
+                key(),
+                format!(
+                    "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
+                    lane.harness.name()
+                ),
+            ))
+        }
     }
 }
 
@@ -1718,7 +1737,10 @@ fn auto_role_lanes(
     distinct_lanes(key, names, lanes)?;
     for name in names {
         let lane = &lanes[name];
-        if matches!(lane.harness, HarnessKind::Pi | HarnessKind::Hermes) {
+        if matches!(
+            lane.harness,
+            HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand
+        ) {
             let harness = lane.harness.name();
             return Err(invalid(
                 key,
@@ -3508,9 +3530,131 @@ script = "s.json"
     fn the_unknown_harness_message_lists_hermes() {
         let text = with("").replace("harness = \"codex\"", "harness = \"hermez\"");
 
+        assert!(invalid_message(&text).contains(
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command"
+        ));
+    }
+
+    const FREEHAND: &str = "\n[lanes.fh]\nharness = \"freehand\"\nmodel = \"gpt-5-codex\"\n";
+
+    /// BASE with a freehand worker lane named `fh`; `extra` lands in its table.
+    fn with_freehand(extra: &str) -> String {
+        with(&format!("{FREEHAND}{extra}"))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "fh"]"#)
+    }
+
+    #[test]
+    fn a_freehand_lane_parses_as_a_worker_with_an_optional_gateway_url() {
+        let config = parse(&with_freehand(""), false).unwrap();
+        let lane = &config.lanes["fh"];
+
+        assert_eq!(lane.harness, HarnessKind::Freehand);
+        assert_eq!(lane.harness.name(), "freehand");
+        assert_eq!(lane.bin, "freehand");
+        assert_eq!(lane.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(lane.base_url, None);
+        assert_eq!(config.roles.worker, ["deepseek", "fh"]);
+
+        let own = parse(
+            &with_freehand("bin = \"/opt/freehand/bin/freehand\""),
+            false,
+        )
+        .unwrap();
+        assert_eq!(own.lanes["fh"].bin, "/opt/freehand/bin/freehand");
+
+        // A gateway keeps the URL as written: Freehand's `--api-base` takes the
+        // whole endpoint, `/v1` included.
+        let gateway = parse(
+            &with_freehand("base_url = \"http://localhost:11434/v1\""),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gateway.lanes["fh"].base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+    }
+
+    #[test]
+    fn only_bin_model_base_url_account_effort_and_price_apply_to_a_freehand_lane() {
+        for extra in [
+            "provider = \"deepseek\"",
+            "ultracode = true",
+            "mode = \"direct\"",
+            "quota_group = \"g\"",
+            "accept_vendor_terms_risk = true",
+            "command = [\"freehand\"]",
+            "idle_timeout = \"5m\"",
+        ] {
+            let key = extra.split(' ').next().unwrap();
+            let text = with_freehand(extra);
+
+            assert_eq!(invalid_key(&text), format!("lanes.fh.{key}"), "{extra}");
+            assert!(
+                invalid_message(&text).contains("does not apply to a freehand lane"),
+                "{extra}"
+            );
+        }
+
+        let config = parse(
+            &with_freehand("bin = \"/opt/fh\"\neffort = \"high\"\naccount = \"work\""),
+            false,
+        )
+        .unwrap();
+        let lane = &config.lanes["fh"];
+        assert_eq!(lane.bin, "/opt/fh");
+        assert_eq!(lane.effort, Some(Effort::High));
+        assert_eq!(lane.account.as_deref(), Some("work"));
+
+        // An account and a gateway exclude each other, as they do everywhere.
+        let gateway = parse(
+            &with_freehand("base_url = \"http://localhost:11434/v1\""),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gateway.lanes["fh"].base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+    }
+
+    #[test]
+    fn a_freehand_lane_may_only_be_a_worker() {
+        for role in ["planner", "reviewer"] {
+            let current = if role == "planner" {
+                r#"planner = ["plan"]"#
+            } else {
+                r#"reviewer = ["review"]"#
+            };
+            let text = with_freehand("").replace(current, &format!("{role} = [\"fh\"]"));
+
+            assert_eq!(invalid_key(&text), format!("roles.{role}"));
+            assert!(
+                invalid_message(&text).contains(
+                    "lane fh is a freehand lane; freehand lanes may only be in roles.worker"
+                ),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_toml_may_not_use_a_freehand_lane() {
+        let base = parse(EXAMPLE, false).unwrap();
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"fh\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.fh]\nharness = \"freehand\"\nmodel = \"m\"\n",
+            false,
+        )
+        .unwrap();
+
+        let error = validate_session_models(&models, &base).unwrap_err();
         assert!(
-            invalid_message(&text)
-                .contains("use claude, agy, codex, opencode, pi, hermes, copilot or command")
+            error
+                .to_string()
+                .contains("models.toml may not use a freehand lane"),
+            "{error}"
         );
     }
 

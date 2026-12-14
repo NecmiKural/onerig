@@ -192,6 +192,7 @@ mod claude_context;
 pub mod codex;
 pub mod command;
 pub mod copilot;
+pub mod freehand;
 pub mod hermes;
 pub mod opencode;
 pub(crate) mod overflow;
@@ -203,6 +204,7 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Claude => Some("CLAUDE_CONFIG_DIR"),
         HarnessKind::Codex => Some("CODEX_HOME"),
         HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
+        HarnessKind::Freehand => Some("FREEHAND_HOME"),
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -218,10 +220,12 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
     const CLAUDE: [&str; 1] = ["CLAUDE_CODE_OAUTH_TOKEN"];
     const CODEX: [&str; 2] = ["CODEX_API_KEY", "OPENAI_API_KEY"];
     const OPENCODE: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+    const FREEHAND: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
     match harness {
         HarnessKind::Claude => &CLAUDE,
         HarnessKind::Codex => &CODEX,
         HarnessKind::OpenCode => &OPENCODE,
+        HarnessKind::Freehand => &FREEHAND,
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes

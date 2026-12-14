@@ -1487,7 +1487,7 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
             Some(effort) => format!("copilot · {model} ({})", effort.as_str()),
             None => format!("copilot · {model}"),
         },
-        HarnessKind::OpenCode | HarnessKind::Pi | HarnessKind::Hermes => {
+        HarnessKind::OpenCode | HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand => {
             format!("{} · {model}", lane.harness.name())
         }
         HarnessKind::Command => format!("command · {}", lane.bin),

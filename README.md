@@ -11,7 +11,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -249,6 +249,26 @@ sessions stay unsaved); runs in a plain folder never do. Set
   live one; a plan with only Copilot Fusion runs `auto`, and an explicit
   model it lacks is refused by the CLI. Accounts, BYOK/gateway lanes and
   quota probes are not there yet (`docs/designs/copilot/design_draft.md`).
+- **Freehand (`freehand`)** drives
+  [Freehand](https://github.com/microsoft/FreeHand) with
+  `freehand -p - --json`, the prompt on stdin, and `--resume` for a kept
+  session. One `bash` tool and a context the model edits itself, so it is a
+  **worker only**: it answers in prose, and the planner and the reviewer need a
+  schema. Its `--json` stream gives onerig the text as deltas, every `bash` call
+  as a tool line, and the run's own tokens and dollars, so the meter row shows
+  a real price. A `base_url` means an OpenAI-compatible endpoint
+  (`--provider openai-chat … --api-key-env OPENAI_API_KEY`):
+
+  ```toml
+  [lanes.freehand]
+  harness = "freehand"
+  model = "gpt-5-codex"
+  effort = "high"
+  ```
+
+  Freehand is Python and runs on macOS, Linux and WSL; on Windows use WSL
+  (`pip3 install --user freehand-ai`). No `/raw`, no `onerig login`, no quota
+  probe, and not on the `/model` screen (`docs/designs/freehand/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through
