@@ -65,7 +65,12 @@ The lead may run any shell command by default (`yolo`), so when you ask it to
 merge a finished task's branch or push, it does. Code changes still go to the
 workers and through review. `/yolo off` limits the lead to read-only git
 (`log`, `diff`, `status`, `show`, `grep`) and `/yolo on` lifts that limit
-again, on the screen and from Telegram.
+again, on the screen and from Telegram. In pipeline mode the same switch
+decides whether a proposed plan waits for `/go`: with `yolo` on it starts at
+once (`plan <id> approved automatically (yolo is on)`), and a tab that is
+answering another project's `ask_project` starts its plan at once whatever
+the switch says (`delegated by <project>`). With `/yolo off` a plan in your
+own tab keeps waiting for `/go`, and its line says so.
 
 When a worker's quota runs out, the task moves to the next worker lane with a
 hand-over: the task, the diff so far, the previous agent's last output and any
@@ -346,7 +351,9 @@ Inside interactive chat:
 - `/mode [lead|pipeline]` shows or switches the mode.
 - `/yolo [on|off]` shows or switches whether the lead may run any command
   (merge and push included) or only read-only git.
-- `/go` approves a waiting plan (or resumes a paused run).
+- `/go` approves a waiting plan (or resumes a paused run). A plan needs no
+  `/go` when `[lead] yolo` is on, or in a tab answering another project's
+  `ask_project`: it starts by itself and the transcript says why.
 - `@<lane> <task>` runs a single owner task directly on that worker lane.
 - `/btw <question>` asks the planner a side question while a run is working.
 - `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)

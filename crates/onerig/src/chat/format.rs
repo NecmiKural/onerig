@@ -94,8 +94,11 @@ fn seconds(ms: u64) -> String {
     }
 }
 
-/// Formats one transcript record into display lines.
-pub fn format_transcript_entry(entry: &TranscriptEntry) -> Vec<String> {
+/// Formats one transcript record into display lines. `auto` is why a plan the
+/// entry proposes runs without `/go` (yolo is on, or the tab is answering a
+/// delegated ask); the line that would tell the owner to type `/go` says so
+/// instead.
+pub fn format_transcript_entry(entry: &TranscriptEntry, auto: Option<&str>) -> Vec<String> {
     match entry {
         TranscriptEntry::Owner { text, btw, remote } => {
             let head = if *remote {
@@ -119,7 +122,11 @@ pub fn format_transcript_entry(entry: &TranscriptEntry) -> Vec<String> {
                 for (i, task) in proposal.plan.tasks.iter().enumerate() {
                     out.push(format!("    t{}: {}", i + 1, task.title));
                 }
-                out.push("  type /go to approve and start, or keep chatting to revise".into());
+                match auto {
+                    Some(reason) => out.push(format!("  runs automatically ({reason})")),
+                    None => out
+                        .push("  type /go to approve and start, or keep chatting to revise".into()),
+                }
             }
             out
         }
@@ -434,13 +441,21 @@ mod tests {
         };
 
         assert_eq!(
-            format_transcript_entry(&owner_btw),
+            format_transcript_entry(&owner_btw, None),
             ["owner → planner (btw): status?"]
         );
-        let lines = format_transcript_entry(&proposal);
+        let lines = format_transcript_entry(&proposal, None);
         assert!(lines[0] == "planner → owner: Ready.");
         assert!(lines.iter().any(|l| l.contains("t1: Add subtract")));
         assert!(lines.iter().any(|l| l.contains("/go")));
+
+        // A plan that runs on its own does not tell the owner to type /go.
+        let auto = format_transcript_entry(&proposal, Some("yolo is on"));
+        assert!(
+            auto.iter()
+                .any(|l| l == "  runs automatically (yolo is on)")
+        );
+        assert!(!auto.iter().any(|l| l.contains("/go")), "{auto:?}");
     }
 
     #[test]
