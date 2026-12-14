@@ -132,6 +132,10 @@ pub struct RunSettings {
     /// A delegated task's diff is reviewed on a model other than the worker's
     /// (step 46). Off for pipeline runs, which keep today's rule.
     pub review_other_model: bool,
+    /// The lane one cheap kibitzer call runs on before the first worker
+    /// attempt names the task's traps (kibitzer design section 4); `None` when
+    /// `[run] kibitzer` is unset or "off".
+    pub kibitzer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -483,7 +487,27 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
         lanes: lanes_roles.lanes,
     };
     check_profiles(&config)?;
+    check_kibitzer(&config)?;
     Ok(config)
+}
+
+/// `[run] kibitzer` must name a lane the configuration has, and one that is
+/// not off: the kibitzer is the owner's choice, so a typo must not be silent.
+fn check_kibitzer(config: &Config) -> Result<(), ConfigError> {
+    let Some(name) = &config.run.kibitzer else {
+        return Ok(());
+    };
+    match config.lanes.get(name) {
+        None => Err(invalid(
+            "run.kibitzer",
+            format!("{name} is not a lane; name one of the configured lanes"),
+        )),
+        Some(lane) if lane.is_off() => Err(invalid(
+            "run.kibitzer",
+            format!("{name} is off; the kibitzer needs a lane that can run"),
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The lanes of a configuration, the roles, and the profiles over those lanes.
@@ -596,6 +620,7 @@ struct RawRun {
     resume_sessions: Option<bool>,
     max_cost_usd: Option<f64>,
     review_other_model: Option<bool>,
+    kibitzer: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -701,7 +726,16 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
         review_other_model: raw.review_other_model.unwrap_or(false),
         mode: mode_setting(raw.mode.as_deref())?,
+        kibitzer: kibitzer_setting(raw.kibitzer.as_deref())?,
     })
+}
+
+/// `[run] kibitzer`: a lane name, or "off"/"none" for no kibitzer.
+fn kibitzer_setting(text: Option<&str>) -> Result<Option<String>, ConfigError> {
+    match text.map(str::trim) {
+        None | Some("") | Some("off") | Some("none") => Ok(None),
+        Some(name) => Ok(Some(name.to_string())),
+    }
 }
 
 fn mode_setting(text: Option<&str>) -> Result<WorkMode, ConfigError> {
@@ -1654,6 +1688,7 @@ pub fn to_toml(config: &Config) -> String {
             resume_sessions: (!config.run.resume_sessions).then_some(false),
             max_cost_usd: config.run.max_cost_usd,
             review_other_model: config.run.review_other_model.then_some(true),
+            kibitzer: config.run.kibitzer.clone(),
         },
         lead: (config.lead
             != LeadSettings {
@@ -1822,6 +1857,8 @@ struct OutRun {
     max_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_other_model: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kibitzer: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -3919,6 +3956,49 @@ script = "s.json"
         assert_eq!(
             apply_profile(&config, "fast").unwrap_err(),
             ConfigError::MissingProfile("fast".into())
+        );
+    }
+
+    #[test]
+    fn the_kibitzer_is_a_lane_name_or_off() {
+        assert_eq!(parse(EXAMPLE, false).unwrap().run.kibitzer, None);
+        let with_run = |line: &str| EXAMPLE.replace("[run]\n", &format!("[run]\n{line}\n"));
+
+        let off = parse(&with_run("kibitzer = \"off\""), false).unwrap();
+        assert_eq!(off.run.kibitzer, None, "off is the default");
+
+        let on = parse(&with_run("kibitzer = \"deepseek\""), false).unwrap();
+        assert_eq!(on.run.kibitzer.as_deref(), Some("deepseek"));
+        let text = to_toml(&on);
+        assert!(text.contains("kibitzer = \"deepseek\""), "{text}");
+        assert_eq!(
+            parse(&text, false).unwrap().run.kibitzer.as_deref(),
+            Some("deepseek"),
+            "and it round-trips"
+        );
+        assert!(
+            !to_toml(&parse(EXAMPLE, false).unwrap()).contains("kibitzer"),
+            "an unset kibitzer writes no key"
+        );
+    }
+
+    #[test]
+    fn a_kibitzer_lane_must_exist_and_must_not_be_off() {
+        let missing = EXAMPLE.replace("[run]\n", "[run]\nkibitzer = \"nope\"\n");
+        let error = parse(&missing, false).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "run.kibitzer"),
+            "{error}"
+        );
+
+        // Only an agy lane can be off, so the gemini lane is the one switched.
+        let off = EXAMPLE
+            .replace("[run]\n", "[run]\nkibitzer = \"gemini\"\n")
+            .replace("mode = \"handover\"", "mode = \"off\"");
+        let error = parse(&off, false).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key, .. } if key == "run.kibitzer"),
+            "{error}"
         );
     }
 

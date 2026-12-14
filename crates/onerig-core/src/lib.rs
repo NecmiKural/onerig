@@ -12,6 +12,7 @@ pub mod guard;
 pub mod halt;
 pub mod handover;
 pub mod harness;
+pub mod kibitz;
 pub mod lead;
 pub mod mcp;
 pub mod memory;

@@ -85,6 +85,10 @@ pub struct State {
     /// The profile a `--profile` run started from, for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_profile: Option<String>,
+    /// The kibitzer's trap lines for this run: one cheap call per run, kept so
+    /// a resumed run does not pay for it twice (kibitzer design section 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kibitz: Option<String>,
 }
 
 /// Tokens by kind, known cost and the number of unpriced jobs.
@@ -348,6 +352,15 @@ pub enum PolicyEvent {
     /// The project memory was appended to or changed under a run.
     Memory {
         message: String,
+    },
+    /// The kibitzer's one call: its lane and the lines it kept, or why it gave
+    /// none (the run goes on either way).
+    Kibitz {
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skipped: Option<String>,
     },
 }
 
@@ -1256,6 +1269,7 @@ mod tests {
             cost_allowance_micros: None,
             run_roles: None,
             run_profile: None,
+            kibitz: None,
         }
     }
 

@@ -181,6 +181,17 @@ fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
             format!("{lane}  resumed session {session}")
         }
         PolicyEvent::Memory { message } => format!("memory    {message}"),
+        PolicyEvent::Kibitz {
+            lane,
+            lines: Some(count),
+            ..
+        } => format!("kibitzer  {lane}: {count} line(s)"),
+        PolicyEvent::Kibitz {
+            lane,
+            skipped: Some(reason),
+            ..
+        } => format!("kibitzer  {lane} skipped: {reason}"),
+        PolicyEvent::Kibitz { .. } => String::new(),
     }
 }
 

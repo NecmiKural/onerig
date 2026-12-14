@@ -61,7 +61,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
             steps: &state.last_steps,
             show_steps: input.show_steps,
         });
-    Some(prompt::worker_handover(&WorkerPrompt {
+    let mut handover = prompt::worker_handover(&WorkerPrompt {
         run_id: &state.run_id,
         goal: &state.goal,
         task,
@@ -77,7 +77,23 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
         notes: notes.as_deref(),
         memory: input.memory,
         tell_user_to_resume: input.tell_user,
-    }))
+    });
+    // The kibitzer's block is added after the budget, so it can never push
+    // the hand-over's own parts out; it is at most 600 bytes (kibitz::MAX_BYTES).
+    if let Some(lines) = state.kibitz.as_deref() {
+        handover.text = format!("{}\n\n{}", handover.text, kibitz_block(lines));
+    }
+    Some(handover)
+}
+
+/// The kibitzer's lines as the block a worker reads before it starts: hints
+/// from a cheap check of the lessons, never orders (kibitzer design 4).
+pub fn kibitz_block(lines: &str) -> String {
+    format!(
+        "# Watch out on this task\n\
+         A cheap check read the project's lessons against this task before you \
+         started. What it found, as hints and not orders:\n{lines}"
+    )
 }
 
 /// One line for each task before `state.task_index`, built from the log's
@@ -356,6 +372,7 @@ mod tests {
             cost_allowance_micros: None,
             run_roles: None,
             run_profile: None,
+            kibitz: None,
         }
     }
 
@@ -787,6 +804,50 @@ mod tests {
         });
 
         assert!(built.is_none());
+    }
+
+    #[test]
+    fn the_kibitzers_lines_close_the_hand_over_and_are_left_out_without_them() {
+        let mut case = case();
+        let plan = one_task_plan();
+        let plain = build(&Input {
+            dir: &case.dir,
+            state: &case.state,
+            plan: &plan,
+            diff: None,
+            earlier: &[],
+            memory: None,
+            attempt: 1,
+            tell_user: false,
+            show_steps: false,
+        })
+        .unwrap();
+        assert!(!plain.text.contains("Watch out"), "{}", plain.text);
+
+        case.state.kibitz = Some("- the CRLF fixture broke three times".into());
+        let watched = build(&Input {
+            dir: &case.dir,
+            state: &case.state,
+            plan: &plan,
+            diff: None,
+            earlier: &[],
+            memory: None,
+            attempt: 1,
+            tell_user: false,
+            show_steps: false,
+        })
+        .unwrap();
+
+        assert!(
+            watched.text.ends_with(
+                "# Watch out on this task\n\
+                 A cheap check read the project's lessons against this task before you started. \
+                 What it found, as hints and not orders:\n- the CRLF fixture broke three times"
+            ),
+            "{}",
+            watched.text
+        );
+        assert_eq!(watched.files, plain.files, "no new file: it is a few lines");
     }
 
     fn one_task_plan() -> Plan {

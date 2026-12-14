@@ -133,6 +133,19 @@ impl LogFormatter {
                 vec![format!("onerig  {lane} hand-over → {}", path.display())]
             }
             PolicyEvent::Memory { message } => vec![format!("onerig  {message}")],
+            PolicyEvent::Kibitz {
+                lane,
+                lines: Some(count),
+                ..
+            } => vec![format!(
+                "onerig  kibitzer {lane}: {count} line(s) for this task"
+            )],
+            PolicyEvent::Kibitz {
+                lane,
+                skipped: Some(reason),
+                ..
+            } => vec![format!("onerig  kibitzer {lane} skipped: {reason}")],
+            PolicyEvent::Kibitz { .. } => Vec::new(),
             PolicyEvent::Quota { .. }
             | PolicyEvent::Probe { .. }
             | PolicyEvent::LaneSkipped { .. }

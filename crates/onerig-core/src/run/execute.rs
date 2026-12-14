@@ -182,10 +182,84 @@ impl Machine<'_> {
         }));
     }
 
+    /// The kibitzer's one call per run (design section 4): a lane named by
+    /// `[run] kibitzer` reads the lessons against the current task, read-only,
+    /// and its lines go into every worker hand-over of the run. Nothing here
+    /// can stop a run: no lane, no lessons, a refusal, an empty answer or a
+    /// failed call only leaves the state as it was and says so in the log. The
+    /// answer is kept in the state, so a resumed run never pays twice.
+    fn kibitz(&mut self) -> Result<(), RunError> {
+        let Some(lane) = self.config.run.kibitzer.clone() else {
+            return Ok(());
+        };
+        if self.state.kibitz.is_some() {
+            return Ok(());
+        }
+        if self.state.task_index.is_none() || self.state.task_index == Some(0) {
+            return Ok(());
+        }
+        let skipped = |machine: &mut Self, reason: &str| {
+            machine.note(LogEntry::Policy(PolicyEvent::Kibitz {
+                lane: lane.clone(),
+                lines: None,
+                skipped: Some(reason.to_string()),
+            }));
+        };
+        let lessons = match self.memory.as_ref().map(WorkerMemory::part) {
+            Some(crate::prompt::MemoryPart::Read {
+                lessons: Some(text),
+                ..
+            }) if !text.trim().is_empty() => text.to_string(),
+            _ => {
+                return {
+                    skipped(self, "the project has no lessons to check");
+                    Ok(())
+                };
+            }
+        };
+        let (Some(task), Some(plan), Some(index)) =
+            (self.task(), self.plan.as_ref(), self.state.task_index)
+        else {
+            return Ok(());
+        };
+        let request = crate::kibitz::request(&crate::kibitz::Request {
+            goal: &self.state.goal,
+            task_number: index,
+            task_total: plan.tasks.len(),
+            task,
+            lessons: &lessons,
+        });
+        // A read-only role, so the kibitzer can read the project but never
+        // change the worktree a worker is about to receive.
+        let Some((outcome, _)) = self.job(&lane, Role::Reviewer, request, None, None)? else {
+            return Ok(());
+        };
+        let Outcome::Done { text, .. } = outcome else {
+            skipped(self, "the kibitzer's call failed");
+            self.save()?;
+            return Ok(());
+        };
+        match crate::kibitz::answer(&text) {
+            Some(lines) => {
+                let count = lines.lines().count();
+                self.state.kibitz = Some(lines);
+                self.note(LogEntry::Policy(PolicyEvent::Kibitz {
+                    lane,
+                    lines: Some(count),
+                    skipped: None,
+                }));
+            }
+            None => skipped(self, "the kibitzer named no trap"),
+        }
+        self.save()?;
+        Ok(())
+    }
+
     fn attempt(&mut self, name: String, manual: bool) -> Result<(), RunError> {
         if !manual && !self.brake(Phase::Executing)? {
             return Ok(());
         }
+        self.kibitz()?;
         let Some((attempt, handover)) = self.prepare_attempt(&name, manual)? else {
             return Ok(());
         };

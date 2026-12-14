@@ -1170,7 +1170,8 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
         PolicyEvent::LaneSelected { .. }
         | PolicyEvent::Handover { .. }
         | PolicyEvent::Resumed { .. }
-        | PolicyEvent::Memory { .. } => None,
+        | PolicyEvent::Memory { .. }
+        | PolicyEvent::Kibitz { .. } => None,
     }
 }
 

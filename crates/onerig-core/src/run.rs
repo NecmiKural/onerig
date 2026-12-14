@@ -343,6 +343,7 @@ fn new_state(
         cost_allowance_micros: None,
         run_roles: None,
         run_profile: None,
+        kibitz: None,
     }
 }
 

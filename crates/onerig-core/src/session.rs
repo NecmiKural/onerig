@@ -554,6 +554,7 @@ mod tests {
             cost_allowance_micros: None,
             run_roles: None,
             run_profile: None,
+            kibitz: None,
         };
         RunDir::create(repo.path(), "r1")
             .unwrap()

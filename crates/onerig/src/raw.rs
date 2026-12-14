@@ -859,6 +859,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         cost_allowance_micros: None,
         run_roles: None,
         run_profile: None,
+        kibitz: None,
     }
 }
 
