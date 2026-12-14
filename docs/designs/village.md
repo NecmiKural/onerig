@@ -41,6 +41,15 @@ and screen-reader labels out of the bitmap; a robot's button follows it
 while it walks. The list view and the "Needs you" inbox list sessions as
 before.
 
+A working session's activity line carries the terminal's own indicator: the
+spinner glyph of its elapsed second then the phase and the seconds so far
+(`⠋ Executing · 12s`), in the map's hamlet label, the list view and the
+panel's `Active:` line, and the dot beside it breathes in CSS so the phone
+moves without another fetch. The server sends the seconds as `busy_secs`
+(a whole number, absent when nothing runs), so one snapshot a second is
+enough and an idle village sends none; `prefers-reduced-motion` stops the
+breathing. Added 2026-12-14.
+
 The paired client reads snapshots from the existing event stream. A change
 to the session list, progress or a pending decision wakes the long poll.
 The feed retains the existing remote output across target changes.

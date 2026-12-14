@@ -33,6 +33,19 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- The web page's phone view shows the same working signal (owner's ask,
+  2026-12-14, right after the terminal's). A working tab's activity line is
+  `⠋ Executing · 12s` — the terminal's spinner frames, the phase, and the
+  seconds the action has run — in the map's hamlet label, the list view and
+  the panel's `Active:` line, and its dot breathes in CSS so the phone moves
+  between snapshots. The server carries `busy_secs` in each village tab (from
+  `Chat::busy_for`), so a snapshot a second keeps the count and an idle
+  village wakes nothing; `prefers-reduced-motion` stops the breathing. The
+  Telegram bot's own messages are untouched: an in-place status bubble is
+  step 39. Tests: `village_shows_every_tab_and_rejects_stale_commands` pins
+  `busy_secs` on the busy tab and its absence on the idle one, and
+  `node --check` plus `tests/village.test.cjs` stay green.
+
 - Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
   request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
   without a model call: stream-json `init` carries `conversation_id` and

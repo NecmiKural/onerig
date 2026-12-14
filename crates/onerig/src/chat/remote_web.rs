@@ -247,6 +247,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
         leads: lead.clone(),
         planners: tab.config.roles.planner.clone(),
         busy: chat.main_busy.clone(),
+        busy_secs: chat.busy_for().map(|elapsed| elapsed.as_secs()),
         side: chat.side_busy,
         question: chat.pending_question.as_ref().map(|(question, choices)| {
             std::iter::once(question)
@@ -367,6 +368,7 @@ mod tests {
     use onerig_core::session::SessionDir;
     use serde_json::Value;
     use std::net::TcpListener;
+    use std::time::Instant;
 
     fn open(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Vec<super::super::Tab> {
         ids.iter()
@@ -505,6 +507,7 @@ mod tests {
         screen.active = 0;
         screen.tabs[0].chat.pending_question = Some(("which?".into(), vec![]));
         screen.tabs[1].chat.main_busy = Some("run".into());
+        screen.tabs[1].chat.busy_since = Some(Instant::now());
         screen.tabs[1].chat.active_run = Some(RunPanel {
             run_id: None,
             goal: "release".into(),
@@ -531,6 +534,9 @@ mod tests {
         assert_eq!(tabs[0]["question"], "which?");
         assert_eq!(tabs[0]["target"], true);
         assert_eq!(tabs[1]["lane"], "work");
+        // The page turns its own spinner from this: the seconds so far.
+        assert_eq!(tabs[1]["busy_secs"], 0);
+        assert!(tabs[0]["busy_secs"].is_null(), "an idle tab has no clock");
         assert_eq!(tabs[1]["workers"][0], "w1");
         assert_eq!(tabs[1]["task"], "test");
         assert_eq!(tabs[1]["done"], 1);

@@ -361,6 +361,8 @@ pub(crate) struct VillageTab {
     pub workers: Vec<String>,
     pub reviewers: Vec<String>,
     pub busy: Option<String>,
+    /// How long the action has run, so the page turns its spinner and counts.
+    pub busy_secs: Option<u64>,
     pub side: bool,
     pub question: Option<String>,
     pub plan: Option<String>,

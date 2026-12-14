@@ -33,6 +33,11 @@ input:disabled { background: #f4f4ef }
 #waiting::before, .dot.wait::before { background:#e89733 }
 .dot.sleep::before { background:#7d8fb3 }
 .dot.error::before { background:#cb5c39 }
+/* A working tab's dot breathes, so the phone shows the same "an agent is on
+   it" the terminal's spinner does without another fetch. */
+@keyframes working-pulse { 50% { opacity:.35 } }
+.dot.work::before { animation: working-pulse 1.2s ease-in-out infinite }
+@media (prefers-reduced-motion: reduce) { .dot.work::before { animation:none } }
 #workspace { display:grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 29%); gap: 28px; padding: 32px 0 }
 .overview { min-width:0 }
 .row { justify-content:space-between }

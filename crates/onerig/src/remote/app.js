@@ -14,6 +14,16 @@
   const DOTS = {working:"work", waiting_for_owner:"wait", idle:"idle",
     out_of_quota:"sleep", failed:"error"};
   const ROLES = {lead:"Lead", planner:"Planner", worker:"Worker", reviewer:"Reviewer"};
+  // The frames a working tab's spinner turns, the terminal's own set.
+  const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+  // "⠋" and how long the action has run: what the terminal's status chip says.
+  function busyLabel(t, label) {
+    const secs = t.busy_secs;
+    const word = label[0].toUpperCase() + label.slice(1);
+    if (secs === null || secs === undefined) return SPINNER[0] + " " + word;
+    return SPINNER[secs % SPINNER.length] + " " + word + " · " + secs + "s";
+  }
   let tabs = [], selected, list = false, layout = null;
   let boot = null, after = 0, view = "", online = false;
   const village = createVillage(document.querySelector("canvas"), moveRobot);
@@ -55,7 +65,7 @@
     if (t.plan) return ["wait", "Plan ready"];
     if (t.busy || t.side) {
       const phase = ["planning", "reviewing", "executing"].includes(t.phase);
-      return ["work", phase ? t.phase : (t.busy || "Side chat")];
+      return ["work", busyLabel(t, phase ? t.phase : (t.busy || "Side chat"))];
     }
     if (t.phase === "failed" || t.phase === "paused") return ["error", t.phase];
     return ["idle", t.phase === "done" ? "Done" : "Idle"];
@@ -383,7 +393,7 @@
     text("activity", t.activity);
     el("activity").className = "dot " + t.state;
     const info = [];
-    if (t.busy) info.push("Active: " + t.busy);
+    if (t.busy) info.push("Active: " + busyLabel(t, t.busy));
     if (t.side) info.push("Side chat");
     if (t.lane) info.push("Last lane: " + t.lane);
     if (t.total) info.push(t.done + " of " + t.total + " tasks complete");
