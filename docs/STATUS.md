@@ -1,7 +1,13 @@
 # Status: where the work stands
 
-Last updated 2026-12-15 (v0.2.20). Update this file in the same
+Last updated 2026-12-15 (v0.2.21). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
+
+## In 0.2.21 (released 2026-12-15)
+
+- The release workflow released 0.2.21 on its own again (run 49404425953 on
+  17c308a, the automerge fix): `test` green -> bump 0.2.20 -> 0.2.21 -> publish
+  -> push `chore: release 0.2.21`.
 
 ## In 0.2.20 (released 2026-12-15)
 
