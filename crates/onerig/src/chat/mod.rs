@@ -6,6 +6,7 @@ pub mod format;
 mod lead_mode;
 mod memory_cmd;
 pub mod models;
+pub(super) mod palette;
 pub mod picker;
 pub(crate) mod project_cmd;
 mod remote;
@@ -692,6 +693,7 @@ impl Tab {
             | CommandAction::Diff(_)
             | CommandAction::Export(_)
             | CommandAction::Scroll { .. }
+            | CommandAction::Palette
             | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }

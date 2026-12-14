@@ -27,6 +27,11 @@ const COPY_DEFAULT_LINES: usize = 30;
 /// turn runs.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Every command, for Ctrl-K's palette.
+pub fn slash_commands() -> &'static [SlashCommand] {
+    &SLASH_COMMANDS
+}
+
 /// The spinner glyph of one frame.
 pub fn spinner_frame(spin: u8) -> &'static str {
     SPINNER[usize::from(spin) % SPINNER.len()]
@@ -287,6 +292,8 @@ pub enum CommandAction {
         text: String,
         lines: usize,
     },
+    /// Ctrl-K: open the command palette.
+    Palette,
     /// `/export [<path>]`: write this conversation as Markdown.
     Export(Option<String>),
     Title(Option<String>),
@@ -795,6 +802,12 @@ impl Chat {
         }
     }
 
+    /// Puts a command in the input line, with its space when it takes an
+    /// argument: what the `/` popup's Tab and Ctrl-K's Enter both do.
+    pub fn fill_command(&mut self, cmd: &SlashCommand) {
+        self.fill_slash_command(cmd);
+    }
+
     fn fill_slash_command(&mut self, cmd: &SlashCommand) {
         self.input = if cmd.takes_arg {
             format!("{} ", cmd.name)
@@ -889,6 +902,8 @@ impl Chat {
             KeyCode::Char('p') => Some(CommandAction::PrevTab),
             KeyCode::Char('c') => Some(CommandAction::StopMain),
             KeyCode::Char('d') if self.input.is_empty() => Some(CommandAction::Quit),
+            // Ctrl-K looks a command up; Ctrl-P stays the previous tab.
+            KeyCode::Char('k') => Some(CommandAction::Palette),
             // Ctrl-Home and Ctrl-End jump the conversation; plain Home and End
             // stay with the input's own line.
             KeyCode::Home => {

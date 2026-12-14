@@ -340,6 +340,10 @@ Inside interactive chat:
   without dragging the mouse over it.
 - `/lanes` prints every lane whole: its name, harness, model and state, then
   the three role chains. The panel has no room for that and ends in `…`.
+- `Ctrl+K` opens the command palette: every command with its usage and
+  description, searched by either, arrows to choose, Enter to run the
+  highlighted one — it lands in the input line, or runs at once when it takes
+  no argument — and Esc to close. `Ctrl+P` stays the previous tab.
 - `/scroll [<n>|all]` leaves the alternate screen just long enough to print the
   conversation into the terminal's own buffer, so its search (`Cmd+F`), tmux
   copy mode and any other native tool can reach it; onerig comes back at once

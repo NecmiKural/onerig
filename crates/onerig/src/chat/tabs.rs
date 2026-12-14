@@ -14,9 +14,10 @@ use onerig_core::session::{SessionDir, TranscriptEntry};
 use onerig_core::store::LockError;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::crossterm::event::{Event, KeyEvent};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use super::models::{FETCHED_PROVIDERS, Fetched, ModelEfforts, ModelLists};
+use super::palette::{Palette, PaletteAction};
 use super::remote::{RemoteControl, updating_line};
 use super::render::{TabLabel, TabTarget, View, tab_bar};
 use super::sessions::{SessionPick, SessionPicker, list_sessions};
@@ -127,6 +128,8 @@ pub(super) struct Screen {
     /// The line an update's restart handed to this screen.
     pub(super) update_result: Option<String>,
     pub(super) sessions: Option<SessionPicker>,
+    /// Ctrl-K's command palette, over the active tab.
+    pub(super) palette: Option<Palette>,
     /// The folder `/sessions` listed, so a pick opens there.
     sessions_folder: Option<Folder>,
     pub(super) remote: Option<RemoteControl>,
@@ -166,6 +169,7 @@ impl Screen {
             update_note: None,
             update_result: None,
             sessions: None,
+            palette: None,
             sessions_folder: None,
             remote: None,
             remote_target: active,
@@ -411,12 +415,17 @@ impl Screen {
 
     /// The session list and the `/model` picker take all clicks and the wheel.
     fn modal_open(&self) -> bool {
-        self.sessions.is_some() || self.tabs[self.active].chat.picker.is_some()
+        self.sessions.is_some()
+            || self.palette.is_some()
+            || self.tabs[self.active].chat.picker.is_some()
     }
 
     /// Keys reach the session list while it is open and the active tab
     /// otherwise; the screen answers the tab commands and the update check.
     fn on_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
+        if self.palette.is_some() {
+            return self.on_palette_key(key);
+        }
         if self.sessions.is_some() {
             return Ok(self.on_session_key(key));
         }
@@ -426,6 +435,31 @@ impl Screen {
             tab.chat.handle_key(key, &tab.config)
         };
         self.handle_action(action)
+    }
+
+    /// Ctrl-K's keys: type to search, Enter runs the highlighted command by
+    /// putting it in the input line (a command with no argument runs at once),
+    /// Esc closes. The palette takes no key the tab would otherwise use.
+    fn on_palette_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
+        let step = self.palette.as_mut().map(|palette| palette.handle_key(key));
+        match step {
+            Some(PaletteAction::Run(command)) => {
+                self.palette = None;
+                let tab = &mut self.tabs[self.active];
+                tab.chat.fill_command(command);
+                if command.takes_arg {
+                    return Ok(false);
+                }
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                let action = tab.chat.handle_key(enter, &tab.config);
+                self.handle_action(action)
+            }
+            Some(PaletteAction::Close) => {
+                self.palette = None;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn on_session_key(&mut self, key: KeyEvent) -> bool {
@@ -473,6 +507,10 @@ impl Screen {
         match action {
             CommandAction::OpenModelPicker => {
                 self.open_model_picker_on(index);
+                Ok(false)
+            }
+            CommandAction::Palette => {
+                self.palette = Some(Palette::new());
                 Ok(false)
             }
             CommandAction::Update => Ok(self.update_from_screen(index)),
@@ -1374,10 +1412,14 @@ impl Screen {
             })
             .collect();
         let bar = tab_bar(&labels, self.active, width);
+        let modal = match &self.palette {
+            Some(palette) => Some(palette.view()),
+            None => self.sessions.as_ref().map(SessionPicker::view),
+        };
         let view = View {
             chat: &self.tabs[self.active].chat,
             bar: bar.line,
-            modal: self.sessions.as_ref().map(SessionPicker::view),
+            modal,
             remote: self.remote_badge(),
         };
         (view, bar.targets)
@@ -2174,6 +2216,44 @@ mod tests {
             rows.iter().any(|row| row.contains("onerig  v")),
             "the banner, the first row, is on screen: {rows:?}"
         );
+    }
+
+    #[test]
+    fn ctrl_k_opens_the_palette_searches_and_runs_a_command() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen
+            .apply_frame(&mut terminal, Some(Event::Key(ctrl('k'))))
+            .unwrap();
+        assert!(screen.palette.is_some(), "Ctrl-K opens the palette");
+        let drawn = screen_rows(terminal.backend().buffer()).join("\n");
+        assert!(drawn.contains("Commands"), "{drawn}");
+
+        for ch in "lanes".chars() {
+            screen
+                .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Char(ch)))))
+                .unwrap();
+        }
+        let drawn = screen_rows(terminal.backend().buffer()).join("\n");
+        assert!(drawn.contains("/lanes"), "{drawn}");
+
+        // A command with no argument runs as soon as it is chosen.
+        screen
+            .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Enter))))
+            .unwrap();
+        assert!(screen.palette.is_none(), "the palette closes behind it");
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("lanes"), "{lines}");
+
+        // Esc closes it without running anything.
+        screen
+            .apply_frame(&mut terminal, Some(Event::Key(ctrl('k'))))
+            .unwrap();
+        screen
+            .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Esc))))
+            .unwrap();
+        assert!(screen.palette.is_none());
     }
 
     #[test]

@@ -61,6 +61,20 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- Ctrl-K's command palette (the fourth candidate of the same note,
+  2026-12-14). One overlay over the whole command table
+  (`palette::Palette`): the query is matched against each usage *and* its
+  description, the arrows choose, Enter runs the highlighted command, Esc
+  closes, and typing or backspace widens the search again. Enter puts the
+  command in the input line as the `/` popup's Tab does, but a command that
+  takes no argument runs at once through the chat's own key path, so the
+  palette adds no second parser. `Ctrl+K` was free; `Ctrl+P` stays the
+  previous tab. While it is open it is the screen's only modal, so no key
+  reaches the tab. Tests: the whole table listed and narrowed by a
+  description, a query that matches nothing, Enter running the highlighted
+  row, the arrows stopping at both ends, Esc, and a screen test through
+  Ctrl-K → "lanes" → Enter running `/lanes`.
+
 - `/scroll [<n>|all]` (the third candidate of the same note, 2026-12-14: the
   terminal's own search cannot see an alternate screen). The command takes the
   lines `/copy` takes — the same `last_lines` selection, 30 by default — and
