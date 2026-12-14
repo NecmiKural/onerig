@@ -259,18 +259,19 @@ impl Screen {
     pub(super) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) {
         self.sync_busy_clocks();
         let mut targets = Vec::new();
-        let mut max_scroll = 0;
+        let mut bounds = render::ScrollBounds::default();
         let _ = terminal.draw(|frame| {
             let (view, bar_targets) = self.view(frame.area().width);
             targets = bar_targets;
-            max_scroll = render::render(&view, frame);
+            bounds = render::render(&view, frame);
         });
         self.targets = targets;
         // The conversation's own height is only known once it is drawn, and
         // the scroll it allows has to follow it, not its line count.
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.chat.max_scroll = max_scroll;
-            tab.chat.scroll_from_bottom = tab.chat.scroll_from_bottom.min(max_scroll);
+            tab.chat.max_scroll = bounds.max;
+            tab.chat.page_rows = bounds.page;
+            tab.chat.scroll_from_bottom = tab.chat.scroll_from_bottom.min(bounds.max);
         }
     }
 

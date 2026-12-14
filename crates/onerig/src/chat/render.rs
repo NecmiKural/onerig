@@ -261,9 +261,16 @@ fn narrow_bar(width: usize) -> TabBar {
     }
 }
 
-/// Draws one frame and returns how far the conversation can be scrolled from
-/// its bottom before its first row shows.
-pub fn render(view: &View, frame: &mut Frame) -> usize {
+/// How far the conversation scrolls: the rows between its first row and the
+/// bottom, and the rows a page key moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrollBounds {
+    pub max: usize,
+    pub page: usize,
+}
+
+/// Draws one frame and returns the conversation's scroll limits.
+pub fn render(view: &View, frame: &mut Frame) -> ScrollBounds {
     let chat = view.chat;
     let full = frame.area();
     let [bar, title, body, input, footer] = Layout::vertical([
@@ -277,12 +284,12 @@ pub fn render(view: &View, frame: &mut Frame) -> usize {
 
     frame.render_widget(Paragraph::new(view.bar.clone()), bar);
     render_title(view, frame, title);
-    let max_scroll = if body.width >= MIN_PANEL_COLS && body.height >= 8 {
+    let bounds = if body.width >= MIN_PANEL_COLS && body.height >= 8 {
         let [left, right] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(PANEL_WIDTH)]).areas(body);
-        let max_scroll = render_conversation(chat, frame, left);
+        let bounds = render_conversation(chat, frame, left);
         render_panel(chat, frame, right);
-        max_scroll
+        bounds
     } else {
         render_conversation(chat, frame, body)
     };
@@ -296,7 +303,7 @@ pub fn render(view: &View, frame: &mut Frame) -> usize {
     } else {
         render_slash_popup(chat, frame, input, full);
     }
-    max_scroll
+    bounds
 }
 
 fn render_title(view: &View, frame: &mut Frame, area: Rect) {
@@ -361,9 +368,9 @@ fn status_spans(view: &View) -> Vec<Span<'static>> {
     spans
 }
 
-/// Draws the conversation and returns how much of its top the owner can
-/// reach by scrolling.
-fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> usize {
+/// Draws the conversation and returns how far it scrolls: its first row, and
+/// one page, which is the rows a screen shows less the note's own row.
+fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> ScrollBounds {
     let area = Rect {
         x: area.x.saturating_add(1),
         // One column of margin on the left, one before the panel.
@@ -405,7 +412,10 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> usize {
             note,
         );
     }
-    top
+    ScrollBounds {
+        max: top,
+        page: reach.max(1),
+    }
 }
 
 fn visible_rows(
@@ -1514,14 +1524,15 @@ mod tests {
         chat.push_lines((0..40).map(|i| format!("onerig  line {i} {}", "x".repeat(150))));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        let mut max_scroll = 0;
+        let mut bounds = ScrollBounds::default();
         terminal
-            .draw(|frame| max_scroll = render(&view(&chat), frame))
+            .draw(|frame| bounds = render(&view(&chat), frame))
             .unwrap();
         assert!(
-            max_scroll > chat.lines.len(),
+            bounds.max > chat.lines.len(),
             "wrapped rows outrun the lines"
         );
+        let max_scroll = bounds.max;
         chat.max_scroll = max_scroll;
 
         chat.scroll_by(10_000, true);
@@ -2267,6 +2278,70 @@ mod tests {
         assert_eq!(busy_time(Duration::from_secs(59)), "59s");
         assert_eq!(busy_time(Duration::from_secs(61)), "1m 01s");
         assert_eq!(busy_time(Duration::from_secs(3_600)), "60m 00s");
+    }
+
+    #[test]
+    fn a_page_key_crosses_a_long_chat_in_screens_not_in_eight_rows() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..400).map(|i| format!("onerig  line {i}")));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut bounds = ScrollBounds::default();
+        terminal
+            .draw(|frame| bounds = render(&view(&chat), frame))
+            .unwrap();
+        chat.max_scroll = bounds.max;
+        chat.page_rows = bounds.page;
+
+        // One page is the rows the body shows (24 of the 30, less the note).
+        assert_eq!(chat.page_rows, 23, "the page follows the body");
+        assert!(chat.max_scroll > chat.page_rows * 10, "a long chat");
+
+        let mut pages = 0;
+        while chat.scroll_from_bottom < chat.max_scroll && pages < 100 {
+            chat.scroll_page(true);
+            terminal
+                .draw(|frame| bounds = render(&view(&chat), frame))
+                .unwrap();
+            chat.max_scroll = bounds.max;
+            chat.page_rows = bounds.page;
+            chat.scroll_from_bottom = chat.scroll_from_bottom.min(bounds.max);
+            pages += 1;
+        }
+        assert_eq!(pages, 17, "17 screens to the first row, not 48 keys");
+
+        // The first row, the banner, is what the owner sees at the top.
+        assert!(
+            screen_text(&chat, 100, 30).contains("█ ███████"),
+            "the top of the chat is reachable"
+        );
+    }
+
+    #[test]
+    fn the_top_and_bottom_keys_jump_the_conversation() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..400).map(|i| format!("onerig  line {i}")));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut bounds = ScrollBounds::default();
+        terminal
+            .draw(|frame| bounds = render(&view(&chat), frame))
+            .unwrap();
+        chat.max_scroll = bounds.max;
+        chat.page_rows = bounds.page;
+
+        chat.scroll_by(40, true);
+        chat.scroll_to_top();
+        terminal
+            .draw(|frame| bounds = render(&view(&chat), frame))
+            .unwrap();
+        chat.scroll_from_bottom = chat.scroll_from_bottom.min(bounds.max);
+        assert_eq!(chat.scroll_from_bottom, chat.max_scroll);
+        assert!(screen_text(&chat, 100, 30).contains("█ ███████"));
+
+        chat.scroll_to_bottom();
+        assert_eq!(chat.scroll_from_bottom, 0);
+        assert!(screen_text(&chat, 100, 30).contains("line 399"));
     }
 
     #[test]

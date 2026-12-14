@@ -166,7 +166,9 @@ for is done.", and the owner's text as the run's goal.
 | `/stop`, Ctrl-C | Sets the action's `stop` flag. A planner turn ends; a run pauses `interrupted`. |
 | `/quit`, Ctrl-D | Stop the action, wait for its worker thread (the driver kills the harness's process group), restore the terminal, exit 0. |
 | Up / Down | Previous / next own message into the input line. |
-| PgUp / PgDn | Scroll the conversation; it follows new lines again at the bottom. |
+| PgUp / PgDn | Scroll the conversation one screen at a time (the body's own rows, 23 on a 30-row terminal, since 2026-12-14: eight rows made a long chat feel stuck); it follows new lines again at the bottom. |
+| Ctrl-Home / Ctrl-End | Jump to the conversation's first row / back to the newest line (2026-12-14). Plain Home and End stay with the input's own line. |
+| Wheel | Three rows per notch. |
 
 ### 6.5 While an action works
 

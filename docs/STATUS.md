@@ -61,6 +61,17 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- The conversation scrolls a screen at a time (owner's report, 2026-12-14:
+  "the chat only goes so far"). The keys moved eight rows per press, so a
+  long transcript needed dozens of presses and read as a scroll that stops.
+  `render` now returns the draw's `ScrollBounds` (the top and one page) and
+  the screen keeps both on the active tab: PgUp/PgDn move a page, which is
+  the body's own rows (23 on a 30-row terminal), and Ctrl-Home/Ctrl-End jump
+  to the first row and back to the newest line while plain Home/End keep
+  their job in the input line. The wheel is unchanged at three rows.
+  Tests: a 400-line chat reaches its banner in 17 pages, the jump keys land
+  on the first row and on the last line, and Home/End still move the caret.
+
 - The web page's phone view shows the same working signal (owner's ask,
   2026-12-14, right after the terminal's). A working tab's activity line is
   `⠋ Executing · 12s` — the terminal's spinner frames, the phase, and the

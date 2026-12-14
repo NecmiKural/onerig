@@ -261,6 +261,10 @@ pub struct Chat {
     /// wrapped rows less the rows on screen, set by each draw, so a message
     /// that wraps does not cut the owner's scroll short at the line count.
     pub max_scroll: usize,
+    /// How many rows one page key moves: the rows a screen shows, set by each
+    /// draw, so a long chat is crossed in pages rather than eight rows at a
+    /// time.
+    pub page_rows: usize,
     pub input: String,
     pub cursor: usize,
     pub history: Vec<String>,
@@ -299,6 +303,7 @@ impl Chat {
             lines: Vec::new(),
             scroll_from_bottom: 0,
             max_scroll: 0,
+            page_rows: 0,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
@@ -453,6 +458,26 @@ impl Chat {
         } else {
             self.scroll_from_bottom.saturating_sub(rows)
         };
+    }
+
+    /// Moves one page, the rows the conversation showed last draw.
+    pub fn scroll_page(&mut self, up: bool) {
+        self.scroll_by(self.page_rows.max(1), up);
+    }
+
+    /// Jumps to the conversation's first row: the last draw's top, or the line
+    /// count for a chat that has not been drawn yet.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_from_bottom = if self.max_scroll > 0 {
+            self.max_scroll
+        } else {
+            self.lines.len()
+        };
+    }
+
+    /// Jumps back to the newest line.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_from_bottom = 0;
     }
 
     pub fn push_system(&mut self, text: &str) {
@@ -763,11 +788,11 @@ impl Chat {
         }
         match key.code {
             KeyCode::PageUp => {
-                self.scroll_by(8, true);
+                self.scroll_page(true);
                 Some(CommandAction::None)
             }
             KeyCode::PageDown => {
-                self.scroll_by(8, false);
+                self.scroll_page(false);
                 Some(CommandAction::None)
             }
             KeyCode::Up => {
@@ -783,7 +808,7 @@ impl Chat {
     }
 
     /// The chat's control keys; `None` without the modifier or for other keys.
-    fn control_key(&self, key: KeyEvent) -> Option<CommandAction> {
+    fn control_key(&mut self, key: KeyEvent) -> Option<CommandAction> {
         if !key.modifiers.contains(KeyModifiers::CONTROL) {
             return None;
         }
@@ -793,6 +818,16 @@ impl Chat {
             KeyCode::Char('p') => Some(CommandAction::PrevTab),
             KeyCode::Char('c') => Some(CommandAction::StopMain),
             KeyCode::Char('d') if self.input.is_empty() => Some(CommandAction::Quit),
+            // Ctrl-Home and Ctrl-End jump the conversation; plain Home and End
+            // stay with the input's own line.
+            KeyCode::Home => {
+                self.scroll_to_top();
+                Some(CommandAction::None)
+            }
+            KeyCode::End => {
+                self.scroll_to_bottom();
+                Some(CommandAction::None)
+            }
             _ => None,
         }
     }
@@ -1959,6 +1994,40 @@ mod tests {
         // yet can still be scrolled; a draw raises this to the wrapped rows.
         chat.scroll_by(1000, true);
         assert_eq!(chat.scroll_from_bottom, chat.lines.len());
+    }
+
+    #[test]
+    fn a_page_moves_a_screen_and_the_home_and_end_keys_jump() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..300).map(|i| format!("line {i}")));
+        chat.max_scroll = 280;
+        chat.page_rows = 23;
+
+        let press = |chat: &mut Chat, code: KeyCode, modifiers| {
+            chat.handle_key(KeyEvent::new(code, modifiers), &cfg);
+        };
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+
+        press(&mut chat, KeyCode::PageUp, none);
+        assert_eq!(chat.scroll_from_bottom, 23, "a page is the body's rows");
+        press(&mut chat, KeyCode::PageDown, none);
+        assert_eq!(chat.scroll_from_bottom, 0);
+
+        // Ctrl-Home and Ctrl-End jump; plain Home and End stay with the input.
+        press(&mut chat, KeyCode::Home, ctrl);
+        assert_eq!(chat.scroll_from_bottom, 280, "the first row");
+        press(&mut chat, KeyCode::End, ctrl);
+        assert_eq!(chat.scroll_from_bottom, 0, "the newest line");
+
+        chat.input = "abc".into();
+        chat.cursor = 3;
+        press(&mut chat, KeyCode::Home, none);
+        assert_eq!(chat.cursor, 0, "Home still moves the input's cursor");
+        press(&mut chat, KeyCode::End, none);
+        assert_eq!(chat.cursor, 3);
+        assert_eq!(chat.scroll_from_bottom, 0, "and never scrolls the chat");
     }
 
     #[test]
