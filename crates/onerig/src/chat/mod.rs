@@ -1445,13 +1445,18 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 pub fn new_session_id(pid: u32) -> String {
-    // `run_id` is unique only within its millisecond: a counter in the pid's
-    // place keeps two tabs asked for in the same millisecond apart (a `/new`
-    // right after a project tab, two topics at once).
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let step = NEXT.fetch_add(1, Ordering::Relaxed);
-    onerig_core::store::run_id(now_ms(), pid.wrapping_add(step.wrapping_mul(0x9E37_79B9)))
+    session_id_at(now_ms(), pid, step)
+}
+
+/// The session id of one millisecond, pid and step. `store::run_id` is unique
+/// only within its millisecond, and its 16-bit suffix collides by birthday
+/// over a day; the step keeps a `/new` right after a project tab apart, and
+/// `create_session_in` retries when a folder is taken anyway.
+pub fn session_id_at(now: u64, pid: u32, step: u32) -> String {
+    onerig_core::store::run_id(now, pid.wrapping_add(step.wrapping_mul(0x9E37_79B9)))
 }
 
 pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {

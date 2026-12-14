@@ -25,8 +25,12 @@ commit as the work it describes, so any agent can pick up from here.
   the same id and `SessionDir::create` refused the second. `new_session_id`
   now mixes a per-process counter into the pid's place, and `open_tab_in`
   retries the next id when a session folder is taken anyway (another onerig, a
-  reused id). Tests: 500 ids asked for back to back are all distinct, and
-  `create_session_in` passes a taken id over for the next one.
+  reused id). Tests: 500 ids for one millisecond (a fixed clock, `session_id_at`)
+  are all distinct — a first version of this test asked for 500 ids with the
+  real clock and failed on Windows CI with 498: the id's suffix is only 16
+  bits, so ids collide by birthday across milliseconds, which is exactly why
+  `create_session_in` retries — and `create_session_in` passes a taken id over
+  for the next one.
 
 - CI, auto-merge and releases (owner's ask, 2026-12-15; README's "CI,
   auto-merge and releases"): `.github/workflows/automerge.yml` merges a pull

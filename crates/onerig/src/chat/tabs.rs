@@ -1596,12 +1596,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn session_ids_asked_for_in_one_millisecond_do_not_repeat() {
+    fn session_ids_asked_for_in_one_millisecond_stay_apart() {
         let ids: std::collections::BTreeSet<String> = (0..500)
-            .map(|_| new_session_id(std::process::id()))
+            .map(|step| crate::chat::session_id_at(1_797_225_000_123, std::process::id(), step))
             .collect();
 
-        assert_eq!(ids.len(), 500, "every id is its own");
+        assert_eq!(
+            ids.len(),
+            500,
+            "every step in one millisecond is its own id"
+        );
     }
 
     #[test]
