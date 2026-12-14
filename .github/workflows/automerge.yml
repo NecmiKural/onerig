@@ -1,8 +1,13 @@
 name: automerge
 # When the `test` workflow finishes green on a pull request from this
-# repository, merge it (squash) and delete its branch. A fork's pull request is
-# left for a person: its code would run with this repository's secrets that a
-# later workflow could reach.
+# repository, merge it (squash), delete its branch, and ask for a release. A
+# fork's pull request is left for a person: its code would run with this
+# repository's secrets that a later workflow could reach.
+#
+# The merge uses the workflow token, and a push made with that token starts
+# no workflows — so the release is dispatched here instead of waiting for a
+# `test` run on main that would never come. The pull request's own test run
+# was green, which is what `release` would have waited for.
 on:
   workflow_run:
     workflows: [test]
@@ -10,6 +15,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 jobs:
   merge:
     if: >-
@@ -33,3 +39,4 @@ jobs:
             exit 0
           fi
           gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main

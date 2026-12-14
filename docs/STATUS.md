@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## In 0.2.20 (released 2026-12-15)
 
+- Auto-merge ran for real on PR #43 (branch `docs/status-0.2.20`): `test`
+  green on the pull request -> squash merge -> branch deleted -> main commit
+  `a0923cd`. But that merge was made with the workflow token, and **a push
+  made with the workflow token starts no workflows**, so no `test` ran on main
+  and no `release` followed. `automerge.yml` now asks for the release itself
+  (`gh workflow run release.yml --ref main`, `actions: write`) — the pull
+  request's test run was the green check `release` would have waited for.
+
 - The release workflow released on its own for the first time (run
   49400466039, on 0db5cdf): `test` green on `main` -> bump 0.2.19 -> 0.2.20 ->
   `cargo check --workspace` -> `chore: release 0.2.20` -> `cargo publish

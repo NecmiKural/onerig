@@ -623,8 +623,9 @@ Three workflows in `.github/workflows/`:
   `cargo test --workspace` on Linux, macOS and Windows for every push to `main`
   and every pull request.
 - `automerge.yml` merges a pull request from this repository (squash, branch
-  deleted) as soon as `test` finishes green on it. A pull request from a fork is
-  left for a person.
+  deleted) as soon as `test` finishes green on it, then dispatches the release:
+  a merge made with the workflow token starts no workflows of its own. A pull
+  request from a fork is left for a person.
 - `release.yml` runs after `test` finishes green on `main`: it bumps the patch
   version in `Cargo.toml` and the two `onerig-core` dependency pins, commits
   `chore: release X.Y.Z`, pushes, and runs `cargo publish --workspace`. A
