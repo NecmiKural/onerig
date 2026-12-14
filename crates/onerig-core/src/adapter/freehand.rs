@@ -136,8 +136,7 @@ fn usage_of(result: &Value) -> Option<Usage> {
 fn result_of(output: &Output) -> Option<Value> {
     json_lines(&output.stdout)
         .into_iter()
-        .filter(|value| value["type"].as_str() == Some("result"))
-        .next_back()
+        .rfind(|value| value["type"].as_str() == Some("result"))
 }
 
 impl Adapter for Freehand {

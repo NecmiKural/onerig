@@ -16,6 +16,11 @@ reviewer asked to point at names rather than line numbers, `/corrections`, an
 export that says which lanes and which version wrote it, the onboarding recipe,
 and a chat that can be scrolled to the top and typed into past one row:
 
+- CI was red on every OS from the release commit on: the newer stable clippy
+  (1.100) rejects `filter(..).next_back()` on a double-ended iterator, and
+  the Freehand adapter's `result_of` used it to find the last `result` line.
+  It now calls `rfind`, which returns the same line; no behaviour changes,
+  and the existing Freehand tests cover it.
 - The kibitzer could never run (found by the 2026-12-14 live check of step 58:
   the transcript said `kibitzer kb skipped: the kibitzer's call failed` with a
   3 ms, zero-token job). Its lane is named by `[run] kibitzer` and sits in no
