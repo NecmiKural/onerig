@@ -5,6 +5,19 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Read PAL/Zen and OmO for ideas (owner's ask, 2026-12-14) and left the
+  notes in `docs/designs/inspirations/pal-zen-and-omo.md`: what the three
+  shapes are, a table of what onerig already ships (reviewer chain,
+  `second_opinion`, `delegate`, resume and hand-over, memory, role chains,
+  profiles), five ideas that are not already here — a Kibitzer that checks
+  the lessons against the task before a worker starts, a stance for
+  `second_opinion` (Zen's `consensus`), intent model profiles resolved down
+  a chain with the skipped rungs named, a role-carrying read-only `consult`
+  like PAL's `clink`, and per-lane context-window awareness (step 31c) —
+  and four shapes to refuse (a Python MCP server in the middle, `--yolo`
+  sub-CLI presets, keyword triggers, an external CLI editing inside the
+  lead's session). Nothing is built from it yet; the order is the owner's.
+
 - Scrolling reaches the top of a long chat (owner's ask, 2026-12-14: the
   conversation "only goes so far"). The scroll was capped at the transcript's
   line count, not at what it draws, so every message that wrapped into two or
