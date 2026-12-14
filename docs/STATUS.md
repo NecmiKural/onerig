@@ -17,6 +17,39 @@ commit as the work it describes, so any agent can pick up from here.
   Claude Code replays `LEAD_ROLE` on resume, so the per-message rule lives in
   the prompt. Tests pin both lines and every tool name in `LEAD_ROLE`.
 
+- Shift+Enter starts a new line in the chat input (owner's ask, 2026-12-15):
+  `handle_key` turns Enter with SHIFT (or CONTROL) into a `\n` at the caret,
+  and Ctrl+J does the same for terminals that cannot tell Shift+Enter from
+  Enter; the `/` popup no longer completes a command on a modified Enter.
+  `input_wrapped` splits at `\n` and hard-wraps each line, and `input_caret`
+  gives the caret's row and column in those rows (the old `cursor / width`
+  put it on the wrong row after a break). `TerminalGuard` pushes the kitty
+  keyboard protocol's `DISAMBIGUATE_ESCAPE_CODES` flag on enter and resume and
+  pops it on suspend, drop and the panic hook, so a terminal that speaks it
+  sends CSI-u for Shift+Enter; the legacy Windows console API refuses the
+  sequence and the error is ignored. Tests: Shift+Enter then Enter sends one
+  message with the newline in it, Ctrl+J and Ctrl+Enter are newlines too, a
+  modified Enter inside the `/` popup starts a line instead of running a
+  command, and the wrapped rows and caret after a newline (also before a full
+  row).
+
+- `/resume` in the TUI takes a session's name or its short code (owner's ask,
+  2026-12-15). The session list now labels a session `2026-12-15 10:12  #ab12
+  title` (`sessions::code_of`: the four hex characters after the id's last
+  dash), and `resolve_session_target` — the resolver the phone already used —
+  also takes the code with or without `#`, in either case, and a piece of the
+  id (a date, or a date and time: `20261201`, `20261201-1012`), after an exact
+  id and before a title piece; two sessions sharing a code come back ambiguous
+  rather than guessed. The TUI's `resume_session` resolves instead of handing
+  the raw argument to `open_session`: one match opens it in the active tab's
+  folder, several say how many with their labels and open the list, none says
+  `no session matches "…"; /sessions lists them`. The slash command and the
+  phone's usage now read `/resume [<id|code|title>]`. Tests: the resolver on a
+  code, a code in either case, a shared code as ambiguous, a date and time,
+  a date; and a screen test where `/resume #cd34` opens the coded session,
+  `/resume billing` opens by title piece, `/resume nope` says so, and
+  `/resume #ab12` switches to the tab already open instead of opening a second.
+
 ## In 0.2.21 (released 2026-12-15)
 
 - The release workflow released 0.2.21 on its own again (run 49404425953 on

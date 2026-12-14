@@ -621,7 +621,7 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
     },
     PhoneCommand {
         name: "resume",
-        usage: "/resume [<id|title>]",
+        usage: "/resume [<id|code|title>]",
         description: "open an earlier session by id or title",
     },
     PhoneCommand {
@@ -2261,7 +2261,10 @@ mod tests {
             PHONE_COMMANDS[status + 1].description,
             "open a new tab, optionally with a title"
         );
-        assert_eq!(PHONE_COMMANDS[status + 2].usage, "/resume [<id|title>]");
+        assert_eq!(
+            PHONE_COMMANDS[status + 2].usage,
+            "/resume [<id|code|title>]"
+        );
         assert_eq!(
             PHONE_COMMANDS[status + 2].description,
             "open an earlier session by id or title"

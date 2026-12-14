@@ -20,7 +20,9 @@ use super::models::{FETCHED_PROVIDERS, Fetched, ModelEfforts, ModelLists};
 use super::palette::{Palette, PaletteAction};
 use super::remote::{RemoteControl, updating_line};
 use super::render::{TabLabel, TabTarget, View, tab_bar};
-use super::sessions::{SessionPick, SessionPicker, list_sessions};
+use super::sessions::{
+    SessionPick, SessionPicker, SessionResolve, label, list_sessions, resolve_session_target,
+};
 use super::state::CommandAction;
 use super::terminal::TerminalGuard;
 use super::{
@@ -747,16 +749,36 @@ impl Screen {
             CommandAction::SwitchTab(number) => self.switch_tab(*number),
             CommandAction::OpenSessions => self.open_sessions(),
             CommandAction::Resume(None) => self.open_sessions(),
-            CommandAction::Resume(Some(id)) => self.resume_session(id),
+            CommandAction::Resume(Some(query)) => self.resume_session(query),
             _ => {}
         }
     }
 
-    /// `/resume <id>`: reopen that session in its tab, or say why it cannot.
-    fn resume_session(&mut self, id: &str) {
-        match self.open_session(id) {
-            Ok(index) => self.active = index,
-            Err(err) => self.say(&err),
+    /// `/resume <query>`: reopen the session the query names — an id, a piece
+    /// of one, its short code from the list, or its title — or say why it
+    /// cannot: no match, or more than one (the list opens to choose).
+    fn resume_session(&mut self, query: &str) {
+        let folder = self.tabs[self.active].folder();
+        let open = self.open_tabs_as_entries(&folder.repo);
+        match resolve_session_target(&folder.repo, &open, query) {
+            SessionResolve::Exact(id) => match self.open_session_in(folder, &id) {
+                Ok(index) => self.active = index,
+                Err(err) => self.say(&err),
+            },
+            SessionResolve::Ambiguous(matches) => {
+                let names: Vec<String> = matches.iter().map(label).collect();
+                self.say(&format!(
+                    "{} sessions match \"{query}\": {}",
+                    matches.len(),
+                    names.join(" · ")
+                ));
+                self.open_sessions();
+            }
+            SessionResolve::NotFound => {
+                self.say(&format!(
+                    "no session matches \"{query}\"; /sessions lists them"
+                ));
+            }
         }
     }
 
@@ -2030,6 +2052,55 @@ mod tests {
         let reopened = SessionDir::open(&repo, "s2").unwrap();
         let relocked = relock(&reopened);
         assert!(relocked.is_ok(), "{:?}", relocked.err());
+    }
+
+    #[test]
+    fn resume_takes_a_sessions_code_or_title_and_says_when_none_matches() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["20261215-101500-ab12"]));
+        session_with(
+            &case.base.main_repo,
+            "20261215-110000-cd34",
+            "Fix the login bug",
+        );
+        session_with(
+            &case.base.main_repo,
+            "20261215-120000-ef56",
+            "Billing totals",
+        );
+        let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
+        let mut line = |screen: &mut Screen, text: &str| {
+            for ch in text.chars() {
+                screen
+                    .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Char(ch)))))
+                    .unwrap();
+            }
+            screen
+                .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::Enter))))
+                .unwrap();
+        };
+
+        line(&mut screen, "/resume #cd34");
+        assert_eq!(screen.tabs.len(), 2, "the session the code names opened");
+        assert_eq!(screen.active, 1);
+        assert_eq!(screen.tabs[1].session_id(), "20261215-110000-cd34");
+
+        line(&mut screen, "/resume billing");
+        assert_eq!(screen.tabs.len(), 3, "a title piece opens its session too");
+        assert_eq!(screen.tabs[2].session_id(), "20261215-120000-ef56");
+
+        line(&mut screen, "/resume nope");
+        assert_eq!(
+            screen.tabs.len(),
+            3,
+            "nothing opened for a name matching none"
+        );
+        let said = screen.tabs[2].chat.lines.last().unwrap();
+        assert!(said.contains("no session matches \"nope\""), "{said}");
+
+        line(&mut screen, "/resume #ab12");
+        assert_eq!(screen.active, 0, "the session already open is switched to");
+        assert_eq!(screen.tabs.len(), 3, "and no second tab is opened for it");
     }
 
     #[test]
