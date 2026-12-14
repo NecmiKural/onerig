@@ -13,4 +13,24 @@ Start here:
 2. `docs/designs/chat/design_draft.md`: the design being built now.
 3. `docs/designs/design_draft.md`: the shipped design.
 
+Where a change lives:
+
+- `crates/onerig-core/src/adapter/`: one file per harness — its command line
+  and its output parsing. A new harness also touches `config.rs`
+  (`HarnessKind` and the keys each lane may set), `catalog.rs`, `lanes.rs`,
+  `raw.rs` and `chat/picker.rs`.
+- `crates/onerig-core/src/run.rs` with `run/`: the machine that walks a plan —
+  `execute.rs` (one attempt), `review.rs` (a verdict), `check.rs` (the gate
+  command).
+- `crates/onerig-core/src/`: `prompt.rs` (the text a job receives),
+  `store.rs` (the run's log and state), `plan.rs` (the plan format),
+  `worktree.rs` (git in the worktree), `config.rs` (the whole configuration),
+  `policy.rs` (quota and lane choice), `memory.rs`, `rewind.rs`, `lead/`.
+- `crates/onerig/src/chat/`: the screen — `state.rs` (commands and keys),
+  `render.rs` (drawing), `format.rs` (log lines), `tabs.rs` (dispatch).
+- `crates/onerig/src/`: `plain.rs`, `tui.rs`, `raw.rs`, `lanes.rs`,
+  `doctor.rs`, `remote/` (the phone and the web page).
+- `docs/designs/<area>/design_draft.md`: the design a step was built from;
+  `docs/designs/inspirations/`: what other projects do.
+
 Update `docs/STATUS.md` in the same commit as the work it describes.

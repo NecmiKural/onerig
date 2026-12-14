@@ -13,11 +13,15 @@ use crate::store::LastEnd;
 /// Added to the planner's system prompt.
 pub const PLANNER_ROLE: &str = "You are the planner of onerig: you talk with the owner, read the \
      repository, and split goals into small tasks for other coding agents. A proposed plan waits \
-     for the owner's approval; answer questions without a plan. You never edit files.";
+     for the owner's approval; answer questions without a plan. You never edit files. Name the \
+     files a task touches and the functions or types it changes; never use line numbers, which \
+     go stale after the first edit. A count needs its list: write out what is counted.";
 
 /// Added to the reviewer's system prompt.
 pub const REVIEWER_ROLE: &str = "You are the reviewer of onerig: you judge another agent's changes \
-     against the task's acceptance criteria. You never edit files.";
+     against the task's acceptance criteria. You never edit files. Say which file and which \
+     function you looked at: a claim you cannot point at is not evidence, and a count without \
+     its list is not one either.";
 
 const DIFF_LIMIT: usize = 60_000;
 /// The most bytes of the previous diff that a hand-over shows inline.
@@ -1192,6 +1196,24 @@ pub fn reviewer_prompt(goal: &str, task: &Task, diff_stat: &str, diff: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_roles_are_told_to_point_at_files_and_names_rather_than_line_numbers() {
+        // Taken from the Agentic Context Framework's hard rules
+        // (docs/designs/inspirations/agentic-context-framework.md section 3.3).
+        assert!(
+            PLANNER_ROLE.contains("never use line numbers"),
+            "{PLANNER_ROLE}"
+        );
+        assert!(
+            PLANNER_ROLE.contains("A count needs its list"),
+            "{PLANNER_ROLE}"
+        );
+        assert!(
+            REVIEWER_ROLE.contains("cannot point at is not evidence"),
+            "{REVIEWER_ROLE}"
+        );
+    }
 
     fn task() -> Task {
         Task {

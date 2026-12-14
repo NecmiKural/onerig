@@ -83,6 +83,29 @@ commit as the work it describes, so any agent can pick up from here.
   capture, and the owner's first live lane. Sixteen tests, none needing the
   harness.
 
+- The planner and the reviewer point at names, not at line numbers (the second
+  idea taken from the Agentic Context Framework, 2026-12-14): `PLANNER_ROLE` now
+  asks for the files a task touches and the functions or types it changes,
+  forbids line numbers because they go stale after the first edit, and requires
+  a count to carry its list; `REVIEWER_ROLE` says which file and which function
+  it looked at, and that a claim it cannot point at, or a count without its
+  list, is not evidence. Both are appended sentences, so the adapters' tests
+  that read only the prefix still hold, and a new test keeps the three
+  sentences from being edited away.
+
+- The onboarding recipe (the first idea taken from the Agentic Context
+  Framework, 2026-12-14; `docs/onboard.md`, pointed at from the README): six
+  tasks that give a repository the context an agent needs — an architecture
+  overview, its verification against the source, `AGENTS.md`, one deep dive per
+  complex area, an audit, and a review by a model that wrote none of it — with a
+  `[profiles.onboard]` (cheap worker, another model reviewing), the one-line
+  goal to paste, an acceptance criterion per task to check the plan against, and
+  the three claim rules a document needs (only what you can point at; a count
+  needs its list; never a line number). No code: the run, the worktree, the
+  reviewer and the resume already exist. With it, the third idea: a locator in
+  `AGENTS.md` saying which crate or folder holds what a change touches, so an
+  agent reads three paths instead of searching for them.
+
 - What onerig could take from the Agentic Context Framework (owner's ask,
   2026-12-14; `docs/designs/inspirations/agentic-context-framework.md`): all 27
   files of `ichbinsoftware/agentic-context-framework` read at `main`, the 60 KB

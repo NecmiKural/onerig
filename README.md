@@ -143,6 +143,14 @@ Before each save onerig keeps the file as it was: `/config history` lists
 the last 20 versions and `/config undo` puts the newest back (run it twice
 to redo).
 
+### Onboarding a repository
+
+Six tasks that give a repository the context an agent needs — an architecture
+overview, a verified `AGENTS.md`, one deep dive per complex area, and a review by
+a model that did not write any of it — as one run, with a cheap worker and
+another model reviewing. `docs/onboard.md` has the profile, the goal to paste
+and the acceptance criteria to check the plan against.
+
 ### Any command line tool as a lane
 
 A tool that reads a prompt on stdin and writes its answer to stdout can be
