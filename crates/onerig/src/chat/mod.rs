@@ -748,6 +748,12 @@ impl Tab {
 
     /// Plain text: a lead turn when lead mode has a lane that can lead, today's
     /// planner turn otherwise (design sections 3.5 and 4).
+    /// True when the tab has nothing running and is not answering an ask, so
+    /// another project's lead may put a planner turn on it.
+    pub(super) fn is_idle(&self) -> bool {
+        self.chat.main_busy.is_none() && !self.chat.side_busy && self.reply_to.is_none()
+    }
+
     fn send_text(&mut self, text: String) {
         if self.config.run.mode == onerig_core::config::WorkMode::Lead {
             if self.lead_lanes().is_empty() {

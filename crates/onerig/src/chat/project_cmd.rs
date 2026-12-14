@@ -355,6 +355,142 @@ mod tests {
         tools
     }
 
+    fn reply_step(reply: &str) -> serde_json::Value {
+        serde_json::json!({
+            "lane": "plan",
+            "outcome": {
+                "type": "done",
+                "text": reply,
+                "structured": { "reply": reply, "goal": "", "tasks": [] }
+            }
+        })
+    }
+
+    /// An `ask_project` from the lead's tools, answered by the screen.
+    fn ask_and_settle(
+        screen: &mut Screen,
+        project: &str,
+        message: &str,
+    ) -> (serde_json::Value, bool) {
+        let tools = lead_tools();
+        let asking = {
+            let tools = std::sync::Arc::clone(&tools);
+            let project = project.to_string();
+            let message = message.to_string();
+            std::thread::spawn(move || {
+                tools
+                    .call(
+                        "ask_project",
+                        &serde_json::json!({
+                            "project": project,
+                            "message": message,
+                            "seconds": 30
+                        }),
+                    )
+                    .unwrap()
+            })
+        };
+        let ask = loop {
+            if let Some(ask) = tools.take_project_ask() {
+                break ask;
+            }
+            std::thread::yield_now();
+        };
+        screen.serve_project_ask_with(0, std::sync::Arc::clone(&tools), ask);
+        for _ in 0..4000 {
+            for tab in &mut screen.tabs {
+                tab.drain_bg();
+            }
+            if asking.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (asking.join().unwrap(), true)
+    }
+
+    #[test]
+    fn ask_project_reuses_an_idle_tab_already_in_that_project() {
+        let case = fixture(vec![reply_step("Two items are open.")]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        type_line(&mut screen, &mut terminal, "/project other");
+        assert_eq!(screen.tabs.len(), 2, "the owner's tab in the other project");
+        screen.drain_all();
+
+        let (answer, _) = ask_and_settle(&mut screen, "other", "Any news?");
+
+        assert_eq!(answer["answered"], true, "{answer}");
+        assert_eq!(answer["answer"], "Two items are open.");
+        assert_eq!(screen.tabs.len(), 2, "no third tab was opened");
+        assert!(
+            screen.tabs[1].chat.lines.join("\n").contains("Any news?"),
+            "the reused tab keeps the exchange"
+        );
+    }
+
+    #[test]
+    fn ask_project_refuses_when_the_projects_tab_is_busy() {
+        let case = fixture(vec![reply_step("never used")]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        type_line(&mut screen, &mut terminal, "/project other");
+        screen.tabs[1].chat.main_busy = Some("planner".into());
+
+        let (answer, _) = ask_and_settle(&mut screen, "other", "Any news?");
+
+        assert_eq!(answer["answered"], false, "{answer}");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is busy"),
+            "{answer}"
+        );
+        assert_eq!(
+            screen.tabs.len(),
+            2,
+            "nothing was opened behind the busy tab"
+        );
+        assert!(screen.tabs[1].reply_to.is_none());
+    }
+
+    #[test]
+    fn ask_project_names_the_registered_projects_when_the_name_is_wrong() {
+        let case = fixture(vec![]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+
+        let (answer, _) = ask_and_settle(&mut screen, "nope", "hi");
+
+        assert_eq!(answer["answered"], false, "{answer}");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("registered: other"),
+            "{answer}"
+        );
+    }
+
     #[test]
     fn ask_project_opens_the_named_project_and_returns_its_planners_answer() {
         let reply = "Three items are open in the panel.";

@@ -100,10 +100,13 @@ reply's first line. Nothing is silent: both sessions record what happened.
    `prompt.rs` describes the call, and the harness allow-lists in
    `adapter/claude.rs` and `adapter/codex.rs` gained `ask_project` — without
    that the lead could not call it. The target tab is always a new one.
-2. **Reuse and discovery**: ask the existing tab for a project when there is one
-   and it is idle; a `list_projects` tool (names and whether a tab is open) so
-   the lead does not have to guess; the phone's `/project` and the lead's tool
-   share the same open path.
+2. **Reuse and discovery** — **built 2026-12-15** except the tool: an idle
+   tab already in the asked project answers (the owner's active tab there
+   first, else the newest idle one), and when every tab in that project is
+   busy the ask is refused with "project X is busy" instead of opening a second
+   tab behind the owner's work. Discovery is not a tool yet: the refusal for an
+   unknown name now carries the registry ("registered: PMS, PMS-Backend"),
+   which is what a lead needs; a `list_projects` tool stays open.
 3. **Work, not just talk**: a `delegate_in { project, … }` that opens (or
    reuses) that project's tab and delegates a task there, so the lead can hand
    work to another repository with that repository's own review and commits.

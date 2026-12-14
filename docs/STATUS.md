@@ -5,6 +5,32 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Slice 2 of `ask_project` (2026-12-15): an idle tab already in the asked
+  project answers the ask — the owner's own active tab there first, else the
+  newest idle one — so an ongoing conversation in that project continues
+  instead of a fresh tab each time; when every tab in that project is busy the
+  ask is refused with "project X is busy: its tab is working on something"
+  rather than queued or doubled. An unknown project's refusal now carries the
+  registry (`registered: PMS, PMS-Backend`), so a lead that guessed wrongly
+  learns the names; a `list_projects` tool stays open (slice 2b). Tests: the
+  idle tab is reused with no third tab opened and keeps the exchange, a busy
+  tab refuses and nothing is opened behind it, and a wrong name is answered
+  with the registered list.
+
+- CI, auto-merge and releases (owner's ask, 2026-12-15; README's "CI,
+  auto-merge and releases"): `.github/workflows/automerge.yml` merges a pull
+  request from this repository (squash, branch deleted) when `test` finishes
+  green on it, leaving forks for a person; `release.yml` runs after `test`
+  finishes green on `main` — skipping a `chore: release` head commit — bumps
+  the patch version in `Cargo.toml` and the two `onerig-core` pins, refreshes
+  `Cargo.lock`, commits, publishes `cargo publish --workspace` **before**
+  pushing so a failed upload leaves main at the old version, and can be run by
+  hand with workflow_dispatch. Needs one repository secret,
+  `CARGO_REGISTRY_TOKEN` (crates.io token with publish scope), which the owner
+  adds; until then the release job fails at its publish step and pushes
+  nothing. The bump script was tried locally on copies (0.2.18 -> 0.2.19 in
+  all three files) and both workflows parse as YAML.
+
 - `ask_project` (slice 1 of the cross-project design, `docs/designs/cross-project/
   design_draft.md`): a lead in one project can now ask another registered
   project's session and get its answer. The fourth lead tool

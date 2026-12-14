@@ -1311,48 +1311,90 @@ impl Screen {
         tools: std::sync::Arc<onerig_core::lead::LeadTools>,
         ask: onerig_core::lead::ProjectAsk,
     ) {
-        let folder = onerig_core::projects::Projects::load(&self.base.projects_path)
-            .map_err(|err| format!("cannot read the projects: {err}"))
-            .and_then(|projects| self.project_folder(&projects, &ask.project));
-        let folder = match folder {
-            Ok(folder) => folder,
+        let refuse = |screen: &mut Self, reason: String| {
+            tools.answer_project(ask.id, Err(reason.clone()));
+            screen.say_to(
+                from,
+                &format!("lead → ask_project {} refused: {reason}", ask.project),
+            );
+        };
+        let projects = match onerig_core::projects::Projects::load(&self.base.projects_path) {
+            Ok(projects) => projects,
             Err(err) => {
-                tools.answer_project(ask.id, Err(err.clone()));
-                self.say_to(
-                    from,
-                    &format!("lead → ask_project {} refused: {err}", ask.project),
-                );
+                refuse(self, format!("cannot read the projects: {err}"));
                 return;
             }
         };
-        match self.new_tab_in(folder, None) {
-            Ok(to) => {
-                self.tabs[to].reply_to = Some(super::ProjectReply {
-                    tools,
-                    id: ask.id,
-                    project: ask.project.clone(),
-                });
-                self.tabs[to].start_planner_turn(ask.message.clone(), false, None);
-                // The owner stays where they were; the new tab is in the bar.
-                self.active = from;
-                self.say_to(
-                    from,
-                    &format!(
-                        "lead → ask_project {} in tab {}: waiting for its answer",
-                        ask.project,
-                        to + 1
-                    ),
-                );
-            }
+        let folder = match self.project_folder(&projects, &ask.project) {
+            Ok(folder) => folder,
             Err(err) => {
-                let reason = format!("cannot open a tab in {}: {err}", ask.project);
-                tools.answer_project(ask.id, Err(reason.clone()));
-                self.say_to(
-                    from,
-                    &format!("lead → ask_project {} refused: {reason}", ask.project),
-                );
+                // The registry's names travel with the refusal, so a lead that
+                // guessed wrongly learns what it could have asked.
+                let names: Vec<&str> = projects.iter().map(|(name, _)| name).collect();
+                let reason = if names.is_empty() {
+                    format!("{err}; no project is registered yet")
+                } else {
+                    format!("{err}; registered: {}", names.join(", "))
+                };
+                refuse(self, reason);
+                return;
             }
-        }
+        };
+        // An idle tab already in that folder answers; a busy one refuses
+        // rather than queue behind the owner's work, and only a project with
+        // no tab at all gets a new one.
+        let repo = folder.repo.clone();
+        let open: Vec<usize> = (0..self.tabs.len())
+            .filter(|&index| self.tabs[index].main_repo == repo)
+            .collect();
+        let to = if open.is_empty() {
+            match self.new_tab_in(folder, None) {
+                Ok(to) => {
+                    // The owner stays where they were; the new tab is in the bar.
+                    self.active = from;
+                    to
+                }
+                Err(err) => {
+                    refuse(self, format!("cannot open a tab in {}: {err}", ask.project));
+                    return;
+                }
+            }
+        } else if let Some(idle) = open
+            .iter()
+            .copied()
+            .find(|&index| index == self.active && index != from && self.tabs[index].is_idle())
+            .or_else(|| {
+                open.iter()
+                    .rev()
+                    .copied()
+                    .find(|&index| index != from && self.tabs[index].is_idle())
+            })
+        {
+            idle
+        } else {
+            refuse(
+                self,
+                format!(
+                    "project {} is busy: its tab is working on something",
+                    ask.project
+                ),
+            );
+            return;
+        };
+        self.tabs[to].reply_to = Some(super::ProjectReply {
+            tools,
+            id: ask.id,
+            project: ask.project.clone(),
+        });
+        self.tabs[to].start_planner_turn(ask.message.clone(), false, None);
+        self.say_to(
+            from,
+            &format!(
+                "lead → ask_project {} in tab {}: waiting for its answer",
+                ask.project,
+                to + 1
+            ),
+        );
     }
 
     fn sync_shared_models(&mut self) {
