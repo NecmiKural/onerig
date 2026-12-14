@@ -96,7 +96,12 @@ commit as the work it describes, so any agent can pick up from here.
   because a worker's own notes cannot be trusted to say who wrote them.
   Tests: the command's own row (twelve counts and its usage), the parse, three
   verdicts over a hand-built run (a revise with an issue, an approve, and a
-  second task), the task filter, an empty run, and the export header.
+  second task), the task filter, an empty run, and the export header. Live
+  2026-12-14 on the earlier `opencode` run: `/corrections` printed
+  `t1a1 revise: …` with its two issues (the unmet pytest criterion, the
+  `__pycache__` byproduct) and `t1a2 approve: …`, and the export's header read
+  `- lanes: planner: oc [opencode · opencode/deepseek-v4.1-flash-free]; worker:
+  …; reviewer: …` with `- exported: … with onerig 0.2.17`.
 
 - The planner and the reviewer point at names, not at line numbers (the second
   idea taken from the Agentic Context Framework, 2026-12-14): `PLANNER_ROLE` now
