@@ -26,7 +26,11 @@ and a chat that can be scrolled to the top and typed into past one row:
   guess. Tests: the adapter is built for a kibitzer lane no chain names (this
   one fails without the fix), and a run whose kibitzer lane answers puts two
   lines into the task and into `State.kibitz`, and whose kibitzer call fails
-  names the failure in the record.
+  names the failure in the record. Live 2026-12-14, the same run as before on
+  the rebuilt binary: `⏱ reviewer kb · ctx 15.3k · in 4.2k out 206 (cache 11.0k
+  read) · $0.00 · 6.9s` and `kibitzer kb: 3 line(s) for this task`, its lines in
+  the worker's hand-over; the run went on to a worker and a `revise` verdict
+  (the model staged `__pycache__` artifacts) and paused at one attempt.
 
 
 - Read PAL/Zen and OmO for ideas (owner's ask, 2026-12-14) and left the
