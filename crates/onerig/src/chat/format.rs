@@ -27,12 +27,40 @@ fn meter_line(
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write);
-    let mut text = format!(
-        "onerig  ⏱ {role} {lane} · ctx {} · in {} out {}",
+    format!(
+        "onerig  ⏱ {role} {lane} · ctx {}{}",
         tokens(context),
-        tokens(usage.input),
-        tokens(usage.output)
-    );
+        meter_tail(usage, cost_micros, elapsed_ms)
+    )
+}
+
+/// A chat planner turn's meter row. One row per *turn*, not per request: a
+/// lane that fails over or retries spends several jobs, so it says how many
+/// and leaves the context size out, which is a per-request number.
+pub fn turn_meter_line(
+    role: &str,
+    usage: &onerig_core::runner::Usage,
+    cost_micros: Option<u64>,
+    elapsed_ms: Option<u64>,
+    jobs: usize,
+) -> String {
+    let jobs = match jobs {
+        0 | 1 => String::new(),
+        n => format!(" ({n} jobs)"),
+    };
+    format!(
+        "⏱ {role}{jobs}{}",
+        meter_tail(usage, cost_micros, elapsed_ms)
+    )
+}
+
+/// ` · in 8.1k out 1.2k (cache 6.0k read) · $0.04 · 12.4s`.
+fn meter_tail(
+    usage: &onerig_core::runner::Usage,
+    cost_micros: Option<u64>,
+    elapsed_ms: Option<u64>,
+) -> String {
+    let mut text = format!(" · in {} out {}", tokens(usage.input), tokens(usage.output));
     if usage.cache_read > 0 {
         text.push_str(&format!(" (cache {} read)", tokens(usage.cache_read)));
     }
@@ -346,6 +374,26 @@ mod tests {
         assert_eq!(
             LogFormatter::default().format(&record)[0],
             "onerig  ⏱ planner plan · ctx 950 · in 950 out 0 · unpriced"
+        );
+    }
+
+    #[test]
+    fn a_chat_turn_row_names_its_jobs_instead_of_a_context() {
+        let usage = onerig_core::runner::Usage {
+            input: 26_824,
+            output: 1_032,
+            cache_read: 69_248,
+            cache_write: 0,
+            cost_micros: Some(0),
+        };
+
+        assert_eq!(
+            turn_meter_line("planner", &usage, Some(0), Some(31_500), 1),
+            "⏱ planner · in 26.8k out 1.0k (cache 69.2k read) · $0.00 · 31.5s"
+        );
+        assert_eq!(
+            turn_meter_line("planner", &usage, Some(0), Some(31_500), 3),
+            "⏱ planner (3 jobs) · in 26.8k out 1.0k (cache 69.2k read) · $0.00 · 31.5s"
         );
     }
 

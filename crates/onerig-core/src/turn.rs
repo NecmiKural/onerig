@@ -56,6 +56,9 @@ pub struct TurnAnswer {
     pub proposal: Option<Proposal>,
     /// Usage this turn's jobs reported (filled by `run_turn`).
     pub usage: Usage,
+    /// How many jobs it took to answer: a lane that fails over or retries
+    /// spends more than one, and the meter row says so.
+    pub jobs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +117,7 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
             reply: raw.reply,
             proposal: None,
             usage: Usage::default(),
+            jobs: 0,
         });
     }
     let goal = raw.goal.trim();
@@ -130,6 +134,7 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
             plan: Plan { tasks: raw.tasks },
         }),
         usage: Usage::default(),
+        jobs: 0,
     })
 }
 
@@ -241,13 +246,15 @@ pub fn run_turn(
 ) -> TurnResult {
     let mut last_err = "planner turn failed".to_string();
     let mut usage = Usage::default();
+    let mut jobs = 0;
     for lane in &config.roles.planner {
         match run_turn_on_lane(
             config, lane, runner, stop, cwd, raw_dir, data_home, raw_seq, input, on_event,
-            &mut usage,
+            &mut usage, &mut jobs,
         ) {
             TurnResult::Answered(mut answer) => {
                 answer.usage = usage;
+                answer.jobs = jobs;
                 return TurnResult::Answered(answer);
             }
             TurnResult::Stopped => return TurnResult::Stopped,
@@ -270,6 +277,7 @@ fn run_turn_on_lane(
     input: &TurnPrompt<'_>,
     on_event: &mut dyn FnMut(HarnessEvent),
     usage: &mut Usage,
+    jobs: &mut usize,
 ) -> TurnResult {
     let mut retry_error: Option<String> = None;
     for _ in 0..2 {
@@ -287,6 +295,7 @@ fn run_turn_on_lane(
             on_event(event);
         };
         let outcome = runner.run(lane, &job, &mut |_| {}, &mut collect);
+        *jobs += 1;
         record_quota(config, data_home, lane, &quotas);
         if stop.is_set() {
             return TurnResult::Stopped;
@@ -645,6 +654,7 @@ mod tests {
                 reply: "Side reply.".into(),
                 proposal: None,
                 usage: Usage::default(),
+                jobs: 1,
             })
         );
     }
@@ -991,6 +1001,7 @@ mod tests {
                 reply: "From backup planner.".into(),
                 proposal: None,
                 usage: Usage::default(),
+                jobs: 2,
             })
         );
     }

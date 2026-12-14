@@ -293,6 +293,8 @@ struct Tab {
     formatter: LogFormatter,
     runner: Option<Lanes>,
     main_thread: Option<JoinHandle<()>>,
+    /// When the chat turn now running started, for the meter row it leaves.
+    turn_started: Option<std::time::Instant>,
     side_thread: Option<JoinHandle<()>>,
     record_next_run: Option<bool>,
     model_fetches: BTreeSet<ProviderId>,
@@ -425,6 +427,7 @@ impl Tab {
             formatter: LogFormatter::default(),
             runner: Some(runner),
             main_thread: None,
+            turn_started: None,
             side_thread: None,
             record_next_run: None,
             model_fetches: BTreeSet::new(),
@@ -557,6 +560,10 @@ impl Tab {
     }
 
     fn finish_turn(&mut self, result: TurnResult, btw: bool) {
+        let elapsed = self
+            .turn_started
+            .take()
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         match result {
             TurnResult::Answered(answer) => {
                 let usage = answer.usage;
@@ -569,6 +576,16 @@ impl Tab {
                     let cost = onerig_core::config::job_cost(Some(&usage), None);
                     self.chat.add_session_usage(&usage, cost);
                     self.save_session_usage();
+                    let role = if btw { "planner (btw)" } else { "planner" };
+                    self.append_record(TranscriptEntry::System {
+                        text: crate::chat::format::turn_meter_line(
+                            role,
+                            &usage,
+                            cost,
+                            elapsed,
+                            answer.jobs,
+                        ),
+                    });
                 }
             }
             TurnResult::Failed(err) => {
@@ -963,6 +980,7 @@ impl Tab {
         let tx = self.tx.clone();
         if btw {
             self.chat.side_busy = true;
+            self.turn_started = Some(std::time::Instant::now());
             let side_halt = self.main_halt.with_shared_quit();
             let Ok(mut side_runner) =
                 Lanes::build(&config, &side_halt, &self.main_repo, &self.data_home)
@@ -1006,6 +1024,7 @@ impl Tab {
             return;
         };
         self.chat.main_busy = Some("planner".into());
+        self.turn_started = Some(std::time::Instant::now());
         let halt = self.main_halt.clone();
         let data_home = self.data_home.clone();
         self.main_thread = Some(thread::spawn(move || {
