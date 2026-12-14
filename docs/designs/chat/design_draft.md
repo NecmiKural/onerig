@@ -642,6 +642,7 @@ with `plan.json` for task titles and `from_owner`):
 | `harness.started`, `harness.text`, `policy.quota`, `policy.probe` | not shown (the panel shows lanes) |
 | `state.verdict` | `reviewer → owner  <verdict>: <summary>` |
 | `state.commit` | `onerig  commit <hash> <title>` |
+| `state.job_usage` | `onerig  ⏱ <role> <lane> · ctx <n> · in <n> out <n> (cache <n> read) · <cost> · <elapsed>` — one row per finished job, the numbers compacted to `12.4k` / `1.11M` and the seconds to `900ms` / `12.4s` / `2m 05s`; `ctx` is the prompt the request carried (input plus cache read and write), and a job with no price says `unpriced` (2026-12-14, from Freehand: `docs/designs/inspirations/freehand.md` section 3.1) |
 | `state.paused`, `state.failed` | `onerig  <phase>: <message>` |
 | `state.done` | `onerig  done: branch <branch>` |
 | `policy.lane_exhausted` | `onerig  <lane> out of quota` |

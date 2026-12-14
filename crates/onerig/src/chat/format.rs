@@ -6,6 +6,66 @@ use onerig_core::runner::HarnessEvent;
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{LogEntry, LogRecord, PauseReason, PolicyEvent, StateEvent};
 
+/// The meter one finished job adds to the conversation: what it cost in
+/// context, tokens and time, as the harness reported it (the Freehand idea,
+/// `docs/designs/inspirations/freehand.md` section 3.1). Compact enough for
+/// one row, and quiet enough to print after every job.
+fn meter_line(
+    lane: &str,
+    role: onerig_core::runner::Role,
+    usage: &onerig_core::runner::Usage,
+    cost_micros: Option<u64>,
+    elapsed_ms: Option<u64>,
+) -> String {
+    let role = match role {
+        onerig_core::runner::Role::Lead => "lead",
+        onerig_core::runner::Role::Planner => "planner",
+        onerig_core::runner::Role::Worker => "worker",
+        onerig_core::runner::Role::Reviewer => "reviewer",
+    };
+    let context = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
+    let mut text = format!(
+        "onerig  ⏱ {role} {lane} · ctx {} · in {} out {}",
+        tokens(context),
+        tokens(usage.input),
+        tokens(usage.output)
+    );
+    if usage.cache_read > 0 {
+        text.push_str(&format!(" (cache {} read)", tokens(usage.cache_read)));
+    }
+    text.push_str(&match cost_micros {
+        Some(micros) => format!(" · {}", onerig_core::store::money(micros)),
+        None => " · unpriced".to_string(),
+    });
+    if let Some(ms) = elapsed_ms {
+        text.push_str(&format!(" · {}", seconds(ms)));
+    }
+    text
+}
+
+/// `950`, `12.4k`, `1.1M`: a token count as one row can carry it.
+fn tokens(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1_000.0),
+        _ => format!("{:.2}M", count as f64 / 1_000_000.0),
+    }
+}
+
+/// `900ms`, `12.4s`, `2m 05s`.
+fn seconds(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{}m {:02}s", ms / 60_000, (ms % 60_000) / 1_000)
+    }
+}
+
 /// Formats one transcript record into display lines.
 pub fn format_transcript_entry(entry: &TranscriptEntry) -> Vec<String> {
     match entry {
@@ -95,7 +155,14 @@ impl LogFormatter {
             StateEvent::Paused { .. } | StateEvent::Failed { .. } | StateEvent::Done { .. } => {
                 format_end(event)
             }
-            StateEvent::Phase { .. } | StateEvent::JobUsage { .. } => Vec::new(),
+            StateEvent::Phase { .. } => Vec::new(),
+            StateEvent::JobUsage {
+                lane,
+                role,
+                usage,
+                cost_micros,
+                elapsed_ms,
+            } => vec![meter_line(lane, *role, usage, *cost_micros, *elapsed_ms)],
         }
     }
 
@@ -222,6 +289,76 @@ mod tests {
     use super::*;
     use onerig_core::plan::Task;
     use onerig_core::turn::Proposal;
+
+    #[test]
+    fn a_finished_job_writes_one_meter_line_with_its_context_cost_and_time() {
+        let record = LogRecord {
+            ts: 0,
+            task: Some(2),
+            attempt: Some(1),
+            lane: Some("w1".into()),
+            entry: LogEntry::State(StateEvent::JobUsage {
+                lane: "w1".into(),
+                role: onerig_core::runner::Role::Worker,
+                usage: onerig_core::runner::Usage {
+                    input: 8_100,
+                    output: 1_240,
+                    cache_read: 6_000,
+                    cache_write: 500,
+                    cost_micros: Some(41_000),
+                },
+                cost_micros: Some(41_000),
+                elapsed_ms: Some(12_400),
+            }),
+        };
+
+        let lines = LogFormatter::default().format(&record);
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "onerig  ⏱ worker w1 · ctx 14.6k · in 8.1k out 1.2k (cache 6.0k read) · $0.04 · 12.4s"
+        );
+    }
+
+    #[test]
+    fn a_meter_line_without_a_cost_or_a_time_still_reads() {
+        let record = LogRecord {
+            ts: 0,
+            task: None,
+            attempt: None,
+            lane: Some("plan".into()),
+            entry: LogEntry::State(StateEvent::JobUsage {
+                lane: "plan".into(),
+                role: onerig_core::runner::Role::Planner,
+                usage: onerig_core::runner::Usage {
+                    input: 950,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost_micros: None,
+                },
+                cost_micros: None,
+                elapsed_ms: None,
+            }),
+        };
+
+        assert_eq!(
+            LogFormatter::default().format(&record)[0],
+            "onerig  ⏱ planner plan · ctx 950 · in 950 out 0 · unpriced"
+        );
+    }
+
+    #[test]
+    fn big_token_counts_are_shortened_for_one_row() {
+        assert_eq!(tokens(0), "0");
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(1_000), "1.0k");
+        assert_eq!(tokens(1_111_111), "1.11M");
+        assert_eq!(seconds(900), "900ms");
+        assert_eq!(seconds(12_400), "12.4s");
+        assert_eq!(seconds(125_000), "2m 05s");
+    }
 
     #[test]
     fn transcript_formatting_marks_btw_and_proposals() {

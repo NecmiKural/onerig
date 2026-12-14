@@ -61,6 +61,19 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- The meter row (the first idea taken from Freehand, 2026-12-14): every
+  finished job now leaves one muted row in the conversation —
+  `onerig  ⏱ worker w1 · ctx 14.6k · in 8.1k out 1.2k (cache 6.0k read) ·
+  $0.04 · 12.4s` — where `ctx` is the prompt the request carried (input plus
+  cache read and write), which onerig never showed, and the seconds are new:
+  `StateEvent::JobUsage` gained `elapsed_ms` (serde-default, so the log format
+  stays v1), measured around `Machine::job` and recorded with the usage. The
+  numbers are compacted to `12.4k` / `1.11M` and `900ms` / `12.4s` / `2m 05s`
+  in `chat/format.rs`; `--plain` keeps its own long line. Tests: the row's
+  exact text, a row with neither price nor time, the compaction helpers, and
+  a run whose three jobs all report an elapsed time. Live: read from one
+  planner turn of a real run on an `opencode` lane before this row existed.
+
 - What onerig could take from Freehand (owner's ask, 2026-12-14;
   `docs/designs/inspirations/freehand.md`): Microsoft's harness read at its
   README, docs and source (`prompt.md`, `cli.py`, `ui.py`'s `JsonEvents`,

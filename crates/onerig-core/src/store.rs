@@ -303,6 +303,10 @@ pub enum StateEvent {
         role: Role,
         usage: Usage,
         cost_micros: Option<u64>,
+        /// How long the job took; absent on a record written before it was
+        /// measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     Commit {
         hash: String,

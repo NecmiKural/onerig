@@ -2967,6 +2967,35 @@ fn approvals_with_usage(usage: Value) -> Value {
     with_usage(approve(), usage)
 }
 
+#[test]
+fn each_job_records_how_long_it_took() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![
+            plan_usage(1, usage_of(10, 20, 5, 1, Some(1_000))),
+            work_usage("w1", "a.txt", usage_of(30, 40, 6, 2, Some(2_000))),
+            approvals_with_usage(usage_of(1, 2, 0, 0, None)),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    assert_eq!(result.unwrap().exit, Exit::Done);
+
+    let elapsed: Vec<Option<u64>> = records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::State(StateEvent::JobUsage { elapsed_ms, .. }) => Some(*elapsed_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(elapsed.len(), 3, "one per job");
+    assert!(
+        elapsed.iter().all(Option::is_some),
+        "every job says how long it took: {elapsed:?}"
+    );
+}
+
 fn job_usages(records: &[LogRecord]) -> Vec<(String, crate::runner::Role, Option<u64>)> {
     records
         .iter()

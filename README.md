@@ -348,6 +348,9 @@ Inside interactive chat:
   conversation into the terminal's own buffer, so its search (`Cmd+F`), tmux
   copy mode and any other native tool can reach it; onerig comes back at once
   and the printed lines stay in the scrollback behind the screen.
+- Every finished job leaves one meter row — `⏱ worker w1 · ctx 14.6k · in 8.1k
+  out 1.2k (cache 6.0k read) · $0.04 · 12.4s` — so the context a request
+  carried, what it cost and how long it took are visible turn by turn.
 - `/rewind [<task>] [yes] [--force]` takes the run back to before a task: it
   prints what that would drop (the commits, their titles, and any worktree
   change that would be lost) and does nothing until `/rewind <task> yes`.

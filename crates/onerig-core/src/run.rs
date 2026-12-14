@@ -577,6 +577,8 @@ struct Machine<'a> {
     job_steps: Vec<Step>,
     /// Whether the last job reported any text or tool event.
     job_had_output: bool,
+    /// When the job now running started, for the usage line's seconds.
+    job_started: Option<std::time::Instant>,
     /// One line per earlier task of the run, updated when a task commits.
     earlier: Vec<String>,
     /// The project memory as this run's process read it, once.
@@ -633,6 +635,7 @@ impl<'a> Machine<'a> {
             job_text: String::new(),
             job_steps: Vec::new(),
             job_had_output: false,
+            job_started: None,
             earlier,
             memory,
             data_home: env.data_home.to_path_buf(),
@@ -989,6 +992,9 @@ impl<'a> Machine<'a> {
                 role,
                 usage: counted,
                 cost_micros: cost,
+                elapsed_ms: self.job_started.map(|started| {
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                }),
             }),
         );
         self.save()
@@ -1005,6 +1011,7 @@ impl<'a> Machine<'a> {
         resume: Option<String>,
     ) -> Result<Option<(Outcome, String)>, RunError> {
         self.state.job_seq += 1;
+        self.job_started = Some(std::time::Instant::now());
         self.save()?;
         let persist = role == Role::Worker
             && self.config.run.resume_sessions

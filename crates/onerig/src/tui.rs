@@ -656,6 +656,7 @@ model = "m"
                     cost_micros: Some(12_300),
                 },
                 cost_micros: Some(12_300),
+                elapsed_ms: None,
             }),
         ));
         records.push(record(
@@ -667,6 +668,7 @@ model = "m"
                 role: onerig_core::runner::Role::Planner,
                 usage: onerig_core::runner::Usage::default(),
                 cost_micros: None,
+                elapsed_ms: None,
             }),
         ));
 

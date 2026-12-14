@@ -28,6 +28,7 @@ impl Printer {
                 role,
                 usage,
                 cost_micros,
+                ..
             }) => {
                 self.totals.add_job(usage, *cost_micros);
                 format!(
@@ -305,6 +306,7 @@ mod tests {
                     cost_micros: Some(12_300),
                 },
                 cost_micros: Some(12_300),
+                elapsed_ms: None,
             }),
         );
         let unpriced = record(
@@ -322,6 +324,7 @@ mod tests {
                     cost_micros: None,
                 },
                 cost_micros: None,
+                elapsed_ms: None,
             }),
         );
 
