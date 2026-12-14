@@ -17,6 +17,17 @@ commit as the work it describes, so any agent can pick up from here.
   tab refuses and nothing is opened behind it, and a wrong name is answered
   with the registered list.
 
+- Session ids no longer repeat within a millisecond (found by CI: the Linux run
+  of 2026-12-14 failed `chat::remote::tests::new_in_a_project_tabs_topic_opens_
+  there_and_maps_its_made_topic` because `/new` in a topic, right after
+  `/project`, asked for a second tab in the same folder in the same
+  millisecond — `run_id` mixes only the millisecond and the pid, so both got
+  the same id and `SessionDir::create` refused the second. `new_session_id`
+  now mixes a per-process counter into the pid's place, and `open_tab_in`
+  retries the next id when a session folder is taken anyway (another onerig, a
+  reused id). Tests: 500 ids asked for back to back are all distinct, and
+  `create_session_in` passes a taken id over for the next one.
+
 - CI, auto-merge and releases (owner's ask, 2026-12-15; README's "CI,
   auto-merge and releases"): `.github/workflows/automerge.yml` merges a pull
   request from this repository (squash, branch deleted) when `test` finishes

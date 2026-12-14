@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use onerig_core::catalog::ProviderId;
 use onerig_core::config::Config;
 use onerig_core::session::{SessionDir, TranscriptEntry};
-use onerig_core::store::LockError;
+use onerig_core::store::{LockError, StoreError};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -109,6 +109,24 @@ fn cleaned_title(raw_title: Option<&str>) -> Result<Option<String>, String> {
     raw_title
         .map(|raw| onerig_core::session::sanitize_title(raw).map_err(|err| err.to_string()))
         .transpose()
+}
+
+/// A new session folder in `folder`, trying the next id when one is taken:
+/// two tabs in one folder can be asked for in the same millisecond, and a
+/// directory another onerig just made is taken too. `next_id` is passed in so
+/// the retry can be tested without a clock.
+fn create_session_in(
+    folder: &super::Folder,
+    mut next_id: impl FnMut() -> String,
+) -> Result<SessionDir, String> {
+    for _ in 0..8 {
+        match SessionDir::create(&folder.repo, &next_id()) {
+            Ok(session) => return Ok(session),
+            Err(StoreError::Exists(_)) => std::thread::sleep(Duration::from_millis(1)),
+            Err(err) => return Err(format!("cannot open a new tab: {err}")),
+        }
+    }
+    Err("cannot open a new tab: no free session id after 8 tries".to_string())
 }
 
 pub(super) struct Screen {
@@ -800,8 +818,7 @@ impl Screen {
 
     /// A new session in `folder`, without a title yet.
     fn open_tab_in(&self, folder: Folder) -> Result<Tab, String> {
-        let session = SessionDir::create(&folder.repo, &new_session_id(std::process::id()))
-            .map_err(|err| format!("cannot open a new tab: {err}"))?;
+        let session = create_session_in(&folder, || new_session_id(std::process::id()))?;
         Tab::open_in(&self.base, folder, session, false)
             .map_err(|err| format!("cannot open a new tab: {err}"))
     }
@@ -1577,6 +1594,37 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
+
+    #[test]
+    fn session_ids_asked_for_in_one_millisecond_do_not_repeat() {
+        let ids: std::collections::BTreeSet<String> = (0..500)
+            .map(|_| new_session_id(std::process::id()))
+            .collect();
+
+        assert_eq!(ids.len(), 500, "every id is its own");
+    }
+
+    #[test]
+    fn create_session_in_tries_the_next_id_when_one_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _taken = SessionDir::create(&repo, "20261215-000000-aaaa").unwrap();
+        let folder = super::super::Folder {
+            repo,
+            plain_folder: true,
+            project: None,
+        };
+        let mut ids = ["20261215-000000-aaaa", "20261215-000000-bbbb"].into_iter();
+
+        let session = create_session_in(&folder, || ids.next().unwrap().to_string()).unwrap();
+
+        assert_eq!(
+            session.path().file_name().and_then(|n| n.to_str()),
+            Some("20261215-000000-bbbb"),
+            "the taken id was passed over"
+        );
+    }
 
     fn open(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Vec<Tab> {
         open_from(&case.base, ids)
