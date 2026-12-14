@@ -145,9 +145,9 @@ to redo).
 
 ### Onboarding a repository
 
-Six tasks that give a repository the context an agent needs — an architecture
+Six tasks that give a repository the context an agent needs (an architecture
 overview, a verified `AGENTS.md`, one deep dive per complex area, and a review by
-a model that did not write any of it — as one run, with a cheap worker and
+a model that did not write any of it) as one run, with a cheap worker and
 another model reviewing. `docs/onboard.md` has the profile, the goal to paste
 and the acceptance criteria to check the plan against.
 
@@ -362,32 +362,32 @@ Inside interactive chat:
   `/close` closes the current one, and `/sessions` reopens an earlier session
   of the current tab's folder in a tab (see Projects below); `/resume <id>`
   opens one directly when you know its id, and a bare `/resume` is `/sessions`.
-- `/copy [<n>|all]` puts the conversation on the clipboard — the last 30
-  lines by default — through `clip` on Windows, `pbcopy` on macOS and the
+- `/copy [<n>|all]` puts the conversation on the clipboard (the last 30
+  lines by default) through `clip` on Windows, `pbcopy` on macOS and the
   OSC 52 escape elsewhere, so a long transcript can leave the terminal
   without dragging the mouse over it.
 - `/lanes` prints every lane whole: its name, harness, model and state, then
   the three role chains. The panel has no room for that and ends in `…`.
 - `Ctrl+K` opens the command palette: every command with its usage and
   description, searched by either, arrows to choose, Enter to run the
-  highlighted one — it lands in the input line, or runs at once when it takes
-  no argument — and Esc to close. `Ctrl+P` stays the previous tab.
+  highlighted one (it lands in the input line, or runs at once when it takes
+  no argument), and Esc to close. `Ctrl+P` stays the previous tab.
 - `/scroll [<n>|all]` leaves the alternate screen just long enough to print the
   conversation into the terminal's own buffer, so its search (`Cmd+F`), tmux
   copy mode and any other native tool can reach it; onerig comes back at once
   and the printed lines stay in the scrollback behind the screen.
-- Every finished job leaves one meter row — `⏱ worker w1 · ctx 14.6k · in 8.1k
-  out 1.2k (cache 6.0k read) · $0.04 · 12.4s` — so the context a request
+- Every finished job leaves one meter row (`⏱ worker w1 · ctx 14.6k · in 8.1k
+  out 1.2k (cache 6.0k read) · $0.04 · 12.4s`), so the context a request
   carried, what it cost and how long it took are visible turn by turn.
 - `/rewind [<task>] [yes] [--force]` takes the run back to before a task: it
   prints what that would drop (the commits, their titles, and any worktree
   change that would be lost) and does nothing until `/rewind <task> yes`.
   Afterwards the run is paused at that task and `/go` continues from there.
-  A dirty worktree is refused unless `--force`, which discards it — but never
+  A dirty worktree is refused unless `--force`, which discards it, but never
   an ignored file.
 - `/corrections [<task>]` shows what the reviewer said after each attempt of the
-  latest run — the verdict, its summary, and every issue it named with its file
-  — which is what you want before a second `/go` or a `/rewind`.
+  latest run (the verdict, its summary, and every issue it named with its file),
+  which is what you want before a second `/go` or a `/rewind`.
 - `/diff [<task>]` shows what the run changed: the worktree's changes against
   the current task's base (stat, any new paths, then the patch, cut at 200
   lines), or one committed task's patch when you name it. It stages nothing.
