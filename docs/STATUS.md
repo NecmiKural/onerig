@@ -61,6 +61,20 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- What seven terminal agents do for practical work (owner's ask,
+  2026-12-14; `docs/designs/inspirations/practical-ux.md`): Claude Code,
+  OpenCode, pi, Codex CLI, Copilot CLI, Antigravity CLI and Cline, read at
+  their docs and READMEs only. The note records what each offers for copying,
+  searching, reviewing and coming back (Claude Code's `[` into the terminal's
+  scrollback, `/diff`, `Esc Esc` rewind; OpenCode's key-per-action table with
+  `messages_copy`, `session_export` and a `Ctrl+P` palette; pi's session
+  trees, `/export` and `/share`; Copilot CLI's rewind and `/chronicle`; Cline's
+  `/undo` checkpoints), where onerig stands after the `/copy`, `/lanes`,
+  `/resume` and page-scroll work above, and five candidates cheapest first:
+  `/diff [<task>]`, `/export`, a `/scroll` handoff to the native scrollback, a
+  `Ctrl+P` command palette, and a `/rewind` to a task's commit. Nothing is
+  built from it; the owner picks the order.
+
 - A lane named after its model follows it (owner's ask, 2026-12-14: a lane
   still called `codex-gpt` after being pointed at Antigravity). When `/model`
   changes a lane's harness or model and the lane's name is the slug of the old
