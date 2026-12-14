@@ -1,9 +1,31 @@
 # Status: where the work stands
 
-Last updated 2026-12-14 (v0.2.18). Update this file in the same
+Last updated 2026-12-15 (v0.2.19). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
-## Unreleased
+## In 0.2.19 (released 2026-12-15)
+
+- `list_projects` (slice 2b, 2026-12-15): the lead's fifth MCP tool answers
+  the registry — `{"projects": [{"name": "PMS", "folder": "…"}]}` — read from
+  the path `LeadMode::start` hands `LeadTools::set_projects_path` (the
+  screen's config dir); without a path the tool refuses with "this session has
+  no projects registry". `LEAD_ROLE` names it, and the Claude and Codex
+  allow-lists carry it (`mcp__onerig__list_projects`, `"list_projects"` in
+  `enabled_tools`). Tests: the tool refuses without a registry and answers a
+  saved one; the MCP tool list and the lead_mode integration test now name
+  five tools.
+
+- The release workflow ran for real (2026-12-15, owner's manual run on
+  0521184): it bumped 0.2.18 -> 0.2.19, refreshed the lockfile, committed,
+  and `cargo publish --workspace` **succeeded** — 0.2.19 of `onerig-core`,
+  `onerig` and `onerig-gateway` are on crates.io — but the push of the
+  release commit failed: the checkout keeps no credentials
+  (`persist-credentials: false`), so `git push` had no token ("could not read
+  Username"). The push step now carries `GH_TOKEN: ${{ github.token }}` in
+  the URL. Because crates.io already holds 0.2.19 while main's Cargo.toml says
+  0.2.18, the version files are bumped to 0.2.19 by hand in a `chore: release
+  0.2.19` commit so the next workflow run bumps to 0.2.20 and does not try to
+  publish a version that exists.
 
 - Slice 2 of `ask_project` (2026-12-15): an idle tab already in the asked
   project answers the ask — the owner's own active tab there first, else the

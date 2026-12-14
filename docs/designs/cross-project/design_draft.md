@@ -104,9 +104,11 @@ reply's first line. Nothing is silent: both sessions record what happened.
    tab already in the asked project answers (the owner's active tab there
    first, else the newest idle one), and when every tab in that project is
    busy the ask is refused with "project X is busy" instead of opening a second
-   tab behind the owner's work. Discovery is not a tool yet: the refusal for an
-   unknown name now carries the registry ("registered: PMS, PMS-Backend"),
-   which is what a lead needs; a `list_projects` tool stays open.
+   tab behind the owner's work. Discovery is a `list_projects` tool (name and
+   folder of every registered project; the host hands the lead's tools the
+   `projects.toml` path when the lead starts), and the refusal for an unknown
+   name repeats the registry ("registered: PMS, PMS-Backend") so a lead that
+   guessed wrongly learns the names without another call.
 3. **Work, not just talk**: a `delegate_in { project, … }` that opens (or
    reuses) that project's tab and delegates a task there, so the lead can hand
    work to another repository with that repository's own review and commits.

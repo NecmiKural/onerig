@@ -114,6 +114,25 @@ fn wait_returns_a_finished_task() {
 }
 
 #[test]
+fn list_projects_answers_with_the_registry_and_refuses_without_one() {
+    let (dir, tools, _rx) = tools(limits());
+    let refused = tools.call("list_projects", &json!({})).unwrap_err();
+    assert!(refused.contains("no projects registry"), "{refused}");
+
+    let path = dir.path().join("projects.toml");
+    let mut projects = crate::projects::Projects::load(&path).unwrap();
+    projects.add("PMS", dir.path().join("PMS")).unwrap();
+    projects.save(&path).unwrap();
+    tools.set_projects_path(path);
+
+    let answered = tools.call("list_projects", &json!({})).unwrap();
+
+    assert_eq!(answered["projects"][0]["name"], "PMS", "{answered}");
+    let folder = answered["projects"][0]["folder"].as_str().unwrap();
+    assert!(folder.ends_with("PMS"), "{folder}");
+}
+
+#[test]
 fn ask_project_waits_for_the_screens_reply_and_refuses_a_second_ask() {
     let (_dir, tools, _rx) = tools(limits());
     tools.begin_message(None);
@@ -574,6 +593,7 @@ fn inner_with(limits: LeadLimits) -> Inner {
         question: None,
         project_ask: None,
         next_ask: 0,
+        projects_path: None,
         stopping: false,
         queue,
     }

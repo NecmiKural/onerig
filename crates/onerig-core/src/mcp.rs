@@ -42,6 +42,9 @@ owner message, and returns its planner's answer. Use it to check another project
 its agent. It talks to that project's session; it does not edit that project or start a run \
 there.";
 
+const LIST_PROJECTS_DESCRIPTION: &str = "List the registered projects: each name and its \
+folder. Use it before ask_project when you do not know a project's name.";
+
 /// What answers a `tools/call`. The MCP process forwards to the link; the
 /// tests use a plain struct.
 pub trait ToolBackend {
@@ -164,6 +167,15 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                     }
                 },
                 "required": ["project", "message"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "list_projects",
+            description: LIST_PROJECTS_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }),
         },
@@ -477,7 +489,16 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["delegate", "wait", "ask_owner", "ask_project"]);
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "wait",
+                "ask_owner",
+                "ask_project",
+                "list_projects"
+            ]
+        );
         for tool in listed {
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
             assert!(tool["description"].as_str().is_some_and(|t| !t.is_empty()));
@@ -610,7 +631,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(4)
+            Some(5)
         );
     }
 

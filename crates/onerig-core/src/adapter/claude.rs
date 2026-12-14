@@ -118,6 +118,7 @@ fn tool_args(role: Role) -> Vec<&'static str> {
             "mcp__onerig__wait",
             "mcp__onerig__ask_owner",
             "mcp__onerig__ask_project",
+            "mcp__onerig__list_projects",
             "Bash(git log:*)",
             "Bash(git diff:*)",
             "Bash(git status:*)",
@@ -956,6 +957,7 @@ mod tests {
             "mcp__onerig__wait",
             "mcp__onerig__ask_owner",
             "mcp__onerig__ask_project",
+            "mcp__onerig__list_projects",
         ]
         .join(" ");
         assert!(args.contains(&tools), "{args}");

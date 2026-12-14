@@ -46,6 +46,7 @@ Every change is made by a worker through onerig's tools:
   registered project's session and returns its answer. Use it to check that
   project or to direct its agent; it talks to that project, it does not edit
   it or start a run there.
+- list_projects() lists the registered projects (name and folder) you may ask.
 
 onerig reviews every diff on a model other than the worker's and commits
 it to the task's branch only when the review approves. You cannot skip
@@ -327,6 +328,9 @@ struct Inner {
     /// At most one project is asked at a time, as one owner question is.
     project_ask: Option<ProjectAsk>,
     next_ask: u64,
+    /// `projects.toml`, for `list_projects`; set by the host that starts a
+    /// lead session.
+    projects_path: Option<std::path::PathBuf>,
     stopping: bool,
     queue: Sender<TaskSpec>,
 }
@@ -386,6 +390,7 @@ impl LeadTools {
                 question: None,
                 project_ask: None,
                 next_ask: 0,
+                projects_path: None,
                 stopping: false,
                 queue,
             }),
@@ -538,6 +543,7 @@ impl LeadTools {
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
             "ask_project" => self.ask_project(args),
+            "list_projects" => self.list_projects(),
             other => Err(format!("there is no tool named {other}")),
         }
     }
@@ -635,6 +641,27 @@ impl LeadTools {
         let question = inner.question.take().unwrap_or_else(Question::declined);
         self.save(&inner);
         Ok(question_answer(question, inner.stopping))
+    }
+
+    /// Where `projects.toml` lives, read by `list_projects` (once, by the host).
+    pub fn set_projects_path(&self, path: std::path::PathBuf) {
+        self.lock().projects_path = Some(path);
+    }
+
+    /// `list_projects`: the registry `projects.toml` holds, so a lead can name
+    /// a project for `ask_project` without guessing.
+    fn list_projects(&self) -> Result<Value, String> {
+        let path =
+            self.lock().projects_path.clone().ok_or_else(|| {
+                "list_projects: this session has no projects registry".to_string()
+            })?;
+        let projects = crate::projects::Projects::load(&path)
+            .map_err(|err| format!("list_projects: {err}"))?;
+        let list: Vec<Value> = projects
+            .iter()
+            .map(|(name, folder)| json!({ "name": name, "folder": folder.display().to_string() }))
+            .collect();
+        Ok(json!({ "projects": list }))
     }
 
     /// `ask_project`: one message to another registered project's session, and

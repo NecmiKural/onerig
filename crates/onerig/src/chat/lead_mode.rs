@@ -31,6 +31,7 @@ impl LeadMode {
         halt: &Halt,
         repo: &Path,
         data_home: &Path,
+        projects_path: &Path,
         tx: Sender<BgEvent>,
     ) -> Result<LeadMode, String> {
         let build_halt = halt.clone();
@@ -52,6 +53,8 @@ impl LeadMode {
             },
             make_runner,
         )?;
+        // `list_projects` reads the registry by the path the screen knows.
+        host.tools.set_projects_path(projects_path.to_path_buf());
         // The tab polls the host's events itself; this channel is kept so a
         // later slice can send questions from the host without a new API.
         let _ = tx;
@@ -102,6 +105,7 @@ impl Tab {
             &self.main_halt,
             &self.main_repo,
             &self.data_home,
+            &onerig_core::projects::path(&self.config_path),
             self.tx.clone(),
         ) {
             Ok(mode) => {

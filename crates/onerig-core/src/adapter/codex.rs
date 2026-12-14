@@ -446,7 +446,7 @@ fn lead_mcp_overrides(command: &str, args: &[String]) -> Vec<String> {
         format!("mcp_servers.onerig.args={server_args}"),
         "mcp_servers.onerig.tool_timeout_sec=960".to_string(),
         "mcp_servers.onerig.default_tools_approval_mode=\"approve\"".to_string(),
-        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\"]"
+        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\",\"list_projects\"]"
             .to_string(),
     ] {
         overrides.extend(["-c".to_string(), value]);
@@ -1536,7 +1536,7 @@ mod tests {
             "mcp_servers.onerig.args=[\"mcp\",\"--session\",\"s1\",\"--wait-max\",\"45\"]",
             "mcp_servers.onerig.tool_timeout_sec=960",
             "mcp_servers.onerig.default_tools_approval_mode=\"approve\"",
-            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\"]",
+            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\",\"list_projects\"]",
         ]
     }
 
