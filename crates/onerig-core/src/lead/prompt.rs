@@ -11,6 +11,19 @@ const SHELL_YOLO: &str = "shell: any command (yolo is on); merge a task's branch
 /// The `shell:` line with `[lead] yolo` off.
 const SHELL_READ_ONLY: &str = "shell: read-only git only (git log, git diff, git status, git show, git grep); you cannot merge or push; the owner can allow it with /yolo on\n";
 
+/// The most characters of an `ask_project` message its tool line shows.
+const ASK_PROJECT_LINE_CHARS: usize = 60;
+
+/// The first line of a message, cut to `max` characters with an ellipsis.
+fn clip(text: &str, max: usize) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    if first.chars().count() <= max {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(max).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// The one transcript line a tool call shows before its answer exists.
 pub fn describe_call(tool: &str, args: &Value) -> String {
     match tool {
@@ -28,6 +41,14 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
         "ask_owner" => {
             let question = args["question"].as_str().unwrap_or_default();
             format!("lead → ask_owner \"{question}\" — waiting")
+        }
+        "ask_project" => {
+            let project = args["project"].as_str().unwrap_or_default();
+            let message = args["message"].as_str().unwrap_or_default();
+            format!(
+                "lead → ask_project {project} \"{}\" — waiting",
+                clip(message, ASK_PROJECT_LINE_CHARS)
+            )
         }
         other => format!("lead → {other}"),
     }

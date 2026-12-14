@@ -431,7 +431,7 @@ fn turn_usage(usage: &Value) -> Option<HarnessEvent> {
 /// Codex reads MCP servers from config, so the lead gets onerig through `-c`.
 /// `tool_timeout_sec` 960 lets `ask_owner` wait up to its 900 s maximum
 /// (Codex defaults a tool call to 60 s), `default_tools_approval_mode`
-/// approve because `codex exec` cannot ask, `enabled_tools` keeps the three
+/// approve because `codex exec` cannot ask, `enabled_tools` keeps the four
 /// tools, and `--wait-max` 45 keeps `wait` under the default cut in case the
 /// timeout is not honoured.
 fn lead_mcp_overrides(command: &str, args: &[String]) -> Vec<String> {
@@ -446,7 +446,8 @@ fn lead_mcp_overrides(command: &str, args: &[String]) -> Vec<String> {
         format!("mcp_servers.onerig.args={server_args}"),
         "mcp_servers.onerig.tool_timeout_sec=960".to_string(),
         "mcp_servers.onerig.default_tools_approval_mode=\"approve\"".to_string(),
-        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\"]".to_string(),
+        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\"]"
+            .to_string(),
     ] {
         overrides.extend(["-c".to_string(), value]);
     }
@@ -1535,7 +1536,7 @@ mod tests {
             "mcp_servers.onerig.args=[\"mcp\",\"--session\",\"s1\",\"--wait-max\",\"45\"]",
             "mcp_servers.onerig.tool_timeout_sec=960",
             "mcp_servers.onerig.default_tools_approval_mode=\"approve\"",
-            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\"]",
+            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\"]",
         ]
     }
 

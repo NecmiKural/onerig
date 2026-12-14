@@ -1,5 +1,5 @@
 //! Model Context Protocol (MCP) over stdio: newline-delimited JSON-RPC 2.0,
-//! the three lead tools and a dispatcher that is a pure function of the
+//! the lead's tools and a dispatcher that is a pure function of the
 //! request so it can be tested without a process.
 //!
 //! The protocol surface is the one in `docs/designs/lead/design_draft.md`
@@ -35,6 +35,12 @@ its branch, the check's result and the review's verdict and issues.";
 
 const ASK_DESCRIPTION: &str = "Ask the owner a question; the turn waits for the answer. \
 Use it for decisions that are the owner's and when a limit stops you.";
+
+const ASK_PROJECT_DESCRIPTION: &str = "Ask another registered project's session a question and \
+wait for its reply: onerig opens that project in a tab of its own, sends it your message as an \
+owner message, and returns its planner's answer. Use it to check another project or to direct \
+its agent. It talks to that project's session; it does not edit that project or start a run \
+there.";
 
 /// What answers a `tools/call`. The MCP process forwards to the link; the
 /// tests use a plain struct.
@@ -133,6 +139,31 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                     }
                 },
                 "required": ["question"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "ask_project",
+            description: ASK_PROJECT_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "A registered project's name; /project lists them."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "What to ask or tell that project's session, in full sentences."
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 900,
+                        "default": ask_max
+                    }
+                },
+                "required": ["project", "message"],
                 "additionalProperties": false
             }),
         },
@@ -438,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_publishes_the_three_tools() {
+    fn tools_list_publishes_the_four_tools() {
         let tools = catalog();
         let response = dispatch(&request("tools/list"), &TestBackend, &tools).unwrap();
         let listed = response["result"]["tools"].as_array().unwrap();
@@ -446,7 +477,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["delegate", "wait", "ask_owner"]);
+        assert_eq!(names, ["delegate", "wait", "ask_owner", "ask_project"]);
         for tool in listed {
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
             assert!(tool["description"].as_str().is_some_and(|t| !t.is_empty()));
@@ -579,7 +610,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(3)
+            Some(4)
         );
     }
 

@@ -33,6 +33,24 @@ pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>), Strin
     Ok((text, choices))
 }
 
+/// The `ask_project` arguments: a registered project's name and the message
+/// for that project's session. The name is checked against the registry by the
+/// screen, which owns the registry.
+pub(super) fn project_args(args: &Value) -> Result<(String, String), String> {
+    let project = string_arg(args, "project")
+        .map_err(|_| "ask_project: name a registered project".to_string())?;
+    let project = project.trim().to_string();
+    if project.is_empty() {
+        return Err("ask_project: name a registered project".to_string());
+    }
+    let message = string_arg(args, "message")
+        .map_err(|_| "ask_project: give the other project a message".to_string())?;
+    if message.trim().is_empty() {
+        return Err("ask_project: give the other project a message".to_string());
+    }
+    Ok((project, message))
+}
+
 pub(super) fn string_arg(args: &Value, key: &str) -> Result<String, String> {
     match args.get(key) {
         Some(Value::String(text)) => Ok(text.clone()),

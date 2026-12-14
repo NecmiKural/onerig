@@ -5,10 +5,31 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `ask_project` (slice 1 of the cross-project design, `docs/designs/cross-project/
+  design_draft.md`): a lead in one project can now ask another registered
+  project's session and get its answer. The fourth lead tool
+  `ask_project { project, message, seconds }` is published in `mcp.rs` and
+  listed in `LEAD_ROLE`; `LeadTools` holds the one open ask
+  (`take_project_ask` once, `answer_project` by id) and blocks on its condition
+  variable exactly as `ask_owner` does. On the screen, `Screen::drain_all`
+  takes the ask, resolves `project` through the same `project_folder` `/project`
+  uses, opens a new tab there, sends the message as a planner turn with the
+  owner's tab left in front, and the target tab's `finish_turn` answers the
+  waiting tool with the planner's reply (or the reason it failed or was
+  stopped); an unknown project or a tab that cannot open answers the tool with
+  the refusal at once. The harness allow-lists in `adapter/claude.rs` and
+  `adapter/codex.rs` name `ask_project` too — without that the lead could not
+  call it. Tests: the tool's wait, one ask at a time, a refused id, a refusal
+  posted back, stopping, the schema list (four tools), the screen opening the
+  project's tab and returning its planner's reply with both transcripts
+  keeping the exchange, and an unknown project answering with the refusal and
+  opening no tab. Slices 2 (reuse the project's idle tab, `list_projects`) and
+  3 (`delegate_in`) are not built.
+
 - Working across registered projects (owner's report, 2026-12-15: a lead in one
   project cannot work in or even talk to another registered project, and a
   worker that could write was unusable because the task belonged to another
-  folder). Design only, `docs/designs/cross-project/design_draft.md`: a tab is
+  folder). Design, `docs/designs/cross-project/design_draft.md`: a tab is
   bound to one folder, so a run in another repository is a second run there and
   `delegate` cannot grow a `project` argument; the chosen shape is a fourth lead
   tool, `ask_project { project, message, seconds }`, which makes the screen open

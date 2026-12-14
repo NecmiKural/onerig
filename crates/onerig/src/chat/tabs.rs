@@ -1270,8 +1270,89 @@ impl Screen {
         for tab in &mut self.tabs {
             changed |= tab.drain_bg();
         }
+        changed |= self.serve_project_asks();
         self.sync_shared_models();
         changed | self.drain_updates() | self.drain_remote()
+    }
+
+    /// Every `ask_project` a tab's lead is waiting on (cross-project design
+    /// section 2): the ask is taken once and served here.
+    fn serve_project_asks(&mut self) -> bool {
+        let mut any = false;
+        for index in 0..self.tabs.len() {
+            let ask = self.tabs[index]
+                .lead
+                .as_ref()
+                .and_then(|lead| lead.tools().take_project_ask());
+            if let Some(ask) = ask {
+                any = true;
+                self.serve_project_ask(index, ask);
+            }
+        }
+        any
+    }
+
+    /// Opens a tab in the asked project, sends the lead's message in as a
+    /// planner turn, and leaves the reply to that tab's `finish_turn`. A
+    /// project that is not registered, or a tab that cannot be opened, answers
+    /// the waiting tool with the reason instead.
+    fn serve_project_ask(&mut self, from: usize, ask: onerig_core::lead::ProjectAsk) {
+        let Some(tools) = self.tabs[from].lead.as_ref().map(|lead| lead.tools()) else {
+            return;
+        };
+        self.serve_project_ask_with(from, tools, ask);
+    }
+
+    /// `serve_project_ask` with the asking lead's tools in hand, so a test can
+    /// hand it a `LeadTools` of its own.
+    pub(super) fn serve_project_ask_with(
+        &mut self,
+        from: usize,
+        tools: std::sync::Arc<onerig_core::lead::LeadTools>,
+        ask: onerig_core::lead::ProjectAsk,
+    ) {
+        let folder = onerig_core::projects::Projects::load(&self.base.projects_path)
+            .map_err(|err| format!("cannot read the projects: {err}"))
+            .and_then(|projects| self.project_folder(&projects, &ask.project));
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(err) => {
+                tools.answer_project(ask.id, Err(err.clone()));
+                self.say_to(
+                    from,
+                    &format!("lead → ask_project {} refused: {err}", ask.project),
+                );
+                return;
+            }
+        };
+        match self.new_tab_in(folder, None) {
+            Ok(to) => {
+                self.tabs[to].reply_to = Some(super::ProjectReply {
+                    tools,
+                    id: ask.id,
+                    project: ask.project.clone(),
+                });
+                self.tabs[to].start_planner_turn(ask.message.clone(), false, None);
+                // The owner stays where they were; the new tab is in the bar.
+                self.active = from;
+                self.say_to(
+                    from,
+                    &format!(
+                        "lead → ask_project {} in tab {}: waiting for its answer",
+                        ask.project,
+                        to + 1
+                    ),
+                );
+            }
+            Err(err) => {
+                let reason = format!("cannot open a tab in {}: {err}", ask.project);
+                tools.answer_project(ask.id, Err(reason.clone()));
+                self.say_to(
+                    from,
+                    &format!("lead → ask_project {} refused: {reason}", ask.project),
+                );
+            }
+        }
     }
 
     fn sync_shared_models(&mut self) {

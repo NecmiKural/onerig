@@ -224,7 +224,7 @@ fn delegate_then_wait_commits_a_reviewed_task() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names, ["delegate", "wait", "ask_owner"]);
+    assert_eq!(names, ["delegate", "wait", "ask_owner", "ask_project"]);
 
     let queued = harness.tool(
         "delegate",

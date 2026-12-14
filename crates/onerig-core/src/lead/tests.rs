@@ -114,6 +114,123 @@ fn wait_returns_a_finished_task() {
 }
 
 #[test]
+fn ask_project_waits_for_the_screens_reply_and_refuses_a_second_ask() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+    let asked = {
+        let tools = Arc::clone(&tools);
+        thread::spawn(move || {
+            tools
+                .call(
+                    "ask_project",
+                    &json!({ "project": "PMS", "message": "what is open in the panel?", "seconds": 30 }),
+                )
+                .unwrap()
+        })
+    };
+    let ask = loop {
+        if let Some(ask) = tools.take_project_ask() {
+            break ask;
+        }
+        thread::yield_now();
+    };
+    assert_eq!(ask.project, "PMS");
+    assert_eq!(ask.message, "what is open in the panel?");
+    assert!(
+        tools.take_project_ask().is_none(),
+        "a taken ask is served once"
+    );
+    assert!(
+        tools
+            .call(
+                "ask_project",
+                &json!({ "project": "Other", "message": "hi", "seconds": 30 })
+            )
+            .unwrap_err()
+            .contains("already being asked")
+    );
+    assert!(
+        !tools.answer_project(ask.id + 1, Ok("wrong".into())),
+        "an answer for another id is refused"
+    );
+    assert!(tools.answer_project(ask.id, Ok("Nothing is open.".into())));
+    let answer = asked.join().unwrap();
+    assert_eq!(answer["answered"], true);
+    assert_eq!(answer["answer"], "Nothing is open.");
+}
+
+#[test]
+fn ask_project_reports_why_the_project_could_not_be_asked_and_what_stopping_does() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+    let asked = {
+        let tools = Arc::clone(&tools);
+        thread::spawn(move || {
+            tools
+                .call(
+                    "ask_project",
+                    &json!({ "project": "Nope", "message": "hi", "seconds": 30 }),
+                )
+                .unwrap()
+        })
+    };
+    let ask = loop {
+        if let Some(ask) = tools.take_project_ask() {
+            break ask;
+        }
+        thread::yield_now();
+    };
+    assert!(tools.answer_project(
+        ask.id,
+        Err("no project named Nope; registered: PMS, PMS-Backend".into())
+    ));
+    let answer = asked.join().unwrap();
+    assert_eq!(answer["answered"], false);
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no project named Nope"),
+        "{answer}"
+    );
+
+    let refused = tools
+        .call("ask_project", &json!({ "project": "PMS" }))
+        .unwrap_err();
+    assert!(
+        refused.contains("give the other project a message"),
+        "{refused}"
+    );
+    assert!(
+        tools
+            .call("ask_project", &json!({ "project": "  ", "message": "hi" }))
+            .unwrap_err()
+            .contains("name a registered project")
+    );
+
+    let asked = {
+        let tools = Arc::clone(&tools);
+        thread::spawn(move || {
+            tools
+                .call(
+                    "ask_project",
+                    &json!({ "project": "PMS", "message": "hi", "seconds": 30 }),
+                )
+                .unwrap()
+        })
+    };
+    loop {
+        if tools.take_project_ask().is_some() {
+            break;
+        }
+        thread::yield_now();
+    }
+    tools.stop();
+    let answer = asked.join().unwrap();
+    assert_eq!(answer["answered"], false);
+}
+
+#[test]
 fn ask_owner_takes_the_owner_answer_and_declines_on_stop() {
     let (_dir, tools, _rx) = tools(limits());
     tools.begin_message(None);
@@ -455,6 +572,8 @@ fn inner_with(limits: LeadLimits) -> Inner {
         next: 1,
         tasks: std::collections::BTreeMap::new(),
         question: None,
+        project_ask: None,
+        next_ask: 0,
         stopping: false,
         queue,
     }

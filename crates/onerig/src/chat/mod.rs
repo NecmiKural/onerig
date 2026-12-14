@@ -270,6 +270,13 @@ impl OutboundTap {
 }
 
 /// One session and its workers, with the session lock held for its life.
+/// Which lead tool call this tab's next planner answer belongs to.
+pub(super) struct ProjectReply {
+    pub tools: std::sync::Arc<onerig_core::lead::LeadTools>,
+    pub id: u64,
+    pub project: String,
+}
+
 struct Tab {
     config: Config,
     config_path: PathBuf,
@@ -317,6 +324,10 @@ struct Tab {
     /// The tab's link and task executor (step 46), started with the first
     /// lead turn and stopped with the tab.
     lead: Option<lead_mode::LeadMode>,
+    /// A project ask this tab is answering: the asking tab's lead tools and
+    /// the ask's id (cross-project design section 2). The planner turn's reply
+    /// goes back there when it ends.
+    reply_to: Option<ProjectReply>,
     /// Whether the "no lane can lead" notice was shown.
     lead_notice: bool,
 }
@@ -440,6 +451,7 @@ impl Tab {
             auto_title_topic: false,
             exe: base.exe.clone(),
             lead: None,
+            reply_to: None,
             lead_notice: false,
         };
         tab.chat.session_usage = session_usage;
@@ -560,6 +572,16 @@ impl Tab {
     }
 
     fn finish_turn(&mut self, result: TurnResult, btw: bool) {
+        if let Some(reply_to) = self.reply_to.take() {
+            let outcome = match &result {
+                TurnResult::Answered(answer) => Ok(answer.reply.clone()),
+                TurnResult::Failed(err) => {
+                    Err(format!("project {} failed: {err}", reply_to.project))
+                }
+                TurnResult::Stopped => Err(format!("project {} stopped", reply_to.project)),
+            };
+            reply_to.tools.answer_project(reply_to.id, outcome);
+        }
         let elapsed = self
             .turn_started
             .take()

@@ -296,6 +296,9 @@ Every change is made by a worker through onerig's tools:
   issues.
 - ask_owner(question, choices?) asks the owner; use it for decisions that
   are theirs and when a limit stops you.
+- ask_project(project, message, seconds?) sends one message to another
+  registered project's session and returns its answer
+  (`docs/designs/cross-project/design_draft.md`).
 
 onerig reviews every diff on a model other than the worker's and commits
 it only when the review approves. You cannot skip that, merge or push.

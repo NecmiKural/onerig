@@ -335,6 +335,138 @@ mod tests {
         screen.tabs[0].chat.lines.last().unwrap()
     }
 
+    /// The lead's tools of a tab that has no live link: a fresh set a test can
+    /// call directly.
+    fn lead_tools() -> std::sync::Arc<onerig_core::lead::LeadTools> {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let tools = std::sync::Arc::new(onerig_core::lead::LeadTools::new(
+            &dir.keep(),
+            onerig_core::lead::LeadLimits {
+                delegations: 1,
+                token_cap: None,
+                ask_seconds: 30,
+                yolo: false,
+            },
+            0,
+            tx,
+        ));
+        tools.begin_message(None);
+        tools
+    }
+
+    #[test]
+    fn ask_project_opens_the_named_project_and_returns_its_planners_answer() {
+        let reply = "Three items are open in the panel.";
+        let case = fixture(vec![serde_json::json!({
+            "lane": "plan",
+            "outcome": {
+                "type": "done",
+                "text": reply,
+                "structured": { "reply": reply, "goal": "", "tasks": [] }
+            }
+        })]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+        let tools = lead_tools();
+        let asking = {
+            let tools = std::sync::Arc::clone(&tools);
+            std::thread::spawn(move || {
+                tools
+                    .call(
+                        "ask_project",
+                        &serde_json::json!({
+                            "project": "other",
+                            "message": "What is open in the panel?",
+                            "seconds": 30
+                        }),
+                    )
+                    .unwrap()
+            })
+        };
+        let ask = loop {
+            if let Some(ask) = tools.take_project_ask() {
+                break ask;
+            }
+            std::thread::yield_now();
+        };
+
+        screen.serve_project_ask_with(0, std::sync::Arc::clone(&tools), ask);
+
+        assert_eq!(screen.tabs.len(), 2, "a tab opened in the other project");
+        assert!(screen.tabs[1].chat.main_busy.is_some(), "its planner works");
+        for _ in 0..4000 {
+            for tab in &mut screen.tabs {
+                tab.drain_bg();
+            }
+            if asking.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let answer = asking.join().unwrap();
+        assert_eq!(answer["answered"], true, "{answer}");
+        assert_eq!(answer["answer"], reply);
+        assert_eq!(screen.active, 0, "the owner's tab stays in front");
+        let transcript = screen.tabs[1].chat.lines.join("\n");
+        assert!(
+            transcript.contains("owner → planner: What is open in the panel?"),
+            "the other tab keeps the exchange: {transcript}"
+        );
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("ask_project other"),
+            "the asking tab names the project it asked"
+        );
+    }
+
+    #[test]
+    fn ask_project_for_an_unknown_project_answers_the_tool_with_the_refusal() {
+        let case = fixture(vec![]);
+        let mut screen = screen_with(&case, &["s1"]);
+        let tools = lead_tools();
+        let asking = {
+            let tools = std::sync::Arc::clone(&tools);
+            std::thread::spawn(move || {
+                tools
+                    .call(
+                        "ask_project",
+                        &serde_json::json!({ "project": "nope", "message": "hi", "seconds": 30 }),
+                    )
+                    .unwrap()
+            })
+        };
+        let ask = loop {
+            if let Some(ask) = tools.take_project_ask() {
+                break ask;
+            }
+            std::thread::yield_now();
+        };
+
+        screen.serve_project_ask_with(0, std::sync::Arc::clone(&tools), ask);
+
+        let answer = asking.join().unwrap();
+        assert_eq!(answer["answered"], false, "{answer}");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nope"),
+            "{answer}"
+        );
+        assert_eq!(screen.tabs.len(), 1, "no tab was opened");
+    }
+
     #[test]
     fn an_empty_line_lists() {
         assert_eq!(parse_project(""), Ok(ProjectCmd::List));

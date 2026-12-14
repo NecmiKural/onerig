@@ -91,12 +91,15 @@ reply's first line. Nothing is silent: both sessions record what happened.
 
 ## 5. Slices
 
-1. **The tool and the relay** (core lead + screen): `ask_project` in
-   `mcp.rs` (schema and description), `lead/mod.rs` (`call`, the block),
-   `lead/host.rs` (`ProjectAsk` event and the answer channel), `prompt.rs`
-   (`describe_call`), `lead_mode.rs` (open the tab, send the message, deliver
-   the answer on `finish_turn`), tests at each layer. The target tab is always
-   a new one.
+1. **The tool and the relay** — **built 2026-12-15**, with two changes from
+   the sketch above: the screen polls `LeadTools::take_project_ask` in
+   `Screen::drain_all` instead of taking a `HostEvent` (no new event channel),
+   and the answer travels back through the target tab's own `finish_turn`
+   (`Tab.reply_to`), not a screen-level table. `mcp.rs` publishes the schema,
+   `lead/mod.rs` holds `ProjectAsk`, `take_project_ask` and `answer_project`,
+   `prompt.rs` describes the call, and the harness allow-lists in
+   `adapter/claude.rs` and `adapter/codex.rs` gained `ask_project` — without
+   that the lead could not call it. The target tab is always a new one.
 2. **Reuse and discovery**: ask the existing tab for a project when there is one
    and it is idle; a `list_projects` tool (names and whether a tab is open) so
    the lead does not have to guess; the phone's `/project` and the lead's tool

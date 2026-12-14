@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use self::args::{delegation, question_args, strings_arg};
+use self::args::{delegation, project_args, question_args, strings_arg};
 
 /// The lead's system prompt: stable across messages so the harness can cache
 /// it. Kept in step with design section 4.2.
@@ -42,6 +42,10 @@ Every change is made by a worker through onerig's tools:
   issues.
 - ask_owner(question, choices?) asks the owner; use it for decisions that
   are theirs and when a limit stops you.
+- ask_project(project, message, seconds?) sends one message to another
+  registered project's session and returns its answer. Use it to check that
+  project or to direct its agent; it talks to that project, it does not edit
+  it or start a run there.
 
 onerig reviews every diff on a model other than the worker's and commits
 it to the task's branch only when the review approves. You cannot skip
@@ -273,6 +277,20 @@ impl TaskOutcome {
     }
 }
 
+/// A question put to another registered project's session. The screen takes it
+/// once, opens (or finds) that project's tab, sends the message in as a planner
+/// turn, and answers with that turn's reply — the cross-project design,
+/// `docs/designs/cross-project/design_draft.md` section 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAsk {
+    pub id: u64,
+    pub project: String,
+    pub message: String,
+    /// Set once the screen has taken it, so it is served once.
+    pub taken: bool,
+    pub answer: Option<Result<String, String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Question {
     text: String,
@@ -306,6 +324,9 @@ struct Inner {
     next: u32,
     tasks: BTreeMap<String, TaskRecord>,
     question: Option<Question>,
+    /// At most one project is asked at a time, as one owner question is.
+    project_ask: Option<ProjectAsk>,
+    next_ask: u64,
     stopping: bool,
     queue: Sender<TaskSpec>,
 }
@@ -363,6 +384,8 @@ impl LeadTools {
                 next: 1,
                 tasks: BTreeMap::new(),
                 question: None,
+                project_ask: None,
+                next_ask: 0,
                 stopping: false,
                 queue,
             }),
@@ -514,6 +537,7 @@ impl LeadTools {
             "delegate" => self.delegate(args),
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
+            "ask_project" => self.ask_project(args),
             other => Err(format!("there is no tool named {other}")),
         }
     }
@@ -613,6 +637,105 @@ impl LeadTools {
         Ok(question_answer(question, inner.stopping))
     }
 
+    /// `ask_project`: one message to another registered project's session, and
+    /// that session's reply. The screen does the asking; this blocks the same
+    /// way `ask_owner` does, until the screen answers or the deadline passes.
+    fn ask_project(&self, args: &Value) -> Result<Value, String> {
+        let (project, message) = project_args(args)?;
+        let mut inner = self.lock();
+        if inner.stopping {
+            return Ok(project_answer(None, Some("stopping".to_string())));
+        }
+        if inner.project_ask.is_some() {
+            return Err(
+                "ask_project: another project is already being asked; wait for its answer"
+                    .to_string(),
+            );
+        }
+        let seconds = inner
+            .limits
+            .ask(args.get("seconds").and_then(Value::as_u64));
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        inner.next_ask += 1;
+        let id = inner.next_ask;
+        inner.project_ask = Some(ProjectAsk {
+            id,
+            project,
+            message,
+            taken: false,
+            answer: None,
+        });
+        self.ready.notify_all();
+        inner = self.wait_for_project(inner, deadline);
+        let ask = inner.project_ask.take();
+        self.save(&inner);
+        let answer = ask.and_then(|ask| {
+            ask.answer
+                .inspect(|_| {})
+                .or_else(|| (!inner.stopping).then(|| Err(format!("no answer in {seconds} s"))))
+        });
+        Ok(match answer {
+            Some(Ok(reply)) => project_answer(Some(reply), None),
+            Some(Err(reason)) => project_answer(None, Some(reason)),
+            None => project_answer(None, Some("stopping".to_string())),
+        })
+    }
+
+    /// Parks until the screen has answered the project ask, the lead is
+    /// stopping, or the deadline passes.
+    fn wait_for_project<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, Inner>,
+        deadline: Instant,
+    ) -> MutexGuard<'a, Inner> {
+        loop {
+            let done = inner
+                .project_ask
+                .as_ref()
+                .is_some_and(|ask| ask.answer.is_some() || inner.stopping);
+            if done {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(inner, left)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
+        inner
+    }
+
+    /// The project ask waiting for the screen, once: `taken` makes a second
+    /// look see nothing.
+    pub fn take_project_ask(&self) -> Option<ProjectAsk> {
+        let mut inner = self.lock();
+        let ask = inner.project_ask.as_mut()?;
+        if ask.taken {
+            return None;
+        }
+        ask.taken = true;
+        Some(ask.clone())
+    }
+
+    /// The screen's answer to the ask — the other session's reply, or the
+    /// reason it could not be asked. `false` when the id is not the open ask.
+    pub fn answer_project(&self, id: u64, outcome: Result<String, String>) -> bool {
+        let mut inner = self.lock();
+        let Some(ask) = inner.project_ask.as_mut() else {
+            return false;
+        };
+        if ask.id != id {
+            return false;
+        }
+        ask.answer = Some(outcome);
+        self.ready.notify_all();
+        true
+    }
+
     /// Parks until the question is answered, declined, or the deadline passes.
     fn wait_for_answer<'a>(
         &'a self,
@@ -706,6 +829,15 @@ fn another_question_waiting(inner: &Inner) -> bool {
         .question
         .as_ref()
         .is_some_and(|q| q.answer.is_none() && !q.declined)
+}
+
+/// The `ask_project` result: the other session's reply, or why there is none.
+fn project_answer(reply: Option<String>, error: Option<String>) -> Value {
+    match (reply, error) {
+        (Some(answer), _) => json!({ "answered": true, "answer": answer }),
+        (_, Some(reason)) => json!({ "answered": false, "error": reason }),
+        (None, None) => json!({ "answered": false, "error": "no answer" }),
+    }
 }
 
 fn declined_answer() -> Value {
