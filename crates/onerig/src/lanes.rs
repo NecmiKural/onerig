@@ -118,7 +118,17 @@ fn sort_lanes(config: &Config, data_home: &Path) -> anyhow::Result<Sorted> {
         scripted_lanes: BTreeSet::new(),
         script: None,
     };
-    for name in lanes_in_roles(config) {
+    // A kibitzer lane sits in no role chain, and a run still starts it before
+    // every task's first attempt, so its adapter has to exist beside the
+    // chains' own (`[run] kibitzer`, kibitzer design section 4).
+    let mut names: Vec<&String> = lanes_in_roles(config);
+    if let Some(kibitzer) = config.run.kibitzer.as_ref()
+        && config.lanes.contains_key(kibitzer)
+        && !names.contains(&kibitzer)
+    {
+        names.push(kibitzer);
+    }
+    for name in names {
         let lane = &config.lanes[name];
         if lane.is_off() || lane.is_manual() {
             continue;
@@ -709,6 +719,29 @@ model = "sonnet"
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("lane gemini drives agy directly"));
         assert_eq!(lines[1], PI_WARNING);
+    }
+
+    #[test]
+    fn a_kibitzer_lane_gets_its_adapter_though_no_chain_names_it() {
+        let text = "[run]\nkibitzer = \"kb\"\n\n\
+                    [roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"plan\"]\n\n\
+                    [lanes.plan]\nharness = \"command\"\ncommand = [\"answer\"]\n\n\
+                    [lanes.kb]\nharness = \"command\"\ncommand = [\"answer\"]\n";
+        let config = config::parse(text, true).unwrap();
+
+        assert!(
+            !lanes_in_roles(&config)
+                .iter()
+                .any(|name| name.as_str() == "kb"),
+            "the lane is in no chain"
+        );
+        assert!(
+            sort_lanes(&config, Path::new("/data"))
+                .unwrap()
+                .adapters
+                .contains_key("kb"),
+            "a run still starts it before every task"
+        );
     }
 
     #[test]

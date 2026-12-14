@@ -2967,6 +2967,88 @@ fn approvals_with_usage(usage: Value) -> Value {
     with_usage(approve(), usage)
 }
 
+/// A kibitzer call's step: the lessons checked against the task come back as
+/// this many bullet lines.
+fn kibitzed(lines: usize) -> Value {
+    let text: String = (1..=lines)
+        .map(|i| format!("trap {i}: check the test runner before trusting a pass\n"))
+        .collect();
+    json!({ "lane": "kb", "events": [], "outcome": { "type": "done", "text": text, "structured": null } })
+}
+
+/// A fixture with a `kb` lane outside every chain, as `[run] kibitzer` names
+/// one, and one lesson in the project's memory.
+fn with_kibitzer(mut f: Fixture) -> Fixture {
+    let mut kb = f.config.lanes["w1"].clone();
+    kb.harness = HarnessKind::Fake;
+    kb.account = None;
+    f.config.lanes.insert("kb".into(), kb);
+    f.config.run.kibitzer = Some("kb".into());
+    std::fs::create_dir_all(f.main.join(".onerig")).unwrap();
+    std::fs::write(
+        f.main.join(".onerig/memory.md"),
+        "# Project memory\n\n## 2026-12-14 09:00 · lesson\nTests run with `py -m pytest`.\n",
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn a_kibitzer_lane_outside_the_chains_runs_and_its_lines_reach_the_task() {
+    let f = with_kibitzer(fixture(
+        r#"["w1"]"#,
+        1,
+        vec![plan(1), kibitzed(2), work("w1", "a.txt"), approve()],
+    ));
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    let kibitz = records
+        .iter()
+        .find_map(|record| match &record.entry {
+            LogEntry::Policy(PolicyEvent::Kibitz {
+                lane,
+                lines,
+                skipped,
+            }) => Some((lane.clone(), *lines, skipped.clone())),
+            _ => None,
+        })
+        .expect("a kibitz record");
+    assert_eq!(kibitz.0, "kb");
+    assert_eq!(kibitz.1, Some(2), "two lines reach the task: {kibitz:?}");
+    assert!(kibitz.2.is_none(), "nothing was skipped: {kibitz:?}");
+    assert!(
+        finished.state.kibitz.is_some(),
+        "the lines live in the run's state, so a resume does not pay again"
+    );
+}
+
+#[test]
+fn a_kibitzer_whose_call_fails_says_which_lane_and_what_the_harness_said() {
+    let f = with_kibitzer(fixture(
+        r#"["w1"]"#,
+        1,
+        vec![plan(1), fail("kb", "quota"), work("w1", "a.txt"), approve()],
+    ));
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    let skipped = records
+        .iter()
+        .find_map(|record| match &record.entry {
+            LogEntry::Policy(PolicyEvent::Kibitz { skipped, .. }) => skipped.clone(),
+            _ => None,
+        })
+        .expect("a skip record");
+    assert!(
+        skipped.contains("the kibitzer's call failed"),
+        "the reason names the failure: {skipped}"
+    );
+}
+
 #[test]
 fn each_job_records_how_long_it_took() {
     let f = fixture(

@@ -16,6 +16,18 @@ reviewer asked to point at names rather than line numbers, `/corrections`, an
 export that says which lanes and which version wrote it, the onboarding recipe,
 and a chat that can be scrolled to the top and typed into past one row:
 
+- The kibitzer could never run (found by the 2026-12-14 live check of step 58:
+  the transcript said `kibitzer kb skipped: the kibitzer's call failed` with a
+  3 ms, zero-token job). Its lane is named by `[run] kibitzer` and sits in no
+  role chain, and `sort_lanes` built adapters only for the chains' lanes, so the
+  job had no adapter to run on and failed before it started. `sort_lanes` now
+  adds the kibitzer lane beside them, and the skip reason carries the harness's
+  own sentence (`the kibitzer's call failed: <message>`) instead of a bare
+  guess. Tests: the adapter is built for a kibitzer lane no chain names (this
+  one fails without the fix), and a run whose kibitzer lane answers puts two
+  lines into the task and into `State.kibitz`, and whose kibitzer call fails
+  names the failure in the record.
+
 
 - Read PAL/Zen and OmO for ideas (owner's ask, 2026-12-14) and left the
   notes in `docs/designs/inspirations/pal-zen-and-omo.md`: what the three

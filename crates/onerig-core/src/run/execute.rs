@@ -242,7 +242,15 @@ impl Machine<'_> {
             return Ok(());
         };
         let Outcome::Done { text, .. } = outcome else {
-            skipped(self, "the kibitzer's call failed");
+            // The harness's own sentence, so a reader can act on it instead of
+            // guessing why the lessons were not checked.
+            let reason = match &outcome {
+                Outcome::Failed { message, .. } => {
+                    format!("the kibitzer's call failed: {message}")
+                }
+                Outcome::Done { .. } => unreachable!("a done outcome was matched above"),
+            };
+            skipped(self, &reason);
             self.save()?;
             return Ok(());
         };
