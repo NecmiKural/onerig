@@ -341,6 +341,8 @@ Inside interactive chat:
 
 - Type freely: in lead mode the lead answers or hands work to the workers; in
   pipeline mode you talk with the planner until it proposes a plan.
+  `Shift+Enter` (or `Ctrl+Enter`, and `Ctrl+J` on a terminal that cannot tell
+  Shift+Enter from Enter) starts a new line in the message; `Enter` sends it.
 - `/mode [lead|pipeline]` shows or switches the mode.
 - `/yolo [on|off]` shows or switches whether the lead may run any command
   (merge and push included) or only read-only git.
@@ -360,8 +362,12 @@ Inside interactive chat:
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
-  of the current tab's folder in a tab (see Projects below); `/resume <id>`
-  opens one directly when you know its id, and a bare `/resume` is `/sessions`.
+  of the current tab's folder in a tab (see Projects below). The list shows
+  each session as `2026-12-15 10:12  #ab12  title` — the `#ab12` is its short
+  code. `/resume <id|code|title>` opens one directly: the id or a piece of it
+  (`20261215-1012`), the short code with or without `#`, or the title (an
+  exact one first, then a piece of it); when more than one matches, onerig
+  says how many and opens the list, and a bare `/resume` is `/sessions`.
 - `/copy [<n>|all]` puts the conversation on the clipboard (the last 30
   lines by default) through `clip` on Windows, `pbcopy` on macOS and the
   OSC 52 escape elsewhere, so a long transcript can leave the terminal

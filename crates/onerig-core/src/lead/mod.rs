@@ -48,6 +48,14 @@ Every change is made by a worker through onerig's tools:
   it or start a run there.
 - list_projects() lists the registered projects (name and folder) you may ask.
 
+These tools are yours to reach for: when the owner's message needs a change,
+delegate it instead of asking whether you should; when the answer or the
+change lives in another registered project, look its name up and ask_project
+it instead of guessing or asking the owner; before you ask about a project,
+list_projects if you are not sure of its name. The prompt's tools: line says
+whether this message lets you act on your own judgement (yolo is on) or
+wants you to propose the call first.
+
 onerig reviews every diff on a model other than the worker's and commits
 it to the task's branch only when the review approves. You cannot skip
 that review.

@@ -11,6 +11,13 @@ const SHELL_YOLO: &str = "shell: any command (yolo is on); merge a task's branch
 /// The `shell:` line with `[lead] yolo` off.
 const SHELL_READ_ONLY: &str = "shell: read-only git only (git log, git diff, git status, git show, git grep); you cannot merge or push; the owner can allow it with /yolo on\n";
 
+/// The `tools:` line of the message's prompt with `[lead] yolo` on: the lead
+/// picks up its tools on its own judgement.
+const TOOLS_YOLO: &str = "tools: yolo is on — delegate, list_projects and ask_project are yours to call on your own judgement, without asking the owner first\n";
+
+/// The `tools:` line with `[lead] yolo` off: the call is proposed first.
+const TOOLS_ASK_FIRST: &str = "tools: yolo is off — before you delegate or ask another project, say which tool you would use and why, and wait for the owner's answer\n";
+
 /// The most characters of an `ask_project` message its tool line shows.
 const ASK_PROJECT_LINE_CHARS: usize = 60;
 
@@ -87,6 +94,11 @@ pub fn turn_prompt(
         SHELL_YOLO
     } else {
         SHELL_READ_ONLY
+    });
+    out.push_str(if limits.yolo {
+        TOOLS_YOLO
+    } else {
+        TOOLS_ASK_FIRST
     });
     if let Some(cap) = limits.token_cap {
         out.push_str(&format!("token cap: {cap}, used {tokens_used}\n"));

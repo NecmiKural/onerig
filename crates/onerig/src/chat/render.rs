@@ -663,19 +663,50 @@ fn input_text_width(width: u16) -> usize {
     usize::from(width.saturating_sub(4)).max(1)
 }
 
-/// The input's rows: hard wrapped at the text width, so the caret's row is
-/// its character index divided by that width.
+/// The input's rows: a `\n` (Shift+Enter) starts a new row and every line is
+/// hard wrapped at the text width. `input_caret` gives the caret's place in
+/// them.
 fn input_wrapped(input: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut rows: Vec<String> = chars
-        .chunks(width)
-        .map(|chunk| chunk.iter().collect())
-        .collect();
-    // A caret after the last character of a full row sits on a row of its own.
-    if rows.is_empty() || chars.len().is_multiple_of(width) {
-        rows.push(String::new());
+    let lines: Vec<&str> = input.split('\n').collect();
+    let last = lines.len() - 1;
+    let mut rows: Vec<String> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut wrapped: Vec<String> = chars
+            .chunks(width)
+            .map(|chunk| chunk.iter().collect())
+            .collect();
+        if wrapped.is_empty() {
+            // An empty line still has a row for the caret.
+            wrapped.push(String::new());
+        } else if index == last && chars.len().is_multiple_of(width) {
+            // A caret after the last character of a full row sits on a row of
+            // its own.
+            wrapped.push(String::new());
+        }
+        rows.extend(wrapped);
     }
     rows
+}
+
+/// The caret's `(row, column)` in `input_wrapped`'s rows for a character
+/// index: each line before the caret's moves the row on by its wrapped rows,
+/// and a line break starts a row of its own.
+fn input_caret(input: &str, cursor: usize, width: usize) -> (usize, usize) {
+    let mut row = 0;
+    let mut start = 0;
+    let lines: Vec<&str> = input.split('\n').collect();
+    let last = lines.len() - 1;
+    for (index, line) in lines.iter().enumerate() {
+        let len = line.chars().count();
+        if index == last || cursor <= start + len {
+            let within = cursor.saturating_sub(start);
+            return (row + within / width, within % width);
+        }
+        row += len.div_ceil(width).max(1);
+        start += len + 1;
+    }
+    (row, 0)
 }
 
 /// The rows the input box takes: its frame and the text's wrapped rows, up to
@@ -700,7 +731,7 @@ fn input_window(rows: usize, height: u16, cursor_row: usize) -> (usize, usize) {
 fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     let width = input_text_width(area.width);
     let rows = input_wrapped(&chat.input, width);
-    let cursor_row = chat.cursor / width;
+    let (cursor_row, column) = input_caret(&chat.input, chat.cursor, width);
     let (start, shown) = input_window(rows.len(), area.height, cursor_row);
     let lines: Vec<Line<'static>> = rows[start..start + shown]
         .iter()
@@ -717,7 +748,7 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     frame.render_widget(Paragraph::new(lines).block(style::frame()), area);
     if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
         let prompt = to_u16(INPUT_INDENT.len());
-        let column = to_u16(chat.cursor % width);
+        let column = to_u16(column);
         let max_x = area.x + area.width.saturating_sub(2);
         let x = (area.x + 1 + prompt + column).min(max_x);
         let y = area.y + 1 + to_u16(cursor_row - start);
@@ -1486,7 +1517,7 @@ mod tests {
         let screen = screen_text_of(&view, 90, 22);
 
         assert!(screen.contains("Sessions"));
-        assert!(screen.contains("2026-12-01 01:42  add retries"));
+        assert!(screen.contains("2026-12-01 01:42  #0a14  add retries"));
         assert!(screen.contains("Enter open · Esc close"));
     }
 
@@ -2193,6 +2224,25 @@ mod tests {
         assert_eq!(wrapped.matches('a').count(), 24, "{wrapped}");
         assert!(!wrapped.contains('›'), "a wrapped row carries no prompt");
         assert!(wrapped.starts_with("│  a"), "it lines up under the prompt");
+    }
+
+    #[test]
+    fn a_newline_in_the_input_starts_a_row_of_its_own() {
+        assert_eq!(input_wrapped("ab\ncd", 96), ["ab", "cd"]);
+        assert_eq!(input_wrapped("ab\n", 96), ["ab", ""]);
+
+        assert_eq!(input_caret("ab\ncd", 5, 96), (1, 2));
+        assert_eq!(input_caret("ab\ncd", 3, 96), (1, 0));
+        assert_eq!(input_caret("ab\n\ncd", 5, 96), (2, 1));
+    }
+
+    #[test]
+    fn a_newline_before_a_full_row_wraps_and_keeps_the_caret_inside_the_rows() {
+        let rows = input_wrapped("abcd\nefgh", 4);
+        assert_eq!(rows, ["abcd", "efgh", ""]);
+        let (row, column) = input_caret("abcd\nefgh", 9, 4);
+        assert_eq!((row, column), (2, 0));
+        assert!(row < rows.len(), "the caret has a row to sit on");
     }
 
     #[test]

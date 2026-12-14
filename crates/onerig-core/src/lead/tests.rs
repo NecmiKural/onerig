@@ -509,6 +509,54 @@ fn the_prompt_says_which_shell_this_turn_allows() {
     assert!(!read_only.contains("any command"), "{read_only}");
 }
 
+#[test]
+fn the_prompt_says_whether_the_lead_reaches_for_its_tools_on_its_own() {
+    let yolo = turn_prompt("Go", &[], limits(), 0, None);
+    assert!(
+        yolo.contains(
+            "tools: yolo is on — delegate, list_projects and ask_project are yours to call on \
+             your own judgement, without asking the owner first\n"
+        ),
+        "{yolo}"
+    );
+
+    let ask_first = turn_prompt(
+        "Go",
+        &[],
+        LeadLimits {
+            yolo: false,
+            ..limits()
+        },
+        0,
+        None,
+    );
+    assert!(
+        ask_first.contains(
+            "tools: yolo is off — before you delegate or ask another project, say which tool \
+             you would use and why, and wait for the owner's answer\n"
+        ),
+        "{ask_first}"
+    );
+    assert!(!ask_first.contains("yours to call"), "{ask_first}");
+}
+
+#[test]
+fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
+    assert!(
+        LEAD_ROLE.contains("These tools are yours to reach for"),
+        "{LEAD_ROLE}"
+    );
+    for tool in [
+        "delegate(title, instructions, acceptance, lane?)",
+        "wait(task_ids, seconds)",
+        "ask_owner(question, choices?)",
+        "ask_project(project, message, seconds?)",
+        "list_projects()",
+    ] {
+        assert!(LEAD_ROLE.contains(tool), "{tool} is not in LEAD_ROLE");
+    }
+}
+
 fn task(state: TaskState) -> TaskRecord {
     let mut task = TaskRecord::new(String::from("t1"), String::from("A title"));
     task.state = state;

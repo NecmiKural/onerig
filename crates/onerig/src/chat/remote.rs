@@ -1617,7 +1617,7 @@ impl Screen {
     }
 
     /// The open tabs of `repo`, for `/resume` to resolve titles against.
-    fn open_tabs_as_entries(&self, repo: &Path) -> Vec<SessionEntry> {
+    pub(super) fn open_tabs_as_entries(&self, repo: &Path) -> Vec<SessionEntry> {
         self.tabs
             .iter()
             .filter(|tab| tab.main_repo == repo)

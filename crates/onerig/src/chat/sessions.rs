@@ -52,8 +52,10 @@ pub fn list_recent_sessions(repo: &Path, limit: usize) -> Vec<SessionEntry> {
         .collect()
 }
 
-/// Resolves a `/resume <query>` argument by exact session ID, exact case-insensitive
-/// title, or case-insensitive title substring across open tabs and saved sessions.
+/// Resolves a `/resume <query>` argument: an exact session id, a piece of one
+/// (a date, a date and time), the short code the list shows (`#ab12` or a
+/// bare `ab12`), an exact case-insensitive title, or a case-insensitive title
+/// substring — across open tabs and saved sessions.
 pub fn resolve_session_target(repo: &Path, open: &[SessionEntry], query: &str) -> SessionResolve {
     let query = onerig_core::session::clean_title_text(query);
     if query.is_empty() {
@@ -64,13 +66,51 @@ pub fn resolve_session_target(repo: &Path, open: &[SessionEntry], query: &str) -
     }
     let entries = merged_sessions(repo, open);
     let needle = query.to_lowercase();
-    resolve_by_predicate(&entries, |entry| entry.title.to_lowercase() == needle)
-        .or_else(|| {
-            resolve_by_predicate(&entries, |entry| {
-                entry.title.to_lowercase().contains(&needle)
-            })
+    if is_id_prefix(&needle)
+        && let Some(found) =
+            resolve_by_predicate(&entries, |entry| entry.id.starts_with(needle.as_str()))
+    {
+        return found;
+    }
+    if let Some(found) =
+        resolve_by_predicate(&entries, |entry| entry.title.to_lowercase() == needle)
+    {
+        return found;
+    }
+    let code = needle.strip_prefix('#').unwrap_or(&needle);
+    if code.len() == 4
+        && code.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && let Some(found) = resolve_by_predicate(&entries, |entry| {
+            code_of(&entry.id).is_some_and(|own| own.eq_ignore_ascii_case(code))
         })
-        .unwrap_or(SessionResolve::NotFound)
+    {
+        return found;
+    }
+    resolve_by_predicate(&entries, |entry| {
+        entry.title.to_lowercase().contains(&needle)
+    })
+    .unwrap_or(SessionResolve::NotFound)
+}
+
+/// A piece of a session id: the date alone or the date and time, e.g.
+/// `20261201` or `20261201-1012`.
+fn is_id_prefix(query: &str) -> bool {
+    let (date, time) = match query.split_once('-') {
+        Some((date, time)) => (date, Some(time)),
+        None => (query, None),
+    };
+    let digits = |text: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    digits(date, 8..=8) && time.is_none_or(|time| digits(time, 1..=6))
+}
+
+/// The short code the session list shows beside a session: the four hex
+/// characters after the last dash of `YYYYMMDD-HHMMSS-ab12`, which `/resume
+/// #ab12` (or `/resume ab12`) takes.
+pub fn code_of(id: &str) -> Option<&str> {
+    let (_, suffix) = id.rsplit_once('-')?;
+    (suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(suffix)
 }
 
 fn merged_sessions(repo: &Path, open: &[SessionEntry]) -> Vec<SessionEntry> {
@@ -148,11 +188,16 @@ fn first_line(text: &str) -> Option<String> {
         .find(|line| !line.is_empty())
 }
 
-/// `YYYY-MM-DD HH:MM  <title>` for a session id; any other id is shown as it
-/// is.
+/// `YYYY-MM-DD HH:MM  #code  <title>` for a session id; any other id is shown
+/// as it is.
 pub fn label(entry: &SessionEntry) -> String {
-    let stamp = id_stamp(&entry.id).unwrap_or_else(|| entry.id.clone());
-    format!("{stamp}  {}", entry.title)
+    match id_stamp(&entry.id) {
+        Some(stamp) => match code_of(&entry.id) {
+            Some(code) => format!("{stamp}  #{code}  {}", entry.title),
+            None => format!("{stamp}  {}", entry.title),
+        },
+        None => format!("{}  {}", entry.id, entry.title),
+    }
 }
 
 fn id_stamp(id: &str) -> Option<String> {
@@ -344,7 +389,7 @@ mod tests {
             id: "20261201-014227-0a14".to_string(),
             title: "Add retries".to_string(),
         };
-        assert_eq!(label(&entry), "2026-12-01 01:42  Add retries");
+        assert_eq!(label(&entry), "2026-12-01 01:42  #0a14  Add retries");
 
         let odd = SessionEntry {
             id: "odd-id".to_string(),
@@ -519,6 +564,58 @@ mod tests {
             Some("real title".to_string())
         );
         assert_eq!(owner_title(&[owner("  ", false)]), None);
+    }
+
+    #[test]
+    fn resolve_session_target_takes_a_short_code_and_an_id_prefix_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let s1 = SessionDir::create(repo, "20261201-080000-aaaa").unwrap();
+        s1.write_title("Auth Bug").unwrap();
+        let s2 = SessionDir::create(repo, "20261202-080000-bbbb").unwrap();
+        s2.write_title("Auth").unwrap();
+        let s3 = SessionDir::create(repo, "20261202-090000-aaaa").unwrap();
+        s3.write_title("Billing").unwrap();
+
+        assert_eq!(
+            resolve_session_target(repo, &[], "#bbbb"),
+            SessionResolve::Exact("20261202-080000-bbbb".to_string())
+        );
+        assert_eq!(
+            resolve_session_target(repo, &[], "BBBB"),
+            SessionResolve::Exact("20261202-080000-bbbb".to_string()),
+            "the code is taken in either case"
+        );
+        assert_eq!(
+            resolve_session_target(repo, &[], "#aaaa"),
+            SessionResolve::Ambiguous(vec![
+                SessionEntry {
+                    id: "20261202-090000-aaaa".to_string(),
+                    title: "Billing".to_string(),
+                },
+                SessionEntry {
+                    id: "20261201-080000-aaaa".to_string(),
+                    title: "Auth Bug".to_string(),
+                },
+            ]),
+            "two sessions can share a code: both are offered, not guessed"
+        );
+        assert_eq!(
+            resolve_session_target(repo, &[], "20261202-090000"),
+            SessionResolve::Exact("20261202-090000-aaaa".to_string()),
+            "a date and time narrows it to one"
+        );
+        assert!(matches!(
+            resolve_session_target(repo, &[], "20261202"),
+            SessionResolve::Ambiguous(matches) if matches.len() == 2
+        ));
+        assert_eq!(
+            resolve_session_target(repo, &[], "auth"),
+            SessionResolve::Exact("20261202-080000-bbbb".to_string()),
+            "an exact title still wins"
+        );
+        assert_eq!(code_of("20261201-080000-aaaa"), Some("aaaa"));
+        assert_eq!(code_of("odd-id"), None);
     }
 
     #[test]
