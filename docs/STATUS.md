@@ -1,9 +1,21 @@
 # Status: where the work stands
 
-Last updated 2026-12-14 (v0.2.17). Update this file in the same
+Last updated 2026-12-14 (v0.2.18). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
+
+Nothing yet: the work below shipped in 0.2.18.
+
+## In 0.2.18 (released 2026-12-14)
+
+Seven commands for everyday work (`/copy`, `/lanes`, `/resume`, `/scroll`,
+`/diff`, `/export`, `/rewind`), a Ctrl-K palette over all of them, a meter row
+after every job of every harness, the Freehand worker harness, the planner and
+reviewer asked to point at names rather than line numbers, `/corrections`, an
+export that says which lanes and which version wrote it, the onboarding recipe,
+and a chat that can be scrolled to the top and typed into past one row:
+
 
 - Read PAL/Zen and OmO for ideas (owner's ask, 2026-12-14) and left the
   notes in `docs/designs/inspirations/pal-zen-and-omo.md`: what the three
@@ -16,7 +28,8 @@ commit as the work it describes, so any agent can pick up from here.
   like PAL's `clink`, and per-lane context-window awareness (step 31c) —
   and four shapes to refuse (a Python MCP server in the middle, `--yolo`
   sub-CLI presets, keyword triggers, an external CLI editing inside the
-  lead's session). Nothing is built from it yet; the order is the owner's.
+  lead's session). The Kibitzer became step 58 and the rest stayed ideas; the
+  order is the owner's.
 
 - Scrolling reaches the top of a long chat (owner's ask, 2026-12-14: the
   conversation "only goes so far"). The scroll was capped at the transcript's
