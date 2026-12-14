@@ -174,19 +174,15 @@ fn judge(
 ) -> (Outcome, Option<Output>) {
     match ended {
         Ended::Exited(output) => (adapter.outcome(job, &output), Some(output)),
-        Ended::IdleTimeout(output) => (
-            Outcome::failed(
-                FailureKind::Timeout,
-                format!("no output for {}", minutes(limits.idle)),
-            ),
-            Some(output),
+        Ended::IdleTimeout(output) => timed_out(
+            |output| adapter.outcome(job, output),
+            output,
+            format!("no output for {}", minutes(limits.idle)),
         ),
-        Ended::JobTimeout(output) => (
-            Outcome::failed(
-                FailureKind::Timeout,
-                format!("still running after {}", minutes(limits.total)),
-            ),
-            Some(output),
+        Ended::JobTimeout(output) => timed_out(
+            |output| adapter.outcome(job, output),
+            output,
+            format!("still running after {}", minutes(limits.total)),
         ),
         Ended::Stopped(output) => (
             Outcome::failed(FailureKind::Unknown, "stopped".to_string()),
@@ -196,29 +192,20 @@ fn judge(
     }
 }
 
-fn minutes(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds >= 60 && seconds.is_multiple_of(60) {
-        format!("{} min", seconds / 60)
-    } else {
-        format!("{seconds} s")
+/// A job its limits stopped by time. A harness that already printed its
+/// finished result is done, not timed out: Claude Code keeps its process alive
+/// while a background task of its own runs past the final result, and the
+/// answer it printed must not be thrown away as "no output".
+fn timed_out(
+    finished: impl FnOnce(&Output) -> Outcome,
+    output: Output,
+    message: String,
+) -> (Outcome, Option<Output>) {
+    let outcome = finished(&output);
+    match outcome {
+        Outcome::Done { .. } => (outcome, Some(output)),
+        Outcome::Failed { .. } => (Outcome::failed(FailureKind::Timeout, message), Some(output)),
     }
-}
-
-fn write_raw_log(path: &Path, output: &Output) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let exit = output.exit_code.map_or_else(
-        || "none (killed by a signal)".to_string(),
-        |code| code.to_string(),
-    );
-    let text = format!(
-        "exit code: {exit}\n--- stdout ---\n{}\n--- stderr (tail) ---\n{}",
-        output.stdout.join("\n"),
-        output.stderr_tail
-    );
-    std::fs::write(path, text)
 }
 
 #[cfg(all(test, unix))]
@@ -694,5 +681,74 @@ mod tests {
     fn runners_can_move_to_a_worker_thread() {
         can_move_to_a_thread::<HarnessRunner>();
         can_move_to_a_thread::<crate::fake::FakeRunner>();
+    }
+}
+
+fn minutes(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+fn write_raw_log(path: &Path, output: &Output) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let exit = output.exit_code.map_or_else(
+        || "none (killed by a signal)".to_string(),
+        |code| code.to_string(),
+    );
+    let text = format!(
+        "exit code: {exit}\n--- stdout ---\n{}\n--- stderr (tail) ---\n{}",
+        output.stdout.join("\n"),
+        output.stderr_tail
+    );
+    std::fs::write(path, text)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn printed(lines: &[&str]) -> Output {
+        Output {
+            exit_code: None,
+            stdout: lines.iter().map(|line| line.to_string()).collect(),
+            stderr_tail: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_timeout_keeps_the_result_the_harness_already_printed() {
+        let answer = || Outcome::Done {
+            text: "the answer".to_string(),
+            structured: None,
+        };
+
+        let (outcome, kept) = timed_out(
+            |_| answer(),
+            printed(&["{\"type\":\"result\",\"subtype\":\"success\"}"]),
+            "no output for 6 min".to_string(),
+        );
+
+        assert_eq!(outcome, answer());
+        assert!(kept.is_some(), "the output stays for the raw log");
+    }
+
+    #[test]
+    fn a_timeout_without_a_finished_result_fails_as_before() {
+        let (outcome, _) = timed_out(
+            |_| Outcome::failed(FailureKind::Unknown, "claude ended without a result"),
+            printed(&["{\"type\":\"assistant\"}"]),
+            "no output for 6 min".to_string(),
+        );
+
+        assert_eq!(
+            outcome,
+            Outcome::failed(FailureKind::Timeout, "no output for 6 min")
+        );
     }
 }
