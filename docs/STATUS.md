@@ -1,7 +1,16 @@
 # Status: where the work stands
 
-Last updated 2026-12-15 (v0.2.19). Update this file in the same
+Last updated 2026-12-15 (v0.2.20). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
+
+## In 0.2.20 (released 2026-12-15)
+
+- The release workflow released on its own for the first time (run
+  49400466039, on 0db5cdf): `test` green on `main` -> bump 0.2.19 -> 0.2.20 ->
+  `cargo check --workspace` -> `chore: release 0.2.20` -> `cargo publish
+  --workspace` -> push of the release commit with `github.token` in the URL.
+  crates.io now holds 0.2.20 of `onerig-core`, `onerig` and `onerig-gateway`,
+  and `origin/main` is the workflow's own `chore: release 0.2.20` commit.
 
 ## In 0.2.19 (released 2026-12-15)
 
