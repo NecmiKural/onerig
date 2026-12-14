@@ -127,8 +127,8 @@ const SLASH_COMMANDS: [SlashCommand; 28] = [
     },
     SlashCommand {
         name: "/resume",
-        usage: "/resume [<session id>]",
-        description: "reopen a session by id, or pick one",
+        usage: "/resume [<id|code|title>]",
+        description: "reopen a session by id, code or title, or pick one",
         takes_arg: true,
     },
     SlashCommand {
@@ -290,7 +290,8 @@ pub enum CommandAction {
     SwitchTab(usize),
     CloseTab,
     OpenSessions,
-    /// `/resume [<id>]`: reopen a session by its id, or pick one.
+    /// `/resume [<query>]`: reopen a session by its id, a piece of one, its
+    /// short code or its title, or pick one.
     Resume(Option<String>),
     /// `/copy`: the text for the clipboard and how many lines it is.
     Copy {
@@ -782,6 +783,17 @@ impl Chat {
             return CommandAction::None;
         }
         match key.code {
+            // Shift+Enter starts a new line in the message; so does Ctrl+Enter,
+            // and Ctrl+J for terminals that cannot tell them apart (see
+            // `control_key`).
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
+            {
+                self.edit_input(KeyCode::Char('\n'));
+                CommandAction::None
+            }
             KeyCode::Enter => self.submit(config),
             _ => {
                 self.edit_input(key.code);
@@ -815,6 +827,13 @@ impl Chat {
             KeyCode::Tab => {
                 self.fill_slash_command(matches[idx]);
                 Some(CommandAction::None)
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
+            {
+                None
             }
             KeyCode::Enter if matches[idx].name == "/tab" => Some(self.submit(config)),
             KeyCode::Enter => Some(self.activate_slash_command(matches[idx], config)),
@@ -924,6 +943,12 @@ impl Chat {
             KeyCode::Char('d') if self.input.is_empty() => Some(CommandAction::Quit),
             // Ctrl-K looks a command up; Ctrl-P stays the previous tab.
             KeyCode::Char('k') => Some(CommandAction::Palette),
+            // Ctrl+J is the line feed terminals send when Shift+Enter cannot
+            // be told from Enter; it starts a new line like Shift+Enter.
+            KeyCode::Char('j') => {
+                self.edit_input(KeyCode::Char('\n'));
+                Some(CommandAction::None)
+            }
             // Ctrl-Home and Ctrl-End jump the conversation; plain Home and End
             // stay with the input's own line.
             KeyCode::Home => {
@@ -2007,6 +2032,85 @@ mod tests {
                 chat.lines.last()
             );
         }
+    }
+
+    #[test]
+    fn shift_enter_starts_a_new_line_and_enter_sends_the_whole_message() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        for ch in "first line".chars() {
+            chat.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT), &cfg),
+            CommandAction::None,
+            "Shift+Enter does not send"
+        );
+        for ch in "second line".chars() {
+            chat.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(chat.input, "first line\nsecond line");
+        assert_eq!(chat.cursor, "first line\nsecond line".chars().count());
+
+        let sent = chat.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &cfg);
+
+        assert_eq!(
+            sent,
+            CommandAction::SendPlanner("first line\nsecond line".to_string())
+        );
+        assert!(chat.input.is_empty(), "the line was cleared after sending");
+    }
+
+    #[test]
+    fn ctrl_j_and_ctrl_enter_are_the_newline_too() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        for ch in "one".chars() {
+            chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                &cfg
+            ),
+            CommandAction::None
+        );
+        for ch in "two".chars() {
+            chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                &cfg
+            ),
+            CommandAction::None
+        );
+        assert_eq!(chat.input, "one\ntwo\n", "Ctrl+J is the line feed");
+
+        chat.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &cfg);
+        assert_eq!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL), &cfg),
+            CommandAction::None
+        );
+        assert_eq!(chat.input, "one\ntwo\n3\n");
+    }
+
+    #[test]
+    fn shift_enter_inside_the_slash_menu_starts_a_line_not_a_command() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        for ch in "/mode".chars() {
+            chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+
+        assert_eq!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &cfg),
+            CommandAction::None
+        );
+        assert_eq!(chat.input, "/mode\n", "no command was completed or run");
     }
 
     #[test]

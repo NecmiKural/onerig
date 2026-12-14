@@ -7,7 +7,10 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use ratatui::crossterm::cursor::Show;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,6 +26,7 @@ impl TerminalGuard {
     pub(super) fn enter(mouse: bool) -> std::io::Result<TerminalGuard> {
         install_panic_hook();
         enable_raw_mode().and_then(|()| execute!(stdout(), EnterAlternateScreen, Show))?;
+        apply_keyboard_reporting();
         let mut guard = TerminalGuard {
             mouse: false,
             suspended: false,
@@ -52,7 +56,12 @@ impl TerminalGuard {
         self.begin_suspend();
         apply_mouse(false);
         drain_events();
-        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            stdout(),
+            PopKeyboardEnhancementFlags,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
     }
 
@@ -61,6 +70,7 @@ impl TerminalGuard {
     pub(super) fn resume(&mut self) {
         let _ = enable_raw_mode();
         let _ = execute!(stdout(), EnterAlternateScreen, Show);
+        apply_keyboard_reporting();
         if self.finish_resume() {
             apply_mouse(true);
         }
@@ -80,9 +90,25 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.release_mouse();
-        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            stdout(),
+            PopKeyboardEnhancementFlags,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
     }
+}
+
+/// Asks the terminal to report Shift+Enter (and Ctrl+Enter) apart from Enter
+/// — the kitty keyboard protocol's flag for it. A terminal without the
+/// protocol ignores the sequence, and the legacy Windows console API refuses
+/// it, so the error is ignored: there Ctrl+J is the newline.
+fn apply_keyboard_reporting() {
+    let _ = execute!(
+        stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
 }
 
 fn apply_mouse(on: bool) {
@@ -100,7 +126,13 @@ fn drain_events() {
 }
 
 fn restore_terminal() {
-    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
+    let _ = execute!(
+        stdout(),
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags,
+        LeaveAlternateScreen,
+        Show
+    );
     let _ = disable_raw_mode();
 }
 
