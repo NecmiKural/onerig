@@ -61,6 +61,16 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- `/scroll [<n>|all]` (the third candidate of the same note, 2026-12-14: the
+  terminal's own search cannot see an alternate screen). The command takes the
+  lines `/copy` takes — the same `last_lines` selection, 30 by default — and
+  prints them on the *normal* screen: the loop suspends the guard, writes a
+  header, the text and a closing line, resumes and repaints, so `Cmd+F`, tmux
+  copy mode and any native tool find the conversation in the scrollback behind
+  the screen. Nothing waits for a key, so a test drives it with the no-op
+  control. Tests: the selection and its usage line, and the screen saying what
+  it printed and coming back to the tab bar.
+
 - `/diff` and `/export` (owner's picks from
   `docs/designs/inspirations/practical-ux.md` section 3, 2026-12-14).
   `/diff [<task>]` shows the run's work: the worktree against the current

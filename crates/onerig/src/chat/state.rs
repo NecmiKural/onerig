@@ -47,7 +47,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 25] = [
+const SLASH_COMMANDS: [SlashCommand; 26] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -137,6 +137,12 @@ const SLASH_COMMANDS: [SlashCommand; 25] = [
         usage: "/lanes",
         description: "print every lane, its harness and its model",
         takes_arg: false,
+    },
+    SlashCommand {
+        name: "/scroll",
+        usage: "/scroll [<n>|all]",
+        description: "print the conversation to the terminal's own screen",
+        takes_arg: true,
     },
     SlashCommand {
         name: "/diff",
@@ -276,6 +282,11 @@ pub enum CommandAction {
     },
     /// `/diff [<task>]`: the run's changes, or one committed task's patch.
     Diff(Option<usize>),
+    /// `/scroll`: text printed to the terminal's own screen.
+    Scroll {
+        text: String,
+        lines: usize,
+    },
     /// `/export [<path>]`: write this conversation as Markdown.
     Export(Option<String>),
     Title(Option<String>),
@@ -1025,6 +1036,7 @@ impl Chat {
     fn dispatch_with_args(&mut self, raw: &str, config: &Config) -> CommandAction {
         match raw.split(' ').next().unwrap_or(raw) {
             "/copy" => self.copy_line(raw),
+            "/scroll" => self.scroll_line(raw),
             "/lanes" => self.lanes_line(config),
             "/diff" => self.diff_line(raw),
             "/export" => export_line(raw),
@@ -1059,28 +1071,46 @@ impl Chat {
     /// `/copy [<n>|all]`: the last `n` conversation lines (30 by default) or
     /// all of them, for the screen to put on the clipboard.
     fn copy_line(&mut self, raw: &str) -> CommandAction {
-        let rest = raw.strip_prefix("/copy").unwrap_or(raw).trim();
+        match self.last_lines(raw, "/copy") {
+            Some((text, lines)) => CommandAction::Copy { text, lines },
+            None => CommandAction::None,
+        }
+    }
+
+    /// `/scroll [<n>|all]`: the same lines `/copy` takes, printed to the
+    /// terminal's own screen so native search and copy mode can reach them.
+    fn scroll_line(&mut self, raw: &str) -> CommandAction {
+        match self.last_lines(raw, "/scroll") {
+            Some((text, lines)) => CommandAction::Scroll { text, lines },
+            None => CommandAction::None,
+        }
+    }
+
+    /// The last `n` conversation lines (`30` when bare, all for "all"), as the
+    /// text and its count; a usage error or an empty chat says so and gives
+    /// `None`.
+    fn last_lines(&mut self, raw: &str, command: &str) -> Option<(String, usize)> {
+        let rest = raw.strip_prefix(command).unwrap_or(raw).trim();
         let take = match rest {
             "" => COPY_DEFAULT_LINES,
             "all" => usize::MAX,
             other => match other.parse::<usize>() {
                 Ok(count) if count >= 1 => count,
                 _ => {
-                    self.push_system("usage: /copy [<n>|all]");
-                    return CommandAction::None;
+                    self.push_system(&format!("usage: {command} [<n>|all]"));
+                    return None;
                 }
             },
         };
         if self.lines.is_empty() {
-            self.push_system("nothing to copy yet");
-            return CommandAction::None;
+            self.push_system("nothing here yet");
+            return None;
         }
         let start = self.lines.len().saturating_sub(take);
-        let text = format!("{}\n", self.lines[start..].join("\n"));
-        CommandAction::Copy {
-            text,
-            lines: self.lines.len() - start,
-        }
+        Some((
+            format!("{}\n", self.lines[start..].join("\n")),
+            self.lines.len() - start,
+        ))
     }
 
     /// `/lanes`: every lane with its harness, its model and its state, and the
@@ -2225,6 +2255,30 @@ mod tests {
         assert!(text.contains("work: "), "the role chains are there: {text}");
         // Whole lines: the panel's `…` is what this command exists to replace.
         assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn scroll_takes_the_lines_copy_takes_and_says_what_it_printed() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        for i in 0..40 {
+            chat.push_system(&format!("line {i}"));
+        }
+
+        match chat.scroll_line("/scroll") {
+            CommandAction::Scroll { text, lines } => {
+                assert_eq!(lines, COPY_DEFAULT_LINES);
+                assert!(text.contains("line 39"));
+                assert!(!text.contains("line 9"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match chat.scroll_line("/scroll all") {
+            CommandAction::Scroll { lines, .. } => assert_eq!(lines, 40),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(chat.scroll_line("/scroll none"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("usage: /scroll"));
     }
 
     #[test]

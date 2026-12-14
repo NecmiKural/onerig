@@ -340,6 +340,10 @@ Inside interactive chat:
   without dragging the mouse over it.
 - `/lanes` prints every lane whole: its name, harness, model and state, then
   the three role chains. The panel has no room for that and ends in `…`.
+- `/scroll [<n>|all]` leaves the alternate screen just long enough to print the
+  conversation into the terminal's own buffer, so its search (`Cmd+F`), tmux
+  copy mode and any other native tool can reach it; onerig comes back at once
+  and the printed lines stay in the scrollback behind the screen.
 - `/diff [<task>]` shows what the run changed: the worktree's changes against
   the current task's base (stat, any new paths, then the patch, cut at 200
   lines), or one committed task's patch when you name it. It stages nothing.

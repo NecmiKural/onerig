@@ -691,6 +691,7 @@ impl Tab {
             | CommandAction::Copy { .. }
             | CommandAction::Diff(_)
             | CommandAction::Export(_)
+            | CommandAction::Scroll { .. }
             | CommandAction::Title(_)
             | CommandAction::ToggleMouse
             | CommandAction::Raw { .. }

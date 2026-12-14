@@ -87,6 +87,15 @@ pub(super) struct PendingRaw {
     run: raw::RawRun,
 }
 
+/// A `/scroll` waiting for the loop to leave the alternate screen: the text
+/// goes to the terminal's own screen, where its search and copy mode can
+/// reach it, and onerig comes straight back.
+pub(super) struct PendingScroll {
+    index: usize,
+    text: String,
+    lines: usize,
+}
+
 /// A planned `/memory edit` waiting for the loop to leave the screen.
 pub(super) struct PendingMemoryEdit {
     pub(super) index: usize,
@@ -125,6 +134,7 @@ pub(super) struct Screen {
     /// The thread of the Telegram update being handled (design 11.3).
     pub(super) remote_reply: Option<i64>,
     pub(super) raw_pending: Option<PendingRaw>,
+    pub(super) scroll_pending: Option<PendingScroll>,
     pub(super) memory_edit_pending: Option<PendingMemoryEdit>,
     pub(super) declining_remote: bool,
     /// The screen is leaving for an update the phone asked for; the loop ends
@@ -161,6 +171,7 @@ impl Screen {
             remote_target: active,
             remote_reply: None,
             raw_pending: None,
+            scroll_pending: None,
             memory_edit_pending: None,
             declining_remote: false,
             quit_pending: false,
@@ -246,6 +257,9 @@ impl Screen {
             }
             if let Some(pending) = self.raw_pending.take() {
                 self.execute_raw(terminal, control, pending);
+            }
+            if let Some(pending) = self.scroll_pending.take() {
+                self.execute_scroll(terminal, control, pending);
             }
             if let Some(pending) = self.memory_edit_pending.take() {
                 self.execute_memory_edit(terminal, control, pending);
@@ -548,6 +562,10 @@ impl Screen {
             }
             CommandAction::MemoryEdit => {
                 self.request_memory_edit(index);
+                Ok(false)
+            }
+            CommandAction::Scroll { text, lines } => {
+                self.scroll_pending = Some(PendingScroll { index, text, lines });
                 Ok(false)
             }
             CommandAction::Diff(task) => {
@@ -1038,6 +1056,32 @@ impl Screen {
 
     /// Leaves the screen, runs the harness attached to the terminal, then
     /// redraws and reports what happened; the run itself is not continued.
+    /// `/scroll`: leaves the alternate screen, prints the conversation to the
+    /// terminal's own buffer — where `Cmd+F`, tmux copy mode and every native
+    /// tool can search and copy it — and comes back at once. Nothing waits for
+    /// a key: the text is already in the scrollback behind the screen.
+    pub(super) fn execute_scroll<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        control: &mut dyn ScreenControl,
+        pending: PendingScroll,
+    ) {
+        let PendingScroll { index, text, lines } = pending;
+        control.suspend();
+        println!(
+            "onerig · {lines} line(s) of the conversation, printed for your terminal's own scrollback"
+        );
+        print!("{text}");
+        println!("onerig · back to the screen (the lines above stay in the terminal's buffer)");
+        control.resume();
+        let _ = terminal.clear();
+        self.draw(terminal);
+        self.say_to(
+            index,
+            &format!("{lines} line(s) printed to the terminal's own screen"),
+        );
+    }
+
     pub(super) fn execute_raw<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -2129,6 +2173,34 @@ mod tests {
         assert!(
             rows.iter().any(|row| row.contains("onerig  v")),
             "the banner, the first row, is on screen: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_scroll_prints_the_lines_and_comes_back_to_the_screen() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+
+        screen
+            .handle_action(CommandAction::Scroll {
+                text: "onerig  line one\nonerig  line two\n".into(),
+                lines: 2,
+            })
+            .unwrap();
+        let pending = screen.scroll_pending.take().expect("the loop has work");
+        screen.execute_scroll(&mut terminal, &mut NoScreenControl, pending);
+
+        let said = screen.tabs[0].chat.lines.last().unwrap();
+        assert!(
+            said.contains("2 line(s) printed to the terminal's own screen"),
+            "{said}"
+        );
+        // The screen came back: the tab bar is drawn again.
+        assert!(
+            screen_rows(terminal.backend().buffer())
+                .first()
+                .is_some_and(|row| row.contains("+ New"))
         );
     }
 
