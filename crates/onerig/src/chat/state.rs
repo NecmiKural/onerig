@@ -257,6 +257,10 @@ pub enum CommandAction {
 pub struct Chat {
     pub lines: Vec<String>,
     pub scroll_from_bottom: usize,
+    /// How far the conversation can be scrolled before its first row: its
+    /// wrapped rows less the rows on screen, set by each draw, so a message
+    /// that wraps does not cut the owner's scroll short at the line count.
+    pub max_scroll: usize,
     pub input: String,
     pub cursor: usize,
     pub history: Vec<String>,
@@ -294,6 +298,7 @@ impl Chat {
         let mut chat = Chat {
             lines: Vec::new(),
             scroll_from_bottom: 0,
+            max_scroll: 0,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
@@ -429,19 +434,22 @@ impl Chat {
         self.push_count = self.push_count.saturating_add(added as u64);
         let excess = self.lines.len().saturating_sub(MAX_CHAT_LINES);
         if excess > 0 {
+            // The oldest lines drop off the top, which leaves the owner's
+            // distance from the bottom alone.
             self.lines.drain(..excess);
         }
-        if self.scroll_from_bottom > 0 {
-            self.scroll_from_bottom = self.scroll_from_bottom.min(self.lines.len());
-        }
+        // A new line does not move a transcript the owner has scrolled up:
+        // the draw trims the scroll to what the conversation can reach.
     }
 
-    /// Scrolls the transcript by `rows` from the bottom, within its bounds.
+    /// Scrolls the transcript by `rows` from the bottom, within its bounds:
+    /// the last draw's first row, and never less than the line count, so a
+    /// chat that has not been drawn yet can still be scrolled.
     pub fn scroll_by(&mut self, rows: usize, up: bool) {
         self.scroll_from_bottom = if up {
             self.scroll_from_bottom
                 .saturating_add(rows)
-                .min(self.lines.len())
+                .min(self.max_scroll.max(self.lines.len()))
         } else {
             self.scroll_from_bottom.saturating_sub(rows)
         };
@@ -1947,8 +1955,28 @@ mod tests {
         chat.scroll_by(3, false);
         assert_eq!(chat.scroll_from_bottom, 3);
 
+        // Never less than the line count, so a chat that has not been drawn
+        // yet can still be scrolled; a draw raises this to the wrapped rows.
         chat.scroll_by(1000, true);
         assert_eq!(chat.scroll_from_bottom, chat.lines.len());
+    }
+
+    #[test]
+    fn a_new_line_does_not_pull_a_scrolled_transcript_back_down() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..20).map(|i| format!("line {i}")));
+        // As a draw of long, wrapped lines would: the conversation is taller
+        // than its line count.
+        chat.max_scroll = 90;
+        chat.scroll_by(40, true);
+
+        chat.push_lines(["a new line".to_string()]);
+
+        assert_eq!(chat.scroll_from_bottom, 40, "the owner keeps their place");
+        // The new line does not cap the scroll either.
+        chat.scroll_by(1000, true);
+        assert_eq!(chat.scroll_from_bottom, 90);
     }
 
     #[test]

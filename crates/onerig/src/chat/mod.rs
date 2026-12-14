@@ -1831,7 +1831,10 @@ mod tests {
             modal: None,
             remote: None,
         };
-        term.draw(|f| render::render(&view, f)).unwrap();
+        term.draw(|f| {
+            render::render(&view, f);
+        })
+        .unwrap();
 
         // Reopen with --continue (replay) and confirm transcript + run logs restore.
         let Harness {

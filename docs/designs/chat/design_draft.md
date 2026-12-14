@@ -525,6 +525,12 @@ returns the row's spans and its targets, each a column range and one of
   close by the mouse is ignored, so a double click does not close two tabs.
 - The wheel, anywhere on the screen, scrolls the active conversation by
   three rows, within the same bounds as PgUp and PgDn (which keep eight).
+  The bound is the conversation as it is drawn, not its line count: a
+  wrapped line takes several rows, so the scroll stops at the first row the
+  draw can show (its rows less the rows on screen, the "more below" note's
+  row counted in), and a new line never pulls a scrolled transcript down.
+  Until 2026-12-14 the bound was the line count, which cut the owner off
+  partway up a long chat.
 - While the `/model` picker or the session list is open, clicks and the
   wheel do nothing.
 

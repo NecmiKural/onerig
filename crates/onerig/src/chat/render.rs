@@ -261,7 +261,9 @@ fn narrow_bar(width: usize) -> TabBar {
     }
 }
 
-pub fn render(view: &View, frame: &mut Frame) {
+/// Draws one frame and returns how far the conversation can be scrolled from
+/// its bottom before its first row shows.
+pub fn render(view: &View, frame: &mut Frame) -> usize {
     let chat = view.chat;
     let full = frame.area();
     let [bar, title, body, input, footer] = Layout::vertical([
@@ -275,14 +277,15 @@ pub fn render(view: &View, frame: &mut Frame) {
 
     frame.render_widget(Paragraph::new(view.bar.clone()), bar);
     render_title(view, frame, title);
-    if body.width >= MIN_PANEL_COLS && body.height >= 8 {
+    let max_scroll = if body.width >= MIN_PANEL_COLS && body.height >= 8 {
         let [left, right] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(PANEL_WIDTH)]).areas(body);
-        render_conversation(chat, frame, left);
+        let max_scroll = render_conversation(chat, frame, left);
         render_panel(chat, frame, right);
+        max_scroll
     } else {
-        render_conversation(chat, frame, body);
-    }
+        render_conversation(chat, frame, body)
+    };
     render_input(chat, frame, input, view.modal.is_some());
     render_footer(chat, frame, footer);
 
@@ -293,6 +296,7 @@ pub fn render(view: &View, frame: &mut Frame) {
     } else {
         render_slash_popup(chat, frame, input, full);
     }
+    max_scroll
 }
 
 fn render_title(view: &View, frame: &mut Frame, area: Rect) {
@@ -357,7 +361,9 @@ fn status_spans(view: &View) -> Vec<Span<'static>> {
     spans
 }
 
-fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
+/// Draws the conversation and returns how much of its top the owner can
+/// reach by scrolling.
+fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> usize {
     let area = Rect {
         x: area.x.saturating_add(1),
         // One column of margin on the left, one before the panel.
@@ -381,6 +387,10 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
         },
         ..area
     };
+    // The "more below" note takes a row while the owner scrolls, so the cap
+    // counts that row too; otherwise the first row would never come into view.
+    let reach = usize::from(area.height.saturating_sub(1));
+    let top = rows.len().saturating_sub(reach);
     let visible = visible_rows(rows, usize::from(text_area.height), chat.scroll_from_bottom);
     frame.render_widget(Paragraph::new(visible), text_area);
 
@@ -395,6 +405,7 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
             note,
         );
     }
+    top
 }
 
 fn visible_rows(
@@ -402,7 +413,10 @@ fn visible_rows(
     height: usize,
     scroll_from_bottom: usize,
 ) -> Vec<Line<'static>> {
-    let end = rows.len().saturating_sub(scroll_from_bottom);
+    // A scroll past the first row (a line trimmed between two draws) shows
+    // the top page rather than an empty screen.
+    let scroll = scroll_from_bottom.min(rows.len().saturating_sub(height.max(1)));
+    let end = rows.len() - scroll;
     let start = end.saturating_sub(height);
     rows[start..end].to_vec()
 }
@@ -920,7 +934,11 @@ mod tests {
 
     fn screen_buffer_of(view: &View, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render(view, frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(view, frame);
+            })
+            .unwrap();
         terminal.backend().buffer().clone()
     }
 
@@ -1292,7 +1310,11 @@ mod tests {
         chat.cursor = 2;
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
 
         assert_eq!(
             terminal.get_cursor_position().unwrap(),
@@ -1481,6 +1503,50 @@ mod tests {
         push_target(&mut expected, &mut column, "+ New", TabTarget::New);
 
         assert_eq!(bar.targets, expected);
+    }
+
+    #[test]
+    fn a_long_wrapped_chat_scrolls_up_to_its_first_row() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        // Each line wraps into several rows, so the conversation is far taller
+        // than the number of lines it holds.
+        chat.push_lines((0..40).map(|i| format!("onerig  line {i} {}", "x".repeat(150))));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut max_scroll = 0;
+        terminal
+            .draw(|frame| max_scroll = render(&view(&chat), frame))
+            .unwrap();
+        assert!(
+            max_scroll > chat.lines.len(),
+            "wrapped rows outrun the lines"
+        );
+        chat.max_scroll = max_scroll;
+
+        chat.scroll_by(10_000, true);
+        assert_eq!(
+            chat.scroll_from_bottom, max_scroll,
+            "the top stops the scroll"
+        );
+        let screen = screen_text(&chat, 100, 30);
+        assert!(
+            screen.contains("onerig  v"),
+            "the first row is reachable: {screen}"
+        );
+    }
+
+    #[test]
+    fn a_scroll_past_the_top_shows_the_top_not_a_blank_screen() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..20).map(|i| format!("onerig  line {i}")));
+
+        // What a draw with fewer rows than the scroll assumed leaves behind.
+        chat.scroll_from_bottom = 10_000;
+        let screen = screen_text(&chat, 100, 30);
+        assert!(screen.contains("onerig  v"), "the top is shown: {screen}");
+        assert!(screen.contains("line 0"), "{screen}");
     }
 
     #[test]
@@ -1831,7 +1897,9 @@ mod tests {
         // An empty conversation body has no row to give the note.
         let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
         terminal
-            .draw(|frame| render_conversation(&chat, frame, Rect::new(0, 0, 40, 0)))
+            .draw(|frame| {
+                render_conversation(&chat, frame, Rect::new(0, 0, 40, 0));
+            })
             .unwrap();
     }
 
@@ -1890,11 +1958,19 @@ mod tests {
         chat.cursor = 2;
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
-        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
         assert!(terminal.backend().cursor_visible());
 
         chat.open_picker(&cfg);
-        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
         assert!(!terminal.backend().cursor_visible());
 
         chat.picker = None;
@@ -1912,11 +1988,19 @@ mod tests {
             modal: Some(modal),
             remote: None,
         };
-        terminal.draw(|frame| render(&with_modal, frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&with_modal, frame);
+            })
+            .unwrap();
         assert!(!terminal.backend().cursor_visible());
 
         let mut narrow = Terminal::new(TestBackend::new(4, 10)).unwrap();
-        narrow.draw(|frame| render(&view(&chat), frame)).unwrap();
+        narrow
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
         assert!(!narrow.backend().cursor_visible());
     }
 
@@ -2037,7 +2121,9 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| render_conversation(&chat, frame, Rect::new(0, 0, 100, 1)))
+            .draw(|frame| {
+                render_conversation(&chat, frame, Rect::new(0, 0, 100, 1));
+            })
             .unwrap();
 
         let row = row_text(terminal.backend().buffer(), 0);
@@ -2089,7 +2175,11 @@ mod tests {
         chat.cursor = 2_000;
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
 
         // The box's last text row, at the caret's column in it.
         let rows = input_wrapped(&chat.input, 96);
@@ -2116,7 +2206,11 @@ mod tests {
         chat.cursor = 100;
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
 
         // The second text row: one column in, on the box's second row.
         assert_eq!(

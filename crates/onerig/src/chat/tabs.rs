@@ -259,12 +259,19 @@ impl Screen {
     pub(super) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) {
         self.sync_busy_clocks();
         let mut targets = Vec::new();
+        let mut max_scroll = 0;
         let _ = terminal.draw(|frame| {
             let (view, bar_targets) = self.view(frame.area().width);
             targets = bar_targets;
-            render::render(&view, frame);
+            max_scroll = render::render(&view, frame);
         });
         self.targets = targets;
+        // The conversation's own height is only known once it is drawn, and
+        // the scroll it allows has to follow it, not its line count.
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.chat.max_scroll = max_scroll;
+            tab.chat.scroll_from_bottom = tab.chat.scroll_from_bottom.min(max_scroll);
+        }
     }
 
     /// Starts or clears each tab's busy clock with its own work, so the
@@ -2062,6 +2069,39 @@ mod tests {
         let after = terminal.backend().buffer().clone();
         assert_eq!(row_text(&after, y), row_text(&drawn, y));
         assert!(!row_text(&after, y).contains("abc"));
+    }
+
+    #[test]
+    fn scrolling_up_reaches_the_first_row_of_a_long_wrapped_chat() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        screen.tabs[0]
+            .chat
+            .push_lines((0..40).map(|i| format!("onerig  line {i} {}", "x".repeat(150))));
+        screen.draw(&mut terminal);
+
+        let chat = &screen.tabs[0].chat;
+        assert!(
+            chat.max_scroll > chat.lines.len(),
+            "the wrapped rows outrun the line count: {} vs {}",
+            chat.max_scroll,
+            chat.lines.len()
+        );
+
+        for _ in 0..200 {
+            screen
+                .apply_frame(&mut terminal, Some(Event::Key(key(KeyCode::PageUp))))
+                .unwrap();
+        }
+
+        let chat = &screen.tabs[0].chat;
+        assert_eq!(chat.scroll_from_bottom, chat.max_scroll, "the top stops it");
+        let rows = screen_rows(terminal.backend().buffer());
+        assert!(
+            rows.iter().any(|row| row.contains("onerig  v")),
+            "the banner, the first row, is on screen: {rows:?}"
+        );
     }
 
     #[test]

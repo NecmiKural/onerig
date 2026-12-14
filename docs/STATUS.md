@@ -5,6 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Scrolling reaches the top of a long chat (owner's ask, 2026-12-14: the
+  conversation "only goes so far"). The scroll was capped at the transcript's
+  line count, not at what it draws, so every message that wrapped into two or
+  three rows put part of the history out of reach; `Chat::scroll_by` now caps
+  at `Chat::max_scroll`, which each draw sets to the conversation's rows less
+  the rows on screen (the `↓ more below` note's own row counted in, else the
+  first row could never come into view), and `Screen::draw` trims a scroll the
+  last draw left too long. A new line no longer snaps a scrolled transcript
+  back to the line count — the distance from the bottom is the owner's — and a
+  scroll past the top shows the top page instead of an empty conversation.
+  `render` and `render_conversation` return that bound, which the screen keeps.
+  Tests: a wrapped 40-line chat whose scroll reaches its banner, PgUp 200 times
+  through the screen's own draw and key path, a push while scrolled that keeps
+  its place, and an over-scroll that shows the top page.
+
 - The input box wraps and grows with the owner's text (owner's ask,
   2026-12-14: text pasted or typed past one row could not be seen). A line
   longer than the row wraps under the prompt instead of being cut by the
