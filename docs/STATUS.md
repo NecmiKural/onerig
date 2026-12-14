@@ -61,6 +61,28 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- Freehand 0.1.5 installed and captured, the first half of step 59
+  (2026-12-14): `pip3 install --user freehand-ai` inside WSL2 Ubuntu (a venv is
+  not available there — `ensurepip` missing — and `uv`'s download fails its TLS
+  handshake, so the user install is the path), no account: the run points at the
+  local Ollama on the Windows host through its OpenAI-compatible endpoint
+  (`--provider openai-chat --api-base http://localhost:11434/v1
+  --api-key-env FH_KEY --model llama3.1:8b`), which is why no credential sits in
+  the capture. The full `--json` stream is the new
+  `crates/onerig-core/tests/fixtures/freehand/` — `session` (schema 1, id,
+  path, version, `resumed`), `model_call`, `tool_start` (with `command`,
+  `description`, `timeout_s`), `tool_end` (`[exit 0, 0.1s]` in the result
+  text), one small `text` delta per token group, and a closing `result` with
+  `status`, `summary`, `session` (a folder), `model` and `usage`
+  (`model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`,
+  `cache_write_tokens`, `output_tokens`, `cost_usd`). Its README separates what
+  was observed from what was read in the installed `ui.py` (schema number, the
+  four statuses, exit codes 0/2/1, `-p -` reading the task from stdin) and names
+  the captures still missing: a usage-limit run, a `--resume` run, and anything
+  schema-shaped. The adapter itself — about 600 lines plus ~20 `HarnessKind`
+  sites in `config.rs`, `catalog.rs`, `lanes.rs`, `raw.rs`, `picker.rs` and
+  `gateway.rs` — is the other half, not built.
+
 - What onerig could take from the Agentic Context Framework (owner's ask,
   2026-12-14; `docs/designs/inspirations/agentic-context-framework.md`): all 27
   files of `ichbinsoftware/agentic-context-framework` read at `main`, the 60 KB
