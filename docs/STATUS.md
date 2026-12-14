@@ -5,7 +5,22 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
-Nothing yet: the work below shipped in 0.2.18.
+- Working across registered projects (owner's report, 2026-12-15: a lead in one
+  project cannot work in or even talk to another registered project, and a
+  worker that could write was unusable because the task belonged to another
+  folder). Design only, `docs/designs/cross-project/design_draft.md`: a tab is
+  bound to one folder, so a run in another repository is a second run there and
+  `delegate` cannot grow a `project` argument; the chosen shape is a fourth lead
+  tool, `ask_project { project, message, seconds }`, which makes the screen open
+  a tab in that registered folder, send the message into it as a planner turn
+  and return that turn's answer to the waiting lead. Rules: an unknown project
+  is an error listing the registry's names, a busy target refuses instead of
+  queueing, depth one (a tab answering a project ask cannot ask onward), no
+  implied permission (`/yolo` stays the owner's, in the target tab), a timeout
+  rather than a hang, and a fresh tab per ask in slice 1. Slices: 1 the tool and
+  the relay, 2 reuse the project's existing idle tab and a `list_projects` tool,
+  3 `delegate_in` so the lead can hand work to another repository with that
+  repository's own review and commits. Slice 1 is next; nothing is built.
 
 ## In 0.2.18 (released 2026-12-14)
 
