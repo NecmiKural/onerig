@@ -1,5 +1,7 @@
 //! Pure chat screen state machine (design sections 6, 8 and 9).
 
+use std::time::{Duration, Instant};
+
 use onerig_core::catalog::ProviderId;
 use onerig_core::config::{Config, HarnessKind, WorkMode};
 use onerig_core::memory::EntryKind;
@@ -17,6 +19,15 @@ use crate::plain;
 use crate::remote::proposal_id;
 
 const MAX_CHAT_LINES: usize = 2_000;
+
+/// The busy spinner's frames, the braille set a terminal agent turns while a
+/// turn runs.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The spinner glyph of one frame.
+pub fn spinner_frame(spin: u8) -> &'static str {
+    SPINNER[usize::from(spin) % SPINNER.len()]
+}
 
 /// The `/remote` usage line, shared by its parser error and `/help`.
 macro_rules! remote_usage {
@@ -253,6 +264,10 @@ pub struct Chat {
     pub waiting_plan: Option<Proposal>,
     pub waiting_plan_id: Option<String>,
     pub main_busy: Option<String>,
+    /// When the running action started, for the seconds beside the spinner.
+    pub busy_since: Option<Instant>,
+    /// The frame the busy spinner draws; the screen's loop turns it.
+    pub spin: u8,
     pub side_busy: bool,
     pub active_run: Option<RunPanel>,
     pub lanes: Vec<PanelLane>,
@@ -286,6 +301,8 @@ impl Chat {
             waiting_plan: None,
             waiting_plan_id: None,
             main_busy: None,
+            busy_since: None,
+            spin: 0,
             side_busy: false,
             active_run: None,
             lanes: Vec::new(),
@@ -302,6 +319,34 @@ impl Chat {
         };
         chat.refresh_config(config);
         chat
+    }
+
+    /// Whether this tab is working on something right now.
+    pub fn is_busy(&self) -> bool {
+        self.main_busy.is_some() || self.side_busy
+    }
+
+    /// The busy spinner's glyph for this frame.
+    pub fn spinner(&self) -> &'static str {
+        spinner_frame(self.spin)
+    }
+
+    /// How long the running action has been going.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.busy_since.map(|since| since.elapsed())
+    }
+
+    /// Starts the clock of an action that just began and clears a finished
+    /// one's, so the seconds shown are the action's own.
+    pub fn sync_busy_clock(&mut self) {
+        if self.is_busy() {
+            if self.busy_since.is_none() {
+                self.busy_since = Some(Instant::now());
+            }
+        } else if self.busy_since.is_some() || self.spin != 0 {
+            self.busy_since = None;
+            self.spin = 0;
+        }
     }
 
     pub fn slash_matches(&self) -> Vec<&'static SlashCommand> {

@@ -1,6 +1,7 @@
 //! Ratatui rendering for the interactive chat screen and `/model` modal.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use onerig_core::turn::TaskMark;
 use ratatui::Frame;
@@ -15,6 +16,16 @@ use crate::chat::style::{self, *};
 
 const PANEL_WIDTH: u16 = 36;
 const MIN_PANEL_COLS: u16 = 80;
+
+/// The input box shows one row per wrapped row of text and stops growing here,
+/// so a long message never takes the body's room.
+const MAX_INPUT_ROWS: usize = 8;
+/// The prompt the input starts with, and the indent lining a wrapped row up
+/// under it. Both are two columns, so every row has the same text width.
+const INPUT_PROMPT: &str = "› ";
+const INPUT_INDENT: &str = "  ";
+/// The frame's own rows above and below the text.
+const INPUT_BORDER_ROWS: u16 = 2;
 
 /// The rig: a mast in the text colour and a sail in the accent, drawn in half
 /// blocks on the pixel grid of `docs/assets/onerig-logo-*.svg`.
@@ -252,7 +263,7 @@ pub fn render(view: &View, frame: &mut Frame) {
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(3),
+        Constraint::Length(input_box_height(chat, full)),
         Constraint::Length(1),
     ])
     .areas(full);
@@ -300,15 +311,21 @@ fn render_title(view: &View, frame: &mut Frame, area: Rect) {
 fn status_spans(view: &View) -> Vec<Span<'static>> {
     let chat = view.chat;
     let (text, color) = match (&chat.main_busy, chat.side_busy) {
-        (Some(main), true) => (format!("● {main} + btw"), Color::Yellow),
-        (Some(main), false) => (format!("● {main}"), Color::Yellow),
-        (None, true) => ("● btw".to_string(), Color::Yellow),
+        (Some(main), true) => (format!("{} {main} + btw", chat.spinner()), Color::Yellow),
+        (Some(main), false) => (format!("{} {main}", chat.spinner()), Color::Yellow),
+        (None, true) => (format!("{} btw", chat.spinner()), Color::Yellow),
         (None, false) if chat.waiting_plan.is_some() => {
             ("◇ plan waiting · /go".to_string(), Color::Magenta)
         }
         (None, false) => ("○ ready".to_string(), MUTED),
     };
     let mut spans = vec![Span::styled(text, Style::new().fg(color))];
+    if let Some(elapsed) = chat.busy_for() {
+        spans.push(Span::styled(
+            format!(" · {}", busy_time(elapsed)),
+            Style::new().fg(MUTED),
+        ));
+    }
     if let Some(run) = &chat.active_run
         && !run.tasks.is_empty()
     {
@@ -345,6 +362,10 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) {
     let width = usize::from(area.width).max(1);
     let mut rows = welcome_banner(chat, width);
     rows.extend(conversation_rows(&chat.lines, &chat.lanes, width));
+    if chat.is_busy() {
+        rows.push(Line::default());
+        rows.push(busy_line(chat));
+    }
 
     let scrolled = chat.scroll_from_bottom > 0 && area.height > 0;
     let text_area = Rect {
@@ -598,19 +619,109 @@ fn panel_lane_lines(chat: &Chat, area: Rect) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
-    let line = Line::from(vec![
-        Span::styled("› ", Style::new().fg(ACCENT)),
-        Span::raw(chat.input.clone()),
-    ]);
-    frame.render_widget(Paragraph::new(line).block(style::frame()), area);
-    if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
-        let prefix = 2u16;
-        let offset = u16::try_from(chat.cursor).unwrap_or(u16::MAX);
-        let max_x = area.x + area.width.saturating_sub(2);
-        let x = (area.x + 1 + prefix + offset).min(max_x);
-        frame.set_cursor_position((x, area.y + 1));
+/// The columns one row of the input's text has, the frame's borders and the
+/// two columns of the prompt taken out.
+fn input_text_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(4)).max(1)
+}
+
+/// The input's rows: hard wrapped at the text width, so the caret's row is
+/// its character index divided by that width.
+fn input_wrapped(input: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut rows: Vec<String> = chars
+        .chunks(width)
+        .map(|chunk| chunk.iter().collect())
+        .collect();
+    // A caret after the last character of a full row sits on a row of its own.
+    if rows.is_empty() || chars.len().is_multiple_of(width) {
+        rows.push(String::new());
     }
+    rows
+}
+
+/// The rows the input box takes: its frame and the text's wrapped rows, up to
+/// the cap and never more than the screen can give it.
+fn input_box_height(chat: &Chat, screen: Rect) -> u16 {
+    let rows = input_wrapped(&chat.input, input_text_width(screen.width)).len();
+    let room = usize::from(screen.height.saturating_sub(6)).max(1);
+    to_u16(rows.min(MAX_INPUT_ROWS).min(room)) + INPUT_BORDER_ROWS
+}
+
+/// The rows of the input the box shows, and where they start: the caret's row
+/// stays in view, the rows above it go first.
+fn input_window(rows: usize, height: u16, cursor_row: usize) -> (usize, usize) {
+    let visible = usize::from(height.saturating_sub(INPUT_BORDER_ROWS)).max(1);
+    let start = (cursor_row + 1)
+        .saturating_sub(visible)
+        .min(rows.saturating_sub(1));
+    let shown = visible.min(rows - start).max(1);
+    (start, shown)
+}
+
+fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
+    let width = input_text_width(area.width);
+    let rows = input_wrapped(&chat.input, width);
+    let cursor_row = chat.cursor / width;
+    let (start, shown) = input_window(rows.len(), area.height, cursor_row);
+    let lines: Vec<Line<'static>> = rows[start..start + shown]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let lead = if start + index == 0 {
+                Span::styled(INPUT_PROMPT, Style::new().fg(ACCENT))
+            } else {
+                Span::raw(INPUT_INDENT)
+            };
+            Line::from(vec![lead, Span::raw(text.clone())])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(style::frame()), area);
+    if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
+        let prompt = to_u16(INPUT_INDENT.len());
+        let column = to_u16(chat.cursor % width);
+        let max_x = area.x + area.width.saturating_sub(2);
+        let x = (area.x + 1 + prompt + column).min(max_x);
+        let y = area.y + 1 + to_u16(cursor_row - start);
+        frame.set_cursor_position((x, y));
+    }
+}
+
+/// How long an action has been running, short enough for the status line.
+fn busy_time(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// The line under the conversation that says an action is running, so it is
+/// seen the moment it starts.
+fn busy_line(chat: &Chat) -> Line<'static> {
+    let label = chat.main_busy.as_deref().unwrap_or("btw");
+    let mut spans = vec![
+        Span::styled(
+            format!("{} ", chat.spinner()),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{label} is working"),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut tail = String::new();
+    if let Some(elapsed) = chat.busy_for() {
+        tail.push_str(&format!(" · {}", busy_time(elapsed)));
+    }
+    if chat.main_busy.is_some() {
+        tail.push_str(" · /stop to cancel");
+    }
+    if !tail.is_empty() {
+        spans.push(Span::styled(tail, Style::new().fg(MUTED)));
+    }
+    Line::from(spans)
 }
 
 fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
@@ -755,6 +866,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
+    use std::time::{Duration, Instant};
 
     fn view(chat: &Chat) -> View<'_> {
         View {
@@ -826,6 +938,13 @@ mod tests {
             .collect()
     }
 
+    /// Every row of the screen, top to bottom.
+    fn screen_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| row_text(buffer, y))
+            .collect()
+    }
+
     fn screen_text(chat: &Chat, width: u16, height: u16) -> String {
         screen_text_of(&view(chat), width, height)
     }
@@ -893,7 +1012,9 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(screen.contains('╭'));
-            assert!(screen.contains("● run"));
+            // A working tab turns a spinner instead of the idle dot.
+            assert!(screen.contains("⠋ run"), "{screen}");
+            assert!(screen.contains("⠋ run is working"), "{screen}");
             assert!(!screen.contains("○ ready"));
 
             let y = (0..buffer.area.height)
@@ -1901,6 +2022,137 @@ mod tests {
 
         let row = row_text(terminal.backend().buffer(), 0);
         assert!(row.contains("↓ more below"), "row: {row}");
+    }
+
+    #[test]
+    fn a_long_input_wraps_onto_the_rows_below_the_prompt() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        // 100 columns leave 96 for the text, the prompt's two taken out.
+        chat.input = "a".repeat(120);
+        chat.cursor = 120;
+
+        let buffer = screen_buffer(&chat, 100, 30);
+        let rows = screen_rows(&buffer);
+        let first = rows
+            .iter()
+            .position(|row| row.contains('›'))
+            .expect("the prompt row is on screen");
+        let wrapped = &rows[first + 1];
+
+        assert_eq!(rows[first].matches('a').count(), 96, "{}", rows[first]);
+        assert_eq!(wrapped.matches('a').count(), 24, "{wrapped}");
+        assert!(!wrapped.contains('›'), "a wrapped row carries no prompt");
+        assert!(wrapped.starts_with("│  a"), "it lines up under the prompt");
+    }
+
+    #[test]
+    fn the_input_box_grows_with_its_text_up_to_its_cap() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let screen = Rect::new(0, 0, 100, 30);
+
+        assert_eq!(input_box_height(&chat, screen), 3);
+        chat.input = "a".repeat(97);
+        assert_eq!(input_box_height(&chat, screen), 4);
+        chat.input = "a".repeat(2_000);
+        assert_eq!(input_box_height(&chat, screen), 10);
+        // A short screen gives the box only what it has room for.
+        assert_eq!(input_box_height(&chat, Rect::new(0, 0, 100, 12)), 8);
+    }
+
+    #[test]
+    fn a_longer_input_keeps_the_caret_on_screen_by_scrolling_the_box() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "a".repeat(2_000);
+        chat.cursor = 2_000;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+
+        // The box's last text row, at the caret's column in it.
+        let rows = input_wrapped(&chat.input, 96);
+        let row = chat.cursor / 96;
+        let (start, shown) = input_window(rows.len(), 10, row);
+        assert_eq!(shown, 8, "the box shows its full cap");
+        assert_eq!(start, row + 1 - 8, "the last rows carry the caret");
+        // The box starts three rows above the footer, and the caret sits on
+        // the last of its rows.
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(
+                1 + 2 + u16::try_from(2_000 % 96).unwrap(),
+                30 - 1 - 10 + 1 + 7
+            )
+        );
+    }
+
+    #[test]
+    fn the_cursor_follows_the_text_onto_a_wrapped_row() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "a".repeat(100);
+        chat.cursor = 100;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(&view(&chat), frame)).unwrap();
+
+        // The second text row: one column in, on the box's second row.
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(1 + 2 + 4, 25 + 1 + 1)
+        );
+    }
+
+    #[test]
+    fn a_working_tab_shows_a_turning_spinner_and_its_seconds() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.main_busy = Some("run".into());
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(12));
+
+        let screen = screen_text(&chat, 100, 30);
+        assert!(screen.contains("⠋ run · 12s"), "{screen}");
+        assert!(
+            screen.contains("⠋ run is working · 12s · /stop to cancel"),
+            "{screen}"
+        );
+
+        chat.spin = 1;
+        let turned = screen_text(&chat, 100, 30);
+        assert!(turned.contains("⠙ run"), "{turned}");
+        assert!(!turned.contains("⠋ run"), "{turned}");
+    }
+
+    #[test]
+    fn a_side_turn_alone_turns_the_spinner_without_the_stop_hint() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.side_busy = true;
+        chat.busy_since = Some(Instant::now());
+
+        let screen = screen_text(&chat, 100, 30);
+        assert!(screen.contains("⠋ btw is working · 0s"), "{screen}");
+        assert!(!screen.contains("/stop to cancel"), "{screen}");
+    }
+
+    #[test]
+    fn an_idle_screen_shows_no_spinner() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        let screen = screen_text(&chat, 100, 30);
+        assert!(screen.contains("○ ready"), "{screen}");
+        assert!(!screen.contains("is working"), "{screen}");
+    }
+
+    #[test]
+    fn the_busy_seconds_roll_into_minutes() {
+        assert_eq!(busy_time(Duration::from_secs(9)), "9s");
+        assert_eq!(busy_time(Duration::from_secs(59)), "59s");
+        assert_eq!(busy_time(Duration::from_secs(61)), "1m 01s");
+        assert_eq!(busy_time(Duration::from_secs(3_600)), "60m 00s");
     }
 
     #[test]

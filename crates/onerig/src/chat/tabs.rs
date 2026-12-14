@@ -32,6 +32,9 @@ use crate::update;
 /// How long a second `×` click is taken as the same double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+/// How often the busy spinner turns while an action runs.
+const ANIM_INTERVAL: Duration = Duration::from_millis(90);
+
 /// The result of closing a tab, for `/close` and a `×` click alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseOutcome {
@@ -106,6 +109,8 @@ pub(super) struct Screen {
     pub(super) mouse: bool,
     pub(super) targets: Vec<(Range<u16>, TabTarget)>,
     pub(super) last_mouse_close: Option<Instant>,
+    /// When the busy spinners last turned, so the loop draws them on time.
+    last_anim: Instant,
     update_thread: Option<JoinHandle<()>>,
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
@@ -144,6 +149,7 @@ impl Screen {
             mouse,
             targets: Vec::new(),
             last_mouse_close: None,
+            last_anim: Instant::now(),
             update_thread: None,
             update_rx,
             update_tx,
@@ -251,6 +257,7 @@ impl Screen {
     /// Draws one frame, building the tab bar from that frame's width and
     /// keeping its targets for the next click.
     pub(super) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) {
+        self.sync_busy_clocks();
         let mut targets = Vec::new();
         let _ = terminal.draw(|frame| {
             let (view, bar_targets) = self.view(frame.area().width);
@@ -258,6 +265,32 @@ impl Screen {
             render::render(&view, frame);
         });
         self.targets = targets;
+    }
+
+    /// Starts or clears each tab's busy clock with its own work, so the
+    /// seconds beside the spinner are the action's.
+    fn sync_busy_clocks(&mut self) {
+        for tab in &mut self.tabs {
+            tab.chat.sync_busy_clock();
+        }
+    }
+
+    /// Turns every working tab's spinner once the interval has passed and
+    /// draws it; true means a frame went out. A screen with nothing running
+    /// stays quiet, so an idle onerig costs no redraws.
+    fn animate<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> bool {
+        self.sync_busy_clocks();
+        if self.last_anim.elapsed() < ANIM_INTERVAL
+            || !self.tabs.iter().any(|tab| tab.chat.is_busy())
+        {
+            return false;
+        }
+        self.last_anim = Instant::now();
+        for tab in &mut self.tabs {
+            tab.chat.spin = tab.chat.spin.wrapping_add(1);
+        }
+        self.draw(terminal);
+        true
     }
 
     pub(super) fn quit_requested(&self) -> bool {
@@ -269,11 +302,17 @@ impl Screen {
         terminal: &mut Terminal<B>,
         ev: Option<Event>,
     ) -> anyhow::Result<bool> {
+        let timed_out = ev.is_none();
         let drained = self.drain_all();
         let (changed, quit) =
             self.on_event(ev.map(classify_event).unwrap_or(TerminalEvent::Ignore))?;
-        if (drained || changed) && !quit {
-            self.draw(terminal);
+        if !quit {
+            if drained || changed {
+                self.draw(terminal);
+            } else if timed_out {
+                // Nothing happened: the spinner is the only thing that moves.
+                self.animate(terminal);
+            }
         }
         Ok(!quit && !self.quit_requested() && !self.quit_pending)
     }
@@ -2022,6 +2061,42 @@ mod tests {
         let after = terminal.backend().buffer().clone();
         assert_eq!(row_text(&after, y), row_text(&drawn, y));
         assert!(!row_text(&after, y).contains("abc"));
+    }
+
+    #[test]
+    fn a_timed_out_frame_turns_a_busy_spinner_and_an_idle_screen_stays_put() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+
+        screen.tabs[0].chat.main_busy = Some("run".into());
+        screen.last_anim = Instant::now() - ANIM_INTERVAL;
+        assert!(screen.apply_frame(&mut terminal, None).unwrap());
+
+        assert_eq!(screen.tabs[0].chat.spin, 1, "the spinner turned one frame");
+        assert!(
+            screen.tabs[0].chat.busy_since.is_some(),
+            "the clock started"
+        );
+        let drawn = terminal.backend().buffer().clone();
+        assert!(
+            screen_rows(&drawn)
+                .iter()
+                .any(|row| row.contains("⠙ run is working")),
+            "the turned spinner is on screen"
+        );
+
+        // Inside the interval nothing turns and no frame goes out.
+        screen.last_anim = Instant::now();
+        assert!(!screen.animate(&mut terminal));
+        assert_eq!(screen.tabs[0].chat.spin, 1);
+
+        // A finished action clears its clock, so the next one starts at zero.
+        screen.tabs[0].chat.main_busy = None;
+        screen.last_anim = Instant::now() - ANIM_INTERVAL;
+        assert!(!screen.animate(&mut terminal));
+        assert_eq!(screen.tabs[0].chat.spin, 0);
+        assert!(screen.tabs[0].chat.busy_since.is_none());
     }
 
     #[test]

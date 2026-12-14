@@ -5,6 +5,32 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The input box wraps and grows with the owner's text (owner's ask,
+  2026-12-14: text pasted or typed past one row could not be seen). A line
+  longer than the row wraps under the prompt instead of being cut by the
+  frame, the box takes one row per wrapped row up to eight, and it scrolls
+  its rows to keep the caret in view. The text is hard wrapped at the row's
+  width, so the caret's row is its character index divided by that width;
+  rows are counted in characters, as `fit` does.
+
+- A working tab shows a turning spinner and how long it has been working
+  (owner's ask, 2026-12-14: an action should be seen the moment Enter is
+  pressed, as in Claude Code, pi, Copilot CLI and OpenCode). The status chip
+  is `⠋ run · 12s`, and a line under the conversation reads `⠋ run is
+  working · 12s · /stop to cancel` (a `/btw` side turn alone says `⠋ btw is
+  working`). The screen's loop turns every working tab's spinner every 90 ms
+  and draws only while one runs, so an idle screen redraws nothing;
+  `Chat::sync_busy_clock` starts the clock with the action and clears it when
+  it ends, so the seconds are the action's own and a timed-out frame with
+  nothing running changes no state. Tests: the wrapped rows and their indent,
+  the box's height and its cap, the scrolled box that keeps the caret, the
+  caret on a wrapped row, both spinner surfaces, the minute roll-over, and a
+  timed-out frame that turns a busy spinner and leaves an idle screen alone.
+  `cargo test --workspace` is green but one `onerig-core` test, and `clippy`
+  reports 27 `unnecessary_to_owned` errors in test code, both from this
+  computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
+  the test expects `/`) and neither touched here.
+
 - Not built, deferred by the owner (2026-12-14): `agy` as a lead (owner's
   request, 2026-12-13). What `agy` 1.5.24 on the Mac offers, checked
   without a model call: stream-json `init` carries `conversation_id` and

@@ -650,10 +650,12 @@ Rows, top to bottom:
 
 - **Status bar** (one row): ` ◣ onerig` (the rig logo's sail `◣` in cyan,
   `onerig` in bold; until 2026-12-01 a cyan `◈`) and the version in dark
-  grey on the left. On the right, one state: `● <action>` in yellow while
-  something works (`● run + btw` with a side question), `◇ plan waiting · /go`
+  grey on the left. On the right, one state: `⠋ <action>` in yellow while
+  something works (`⠋ run + btw` with a side question), `◇ plan waiting · /go`
   in magenta while a proposal waits, `○ ready` in dark grey otherwise; during
-  a run `t<current>/<total>` follows.
+  a run `t<current>/<total>` follows. The braille spinner turns every 90 ms
+  and `<elapsed>` in dark grey follows it (`⠋ run · 12s`), as it has since
+  2026-12-14; before that the state began with a still `●`.
 - **Conversation**, one column in from the left, no frame. The banner stays
   at the top until it scrolls away.
   - A line `<from> → <to>…` starts a message: a blank row above it (not at
@@ -674,6 +676,10 @@ Rows, top to bottom:
     missing bar is what says onerig spoke; the logs keep the `onerig` label.
   - Long lines wrap at spaces; a word longer than the row breaks. Wrapped
     rows keep the bar and the indent of their line.
+  - When an action runs, a blank row then `⠋ <action> is working · <elapsed>
+    · /stop to cancel` closes the conversation (the spinner in the accent and
+    bold, the rest dark grey, `/stop to cancel` only for the main action), so
+    the turn is seen the moment Enter is pressed. Added 2026-12-14.
   - When scrolled up, the last row says `↓ more below · PgDn` in dark grey.
 - **Panel** (36 columns, from 80 columns up), two rounded frames in dark
   grey with bold titles:
@@ -689,7 +695,10 @@ Rows, top to bottom:
     50, yellow above 20, red otherwise. Other states are dark grey text.
   - Text too long for its row ends in `…` instead of being cut.
 - **Input**: a rounded frame in dark grey with no title, the prompt `› ` in
-  cyan.
+  cyan. Since 2026-12-14 the box wraps its text and grows with it: a line
+  longer than the row continues under the prompt with a two-column indent, the
+  box takes one row per wrapped row up to eight and then scrolls its rows to
+  keep the caret in view, so a long message is never cut off.
 - **Footer** (one row): the same hints as now, each command in the default
   colour and its description in dark grey.
 - The `/model` picker and the command popup get rounded frames; nothing else
