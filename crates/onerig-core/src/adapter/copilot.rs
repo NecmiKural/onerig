@@ -570,23 +570,30 @@ mod tests {
         let spawn = copilot().spawn(&worker());
 
         assert_eq!(spawn.program, PathBuf::from("copilot"));
+        let flags = [
+            "--output-format",
+            "json",
+            "--model",
+            "auto",
+            "--no-ask-user",
+            "--excluded-tools",
+            "task",
+            "--no-auto-update",
+            "--no-color",
+            "--usage-output-file",
+        ];
         assert_eq!(
-            spawn.args,
-            [
-                "--output-format",
-                "json",
-                "--model",
-                "auto",
-                "--no-ask-user",
-                "--excluded-tools",
-                "task",
-                "--no-auto-update",
-                "--no-color",
-                "--usage-output-file",
-                "/r/copilot-usage-raw-1.json",
-                "--allow-all-tools",
-            ]
+            spawn.args[..flags.len()],
+            flags,
+            "the flags before the path"
         );
+        // The usage file is the run's folder joined with the file's name; a
+        // Windows path spells that join with its own separator, so compare the
+        // parts rather than the whole string.
+        let usage = std::path::Path::new(&spawn.args[flags.len()]);
+        assert_eq!(usage.parent(), Some(std::path::Path::new("/r")));
+        assert_eq!(usage.file_name().unwrap(), "copilot-usage-raw-1.json");
+        assert_eq!(spawn.args[flags.len() + 1], "--allow-all-tools");
         assert_eq!(spawn.stdin.as_deref(), Some("the task"));
         assert_eq!(spawn.env_remove, ["COPILOT_ALLOW_ALL"]);
         assert!(spawn.files.is_empty());
