@@ -61,6 +61,28 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- What onerig could take from the Agentic Context Framework (owner's ask,
+  2026-12-14; `docs/designs/inspirations/agentic-context-framework.md`): all 27
+  files of `ichbinsoftware/agentic-context-framework` read at `main`, the 60 KB
+  agent specification only in parts (hard rules, state management, retrieval
+  discipline, stage list, ADC policy); nothing installed or run. It is a method
+  plus prompts rather than software: three context pillars (`AGENTS.md`,
+  `docs/ARCHITECTURE-OVERVIEW.md` + deep dives, `docs/adc/` decision records),
+  and a seven-stage onboarding pipeline run as separate model sessions —
+  generation on a cheap model, verification and review on a stronger one in
+  fresh sessions so a reviewer cannot confirm what the generator wrote, a
+  `docs/.acf-state.md` checklist that resumes an interrupted run, and a
+  provenance footer (created/updated by model id, stage, `Review status`).
+  Mapped: its stage list is a plan, its checkpoints are `state.json`, its model
+  switching is the role chains, and its reviewer independence is what
+  `review_other_model` already enforces. Genuinely missing here: an onboarding
+  *plan/profile* written down, provenance on the files a run writes, the three
+  claim rules (only what you can point at; a count needs a list; name functions
+  not line numbers), a locator in `AGENTS.md`, and a per-run corrections list.
+  Refused: the five copies of the 60 KB stage specification, "no delegation",
+  docs-as-deliverable, and manually scheduled maintenance. Nothing built; the
+  note says any order is safe.
+
 - The meter row (the first idea taken from Freehand, 2026-12-14): every
   finished job now leaves one muted row in the conversation —
   `onerig  ⏱ worker w1 · ctx 14.6k · in 8.1k out 1.2k (cache 6.0k read) ·
