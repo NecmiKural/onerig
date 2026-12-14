@@ -709,7 +709,7 @@ impl Chat {
 
     pub fn handle_key(&mut self, key: KeyEvent, config: &Config) -> CommandAction {
         if self.picker.is_some() {
-            return self.handle_picker_key(key);
+            return self.handle_picker_key(key, config);
         }
         if let Some(action) = self.handle_slash_key(key, config) {
             return action;
@@ -786,7 +786,7 @@ impl Chat {
         self.submit(config)
     }
 
-    fn handle_picker_key(&mut self, key: KeyEvent) -> CommandAction {
+    fn handle_picker_key(&mut self, key: KeyEvent, config: &Config) -> CommandAction {
         let Some(picker) = &mut self.picker else {
             return CommandAction::None;
         };
@@ -797,15 +797,31 @@ impl Chat {
                 CommandAction::None
             }
             PickerAction::Apply {
-                scope: ModelScope::Default,
-                config,
+                scope,
+                config: chosen,
                 summary,
-            } => CommandAction::SaveConfig(config, summary),
-            PickerAction::Apply {
-                scope: ModelScope::Session,
-                config,
-                summary,
-            } => CommandAction::SaveSessionConfig(config, summary),
+            } => {
+                // A lane named after its old harness and model follows the
+                // change instead of lying about it (owner's ask, 2026-12-14).
+                let mut chosen = chosen;
+                let moves = onerig_core::config::follow_model_rename(config, &mut chosen);
+                let summary = match moves.as_slice() {
+                    [] => summary,
+                    [(from, to)] => format!("{summary} · lane {from} → {to}"),
+                    moves => format!(
+                        "{summary} · lanes {}",
+                        moves
+                            .iter()
+                            .map(|(from, to)| format!("{from} → {to}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                match scope {
+                    ModelScope::Default => CommandAction::SaveConfig(chosen, summary),
+                    ModelScope::Session => CommandAction::SaveSessionConfig(chosen, summary),
+                }
+            }
             PickerAction::ResetSession => CommandAction::ResetSessionConfig,
         }
     }

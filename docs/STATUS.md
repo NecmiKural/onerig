@@ -61,6 +61,18 @@ commit as the work it describes, so any agent can pick up from here.
   computer's newer nightly (`adapter::copilot`'s usage path prints `\r\` where
   the test expects `/`) and neither touched here.
 
+- A lane named after its model follows it (owner's ask, 2026-12-14: a lane
+  still called `codex-gpt` after being pointed at Antigravity). When `/model`
+  changes a lane's harness or model and the lane's name is the slug of the old
+  pair (`<harness>-<model's first token>`: `claude-opus`, `codex-gpt`,
+  `agy-gemini`), `config::follow_model_rename` renames it and moves its
+  mentions in the three role chains, every profile and `[run] kibitzer`; the
+  picker's summary names the move. A name the owner chose never moves, a slug
+  already taken is left alone, and a lane with no model is untouched. Open: a
+  session's own `models.toml` in another tab keeps the old name until it is
+  reopened. Tests: the rename and its references, a chosen name that stays
+  put, and a taken target that is refused.
+
 - Three screen commands and a wider panel (owner's asks, 2026-12-14: the
   panel's lines ended in `…`, the conversation could not be copied, and no
   command reopened a session by id). `/copy [<n>|all]` puts the last 30 lines

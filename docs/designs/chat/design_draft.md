@@ -208,6 +208,15 @@ to the running action, so the run is not interrupted:
 The owner can assign providers and models to `planner`, `reviewer`, and
 `worker` either in `config.toml` or interactively via `/model`.
 
+**A lane named after its model follows it** (owner's ask, 2026-12-14: a lane
+still called `codex-gpt` after being pointed at Antigravity). If a lane's name
+is the slug of its own harness and model — `<harness>-<model's first token>`,
+so `claude-opus`, `codex-gpt`, `agy-gemini`, `opencode-deepseek` — and the
+picker changes either, the lane is renamed to the new slug, and its mentions in
+the role chains, the profiles and `[run] kibitzer` follow it. A name the owner
+chose (`plan`, `work1`) never moves, and a slug already taken is left alone.
+The picker's summary line names the move (`lane codex-gpt → agy-gemini`).
+
 #### Role and provider rules (`config.toml`)
 
 - **Default configuration:** `roles.planner` uses `claude` with `model = "opus"`

@@ -730,6 +730,81 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
     })
 }
 
+/// The name a lane would have if it were named after its harness and model:
+/// `claude-opus`, `codex-gpt`, `agy-gemini`, `opencode-deepseek`. Empty when
+/// the lane names no model.
+fn lane_slug(lane: &Lane) -> String {
+    let Some(model) = lane.model.as_deref() else {
+        return String::new();
+    };
+    let head = model.split(['-', '/', '.']).next().unwrap_or(model).trim();
+    if head.is_empty() {
+        return String::new();
+    }
+    format!("{}-{}", lane.harness.name(), head.to_ascii_lowercase())
+}
+
+/// Renames the lanes whose name was made from their old harness and model, so
+/// a lane the owner pointed at another harness or model stops calling itself
+/// by the old one (owner's ask, 2026-12-14: `codex-gpt` running `agy`). A name
+/// the owner chose — `plan`, `work1` — is never touched, and a target name
+/// already in use is left alone. Every reference follows: the role chains, the
+/// profiles and `[run] kibitzer`. Returns what moved, `(from, to)`.
+pub fn follow_model_rename(old: &Config, new: &mut Config) -> Vec<(String, String)> {
+    let mut moves: Vec<(String, String)> = Vec::new();
+    for (name, before) in &old.lanes {
+        let Some(after) = new.lanes.get(name) else {
+            continue;
+        };
+        if before.harness == after.harness && before.model == after.model {
+            continue;
+        }
+        if *name != lane_slug(before) {
+            continue;
+        }
+        let wanted = lane_slug(after);
+        if wanted.is_empty() || wanted == *name || new.lanes.contains_key(&wanted) {
+            continue;
+        }
+        moves.push((name.clone(), wanted));
+    }
+    for (from, to) in &moves {
+        if let Some(lane) = new.lanes.remove(from) {
+            new.lanes.insert(to.clone(), lane);
+        }
+        for chain in [
+            &mut new.roles.planner,
+            &mut new.roles.reviewer,
+            &mut new.roles.worker,
+            &mut new.roles.lead,
+        ] {
+            for lane in chain.iter_mut() {
+                if lane == from {
+                    *lane = to.clone();
+                }
+            }
+        }
+        for profile in new.profiles.values_mut() {
+            for chain in [
+                &mut profile.roles.planner,
+                &mut profile.roles.reviewer,
+                &mut profile.roles.worker,
+                &mut profile.roles.lead,
+            ] {
+                for lane in chain.iter_mut() {
+                    if lane == from {
+                        *lane = to.clone();
+                    }
+                }
+            }
+        }
+        if new.run.kibitzer.as_deref() == Some(from.as_str()) {
+            new.run.kibitzer = Some(to.clone());
+        }
+    }
+    moves
+}
+
 /// `[run] kibitzer`: a lane name, or "off"/"none" for no kibitzer.
 fn kibitzer_setting(text: Option<&str>) -> Result<Option<String>, ConfigError> {
     match text.map(str::trim) {
@@ -3957,6 +4032,78 @@ script = "s.json"
             apply_profile(&config, "fast").unwrap_err(),
             ConfigError::MissingProfile("fast".into())
         );
+    }
+
+    /// A configuration whose `deepseek` lane is named after its harness and
+    /// model, the way the owner's own lanes are (`codex-gpt`).
+    fn slug_config() -> Config {
+        let text = EXAMPLE
+            .replace("[lanes.deepseek]", "[lanes.codex-gpt]")
+            .replace("model = \"deepseek-flash\"", "model = \"gpt-5.1\"")
+            .replace("\"deepseek\"]", "\"codex-gpt\"]");
+        parse(&text, false).unwrap()
+    }
+
+    #[test]
+    fn a_lane_named_after_its_model_follows_a_harness_change() {
+        let old = slug_config();
+        let mut new = old.clone();
+        let lane = new.lanes.get_mut("codex-gpt").unwrap();
+        lane.harness = HarnessKind::Agy;
+        lane.model = Some("gemini-4-hydrogen-medium".into());
+
+        let moves = follow_model_rename(&old, &mut new);
+
+        assert_eq!(
+            moves,
+            vec![("codex-gpt".to_string(), "agy-gemini".to_string())]
+        );
+        assert!(new.lanes.contains_key("agy-gemini"));
+        assert!(!new.lanes.contains_key("codex-gpt"));
+        assert!(
+            new.roles.worker.iter().any(|lane| lane == "agy-gemini"),
+            "the role chain follows: {:?}",
+            new.roles.worker
+        );
+        assert_eq!(new.lanes["agy-gemini"].harness, HarnessKind::Agy);
+    }
+
+    #[test]
+    fn a_lane_name_the_owner_chose_never_moves() {
+        let old = parse(EXAMPLE, false).unwrap();
+        let mut new = old.clone();
+        new.lanes.get_mut("deepseek").unwrap().model = Some("gpt-5.1".into());
+
+        assert!(follow_model_rename(&old, &mut new).is_empty());
+        assert!(new.lanes.contains_key("deepseek"));
+        assert!(new.roles.worker.iter().any(|lane| lane == "deepseek"));
+    }
+
+    #[test]
+    fn a_rename_keeps_a_name_already_in_use_and_carries_the_kibitzer() {
+        let old = slug_config();
+        let mut new = old.clone();
+        new.run.kibitzer = Some("codex-gpt".into());
+        let lane = new.lanes.get_mut("codex-gpt").unwrap();
+        lane.harness = HarnessKind::Agy;
+        lane.model = Some("gemini-4-hydrogen-medium".into());
+
+        // `[lanes.deepseek]` is gone, but this name is free; the kibitzer
+        // follows it.
+        let moves = follow_model_rename(&old, &mut new);
+        assert_eq!(new.run.kibitzer.as_deref(), Some("agy-gemini"), "{moves:?}");
+
+        // A target already in use is never overwritten.
+        let old = slug_config();
+        let mut busy = old.clone();
+        let mut taken = old.lanes["codex-gpt"].clone();
+        taken.model = Some("gemini-4-hydrogen-medium".into());
+        busy.lanes.insert("agy-gemini".to_string(), taken);
+        let lane = busy.lanes.get_mut("codex-gpt").unwrap();
+        lane.harness = HarnessKind::Agy;
+        lane.model = Some("gemini-4-hydrogen-medium".into());
+        assert!(follow_model_rename(&old, &mut busy).is_empty());
+        assert!(busy.lanes.contains_key("codex-gpt"));
     }
 
     #[test]
