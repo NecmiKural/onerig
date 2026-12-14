@@ -52,7 +52,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 27] = [
+const SLASH_COMMANDS: [SlashCommand; 28] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -153,6 +153,12 @@ const SLASH_COMMANDS: [SlashCommand; 27] = [
         name: "/diff",
         usage: "/diff [<task>]",
         description: "show the run's changes, or one task's patch",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/corrections",
+        usage: "/corrections [<task>]",
+        description: "what the reviewer said after each attempt",
         takes_arg: true,
     },
     SlashCommand {
@@ -293,6 +299,8 @@ pub enum CommandAction {
     },
     /// `/diff [<task>]`: the run's changes, or one committed task's patch.
     Diff(Option<usize>),
+    /// `/corrections [<task>]`: every verdict the latest run recorded.
+    Corrections(Option<usize>),
     /// `/scroll`: text printed to the terminal's own screen.
     Scroll {
         text: String,
@@ -1066,6 +1074,7 @@ impl Chat {
             "/scroll" => self.scroll_line(raw),
             "/lanes" => self.lanes_line(config),
             "/diff" => self.diff_line(raw),
+            "/corrections" => self.corrections_line(raw),
             "/rewind" => self.rewind_line(raw),
             "/export" => export_line(raw),
             "/raw" => self.raw_line(raw),
@@ -1105,6 +1114,21 @@ impl Chat {
             task,
             confirm,
             force,
+        }
+    }
+
+    /// `/corrections [<task>]`: no argument, or a task number of one or more.
+    fn corrections_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/corrections").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::Corrections(None);
+        }
+        match whole_number(rest) {
+            Some(number) => CommandAction::Corrections(Some(number)),
+            None => {
+                self.push_system("usage: /corrections [<task>]");
+                CommandAction::None
+            }
         }
     }
 
@@ -2369,6 +2393,32 @@ mod tests {
         );
         assert_eq!(type_line(&mut chat, &cfg, "/rewind x"), CommandAction::None);
         assert!(chat.lines.last().unwrap().contains("usage: /rewind"));
+    }
+
+    #[test]
+    fn corrections_takes_a_task_number_or_nothing() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        // The trailing space closes the slash menu, which Enter would
+        // otherwise complete instead of running the command.
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/corrections "),
+            CommandAction::Corrections(None)
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/corrections 2"),
+            CommandAction::Corrections(Some(2))
+        );
+        assert_eq!(
+            type_line(&mut chat, &cfg, "/corrections x"),
+            CommandAction::None
+        );
+        assert!(
+            chat.lines.last().unwrap().contains("usage: /corrections"),
+            "{:?}",
+            chat.lines.last()
+        );
     }
 
     #[test]

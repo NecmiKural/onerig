@@ -197,24 +197,161 @@ pub(super) fn export(tab: &mut Tab, path: Option<&str>) {
     }
 }
 
-/// The transcript as Markdown: a header naming the session and the folder, then
-/// the conversation's own lines.
+/// What the reviewer said after each attempt of the latest run, task by task:
+/// the Agentic Context Framework's corrections table, read from the run's own
+/// log instead of a second file
+/// (`docs/designs/inspirations/agentic-context-framework.md` section 3.5).
+pub(super) fn corrections(tab: &mut Tab, task: Option<usize>) {
+    let repo = tab.folder().repo;
+    let state = match store::latest_run(&repo) {
+        Ok(Some(state)) => state,
+        Ok(None) => {
+            tab.chat
+                .push_system("no run in this folder yet, so nothing to correct");
+            return;
+        }
+        Err(error) => {
+            tab.chat
+                .push_system(&format!("cannot read the latest run: {error}"));
+            return;
+        }
+    };
+    let records = match store::RunDir::open(&repo, &state.run_id).and_then(|dir| dir.read_log()) {
+        Ok(records) => records,
+        Err(error) => {
+            tab.chat
+                .push_system(&format!("cannot read the run's log: {error}"));
+            return;
+        }
+    };
+    let verdicts: Vec<&store::LogRecord> = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.entry,
+                store::LogEntry::State(store::StateEvent::Verdict { .. })
+            ) && task.is_none_or(|number| record.task == Some(number))
+        })
+        .collect();
+    if verdicts.is_empty() {
+        tab.chat.push_system(&format!(
+            "run {} has no verdict{} yet",
+            state.run_id,
+            match task {
+                Some(number) => format!(" for task {number}"),
+                None => String::new(),
+            }
+        ));
+        return;
+    }
+    tab.chat.push_system(&format!(
+        "corrects run {} · {} verdict(s):",
+        state.run_id,
+        verdicts.len()
+    ));
+    for record in verdicts {
+        let store::LogEntry::State(store::StateEvent::Verdict {
+            verdict,
+            summary,
+            issues,
+        }) = &record.entry
+        else {
+            continue;
+        };
+        let task = record.task.map(|n| format!("t{n}")).unwrap_or_default();
+        let attempt = record.attempt.map(|n| format!("a{n}")).unwrap_or_default();
+        let word = match verdict {
+            onerig_core::plan::VerdictKind::Approve => "approve",
+            onerig_core::plan::VerdictKind::Revise => "revise",
+        };
+        tab.chat
+            .push_system(&format!("  {task}{attempt} {word}: {summary}"));
+        for issue in issues {
+            tab.chat
+                .push_system(&format!("    · {} — {}", issue.file, issue.note));
+        }
+    }
+}
+
+/// The transcript as Markdown: a header naming the session, the folder, who
+/// worked in it and when it was exported, then the conversation's own lines.
 fn markdown(tab: &Tab, session: &str) -> String {
     let folder = tab.folder();
     let mut out = format!(
-        "# onerig session {session}\n\n- folder: `{}`{}\n- exported: {}\n\n---\n\n",
+        "# onerig session {session}\n\n- folder: `{}`{}\n{}",
         folder.repo.display(),
         match &folder.project {
             Some(project) => format!(" (project `{project}`)"),
             None => String::new(),
         },
-        store::local_time_text(now_ms()),
+        provenance(tab),
     );
+    out.push_str(&format!(
+        "- exported: {} with onerig {}\n\n---\n\n",
+        store::local_time_text(now_ms()),
+        env!("CARGO_PKG_VERSION")
+    ));
     for line in &tab.chat.lines {
         out.push_str(line);
         out.push('\n');
     }
     out
+}
+
+/// Who worked in this session, for whoever reads the export later: the run and
+/// its phase, then each role's chain with the harness and the model behind it.
+/// The provenance a generated document needs is the Agentic Context Framework's
+/// idea (`docs/designs/inspirations/agentic-context-framework.md` section 3.2),
+/// put where onerig can be certain of it — on what onerig itself writes.
+fn provenance(tab: &Tab) -> String {
+    let mut out = String::new();
+    if let Some(run) = &tab.chat.active_run {
+        let id = run.run_id.as_deref().unwrap_or("?");
+        out.push_str(&format!("- run: {id} · {}\n", run.goal));
+        if !run.tasks.is_empty() {
+            let phase = run.phase.as_deref().unwrap_or("?");
+            out.push_str(&format!("- tasks: {} · phase {phase}\n", run.tasks.len()));
+        }
+    }
+    let roles = [
+        ("planner", &tab.config.roles.planner),
+        ("worker", &tab.config.roles.worker),
+        ("reviewer", &tab.config.roles.reviewer),
+    ];
+    let chains: Vec<String> = roles
+        .iter()
+        .filter(|(_, chain)| !chain.is_empty())
+        .map(|(role, chain)| {
+            let lanes: Vec<String> = chain
+                .iter()
+                .map(|name| lane_provenance(tab, name))
+                .collect();
+            format!("{role}: {}", lanes.join(" → "))
+        })
+        .collect();
+    if !chains.is_empty() {
+        out.push_str(&format!("- lanes: {}\n", chains.join("; ")));
+    }
+    out
+}
+
+/// `w1 [opencode · a-model]`, or the lane's name alone when the configuration
+/// no longer holds it.
+fn lane_provenance(tab: &Tab, name: &str) -> String {
+    match tab.config.lanes.get(name) {
+        Some(lane) => {
+            let model = lane
+                .model
+                .as_deref()
+                .map(|model| format!(" · {model}"))
+                .unwrap_or_default();
+            format!(
+                "{name} [{}]",
+                format!("{}{model}", lane.harness.name()).trim()
+            )
+        }
+        None => name.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +386,155 @@ mod tests {
 
         assert_eq!(clip("+one\n+two\n", &mut lines), "+one\n+two");
         assert!(lines.is_empty());
+    }
+
+    /// A run directory holding the records corrections reads, without a
+    /// machine to produce them.
+    fn run_with_verdicts(repo: &std::path::Path) {
+        let dir = store::RunDir::create(repo, "r1").unwrap();
+        let state = store::State {
+            v: store::STATE_VERSION,
+            run_id: "r1".into(),
+            goal: "goal".into(),
+            updated_at: 1,
+            repo: repo.to_path_buf(),
+            worktree: repo.to_path_buf(),
+            branch: "onerig/r1".into(),
+            shadow_branch: String::new(),
+            shadow_start: String::new(),
+            phase: store::Phase::Paused,
+            paused: None,
+            task_index: Some(2),
+            task_base: None,
+            attempt: None,
+            attempts_used: 1,
+            lane: None,
+            unknown_streak: 0,
+            skipped: vec![],
+            last_end: None,
+            approved: false,
+            issues: vec![],
+            last_output_tail: String::new(),
+            last_steps: vec![],
+            session: None,
+            last_worker_session: None,
+            job_seq: 0,
+            lanes: Default::default(),
+            usage: Default::default(),
+            cost_allowance_micros: None,
+            run_roles: None,
+            run_profile: None,
+            kibitz: None,
+            base_commit: None,
+        };
+        dir.write_state(&state).unwrap();
+        let record =
+            |task: usize, attempt: u32, verdict, issues: Vec<(&str, &str)>| store::LogRecord {
+                ts: 0,
+                task: Some(task),
+                attempt: Some(attempt),
+                lane: Some("rev".into()),
+                entry: store::LogEntry::State(store::StateEvent::Verdict {
+                    verdict,
+                    summary: format!("{verdict:?} summary"),
+                    issues: issues
+                        .into_iter()
+                        .map(|(file, note)| onerig_core::plan::Issue {
+                            file: file.into(),
+                            note: note.into(),
+                        })
+                        .collect(),
+                }),
+            };
+        dir.append_log(&record(
+            1,
+            1,
+            onerig_core::plan::VerdictKind::Revise,
+            vec![("src/a.rs", "the retry ignores the timeout")],
+        ))
+        .unwrap();
+        dir.append_log(&record(
+            1,
+            2,
+            onerig_core::plan::VerdictKind::Approve,
+            Vec::new(),
+        ))
+        .unwrap();
+        dir.append_log(&record(
+            2,
+            1,
+            onerig_core::plan::VerdictKind::Revise,
+            vec![("src/b.rs", "no test covers 429")],
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn corrections_lists_every_verdict_with_the_issues_the_reviewer_named() {
+        let case = fixture(vec![]);
+        let mut tab = tab(&case);
+        run_with_verdicts(&tab.folder().repo);
+
+        corrections(&mut tab, None);
+
+        let text = tab.chat.lines.join("\n");
+        assert!(text.contains("corrects run r1 · 3 verdict(s):"), "{text}");
+        assert!(
+            text.contains("t1a1 revise: Revise summary"),
+            "the first attempt and its verdict: {text}"
+        );
+        assert!(
+            text.contains("· src/a.rs — the retry ignores the timeout"),
+            "the issue it named: {text}"
+        );
+        assert!(text.contains("t1a2 approve"), "{text}");
+        assert!(text.contains("t2a1 revise"), "{text}");
+    }
+
+    #[test]
+    fn corrections_takes_a_task_number_and_says_when_there_is_nothing_to_show() {
+        let case = fixture(vec![]);
+        let mut tab = tab(&case);
+
+        corrections(&mut tab, None);
+        assert!(
+            tab.chat.lines.join("\n").contains("nothing to correct"),
+            "{:?}",
+            tab.chat.lines
+        );
+
+        run_with_verdicts(&tab.folder().repo);
+        corrections(&mut tab, Some(2));
+        let text = tab.chat.lines.join("\n");
+        assert!(text.contains("t2a1 revise"), "{text}");
+        assert!(!text.contains("t1a1"), "task 1 stays out of task 2: {text}");
+    }
+
+    #[test]
+    fn an_export_names_the_roles_their_lanes_and_the_version_that_wrote_it() {
+        let case = fixture(vec![]);
+        let mut tab = tab(&case);
+        tab.chat.push_system("first line");
+
+        export(&mut tab, None);
+
+        let path = tab
+            .folder()
+            .repo
+            .join(".onerig/exports")
+            .join(format!("{}.md", tab.session_id()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(
+                "- lanes: planner: plan [fake]; worker: w1 [fake]; reviewer: review [fake]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("with onerig {}", env!("CARGO_PKG_VERSION"))),
+            "{text}"
+        );
+        assert!(text.contains("first line"), "{text}");
     }
 
     #[test]

@@ -709,6 +709,7 @@ impl Tab {
             | CommandAction::Resume(_)
             | CommandAction::Copy { .. }
             | CommandAction::Diff(_)
+            | CommandAction::Corrections(_)
             | CommandAction::Export(_)
             | CommandAction::Scroll { .. }
             | CommandAction::Palette

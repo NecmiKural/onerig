@@ -83,6 +83,21 @@ commit as the work it describes, so any agent can pick up from here.
   capture, and the owner's first live lane. Sixteen tests, none needing the
   harness.
 
+- `/corrections [<task>]` and an export that says who wrote it (the fourth and
+  fifth ideas taken from the Agentic Context Framework, 2026-12-14):
+  `/corrections` reads the latest run's own log and prints every verdict with
+  its attempt, its summary and each issue as `· <file> — <note>`, so what a
+  reviewer caught is visible after a pause or a resume instead of only in the
+  moment; a bare `/corrections` names the run, `[<task>]` narrows it, a run with
+  no verdict says so. `/export`'s Markdown now opens with the provenance a
+  generated document needs: the run and its phase when one is open, then each
+  role's chain with harness and model (`worker: w1 [opencode · …] → …`), and the
+  onerig version beside the timestamp — on the artefact onerig writes itself,
+  because a worker's own notes cannot be trusted to say who wrote them.
+  Tests: the command's own row (twelve counts and its usage), the parse, three
+  verdicts over a hand-built run (a revise with an issue, an approve, and a
+  second task), the task filter, an empty run, and the export header.
+
 - The planner and the reviewer point at names, not at line numbers (the second
   idea taken from the Agentic Context Framework, 2026-12-14): `PLANNER_ROLE` now
   asks for the files a task touches and the functions or types it changes,

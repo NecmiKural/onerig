@@ -618,6 +618,10 @@ impl Screen {
                 super::report_cmd::diff(&mut self.tabs[index], task);
                 Ok(false)
             }
+            CommandAction::Corrections(task) => {
+                super::report_cmd::corrections(&mut self.tabs[index], task);
+                Ok(false)
+            }
             CommandAction::Export(path) => {
                 super::report_cmd::export(&mut self.tabs[index], path.as_deref());
                 Ok(false)

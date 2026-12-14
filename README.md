@@ -385,6 +385,9 @@ Inside interactive chat:
   Afterwards the run is paused at that task and `/go` continues from there.
   A dirty worktree is refused unless `--force`, which discards it — but never
   an ignored file.
+- `/corrections [<task>]` shows what the reviewer said after each attempt of the
+  latest run — the verdict, its summary, and every issue it named with its file
+  — which is what you want before a second `/go` or a `/rewind`.
 - `/diff [<task>]` shows what the run changed: the worktree's changes against
   the current task's base (stat, any new paths, then the patch, cut at 200
   lines), or one committed task's patch when you name it. It stages nothing.
