@@ -82,5 +82,9 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --workspace
+      # Checkout keeps no credentials (`persist-credentials: false`), so the
+      # push carries the workflow token itself; it has contents: write.
       - name: Push the release commit
-        run: git push origin "HEAD:main"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:main"
