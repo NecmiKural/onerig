@@ -91,7 +91,11 @@ hand-over: the task, the diff so far, the previous agent's last output and any
 review issues. When no lane is left, the run pauses and `onerig resume`
 continues it later. Every hand-over is also written to
 `<worktree>/.onerig/handover.md`, so you can give the task to any agent by
-hand.
+hand. If a run's worktree directory was deleted (a manual cleanup, a moved
+data home), `onerig resume` puts it back before running anything: stale git
+worktree records are pruned, the run's own branch is checked out again when
+it still exists, and otherwise the branch is created at the current task's
+base commit (the run's base commit, or HEAD, when there was none).
 
 ## Lanes
 
