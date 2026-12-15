@@ -5,6 +5,29 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The owner is told when something ends or breaks, even when the model says
+  nothing (owner's ask, 2026-12-15: "when there is a problem or the work is
+  done, let it tell me; if the model can tell me let it, and if it cannot,
+  onerig should still say something — sometimes something happens and I just
+  sit there waiting with no news"): the phone now hears a delegated task's
+  end (`on_lead_task_done` taps its line: `lead → task T4 committed … · review
+  approve`, `paused (no_lane)`, `failed: …`); a turn that ends with no words
+  taps `lead finished its turn with no message` (and the planner likewise,
+  `planner finished its turn with no message`, not for `/btw`); the planner's
+  failed turn now names its timeout too (`format::turn_failure_line(who,
+  error)`, shared with the lead's `lead turn failed: …`); `OutboundTap::send`
+  drops whitespace-only text so a blank reply is never sent. In the terminal,
+  a finished turn or task rings the bell once (`Tab::mark_finished` →
+  `ring` → `Screen::settle_finished` → `ring_pending` → one BEL after the
+  frame) and keeps a green `●` on that tab's label (`Tab.finished`,
+  `TabLabel.finished`) until the tab is visited (the active tab's flag clears
+  in `drain_all`). Tests: `a_finished_task_is_told_to_its_topic`,
+  `a_lead_turn_with_no_message_still_says_it_ended`,
+  `a_planner_timeout_names_itself_on_the_phone` (remote.rs),
+  `a_finished_tab_keeps_its_dot_until_visited_and_rings_the_bell_once`
+  (tabs.rs), `a_finished_tab_keeps_a_dot_until_it_is_the_active_one`
+  (render.rs).
+
 - The phone names a lead turn's timeout instead of only pointing at the
   terminal: `lead_failure_line(&error)` sends `lead turn failed: <error>` for
   onerig's own timeout words (`no output for ...`, `still running after

@@ -42,7 +42,7 @@ use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::chat::format::{LogFormatter, pause_reason_word};
+use crate::chat::format::{LogFormatter, pause_reason_word, turn_failure_line};
 use crate::chat::models::{FETCHED_PROVIDERS, Fetched, ModelFetch, model_fetcher};
 use crate::chat::state::{Chat, CommandAction};
 use crate::chat::tabs::Screen;
@@ -245,7 +245,9 @@ struct OutboundTap {
 
 impl OutboundTap {
     fn send(&self, text: &str) {
-        if text.is_empty() {
+        // Blank text (a turn that said nothing) sends nothing; the caller
+        // that cares says so itself.
+        if text.trim().is_empty() {
             return;
         }
         if let Some((chat_id, tx)) = &self.telegram {
@@ -347,6 +349,11 @@ struct Tab {
     pending_undo: Option<config_cmd::PendingUndo>,
     /// Explicit custom title persisted in `title.txt` (overrides `owner_title`).
     custom_title: Option<String>,
+    /// A turn or a delegated task ended in this tab since the owner last
+    /// looked at it: the tab bar shows a dot until the tab is visited.
+    finished: bool,
+    /// The same finish, still to be announced: the screen rings the bell once.
+    pub(super) ring: bool,
     /// Whether the tab's Telegram topic still carries a generic `"session N"`
     /// placeholder and should be renamed automatically on the first message.
     auto_title_topic: bool,
@@ -478,6 +485,8 @@ impl Tab {
             owner_recorded: false,
             outbound: None,
             question_offer: None,
+            finished: false,
+            ring: false,
             progress_text: None,
             pending_undo: None,
             custom_title,
@@ -608,6 +617,7 @@ impl Tab {
     }
 
     fn finish_turn(&mut self, result: TurnResult, btw: bool) {
+        self.mark_finished();
         let delegated_from = self.reply_to.as_ref().map(|reply| reply.project.clone());
         if let Some(reply_to) = self.reply_to.take() {
             let outcome = match &result {
@@ -635,6 +645,15 @@ impl Tab {
                 } else {
                     self.auto_plan_reason(delegated_from.as_deref())
                 };
+                // A turn that ends with no words still tells the owner it
+                // ended: the phone gets the note instead of silence.
+                if answer.reply.trim().is_empty() && !btw {
+                    let line = "planner finished its turn with no message";
+                    self.append_record(TranscriptEntry::System {
+                        text: line.to_string(),
+                    });
+                    self.tap(line);
+                }
                 self.append_record_with(
                     TranscriptEntry::Planner {
                         text: answer.reply,
@@ -663,7 +682,7 @@ impl Tab {
                 }
             }
             TurnResult::Failed(err) => {
-                self.tap("planner turn failed. See the terminal for details.");
+                self.tap(&turn_failure_line("planner", &err));
                 self.append_record(TranscriptEntry::System {
                     text: format!("planner turn failed: {err}"),
                 });
@@ -1473,6 +1492,13 @@ impl Tab {
         }
     }
 
+    /// Something ended in this tab: its label keeps a dot until it is visited
+    /// and the screen rings the terminal bell once.
+    fn mark_finished(&mut self) {
+        self.finished = true;
+        self.ring = true;
+    }
+
     fn tap_parts(&self, text: &str) {
         if let Some(tap) = &self.outbound {
             tap.send_parts(text);
@@ -2182,6 +2208,7 @@ mod tests {
                 title: "s1".into(),
                 working: false,
                 spin: 0,
+                finished: false,
             }],
             0,
             100,

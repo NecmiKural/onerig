@@ -163,6 +163,8 @@ pub(super) struct Screen {
     /// The screen is leaving for an update the phone asked for; the loop ends
     /// after the answer has been queued.
     pub(super) quit_pending: bool,
+    /// A bell to ring after the next frame: a turn or a task ended.
+    ring_pending: bool,
     pub(super) models: ModelLists,
     /// The codex models' levels, shared like the lists.
     pub(super) efforts: ModelEfforts,
@@ -199,6 +201,7 @@ impl Screen {
             memory_edit_pending: None,
             declining_remote: false,
             quit_pending: false,
+            ring_pending: false,
             models: ModelLists::new(),
             efforts: ModelEfforts::new(),
         }
@@ -320,6 +323,9 @@ impl Screen {
             tab.chat.max_scroll = bounds.max;
             tab.chat.page_rows = bounds.page;
             tab.chat.scroll_from_bottom = tab.chat.scroll_from_bottom.min(bounds.max);
+        }
+        if std::mem::take(&mut self.ring_pending) {
+            ring_bell();
         }
     }
 
@@ -1318,11 +1324,30 @@ impl Screen {
         self.say_to(self.active, text);
     }
 
+    /// A tab that ended something keeps a dot on its label until it is the
+    /// active one (seen), and every finish rings the terminal bell once after
+    /// the next frame, so work that ends while the owner looks elsewhere is
+    /// not missed.
+    fn settle_finished(&mut self) -> bool {
+        let mut changed = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if std::mem::take(&mut tab.ring) {
+                self.ring_pending = true;
+                changed = true;
+            }
+            if index == self.active && std::mem::take(&mut tab.finished) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn drain_all(&mut self) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs {
             changed |= tab.drain_bg();
         }
+        changed |= self.settle_finished();
         self.flush_question_offers();
         self.drop_answered_question_offers();
         changed |= self.serve_project_asks();
@@ -1595,10 +1620,12 @@ impl Screen {
         let labels: Vec<TabLabel> = self
             .tabs
             .iter()
-            .map(|tab| TabLabel {
+            .enumerate()
+            .map(|(index, tab)| TabLabel {
                 title: self.tab_label(tab),
                 working: tab.works(),
                 spin: tab.chat.spin,
+                finished: tab.finished && index != self.active,
             })
             .collect();
         let bar = tab_bar(&labels, self.active, width);
@@ -1614,6 +1641,13 @@ impl Screen {
         };
         (view, bar.targets)
     }
+}
+
+/// One terminal bell (BEL): a terminal that ignores it loses nothing else.
+fn ring_bell() {
+    use std::io::Write as _;
+    let _ = std::io::stdout().write_all(b"\x07");
+    let _ = std::io::stdout().flush();
 }
 
 #[cfg(test)]
@@ -1670,6 +1704,31 @@ mod tests {
 
     fn open(case: &crate::chat::test_support::Fixture, ids: &[&str]) -> Vec<Tab> {
         open_from(&case.base, ids)
+    }
+
+    #[test]
+    fn a_finished_tab_keeps_its_dot_until_visited_and_rings_the_bell_once() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        assert_eq!(screen.active, 1);
+        screen.tabs[0].mark_finished();
+
+        assert!(screen.drain_all(), "a finish is a change");
+        assert!(screen.ring_pending, "the bell is due after the next frame");
+        assert!(screen.tabs[0].finished, "the dot stays on a background tab");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        screen.draw(&mut terminal);
+        assert!(!screen.ring_pending, "rung once");
+        screen.drain_all();
+        assert!(
+            screen.tabs[0].finished,
+            "still there until the tab is visited"
+        );
+
+        screen.active = 0;
+        screen.drain_all();
+        assert!(!screen.tabs[0].finished, "visiting the tab clears its dot");
     }
 
     fn open_from(base: &TabBase, ids: &[&str]) -> Vec<Tab> {

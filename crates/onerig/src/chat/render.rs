@@ -49,6 +49,8 @@ pub struct TabLabel {
     pub working: bool,
     /// The frame a working tab's spinner has turned to.
     pub spin: u8,
+    /// Something ended in this tab since it was last visited.
+    pub finished: bool,
 }
 
 /// The remote state the status bar shows, if any.
@@ -171,6 +173,9 @@ fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool)
             format!(" {}", spinner_frame(label.spin)),
             Style::new().fg(Color::Yellow),
         ));
+    }
+    if !active && label.finished {
+        spans.push(Span::styled(" ●", Style::new().fg(Color::Green)));
     }
     BarPart {
         spans,
@@ -951,7 +956,25 @@ mod tests {
             title: title.into(),
             working,
             spin: 0,
+            finished: false,
         }
+    }
+
+    #[test]
+    fn a_finished_tab_keeps_a_dot_until_it_is_the_active_one() {
+        let labels = vec![
+            label("one", false),
+            TabLabel {
+                finished: true,
+                ..label("two", false)
+            },
+        ];
+
+        let behind = bar_text(&tab_bar(&labels, 0, 80));
+        assert!(behind.contains("2 two ●"), "{behind}");
+
+        let seen = bar_text(&tab_bar(&labels, 1, 80));
+        assert!(!seen.contains('●'), "{seen}");
     }
 
     /// The bar's text, its spans joined.
