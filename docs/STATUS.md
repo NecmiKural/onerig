@@ -17,10 +17,21 @@ commit as the work it describes, so any agent can pick up from here.
   first-class dispatch record, a typed message inbox beside `log.jsonl` with
   FIFO delivery and a run generation, a decision gate bound to a task,
   heartbeat and a progress note, `stop_reason` (exited / lost / unverifiable),
-  outcome `succeeded` != tests pass, `--json` and idempotent mutations with
-  `resume --all` covering `attempts_exhausted`, resume when the worktree
-  directory is gone, and later DAG deps / parent-child / depth. Nothing is
+  outcome `succeeded` != tests pass, `--json` and idempotent mutations, resume when the worktree directory is
+  gone, and later DAG deps / parent-child / depth. Nothing is
   implemented from it; the owner picks the order.
+
+- `onerig resume` puts a deleted worktree back (owner, 2026-12-16: seven
+  PMS-Backend runs sat paused as `git_error` because their worktree folders
+  and `onerig/<run>` branches were gone): `Git::restore_run_worktree` prunes
+  stale worktree records, checks `refs/heads/<branch>` out again when it
+  still exists and creates it at the base otherwise; `run::restore_worktree`
+  runs in `resume` before anything touches the worktree, using
+  `task_base` → `base_commit` → `HEAD` and skipping plain-folder runs
+  (`shadow_branch`). Tests: `a_resume_puts_a_deleted_worktree_back_from_its_
+  branch`, `a_resume_recreates_a_deleted_worktree_and_branch_at_the_task_
+  base`; `a_git_failure_while_preparing_an_attempt_pauses_without_a_hand_
+  over` now breaks the worktree's `.git` file to keep its git failure.
 
 - The mouse selection is kept in the conversation's content rows, not
   screen cells, and a drag held past the top or bottom edge scrolls the

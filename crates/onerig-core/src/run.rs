@@ -242,6 +242,7 @@ pub fn resume<'a>(
     env: Env<'a>,
 ) -> Result<Finished, RunError> {
     let (dir, lock, mut state) = open_run(env.git, cwd, run_id)?;
+    restore_worktree(env.git, &state)?;
     let (git, folder_lock) = resume_git(&env, &state)?;
     check_run_roles(&state, config)?;
     let roles = chains(config, state.run_roles.as_ref());
@@ -266,6 +267,22 @@ pub fn resume<'a>(
     }));
     machine.save()?;
     machine.finish()
+}
+
+/// A run whose worktree directory was deleted (a manual cleanup, a moved data
+/// home) gets it back before anything runs in it: the run's branch is checked
+/// out again when it still exists, else created at the current task's base.
+fn restore_worktree(git: &Git, state: &State) -> Result<(), RunError> {
+    if !state.shadow_branch.is_empty() || state.worktree.is_dir() {
+        return Ok(());
+    }
+    let base = state
+        .task_base
+        .clone()
+        .or_else(|| state.base_commit.clone())
+        .unwrap_or_else(|| "HEAD".to_string());
+    git.restore_run_worktree(&state.repo, &state.worktree, &state.branch, &base)?;
+    Ok(())
 }
 
 /// A plain run reopens its shadow history and takes the folder lock again; a

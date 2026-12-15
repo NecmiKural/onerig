@@ -352,6 +352,36 @@ impl Git {
             .map(|_| ())
     }
 
+    /// Puts a run's worktree back after its directory went missing: stale
+    /// worktree records are pruned, the run's branch is checked out again
+    /// when it still exists, and otherwise the branch is created afresh at
+    /// `base` (the run's base commit or HEAD).
+    pub fn restore_run_worktree(
+        &self,
+        main: &Path,
+        worktree: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), GitError> {
+        self.run(main, &["worktree", "prune"]).ok();
+        let exists = self.check(
+            main,
+            &[
+                "rev-parse",
+                "--quiet",
+                "--verify",
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        if exists {
+            let path = worktree.to_string_lossy();
+            self.run(main, &["worktree", "add", &path, branch])
+                .map(|_| ())
+        } else {
+            self.create_run_worktree(main, worktree, branch, base)
+        }
+    }
+
     pub fn head(&self, worktree: &Path) -> Result<String, GitError> {
         Ok(self
             .run(worktree, &["rev-parse", "HEAD"])?

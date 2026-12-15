@@ -2432,12 +2432,65 @@ fn a_pause_before_the_first_attempt_writes_the_first_hand_over() {
 fn a_git_failure_while_preparing_an_attempt_pauses_without_a_hand_over() {
     let f = fixture(r#"["w1"]"#, 5, vec![plan(1), fail("w1", "quota")]);
     let first = f.start();
-    std::fs::remove_dir_all(&first.state.worktree).unwrap();
+    // The worktree is still a directory, but git no longer knows it: the
+    // attempt's preparation fails.
+    std::fs::remove_file(first.state.worktree.join(".git")).unwrap();
 
     let second = f.resume();
 
     assert_eq!(paused(&second).reason, PauseReason::GitError);
     assert!(!paused(&second).message.contains("By hand"));
+}
+
+#[test]
+fn a_resume_puts_a_deleted_worktree_back_from_its_branch() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w1", "a.txt"), approve()],
+    );
+    let first = f.start();
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+    std::fs::remove_dir_all(&first.state.worktree).unwrap();
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    assert!(
+        second.state.worktree.join("a.txt").is_file(),
+        "the worktree was restored and the task committed in it"
+    );
+    assert_eq!(
+        f.subjects(&second.state.branch),
+        vec!["Task 1"],
+        "the run's own branch is checked out again"
+    );
+}
+
+#[test]
+fn a_resume_recreates_a_deleted_worktree_and_branch_at_the_task_base() {
+    let f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), fail("w1", "quota"), work("w1", "a.txt"), approve()],
+    );
+    let first = f.start();
+    assert_eq!(paused(&first).reason, PauseReason::NoLane);
+    std::fs::remove_dir_all(&first.state.worktree).unwrap();
+    f.git.must(&f.main, &["worktree", "prune"]);
+    f.git.must(&f.main, &["branch", "-D", &first.state.branch]);
+
+    let second = f.resume();
+
+    assert_eq!(second.exit, Exit::Done);
+    assert_eq!(f.subjects(&second.state.branch), vec!["Task 1"]);
+    let base = first.state.task_base.as_deref().expect("the task's base");
+    let parent = f.git.must(&second.state.worktree, &["rev-parse", "HEAD^"]);
+    assert_eq!(
+        parent.trim(),
+        base,
+        "the recreated branch sits on the task's base"
+    );
 }
 
 fn sample_state(phase: Phase) -> State {
