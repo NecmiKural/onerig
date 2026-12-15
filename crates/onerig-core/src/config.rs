@@ -40,6 +40,10 @@ pub struct LeadSettings {
     pub ask_seconds: u64,
     /// Whether the lead may run any shell command, merge and push included.
     pub yolo: bool,
+    /// How long one lead turn may run: a lead turn delegates tasks and waits
+    /// for them, so its wall clock is its own and not the workers'
+    /// `[run] job_timeout` (2 h by default).
+    pub turn_timeout: Duration,
 }
 
 /// A named set of chains and the mode it switches to (step 22).
@@ -635,6 +639,7 @@ struct RawLead {
     token_cap: Option<u64>,
     ask_seconds: Option<u64>,
     yolo: Option<bool>,
+    turn_timeout: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -840,11 +845,13 @@ fn lead_settings(raw: &RawLead) -> Result<LeadSettings, ConfigError> {
     if !(10..=900).contains(&ask_seconds) {
         return Err(invalid("lead.ask_seconds", "use a number from 10 to 900"));
     }
+    let turn_timeout = duration_setting("lead.turn_timeout", raw.turn_timeout.as_deref(), 7200)?;
     Ok(LeadSettings {
         delegations: delegations as usize,
         token_cap: raw.token_cap.filter(|cap| *cap > 0),
         ask_seconds,
         yolo: raw.yolo.unwrap_or(true),
+        turn_timeout,
     })
 }
 
@@ -1793,12 +1800,14 @@ pub fn to_toml(config: &Config) -> String {
                 token_cap: None,
                 ask_seconds: 300,
                 yolo: true,
+                turn_timeout: Duration::from_secs(7200),
             })
         .then_some(OutLead {
             delegations: config.lead.delegations,
             token_cap: config.lead.token_cap,
             ask_seconds: config.lead.ask_seconds,
             yolo: (!config.lead.yolo).then_some(false),
+            turn_timeout: format_duration(config.lead.turn_timeout),
         }),
         policy: OutPolicy {
             min_remaining: config.policy.min_remaining,
@@ -1928,6 +1937,7 @@ struct OutLead {
     /// Written only when it is off, so a default config keeps no key.
     #[serde(skip_serializing_if = "Option::is_none")]
     yolo: Option<bool>,
+    turn_timeout: String,
 }
 
 /// A profile table: its mode (when set) and its chains, flat as it is read.

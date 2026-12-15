@@ -5,6 +5,23 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A lead turn is no longer killed by the workers' 30-minute job timeout
+  (owner's screenshot, 2026-12-15: Telegram got `lead turn failed. See the
+  terminal for details.`, 03:21; the transcript said `lead turn failed: still
+  running after 30 min`): the PMS-Backend session's lead turn (02:51–03:21)
+  was healthy the whole time — it had delegated T2/T3/T4 and was polling
+  `wait t4` every 30 s (`raw-lead-2.log`: `tool_progress mcp__onerig__wait
+  30/60/90/120`) when `[run] job_timeout` (30 m) killed the job; T4 then
+  committed and passed review with no lead to tell, and the failure path
+  `clear_lead_session` wiped `lead.json`'s session id, so the owner's next
+  message started a cold lead session. `LeadSettings` gains `turn_timeout`
+  (`[lead] turn_timeout`, default `2h`, `duration_setting`-checked) and
+  `lead::turn::turn_limit(&config)` feeds it into `lead_config.run.job_timeout`
+  in `Tab::start_lead_turn`; `idle_limit` (`ask_seconds + 60` at the least)
+  still stops a silent lead, and `[run] job_timeout` still bounds workers.
+  Test `a_lead_turn_gets_its_own_wall_clock_not_the_workers_job_timeout` in
+  `lead/turn.rs`; README lead-mode block documents the key.
+
 - onerig keeps its own debug log (owner's ask, 2026-12-15: "let onerig debug-log
   itself as it is used, so we can look at situations from there — is it working
   as intended, did something go wrong, can we make new improvements"):
