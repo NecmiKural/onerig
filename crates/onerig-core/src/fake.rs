@@ -109,6 +109,7 @@ impl FakeRunner {
             "prompt": job.prompt,
             "resume": job.resume,
             "persist": job.persist,
+            "cwd": job.cwd,
         });
         use std::io::Write;
         let _ = std::fs::OpenOptions::new()
@@ -458,6 +459,7 @@ mod tests {
                 "prompt": "p",
                 "resume": "ses_old",
                 "persist": true,
+                "cwd": job.cwd,
             })]
         );
     }
