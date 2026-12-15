@@ -5,6 +5,12 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The input frame says whose turn it is: amber while an agent works,
+  magenta for a plan waiting on `/go`, the accent when the input belongs to
+  the owner (`render_input`); test
+  `the_input_frame_turns_amber_while_working_and_magenta_for_a_waiting_plan`
+  in `chat/render.rs`.
+
 - The modal overlays match the new chat look (owner's ask, 2026-12-15:
   the picker and the lead's question as cool cards, model lists that
   never overflow): `render_picker_view` now draws an accent rounded

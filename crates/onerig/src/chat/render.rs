@@ -868,8 +868,17 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
             Line::from(spans)
         })
         .collect();
+    // The frame says whose turn it is: amber while an agent works, magenta
+    // for a plan waiting on `/go`, the accent when the input is the owner's.
+    let frame_color = if chat.is_busy() {
+        Color::Yellow
+    } else if chat.waiting_plan.is_some() {
+        Color::Magenta
+    } else {
+        ACCENT
+    };
     let block = style::frame()
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(frame_color))
         .title(Line::from(chat.context_chip.clone()).style(Style::new().fg(MUTED)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
     if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
@@ -2816,6 +2825,31 @@ mod tests {
             })
             .unwrap();
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn the_input_frame_turns_amber_while_working_and_magenta_for_a_waiting_plan() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let border = |chat: &Chat| {
+            let buffer = screen_buffer(chat, 100, 30);
+            let row = (0..buffer.area.height)
+                .find(|&y| row_text(&buffer, y).contains(" lead · claude · opus · medium "))
+                .expect("the input frame's top border is on screen");
+            let dash = column_of(&row_text(&buffer, row), "─");
+            buffer[(dash, row)].fg
+        };
+        assert_eq!(border(&chat), ACCENT, "the owner's turn is the accent");
+
+        chat.main_busy = Some("lead".into());
+        assert_eq!(border(&chat), Color::Yellow, "working is amber");
+
+        chat.main_busy = None;
+        chat.waiting_plan = Some(Proposal {
+            goal: "g".into(),
+            plan: Plan { tasks: vec![] },
+        });
+        assert_eq!(border(&chat), Color::Magenta, "a waiting plan is magenta");
     }
 
     #[test]
