@@ -447,6 +447,10 @@ Inside interactive chat:
   `<repo>/.onerig/exports/<session id>.md`, and names the file it wrote.
 - `/debuglog [<n>]` prints the path of onerig's own debug log and its newest
   `n` lines (10 by default, at most 40).
+- When a turn or a delegated task ends, onerig rings the terminal bell once
+  and keeps a `●` on that tab's label until you visit it, so work that
+  finishes while you are looking at another tab (or at the phone) is not
+  missed.
 - The tab bar at the top takes the mouse: click a tab to switch to it, its
   `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
@@ -576,8 +580,13 @@ question with the choice's own words, exactly as typing them would, and the
 buttons stop working once the question is answered (in the terminal too).
 
 Only your private chat is answered; everything else is ignored and counted
-(`/remote` shows it). The phone gets the planner's answers, whole proposals
-and a run's milestones, never diffs, tool steps or logs. onerig opens no
+(`/remote` shows it). The phone gets the planner's answers and the lead's,
+whole proposals, a run's milestones and every delegated task's end
+(`lead → task T4 committed … · review approve`, or `paused (no_lane)`), and a
+turn that ends without a word still says it ended (`lead finished its turn
+with no message`); a failed turn names its own timeout (`lead turn failed:
+still running after 2h`, `planner turn failed: no output for 6 min`). Never
+diffs, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
 

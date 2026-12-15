@@ -6,6 +6,17 @@ use onerig_core::runner::HarnessEvent;
 use onerig_core::session::TranscriptEntry;
 use onerig_core::store::{LogEntry, LogRecord, PauseReason, PolicyEvent, StateEvent};
 
+/// What the phone hears about a failed turn: onerig's own timeout words
+/// (`no output for …`, `still running after …`) travel with the message; the
+/// rest stays generic because a harness's error can carry its own output.
+pub(crate) fn turn_failure_line(who: &str, error: &str) -> String {
+    if error.starts_with("no output for ") || error.starts_with("still running after ") {
+        format!("{who} turn failed: {error}")
+    } else {
+        format!("{who} turn failed. See the terminal for details.")
+    }
+}
+
 /// The meter one finished job adds to the conversation: what it cost in
 /// context, tokens and time, as the harness reported it (the Freehand idea,
 /// `docs/designs/inspirations/freehand.md` section 3.1). Compact enough for

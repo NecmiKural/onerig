@@ -322,11 +322,15 @@ impl Tab {
         self.tap_milestone(record);
     }
 
-    fn on_lead_task_done(&mut self, task: &str, outcome: TaskOutcome) {
+    pub(super) fn on_lead_task_done(&mut self, task: &str, outcome: TaskOutcome) {
         // The host already gave the record to the tools; this is the display.
         let line = task_line(task, &outcome);
+        self.mark_finished();
         self.append_record(TranscriptEntry::System { text: line.clone() });
         self.chat.push_system(&line);
+        // The phone hears a delegated task's end (committed or paused) even
+        // when the lead has not finished its own turn yet.
+        self.tap(&line);
         self.chat
             .refresh_quota(&self.config, &self.data_home, now_ms());
     }
@@ -336,6 +340,7 @@ impl Tab {
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
         self.chat.pending_question = None;
+        self.mark_finished();
         match result {
             Ok(answer) => {
                 let usage = answer.usage;
@@ -362,6 +367,15 @@ impl Tab {
                     self.chat
                         .push_system(&format!("cannot save lead.json: {error}"));
                 }
+                // A turn that ends with no words still tells the owner it
+                // ended: the phone gets the note instead of silence.
+                if answer.text.trim().is_empty() {
+                    let line = "lead finished its turn with no message";
+                    self.append_record(TranscriptEntry::System {
+                        text: line.to_string(),
+                    });
+                    self.tap(line);
+                }
                 self.append_record(TranscriptEntry::Planner {
                     text: answer.text,
                     plan: None,
@@ -382,7 +396,7 @@ impl Tab {
             }
             Err(error) => {
                 self.clear_lead_session();
-                self.tap(&lead_failure_line(&error));
+                self.tap(&super::format::turn_failure_line("lead", &error));
                 self.append_record(TranscriptEntry::System {
                     text: format!("lead turn failed: {error}"),
                 });
@@ -409,17 +423,6 @@ impl Tab {
         self.clear_lead_session();
         self.chat.pending_question = None;
         self.on_main_panic(&format!("lead turn {err}"));
-    }
-}
-
-/// What the phone hears about a failed lead turn: the timeout reasons onerig
-/// wrote itself (they name no output), the generic line for anything else,
-/// which can carry the harness's own words.
-fn lead_failure_line(error: &str) -> String {
-    if error.starts_with("no output for ") || error.starts_with("still running after ") {
-        format!("lead turn failed: {error}")
-    } else {
-        "lead turn failed. See the terminal for details.".to_string()
     }
 }
 

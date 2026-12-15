@@ -6060,6 +6060,84 @@ mod tests {
         );
     }
 
+    /// A committed delegated task, as the host reports it.
+    fn committed_outcome() -> onerig_core::lead::TaskOutcome {
+        let mut outcome = onerig_core::lead::TaskOutcome::running("rt1", "r1", "onerig/r1");
+        outcome.state = onerig_core::lead::TaskState::Committed;
+        outcome.commit = Some("abc1234".into());
+        outcome.review = Some(onerig_core::lead::ReviewInfo {
+            verdict: "approve".into(),
+            summary: "ok".into(),
+            issues: vec![],
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_finished_task_is_told_to_its_topic() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        let tab = &mut screen.tabs[1];
+        tab.on_lead_task_done("t4", committed_outcome());
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(
+                Some(66),
+                "lead → task T4 committed abc1234 · review approve".into()
+            )]
+        );
+        assert!(screen.tabs[1].ring, "the owner is told the work ended");
+    }
+
+    #[test]
+    fn a_lead_turn_with_no_message_still_says_it_ended() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        let tab = &mut screen.tabs[1];
+        let runner = tab.runner.take().unwrap();
+        let answer = onerig_core::lead::turn::LeadAnswer {
+            lane: "claude".into(),
+            text: "   \n".into(),
+            session: None,
+            usage: onerig_core::runner::Usage::default(),
+        };
+
+        tab.on_lead_turn_done(runner, Ok(answer));
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(Some(66), "lead finished its turn with no message".into())]
+        );
+    }
+
+    #[test]
+    fn a_planner_timeout_names_itself_on_the_phone() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        let tab = &mut screen.tabs[1];
+        let runner = tab.runner.take().unwrap();
+
+        tab.on_main_turn_done(
+            runner,
+            onerig_core::turn::TurnResult::Failed("still running after 30m".into()),
+        );
+
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(
+                Some(66),
+                "planner turn failed: still running after 30m".into()
+            )]
+        );
+    }
+
     #[test]
     fn a_delivery_failure_is_visible_only_on_the_affected_tab() {
         let case = fixture(vec![]);
