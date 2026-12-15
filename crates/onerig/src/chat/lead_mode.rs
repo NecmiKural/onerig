@@ -155,6 +155,7 @@ impl Tab {
             .then(|| self.conversation_tail());
         let mut lead_config = self.config.clone();
         lead_config.run.idle_timeout = onerig_core::lead::turn::idle_limit(&self.config);
+        lead_config.run.job_timeout = onerig_core::lead::turn::turn_limit(&self.config);
         let session_id = self.session_id();
         let exe = self.exe.clone();
         let session_dir = self.session.path().to_path_buf();

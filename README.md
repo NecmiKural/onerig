@@ -56,7 +56,14 @@ lead = ["plan"]          # optional; the planner chain when absent
 
 [lead]
 yolo = false             # default true: the lead may run any command
+turn_timeout = "2h"      # how long one lead turn may run (default 2h)
 ```
+
+A lead turn delegates tasks and waits for them, so its wall clock is
+`[lead] turn_timeout` (2 h by default), not the workers' `[run] job_timeout`
+(30 m). The idle limit (`ask_seconds + 60` at the least) still stops a lead
+that says nothing; a turn that reached its wall clock fails with "still
+running after ...".
 
 `/mode` shows the mode, and `/mode lead` or `/mode pipeline` switches it
 (saved in `config.toml`; `/config undo` puts it back).

@@ -251,6 +251,15 @@ pub fn idle_limit(config: &Config) -> std::time::Duration {
     config.run.idle_timeout.max(ask)
 }
 
+/// The lead job's wall-clock limit: one lead turn delegates tasks and waits
+/// for them, so it gets `[lead] turn_timeout` instead of the workers'
+/// `[run] job_timeout`. (The idle limit still stops a silent lead.) A turn
+/// killed at 30 minutes was the "lead turn failed: still running after 30
+/// min" the owner saw while the lead was polling `wait` on its own tasks.
+pub fn turn_limit(config: &Config) -> std::time::Duration {
+    config.lead.turn_timeout
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +592,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(idle_limit(&config), Duration::from_secs(360));
+    }
+
+    #[test]
+    fn a_lead_turn_gets_its_own_wall_clock_not_the_workers_job_timeout() {
+        let config = crate::config::parse(
+            "[run]\njob_timeout = \"30m\"\n[lead]\nturn_timeout = \"3h\"\n\n\
+             [roles]\nplanner = [\"p\"]\nreviewer = [\"p\"]\nworker = [\"p\"]\n\n\
+             [lanes.p]\nharness = \"claude\"\nmodel = \"opus\"\n",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(turn_limit(&config), Duration::from_secs(3 * 3600));
+        assert_eq!(config.run.job_timeout, Duration::from_secs(30 * 60));
     }
 }
