@@ -790,6 +790,70 @@ fn a_finished_task_that_did_not_commit_does_not_become_the_next_base() {
 }
 
 #[test]
+fn a_committed_task_bases_the_next_one_on_its_commit_not_its_branch() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(Some(String::from("main")));
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = rx.recv().unwrap();
+    tools.finish(
+        &id,
+        TaskOutcome {
+            state: TaskState::Committed,
+            run_task: String::from("lead-1"),
+            run: String::from("r1"),
+            branch: String::from("onerig/r1"),
+            commit: Some(String::from("cba62b11")),
+            summary: String::new(),
+            diffstat: String::new(),
+            check: None,
+            review: None,
+            paused: None,
+            message: None,
+            tokens: 0,
+        },
+    );
+
+    delegate(&tools, "Two").unwrap();
+
+    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("cba62b11"));
+}
+
+#[test]
+fn a_committed_task_with_no_recorded_commit_keeps_its_branch_as_base() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(Some(String::from("main")));
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = rx.recv().unwrap();
+    tools.finish(
+        &id,
+        TaskOutcome {
+            state: TaskState::Committed,
+            run_task: String::from("lead-1"),
+            run: String::from("r1"),
+            branch: String::from("onerig/r1"),
+            commit: None,
+            summary: String::new(),
+            diffstat: String::new(),
+            check: None,
+            review: None,
+            paused: None,
+            message: None,
+            tokens: 0,
+        },
+    );
+
+    delegate(&tools, "Two").unwrap();
+
+    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("onerig/r1"));
+}
+
+#[test]
 fn wait_names_only_the_tasks_it_does_not_know() {
     let (_dir, tools, rx) = tools(limits());
     tools.begin_message(None);

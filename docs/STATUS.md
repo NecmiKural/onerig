@@ -5,6 +5,16 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A lead task bases the next task on its commit, not its branch: three
+  jobs in the owner's log failed instantly with `worktree add ... fatal:
+  invalid reference: onerig/...` because the branch the message was
+  chained on had been merged and deleted (and re-created seconds later).
+  `lead/mod.rs` `finish` now hands `inner.base` the committed task's
+  commit hash; a task with no recorded commit keeps its branch, and a
+  task that did not commit changes no base. Tests:
+  `a_committed_task_bases_the_next_one_on_its_commit_not_its_branch`,
+  `a_committed_task_with_no_recorded_commit_keeps_its_branch_as_base`.
+
 - A silent command no longer costs the only worker lane its run: the
   owner's log of 2026-12-15 showed `pnpm exec playwright test` printing
   nothing for 5 min, the lane skipped for the task and the run paused
