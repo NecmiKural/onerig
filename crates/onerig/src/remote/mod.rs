@@ -1012,6 +1012,9 @@ pub(crate) struct Offer {
     pub(crate) id: String,
     made_ms: u64,
     lines: Vec<String>,
+    /// True when the buttons answer a lead question instead of typing a
+    /// command: a tap sends the choice's own words as the answer.
+    answers: bool,
 }
 
 impl Offer {
@@ -1020,7 +1023,24 @@ impl Offer {
             id: proposal_id(),
             made_ms: now_ms,
             lines,
+            answers: false,
         }
+    }
+
+    /// The buttons of a lead's question: each line is one answer, sent as the
+    /// owner's reply when it is tapped.
+    pub(crate) fn answer(lines: Vec<String>, now_ms: u64) -> Self {
+        Self {
+            id: proposal_id(),
+            made_ms: now_ms,
+            lines,
+            answers: true,
+        }
+    }
+
+    /// True when this offer's buttons answer a question.
+    pub(crate) fn is_answer(&self) -> bool {
+        self.answers
     }
 
     /// The typed line of the tapped choice, when `data` is "<this id> <n>", the

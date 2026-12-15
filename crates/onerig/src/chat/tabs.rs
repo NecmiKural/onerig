@@ -211,6 +211,16 @@ impl Screen {
         self.start_remote();
         self.report_update_result();
         let result = self.with_terminal();
+        let reason = match &self.exit {
+            ChatExit::Quit => "quit",
+            ChatExit::Update { .. } => "update",
+        };
+        onerig_core::debuglog::record(
+            &self.base.data_home,
+            "app",
+            "exit",
+            serde_json::json!({ "reason": reason }),
+        );
         result.map(|()| self.exit)
     }
 
@@ -640,6 +650,10 @@ impl Screen {
             }
             CommandAction::Corrections(task) => {
                 super::report_cmd::corrections(&mut self.tabs[index], task);
+                Ok(false)
+            }
+            CommandAction::DebugLog(lines) => {
+                super::report_cmd::debuglog(&mut self.tabs[index], lines);
                 Ok(false)
             }
             CommandAction::Export(path) => {
@@ -1309,6 +1323,8 @@ impl Screen {
         for tab in &mut self.tabs {
             changed |= tab.drain_bg();
         }
+        self.flush_question_offers();
+        self.drop_answered_question_offers();
         changed |= self.serve_project_asks();
         self.sync_shared_models();
         changed | self.drain_updates() | self.drain_remote()

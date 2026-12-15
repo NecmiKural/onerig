@@ -59,7 +59,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 28] = [
+const SLASH_COMMANDS: [SlashCommand; 29] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -166,6 +166,12 @@ const SLASH_COMMANDS: [SlashCommand; 28] = [
         name: "/corrections",
         usage: "/corrections [<task>]",
         description: "what the reviewer said after each attempt",
+        takes_arg: true,
+    },
+    SlashCommand {
+        name: "/debuglog",
+        usage: "/debuglog [<n>]",
+        description: "the path of onerig's own debug log and its newest lines",
         takes_arg: true,
     },
     SlashCommand {
@@ -309,6 +315,8 @@ pub enum CommandAction {
     Diff(Option<usize>),
     /// `/corrections [<task>]`: every verdict the latest run recorded.
     Corrections(Option<usize>),
+    /// `/debuglog [<n>]`: the newest lines of onerig's own debug log.
+    DebugLog(Option<usize>),
     /// `/scroll`: text printed to the terminal's own screen.
     Scroll {
         text: String,
@@ -1146,6 +1154,7 @@ impl Chat {
             "/lanes" => self.lanes_line(config),
             "/diff" => self.diff_line(raw),
             "/corrections" => self.corrections_line(raw),
+            "/debuglog" => self.debuglog_line(raw),
             "/rewind" => self.rewind_line(raw),
             "/export" => export_line(raw),
             "/raw" => self.raw_line(raw),
@@ -1198,6 +1207,22 @@ impl Chat {
             Some(number) => CommandAction::Corrections(Some(number)),
             None => {
                 self.push_system("usage: /corrections [<task>]");
+                CommandAction::None
+            }
+        }
+    }
+
+    /// `/debuglog [<n>]`: no argument (the default count) or a line count of
+    /// one or more.
+    fn debuglog_line(&mut self, raw: &str) -> CommandAction {
+        let rest = raw.strip_prefix("/debuglog").unwrap_or(raw).trim();
+        if rest.is_empty() {
+            return CommandAction::DebugLog(None);
+        }
+        match whole_number(rest) {
+            Some(number) => CommandAction::DebugLog(Some(number)),
+            None => {
+                self.push_system("usage: /debuglog [<n>]");
                 CommandAction::None
             }
         }

@@ -5,6 +5,40 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- onerig keeps its own debug log (owner's ask, 2026-12-15: "let onerig debug-log
+  itself as it is used, so we can look at situations from there — is it working
+  as intended, did something go wrong, can we make new improvements"):
+  `onerig_core::debuglog` appends one JSON object per line to
+  `<data home>/onerig/debug.log` (`record(data_home, area, event, fields)`
+  adds `ts`, `v: 1`, `area`, `event`; `tail` reads the newest lines; `clip`
+  keeps a field on one line; past 1 MB the file rotates to `debug.log.1`; a
+  write failure is swallowed). What is logged: `app` open/exit; `chat` — one
+  record per transcript entry with its session and repo (`owner`, `reply`
+  with the proposed plan and automatic-approval reason, `run_start`, `note`
+  for every system line, meter rows included); `run` milestones (`run`,
+  `verdict`, `paused`, `done`, `failed`); `lead` `tool` lines and `question`
+  with its choices; `config` `saved`; `remote` `paired`, `send_failed`,
+  `thread_gone`, `topic_made`, `topic_failed`. `/debuglog [<n>]` (`report_cmd::
+  debuglog`) prints the path and the newest `n` lines (10 by default, at most
+  40). Tests in `debuglog.rs` (a record's fields, append + tail order,
+  rotation, a missing log and a non-object are harmless, clip) and
+  `report_cmd.rs` (nothing yet, then the newest three lines).
+
+- The lead's question choices are buttons on the phone (owner's ask,
+  2026-12-15: "when it asks a question like this, let Telegram have tappable
+  choices like Hermes does" — the lead's `ask_owner` arrived as plain text
+  with the choices spelled out): `HostEvent::Question` with choices leaves
+  `question_offer` on the tab, `Screen::flush_question_offers` (from
+  `drain_all`) sends `Outbound::Choices` with the same prompt and one button
+  per choice, the offer built with `Offer::answer` (an `answers` offer);
+  tapping types the choice's own words, so the open `pending_question` turns
+  it into the answer. `Screen::drop_answered_question_offers` removes an
+  `answers` offer once the tab has no pending question, so a late tap cannot
+  send the choice as a new message (the terminal answer path clears it too).
+  Tests in `remote.rs`: the question reaches its own topic as `Choices` with
+  its labels, a tap on the second button runs `dev`, and an answered question
+  drops its buttons.
+
 - A proposed plan runs without `/go` when it was delegated or when yolo is on
   (owner's ask, 2026-12-15: "when something is delegated, no need to say /go
   in the delegated chat; and when in yolo mode, no /go either" — the PMS

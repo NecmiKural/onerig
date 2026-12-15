@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod catalog;
 pub mod config;
 pub mod config_history;
+pub mod debuglog;
 pub mod fake;
 pub mod gateway;
 pub mod guard;
