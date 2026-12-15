@@ -184,6 +184,11 @@ quota_signs = ["rate limit"]            # optional: these failures move on
 idle_timeout = "10m"                    # optional, for tools that answer at the end
 ```
 
+`idle_timeout` works on any lane, not only `command`: a worker lane whose
+harness runs long silent test commands can be given more than the global
+`[run] idle_timeout`, for example `lanes.deepseek` with
+`idle_timeout = "15m"`.
+
 As a planner or reviewer it must answer with the JSON it is asked for.
 
 ### The debug log

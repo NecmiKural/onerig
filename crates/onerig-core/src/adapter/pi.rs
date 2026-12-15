@@ -82,6 +82,8 @@ pub struct Pi {
     base_url: String,
     /// The lane's own pi agent directory, holding `models.json`.
     home: PathBuf,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Pi {
@@ -92,6 +94,7 @@ impl Pi {
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone().unwrap_or_default(),
             home: data_home.join("onerig").join("pi").join(name),
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -131,6 +134,9 @@ impl Pi {
 }
 
 impl Adapter for Pi {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         vec![
             self.command(vec!["--version".to_string()]),

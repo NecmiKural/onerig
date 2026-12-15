@@ -68,6 +68,8 @@ pub struct Copilot {
     bin: String,
     model: String,
     effort: Option<Effort>,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Copilot {
@@ -76,6 +78,7 @@ impl Copilot {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             effort: lane.effort,
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -132,6 +135,9 @@ impl Copilot {
 }
 
 impl Adapter for Copilot {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         vec![
             self.command(vec!["--version".to_string()]),

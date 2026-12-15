@@ -216,6 +216,8 @@ pub struct OpenCode {
     account_home: Option<PathBuf>,
     /// `[run] worker_push`: the worker's bash rules let `git push` through.
     worker_push: bool,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl OpenCode {
@@ -230,6 +232,7 @@ impl OpenCode {
             gateway_key,
             account_home,
             worker_push: false,
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -304,6 +307,9 @@ fn with_lead(base: Option<Value>, command: &str, args: &[String], yolo: bool) ->
 }
 
 impl Adapter for OpenCode {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         // Without `--standalone`, `models` answers from the background service,
         // which never sees this process's environment or an account's data home.
@@ -1523,5 +1529,38 @@ mod tests {
             adapter.outcome(&job(Role::Worker, None), &out(&start_only, Some(0))),
             Outcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn an_opencode_lane_reports_its_own_idle_timeout_to_the_runner() {
+        let adapter = OpenCode::new(
+            &Lane {
+                harness: HarnessKind::OpenCode,
+                bin: "opencode".into(),
+                provider: None,
+                model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                base_url: None,
+                account: None,
+                effort: None,
+                ultracode: false,
+                mode: Mode::Direct,
+                quota_group: None,
+                accept_vendor_terms_risk: false,
+                script: None,
+                command: Vec::new(),
+                probe: None,
+                quota_signs: Vec::new(),
+                auth_signs: Vec::new(),
+                idle_timeout: Some(std::time::Duration::from_secs(900)),
+                price: None,
+            },
+            Path::new("/data"),
+        );
+
+        assert_eq!(
+            adapter.idle_timeout(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        assert_eq!(opencode().idle_timeout(), None);
     }
 }

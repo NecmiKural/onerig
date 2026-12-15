@@ -209,6 +209,8 @@ pub struct Claude {
     home: Option<ClaudeHome>,
     /// `[run] worker_push`: the worker's rules let `git push` through.
     worker_push: bool,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Claude {
@@ -233,6 +235,7 @@ impl Claude {
             account_home,
             home,
             worker_push: false,
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -283,6 +286,9 @@ impl Claude {
 }
 
 impl Adapter for Claude {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         probe_with(
             |args| self.command(args),

@@ -337,7 +337,9 @@ pub struct Lane {
     pub quota_signs: Vec<String>,
     /// Lowercased text that marks a failed `Command` job as not signed in.
     pub auth_signs: Vec<String>,
-    /// A `Command` lane's own idle limit, which wins over `[run] idle_timeout`.
+    /// A lane's own idle limit, which wins over `[run] idle_timeout` for
+    /// its jobs (an opencode or codex lane can be given longer than the
+    /// global limit, e.g. for long silent test runs).
     pub idle_timeout: Option<Duration>,
     /// The lane's own rates for its model, in USD per million tokens; it
     /// wins over a harness's reported cost when both are known.
@@ -1026,7 +1028,7 @@ fn build_lane(
         probe: probe_of(name, raw, harness)?,
         quota_signs: signs_of(name, "quota_signs", raw.quota_signs.as_deref(), harness)?,
         auth_signs: signs_of(name, "auth_signs", raw.auth_signs.as_deref(), harness)?,
-        idle_timeout: lane_idle_timeout(name, raw, harness)?,
+        idle_timeout: lane_idle_timeout(name, raw)?,
         price: price_of(name, raw)?,
     })
 }
@@ -1099,15 +1101,9 @@ fn signs_of(
     Ok(signs)
 }
 
-/// A `command` lane's own idle limit; other harnesses use `[run]`.
-fn lane_idle_timeout(
-    name: &str,
-    raw: &RawLane,
-    harness: HarnessKind,
-) -> Result<Option<Duration>, ConfigError> {
-    if harness != HarnessKind::Command {
-        return Ok(None);
-    }
+/// A lane's own idle limit (`lanes.<name>.idle_timeout`); every harness
+/// may set one, and `[run] idle_timeout` is the fallback.
+fn lane_idle_timeout(name: &str, raw: &RawLane) -> Result<Option<Duration>, ConfigError> {
     let Some(text) = raw.idle_timeout.as_deref() else {
         return Ok(None);
     };
@@ -1259,7 +1255,13 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
         ("probe", raw.probe.is_some(), &[Command]),
         ("quota_signs", raw.quota_signs.is_some(), &[Command]),
         ("auth_signs", raw.auth_signs.is_some(), &[Command]),
-        ("idle_timeout", raw.idle_timeout.is_some(), &[Command]),
+        (
+            "idle_timeout",
+            raw.idle_timeout.is_some(),
+            &[
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Command, Fake,
+            ],
+        ),
     ];
     match rules
         .iter()
@@ -2137,9 +2139,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             .then_some(lane.quota_signs.as_slice()),
         auth_signs: (is(HarnessKind::Command) && !lane.auth_signs.is_empty())
             .then_some(lane.auth_signs.as_slice()),
-        idle_timeout: is(HarnessKind::Command)
-            .then(|| lane.idle_timeout.map(format_duration))
-            .flatten(),
+        idle_timeout: lane.idle_timeout.map(format_duration),
         price: lane.price.as_ref(),
     }
 }
@@ -2907,10 +2907,34 @@ script = "s.json"
             ("probe = [\"llm\", \"--version\"]", "lanes.deepseek.probe"),
             ("quota_signs = [\"quota\"]", "lanes.deepseek.quota_signs"),
             ("auth_signs = [\"auth\"]", "lanes.deepseek.auth_signs"),
-            ("idle_timeout = \"10m\"", "lanes.deepseek.idle_timeout"),
         ] {
             assert_eq!(invalid_key(&with(key)), invalid, "{key}");
         }
+    }
+
+    #[test]
+    fn any_harness_lane_can_set_its_own_idle_timeout() {
+        let text = with("").replace(
+            "model = \"deepseek-flash\"",
+            "model = \"deepseek-flash\"\nidle_timeout = \"15m\"",
+        );
+
+        let config = parse(&text, false).unwrap();
+
+        assert_eq!(
+            config.lanes["deepseek"].idle_timeout,
+            Some(Duration::from_secs(900))
+        );
+        let written = to_toml(&config);
+        assert!(written.contains("idle_timeout = \"15m\""), "{written}");
+        let back = parse(&written, false).unwrap();
+        assert_eq!(
+            back.lanes["deepseek"].idle_timeout,
+            Some(Duration::from_secs(900))
+        );
+        // A lane without one leaves the global limit in force.
+        let plain = parse(&with(""), false).unwrap();
+        assert_eq!(plain.lanes["deepseek"].idle_timeout, None);
     }
 
     #[test]
@@ -3568,7 +3592,6 @@ script = "s.json"
             "quota_group = \"g\"",
             "accept_vendor_terms_risk = true",
             "command = [\"hermes\"]",
-            "idle_timeout = \"5m\"",
         ] {
             let key = extra.split(' ').next().unwrap();
             let text = with_hermes(extra);
@@ -3660,7 +3683,6 @@ script = "s.json"
             "quota_group = \"g\"",
             "accept_vendor_terms_risk = true",
             "command = [\"freehand\"]",
-            "idle_timeout = \"5m\"",
         ] {
             let key = extra.split(' ').next().unwrap();
             let text = with_freehand(extra);
@@ -3817,7 +3839,6 @@ script = "s.json"
             "quota_group = \"g\"",
             "accept_vendor_terms_risk = true",
             "command = [\"copilot\"]",
-            "idle_timeout = \"5m\"",
         ] {
             let key = extra.split(' ').next().unwrap();
             let text = with_copilot(extra);

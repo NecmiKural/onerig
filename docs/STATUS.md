@@ -5,6 +5,17 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Any lane may set its own `idle_timeout` (owner's runs kept dying on
+  `pnpm exec playwright test` printing nothing for the 5 min global
+  limit): `config.rs` `lane_idle_timeout(name, raw)` no longer refuses
+  non-`command` harnesses, the key rule lists every kind, and
+  `out_lane` writes it for any lane. Every harness adapter (claude,
+  codex, opencode, agy, pi, copilot, freehand) keeps `lane.idle_timeout`
+  and reports it through `Adapter::idle_timeout()`, which
+  `HarnessRunner::run` already prefers over `[run] idle_timeout`.
+  Tests: `any_harness_lane_can_set_its_own_idle_timeout`,
+  `an_opencode_lane_reports_its_own_idle_timeout_to_the_runner`.
+
 - The same diff is not reviewed twice (owner's log, 2026-12-15: five
   identical "not pushed" revise verdicts in run fe68, ~$3.59). `State` gains
   `revised_diff`, the fingerprint (sha of stat + diff through
