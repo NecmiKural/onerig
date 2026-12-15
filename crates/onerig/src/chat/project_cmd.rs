@@ -409,6 +409,74 @@ mod tests {
         (asking.join().unwrap(), true)
     }
 
+    /// A planner step proposing one task: Add a.txt.
+    fn plan_step() -> serde_json::Value {
+        serde_json::json!({
+            "lane": "plan",
+            "outcome": {
+                "type": "done",
+                "text": "One task.",
+                "structured": {
+                    "reply": "One task.",
+                    "goal": "Add a file",
+                    "tasks": [{ "id": "t1", "title": "Add a.txt", "instructions": "write a", "acceptance": ["exists"] }]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_plan_the_delegated_project_proposes_runs_without_go() {
+        let mut case = fixture(vec![
+            plan_step(),
+            serde_json::json!({ "lane": "w1", "writes": [["a.txt", "done\n"]],
+                "outcome": { "type": "done", "text": "ok", "structured": null } }),
+            serde_json::json!({ "lane": "review",
+                "outcome": { "type": "done", "text": "", "structured": { "verdict": "approve", "summary": "Good." } } }),
+        ]);
+        // Yolo is off: the delegation itself is what lets the plan run.
+        case.base.config.lead.yolo = false;
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+
+        let (answer, _) = ask_and_settle(&mut screen, "other", "Add a.txt to the project.");
+
+        assert_eq!(answer["answered"], true, "{answer}");
+        assert_eq!(answer["answer"], "One task.");
+        for _ in 0..4000 {
+            if !screen.tabs[1].works() {
+                break;
+            }
+            for tab in &mut screen.tabs {
+                tab.drain_bg();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(
+            lines.contains("approved automatically (delegated by other)"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("runs automatically (delegated by other)"),
+            "{lines}"
+        );
+        assert!(screen.tabs[1].chat.waiting_plan.is_none(), "{lines}");
+        assert!(
+            screen.tabs[1].transcript.iter().any(|record| matches!(
+                record.entry,
+                onerig_core::session::TranscriptEntry::Run { .. }
+            )),
+            "the run started without /go: {lines}"
+        );
+    }
+
     #[test]
     fn ask_project_reuses_an_idle_tab_already_in_that_project() {
         let case = fixture(vec![reply_step("Two items are open.")]);

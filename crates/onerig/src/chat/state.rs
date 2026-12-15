@@ -613,6 +613,12 @@ impl Chat {
     }
 
     pub fn apply_transcript(&mut self, entry: &TranscriptEntry) {
+        self.apply_transcript_with(entry, None);
+    }
+
+    /// `auto` is why a plan this entry proposes runs without `/go`; the
+    /// transcript line says so instead of asking the owner to type it.
+    pub fn apply_transcript_with(&mut self, entry: &TranscriptEntry, auto: Option<&str>) {
         if let TranscriptEntry::Owner {
             text,
             btw: false,
@@ -637,7 +643,7 @@ impl Chat {
             self.waiting_plan = None;
             self.waiting_plan_id = None;
         }
-        self.push_lines(format_transcript_entry(entry));
+        self.push_lines(format_transcript_entry(entry, auto));
     }
 
     pub fn apply_log(&mut self, record: &LogRecord, formatter: &mut LogFormatter) {

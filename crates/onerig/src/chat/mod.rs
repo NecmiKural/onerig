@@ -588,6 +588,7 @@ impl Tab {
     }
 
     fn finish_turn(&mut self, result: TurnResult, btw: bool) {
+        let delegated_from = self.reply_to.as_ref().map(|reply| reply.project.clone());
         if let Some(reply_to) = self.reply_to.take() {
             let outcome = match &result {
                 TurnResult::Answered(answer) => Ok(answer.reply.clone()),
@@ -605,11 +606,23 @@ impl Tab {
         match result {
             TurnResult::Answered(answer) => {
                 let usage = answer.usage;
-                self.append_record(TranscriptEntry::Planner {
-                    text: answer.reply,
-                    plan: answer.proposal,
-                    btw,
-                });
+                let proposed = answer.proposal.is_some();
+                // A plan this turn proposes runs without `/go` when the tab
+                // was handed the work by another project's lead, or when
+                // `[lead] yolo` is on.
+                let auto = if btw || !proposed {
+                    None
+                } else {
+                    self.auto_plan_reason(delegated_from.as_deref())
+                };
+                self.append_record_with(
+                    TranscriptEntry::Planner {
+                        text: answer.reply,
+                        plan: answer.proposal,
+                        btw,
+                    },
+                    auto.as_deref(),
+                );
                 if !usage.is_all_zero() {
                     let cost = onerig_core::config::job_cost(Some(&usage), None);
                     self.chat.add_session_usage(&usage, cost);
@@ -624,6 +637,9 @@ impl Tab {
                             answer.jobs,
                         ),
                     });
+                }
+                if let Some(reason) = auto {
+                    self.approve_plan_now(&reason);
                 }
             }
             TurnResult::Failed(err) => {
@@ -641,6 +657,30 @@ impl Tab {
         }
         self.chat
             .refresh_quota(&self.config, &self.data_home, now_ms());
+    }
+
+    /// Why a plan this turn proposes needs no `/go`: the owner's two rules
+    /// (2026-12-15) — a tab answering another project's `ask_project` has been
+    /// delegated the work, and with `[lead] yolo` on a plan runs by itself.
+    /// `None` leaves the plan waiting for the owner's `/go`.
+    fn auto_plan_reason(&self, delegated_from: Option<&str>) -> Option<String> {
+        if let Some(project) = delegated_from {
+            return Some(format!("delegated by {project}"));
+        }
+        self.config.lead.yolo.then(|| "yolo is on".to_string())
+    }
+
+    /// Starts the plan the turn just proposed without `/go`, saying why on the
+    /// screen and the phone.
+    fn approve_plan_now(&mut self, reason: &str) {
+        let Some(proposal) = self.chat.waiting_plan.take() else {
+            return;
+        };
+        let id = self.chat.waiting_plan_id.take().unwrap_or_default();
+        let line = format!("plan {id} approved automatically ({reason})");
+        self.tap(&line);
+        self.append_record(TranscriptEntry::System { text: line });
+        self.start_run(proposal.goal, proposal.plan, false);
     }
 
     fn save_session_usage(&mut self) {
@@ -1225,6 +1265,12 @@ impl Tab {
     }
 
     fn append_record(&mut self, entry: TranscriptEntry) {
+        self.append_record_with(entry, None);
+    }
+
+    /// `auto` is why a plan this record proposes runs without `/go`, said on
+    /// the transcript's line and the phone's copy of it.
+    fn append_record_with(&mut self, entry: TranscriptEntry, auto: Option<&str>) {
         let rec = TranscriptRecord {
             ts: now_ms(),
             entry: entry.clone(),
@@ -1234,11 +1280,11 @@ impl Tab {
                 .push_system(&format!("transcript write error: {err}"));
         }
         self.transcript.push(rec);
-        self.chat.apply_transcript(&entry);
-        self.tap_record(&entry);
+        self.chat.apply_transcript_with(&entry, auto);
+        self.tap_record(&entry, auto);
     }
 
-    fn tap_record(&self, entry: &TranscriptEntry) {
+    fn tap_record(&self, entry: &TranscriptEntry, auto: Option<&str>) {
         let TranscriptEntry::Planner { text, plan, btw } = entry else {
             return;
         };
@@ -1246,7 +1292,7 @@ impl Tab {
             && !*btw
         {
             let id = self.chat.waiting_plan_id.clone().unwrap_or_default();
-            self.tap_parts(&proposal_text(text, proposal, &id));
+            self.tap_parts(&proposal_text(text, proposal, &id, auto));
             return;
         }
         self.tap(text);
@@ -1493,7 +1539,10 @@ pub(super) fn folder_name(path: &Path) -> String {
     }
 }
 
-fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
+/// The phone's copy of one planner answer: the text, the plan it proposed and
+/// — unless it runs on its own (`auto` says why) — the `/go` reply that starts
+/// it.
+fn proposal_text(answer: &str, proposal: &Proposal, id: &str, auto: Option<&str>) -> String {
     let mut text = String::new();
     if !answer.trim().is_empty() {
         text.push_str(answer.trim_end());
@@ -1503,7 +1552,10 @@ fn proposal_text(answer: &str, proposal: &Proposal, id: &str) -> String {
     for (index, task) in proposal.plan.tasks.iter().enumerate() {
         text.push_str(&format!("\nt{}: {}", index + 1, task.title));
     }
-    text.push_str(&format!("\nreply /go {id} to approve"));
+    match auto {
+        Some(reason) => text.push_str(&format!("\nruns automatically ({reason})")),
+        None => text.push_str(&format!("\nreply /go {id} to approve")),
+    }
     text
 }
 
@@ -1796,6 +1848,86 @@ mod tests {
         panic!("{name} never appeared");
     }
 
+    /// A planner script step proposing one task: Add a.txt.
+    fn one_task_proposal() -> serde_json::Value {
+        json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "reply": "One task.",
+                "goal": "Add a file",
+                "tasks": [{ "id": "t1", "title": "Add a.txt", "instructions": "write a", "acceptance": ["exists"] }]
+            } }
+        })
+    }
+
+    fn one_task_work() -> serde_json::Value {
+        json!({
+            "lane": "w1",
+            "writes": [["a.txt", "done\n"]],
+            "outcome": { "type": "done", "text": "ok", "structured": null }
+        })
+    }
+
+    fn approve_step() -> serde_json::Value {
+        json!({
+            "lane": "review",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "verdict": "approve", "summary": "Good."
+            } }
+        })
+    }
+
+    fn ran_a_run(tab: &Tab) -> bool {
+        tab.transcript
+            .iter()
+            .any(|record| matches!(record.entry, TranscriptEntry::Run { .. }))
+    }
+
+    #[test]
+    fn a_plan_runs_without_go_when_yolo_is_on() {
+        let mut h = make_harness(
+            vec![one_task_proposal(), one_task_work(), approve_step()],
+            false,
+            "s1",
+        );
+        assert!(h.tab.config.lead.yolo, "yolo is on by default");
+
+        h.tab
+            .handle_action(CommandAction::SendPlanner("add a.txt".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+
+        let lines = h.tab.chat.lines.join("\n");
+        assert!(
+            lines.contains("approved automatically (yolo is on)"),
+            "{lines}"
+        );
+        assert!(lines.contains("runs automatically (yolo is on)"), "{lines}");
+        assert!(!lines.contains("type /go"), "{lines}");
+        assert!(
+            h.tab.chat.waiting_plan.is_none(),
+            "no plan was left waiting"
+        );
+        assert!(ran_a_run(&h.tab), "the run started on its own: {lines}");
+    }
+
+    #[test]
+    fn a_plan_waits_for_go_when_yolo_is_off_and_nothing_was_delegated() {
+        let mut h = make_harness(vec![one_task_proposal()], false, "s1");
+        h.tab.config.lead.yolo = false;
+
+        h.tab
+            .handle_action(CommandAction::SendPlanner("add a.txt".into()))
+            .unwrap();
+        wait_idle(&mut h.tab);
+
+        let lines = h.tab.chat.lines.join("\n");
+        assert!(lines.contains("type /go to approve and start"), "{lines}");
+        assert!(!lines.contains("approved automatically"), "{lines}");
+        assert!(h.tab.chat.waiting_plan.is_some(), "the plan still waits");
+        assert!(!ran_a_run(&h.tab), "no run started");
+    }
+
     #[test]
     fn scripted_session_runs_proposal_concurrent_btw_and_continues_cleanly() {
         let answer = json!({
@@ -1843,6 +1975,8 @@ mod tests {
             false,
             "s1",
         );
+        // This flow is the manual one: a plan waits for the owner's /go.
+        h.tab.config.lead.yolo = false;
 
         h.tab
             .handle_action(CommandAction::SendPlanner("what is here?".into()))

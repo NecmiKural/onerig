@@ -142,6 +142,24 @@ and the run works until it is done, fails or pauses. The waiting plan is
 cleared. Without one: the session's latest paused run is resumed. With
 neither: a system line says so.
 
+**No `/go` for a plan that runs by itself (the owner, 2026-12-15):** "when
+something is delegated, no need to say /go in the delegated chat; and when
+in yolo mode, no /go either." So a plan a turn proposes starts at once, as
+if `/go` had been typed, when
+
+- the tab is answering another project's `ask_project` (the lead that asked
+  delegated the work; why: `delegated by <project>`), or
+- `[lead] yolo` is on (why: `yolo is on`),
+
+and only a plan proposed by this turn counts — an answer-only turn never
+approves a waiting plan. `Tab::auto_plan_reason` decides, `approve_plan_now`
+takes the waiting plan, pushes and taps `plan <id> approved automatically
+(<reason>)` and calls `start_run`. The transcript line that would say "type
+/go to approve and start" and the phone's copy (`proposal_text`) say `runs
+automatically (<reason>)` instead; `proposal_text` takes the reason as a
+fourth argument (`None` on the web page's waiting-plan view). With yolo off
+in an ordinary tab the plan still waits for `/go`, exactly as before.
+
 ### 6.3 `@<lane> <text>`
 
 Starts a one-task run with `from_owner = true`, `lane = <lane>`, the

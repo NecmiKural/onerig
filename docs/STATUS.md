@@ -5,6 +5,24 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A proposed plan runs without `/go` when it was delegated or when yolo is on
+  (owner's ask, 2026-12-15: "when something is delegated, no need to say /go
+  in the delegated chat; and when in yolo mode, no /go either" — the PMS
+  session's planner proposed a plan to the asking lead and the owner had to
+  type `/go nerw` in its tab): `Tab::finish_turn` asks `auto_plan_reason` —
+  `delegated by <project>` for a tab answering another project's
+  `ask_project`, else `yolo is on` while `[lead] yolo` is on — only when this
+  turn itself proposed a plan; `approve_plan_now` takes the waiting plan,
+  pushes and taps `plan <id> approved automatically (<reason>)` and starts the
+  run. The transcript line (`format_transcript_entry`, now taking the reason)
+  and the phone's copy (`proposal_text`, same, `None` on the web page's
+  waiting-plan view) say `runs automatically (<reason>)` instead of telling
+  the owner to type /go. Tests: yolo on runs the plan with no /go and no "type
+  /go" line; yolo off in an ordinary tab still waits with "type /go"; yolo off
+  in a project tab answering an ask_project starts the run with `delegated by
+  other`; the scripted session test sets yolo off to keep testing the manual
+  /go flow.
+
 - A finished harness result is no longer thrown away when the process lingers
   past it (the lead turn that ended "lead turn failed: no output for 6 min"
   after 13 minutes in the PMS-Backend session, 2026-12-15): Claude Code

@@ -261,7 +261,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
             .waiting_plan
             .as_ref()
             .zip(chat.waiting_plan_id.as_ref())
-            .map(|(plan, id)| super::proposal_text("", plan, id)),
+            .map(|(plan, id)| super::proposal_text("", plan, id, None)),
         phase: run.and_then(|r| r.phase.clone()),
         lane: run.and_then(|r| r.lane.clone()),
         task: task.map(|s| s.chars().take(160).collect()),
