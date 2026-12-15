@@ -5,6 +5,20 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A lead turn runs in the project folder, not in the last finished run's
+  worktree (PMS-Backend session, 2026-12-15 03:39: the lead's MCP link came
+  up as `Connection closed`, so it could not delegate t3):
+  `Tab::start_lead_turn` took its cwd from `session_runs(...).planner_cwd`,
+  which prefers the latest Done run's worktree so a planner plans from the
+  newest delivered code. The lead's harness starts `onerig mcp --session
+  <id>` from its cwd and that bridge resolves the id under the repo's
+  `.onerig/sessions`; a worker worktree has none, so the bridge exited and
+  Claude marked the server failed (`CONNECTION_CLOSED`), `delegate`/`wait`
+  were unavailable and the lead's own shell saw a worktree. The lead turn's
+  cwd is now `main_repo`; the planner's stays `planner_cwd`. Test
+  `a_lead_turn_runs_in_the_project_not_a_finished_runs_worktree` in
+  `chat/lead_mode/tests.rs`; the fake runner now records each job's `cwd`.
+
 - The owner is told when something ends or breaks, even when the model says
   nothing (owner's ask, 2026-12-15: "when there is a problem or the work is
   done, let it tell me; if the model can tell me let it, and if it cannot,

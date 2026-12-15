@@ -442,3 +442,48 @@ fn a_lead_turn_runs_on_the_fake_lane_and_lands_in_the_transcript() {
     );
     tab.close();
 }
+
+#[test]
+fn a_lead_turn_runs_in_the_project_not_a_finished_runs_worktree() {
+    let (tmp, mut tab) = make_tab(vec![json!({
+        "lane": "plan",
+        "session": "ses_1",
+        "outcome": { "type": "done", "text": "lead says hi", "structured": null }
+    })]);
+
+    // A finished run whose worktree is still on disk: the planner plans from
+    // it, but the lead's harness starts `onerig mcp --session <id>` from its
+    // cwd and a worktree has no `.onerig/sessions` under it, so the link came
+    // up as "Connection closed" and no tool could be called.
+    let worktree = tmp.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut state = crate::raw::state_for_tests(&tab.main_repo);
+    state.phase = onerig_core::store::Phase::Done;
+    state.worktree = worktree.clone();
+    onerig_core::store::RunDir::create(&tab.main_repo, "r1")
+        .unwrap()
+        .write_state(&state)
+        .unwrap();
+    tab.transcript.push(onerig_core::session::TranscriptRecord {
+        ts: 1,
+        entry: TranscriptEntry::Run {
+            run: "r1".into(),
+            from_owner: false,
+            lead: true,
+        },
+    });
+
+    tab.start_lead_turn("hello".into());
+    tab.main_thread.take().unwrap().join().unwrap();
+    tab.drain_bg();
+
+    let script = tab.main_repo.parent().unwrap().join("script.json");
+    let jobs = std::fs::read_to_string(onerig_core::fake::jobs_file(&script)).unwrap();
+    let job: serde_json::Value = serde_json::from_str(jobs.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        job["cwd"],
+        tab.main_repo.to_string_lossy().as_ref(),
+        "{jobs}"
+    );
+    tab.close();
+}

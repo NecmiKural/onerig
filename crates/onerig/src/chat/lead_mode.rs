@@ -162,7 +162,13 @@ impl Tab {
         let owner_message = text.clone();
         let halt = self.main_halt.clone();
         let tx = self.tx.clone();
-        let cwd = runs.planner_cwd.clone();
+        // The project checkout, never a finished run's worktree that
+        // planner_cwd prefers: the lead's harness starts `onerig mcp
+        // --session <id>` from its cwd and the bridge looks the session up
+        // under the repo's `.onerig/sessions`, which a worker worktree does
+        // not have. From there the MCP link came up as "Connection closed"
+        // (no tool could be called) and the lead's own shell saw a worktree.
+        let cwd = self.main_repo.clone();
         let Ok(mut runner) = Lanes::build(&lead_config, &halt, &self.main_repo, &self.data_home)
         else {
             self.chat.push_system("cannot build the lead's lanes");
