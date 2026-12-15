@@ -288,6 +288,11 @@ pub struct ScrollBounds {
     /// Where the conversation's text was drawn, in screen cells: the
     /// screen turns a mouse selection back into text with it.
     pub area: Rect,
+    /// The first conversation row this frame shows, counted from the
+    /// top of the whole conversation, which is `total` rows long. The
+    /// screen maps a mouse's screen cell to a content row with these.
+    pub start: usize,
+    pub total: usize,
 }
 
 /// Draws one frame and returns the conversation's scroll limits.
@@ -431,10 +436,15 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> ScrollBoun
     // counts that row too; otherwise the first row would never come into view.
     let reach = usize::from(area.height.saturating_sub(1));
     let top = rows.len().saturating_sub(reach);
-    let visible = visible_rows(rows, usize::from(text_area.height), chat.scroll_from_bottom);
-    frame.render_widget(Paragraph::new(visible), text_area);
-    if let Some((start, head)) = chat.text_selection {
-        paint_selection(frame.buffer_mut(), text_area, start, head);
+    let total = rows.len();
+    let (start, end) = visible_window(
+        total,
+        usize::from(text_area.height),
+        chat.scroll_from_bottom,
+    );
+    frame.render_widget(Paragraph::new(rows[start..end].to_vec()), text_area);
+    if let Some((from, to)) = chat.text_selection {
+        paint_selection(frame.buffer_mut(), text_area, from, to, (start, end));
     }
 
     if scrolled {
@@ -452,33 +462,68 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> ScrollBoun
         max: top,
         page: reach.max(1),
         area: text_area,
+        start,
+        total,
     }
 }
 
-/// Marks the cells between two screen positions (both ends included,
-/// low to high) reversed, the highlight a mouse selection shows.
+/// Every row of the conversation as plain text, laid out at `width`:
+/// the banner, the conversation's lines and the busy line. A mouse
+/// selection is kept in these rows, so its text can be taken even for
+/// rows scrolled out of the frame.
+pub fn conversation_text_rows(chat: &Chat, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = welcome_banner(chat, width);
+    rows.extend(conversation_rows(&chat.lines, &chat.lanes, width));
+    if chat.is_busy() {
+        rows.push(Line::default());
+        rows.push(busy_line(chat));
+    }
+    rows.iter()
+        .map(|row| row.spans.iter().map(|span| span.content.as_ref()).collect())
+        .collect()
+}
+
+/// Marks the cells of a content selection reversed: positions are
+/// (column, row), the column counted from the conversation's left and
+/// the row from the top of the whole conversation. The frame shows
+/// the content rows `window` = (start, end) on its own rows.
 fn paint_selection(
     buffer: &mut ratatui::buffer::Buffer,
     area: Rect,
-    start: (u16, u16),
-    head: (u16, u16),
+    start: (u16, usize),
+    head: (u16, usize),
+    window: (usize, usize),
 ) {
-    if area.width == 0 || area.height == 0 {
+    let (first, end) = window;
+    if area.width == 0 || area.height == 0 || end <= first {
         return;
     }
-    let (a, b) = if start <= head {
+    // Ordered by row first: the column only breaks a tie inside one row.
+    let (a, b) = if (start.1, start.0) <= (head.1, head.0) {
         (start, head)
     } else {
         (head, start)
     };
-    let last_col = area.right().saturating_sub(1);
-    let last_row = area.bottom().saturating_sub(1);
-    for y in area.top()..=last_row {
-        if y < a.1 || y > b.1 {
+    let last_col = area.width.saturating_sub(1);
+    let cell_col = |column: u16| area.left() + column.min(last_col);
+    let top = a.1.max(first);
+    let bottom = b.1.min(end - 1);
+    for row in top..=bottom {
+        let Ok(offset) = u16::try_from(row - first) else {
             continue;
-        }
-        let from = if y == a.1 { a.0 } else { area.left() }.max(area.left());
-        let to = if y == b.1 { b.0 } else { last_col }.min(last_col);
+        };
+        let y = area.top() + offset;
+        let from = if row == a.1 {
+            cell_col(a.0)
+        } else {
+            area.left()
+        };
+        let to = if row == b.1 {
+            cell_col(b.0)
+        } else {
+            area.left() + last_col
+        };
         for x in from..=to {
             if let Some(cell) = buffer.cell_mut((x, y)) {
                 cell.modifier.insert(Modifier::REVERSED);
@@ -487,17 +532,14 @@ fn paint_selection(
     }
 }
 
-fn visible_rows(
-    rows: Vec<Line<'static>>,
-    height: usize,
-    scroll_from_bottom: usize,
-) -> Vec<Line<'static>> {
+/// The conversation rows `(start, end)` a frame of `height` rows shows
+/// when scrolled `scroll_from_bottom` rows up from the end.
+fn visible_window(rows: usize, height: usize, scroll_from_bottom: usize) -> (usize, usize) {
     // A scroll past the first row (a line trimmed between two draws) shows
     // the top page rather than an empty screen.
-    let scroll = scroll_from_bottom.min(rows.len().saturating_sub(height.max(1)));
-    let end = rows.len() - scroll;
-    let start = end.saturating_sub(height);
-    rows[start..end].to_vec()
+    let scroll = scroll_from_bottom.min(rows.saturating_sub(height.max(1)));
+    let end = rows - scroll;
+    (end.saturating_sub(height), end)
 }
 
 fn welcome_banner(chat: &Chat, width: usize) -> Vec<Line<'static>> {
@@ -1268,13 +1310,23 @@ mod tests {
     }
 
     fn screen_buffer_of(view: &View, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        screen_buffer_and_bounds_of(view, width, height).0
+    }
+
+    /// The frame's cells and the scroll limits it returned.
+    fn screen_buffer_and_bounds_of(
+        view: &View,
+        width: u16,
+        height: u16,
+    ) -> (ratatui::buffer::Buffer, ScrollBounds) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut bounds = ScrollBounds::default();
         terminal
             .draw(|frame| {
-                render(view, frame);
+                bounds = render(view, frame);
             })
             .unwrap();
-        terminal.backend().buffer().clone()
+        (terminal.backend().buffer().clone(), bounds)
     }
 
     /// The column where `needle` starts in a row, counted in characters.
@@ -2960,11 +3012,17 @@ mod tests {
         let cfg = parse(EXAMPLE, false).unwrap();
         let mut chat = Chat::new(&cfg);
         chat.push_lines(["onerig  SELECTME here".to_string()]);
-        let before = screen_buffer(&chat, 100, 30);
+        let (before, bounds) = screen_buffer_and_bounds_of(&view(&chat), 100, 30);
         let (x, y) = position_of(&before, "SELECTME");
+        let rows = conversation_text_rows(&chat, usize::from(bounds.area.width));
+        let row = rows
+            .iter()
+            .position(|row| row.contains("SELECTME"))
+            .expect("the line is laid out");
+        let column = x - bounds.area.left();
 
         // From the `L` to the `T`: "LECT".
-        chat.text_selection = Some(((x + 2, y), (x + 5, y)));
+        chat.text_selection = Some(((column + 2, row), (column + 5, row)));
         let buffer = screen_buffer(&chat, 100, 30);
 
         assert!(!buffer[(x + 1, y)].modifier.contains(Modifier::REVERSED));
@@ -2975,5 +3033,50 @@ mod tests {
             );
         }
         assert!(!buffer[(x + 6, y)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_rows_when_the_conversation_scrolls() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..80).map(|index| format!("line {index:02}")));
+        let (before, bounds) = screen_buffer_and_bounds_of(&view(&chat), 100, 30);
+        let area = bounds.area;
+        // A numbered row near the bottom, still in view once the chat
+        // scrolls 12 rows up (the first scroll loses a row to the note).
+        let (y, x, needle) = (area.top() + 1..area.top() + 4)
+            .find_map(|y| {
+                let text = row_text(&before, y);
+                let byte = text.find("line ")?;
+                Some((
+                    y,
+                    u16::try_from(text[..byte].chars().count()).unwrap(),
+                    text[byte..byte + 7].trim_end().to_string(),
+                ))
+            })
+            .expect("a numbered row near the bottom");
+        let row = bounds.start + usize::from(y - area.top());
+        let column = x - area.left();
+        chat.text_selection = Some(((column, row), (column + 6, row)));
+
+        chat.scroll_from_bottom = 12;
+        let (scrolled, bounds) = screen_buffer_and_bounds_of(&view(&chat), 100, 30);
+        let sy = y + 11;
+        assert!(sy < bounds.area.bottom(), "the row stays on screen");
+        let text = row_text(&scrolled, sy);
+        assert!(
+            text[usize::from(x)..].starts_with(&needle),
+            "the row moved down to {sy}: {text:?}"
+        );
+        for offset in 0..=6 {
+            assert!(
+                scrolled[(x + offset, sy)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "column {}",
+                x + offset
+            );
+        }
+        assert!(!scrolled[(x + 7, sy)].modifier.contains(Modifier::REVERSED));
     }
 }

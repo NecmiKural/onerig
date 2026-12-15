@@ -14,7 +14,6 @@ use onerig_core::session::{SessionDir, TranscriptEntry};
 use onerig_core::store::{LockError, StoreError};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 
@@ -170,11 +169,18 @@ pub(super) struct Screen {
     pub(super) models: ModelLists,
     /// The codex models' levels, shared like the lists.
     pub(super) efforts: ModelEfforts,
-    /// The conversation's text as the last frame drew it, one cell
-    /// symbol per column, so a mouse selection can become text.
-    drawn_rows: Vec<Vec<String>>,
     /// Where the last frame drew the conversation, in screen cells.
     conv_area: Rect,
+    /// The conversation rows the last frame showed: `conv_start` is the
+    /// first content row on screen and `conv_len` the conversation's
+    /// rows in all, so a screen cell maps to a content position and a
+    /// selection stays on its text while the conversation scrolls.
+    conv_start: usize,
+    conv_len: usize,
+    /// Where the pointer was while the selection button is held, in
+    /// screen cells; above or below the conversation it scrolls the
+    /// view and grows the selection.
+    drag_pointer: Option<(u16, u16)>,
 }
 
 impl Screen {
@@ -211,8 +217,10 @@ impl Screen {
             ring_pending: false,
             models: ModelLists::new(),
             efforts: ModelEfforts::new(),
-            drawn_rows: Vec::new(),
             conv_area: Rect::default(),
+            conv_start: 0,
+            conv_len: 0,
+            drag_pointer: None,
         }
     }
 
@@ -320,16 +328,15 @@ impl Screen {
         self.sync_busy_clocks();
         let mut targets = Vec::new();
         let mut bounds = render::ScrollBounds::default();
-        let mut drawn = Vec::new();
         let _ = terminal.draw(|frame| {
             let (view, bar_targets) = self.view(frame.area().width);
             targets = bar_targets;
             bounds = render::render(&view, frame);
-            drawn = rows_from_buffer(frame.buffer_mut(), bounds.area);
         });
         self.targets = targets;
         self.conv_area = bounds.area;
-        self.drawn_rows = drawn;
+        self.conv_start = bounds.start;
+        self.conv_len = bounds.total;
         // The conversation's own height is only known once it is drawn, and
         // the scroll it allows has to follow it, not its line count.
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -385,8 +392,14 @@ impl Screen {
             if drained || changed {
                 self.draw(terminal);
             } else if timed_out {
-                // Nothing happened: the spinner is the only thing that moves.
-                self.animate(terminal);
+                // Nothing happened: a drag held past the conversation's
+                // edge scrolls it, and the spinner is the only thing that
+                // otherwise moves.
+                if self.tick_selection_scroll() {
+                    self.draw(terminal);
+                } else {
+                    self.animate(terminal);
+                }
             }
         }
         Ok(!quit && !self.quit_requested() && !self.quit_pending)
@@ -522,13 +535,16 @@ impl Screen {
         if area.width == 0 || area.height == 0 || !area.contains(Position::new(column, row)) {
             return (false, false);
         }
-        let cell = (column, row);
+        let cell = self.content_pos(column, row);
         self.tabs[self.active].chat.text_selection = Some((cell, cell));
+        self.drag_pointer = Some((column, row));
         (false, false)
     }
 
-    /// A drag with the button down extends the selection, clamped to the
-    /// conversation's text area.
+    /// A drag with the button down extends the selection to the content
+    /// under the pointer; past the conversation's top or bottom edge it
+    /// reaches the top or the end of the row on screen, and the tick
+    /// scrolls the view from there.
     fn on_mouse_drag(&mut self, column: u16, row: u16) -> (bool, bool) {
         if self.modal_open() {
             return (false, false);
@@ -537,14 +553,75 @@ impl Screen {
         if area.width == 0 || area.height == 0 {
             return (false, false);
         }
-        let Some((_, head)) = self.tabs[self.active].chat.text_selection.as_mut() else {
+        if self.tabs[self.active].chat.text_selection.is_none() {
             return (false, false);
-        };
-        *head = (
-            column.clamp(area.left(), area.right().saturating_sub(1)),
-            row.clamp(area.top(), area.bottom().saturating_sub(1)),
-        );
+        }
+        self.drag_pointer = Some((column, row));
+        let head = self.drag_head(column, row);
+        if let Some((_, current)) = self.tabs[self.active].chat.text_selection.as_mut() {
+            *current = head;
+        }
         (true, false)
+    }
+
+    /// The content position under a screen cell inside the conversation:
+    /// the column clamped to its width, the row to the rows on screen.
+    fn content_pos(&self, column: u16, row: u16) -> (u16, usize) {
+        let area = self.conv_area;
+        let column = column
+            .saturating_sub(area.left())
+            .min(area.width.saturating_sub(1));
+        let offset =
+            usize::from(row.clamp(area.top(), area.bottom().saturating_sub(1)) - area.top());
+        let last = self.conv_len.saturating_sub(1);
+        (column, (self.conv_start + offset).min(last))
+    }
+
+    /// Where a drag at a screen cell reaches: inside the conversation its
+    /// own cell; above it the start of the top visible row and below it
+    /// the end of the bottom visible row, so a drag past an edge picks
+    /// whole lines as the view scrolls.
+    fn drag_head(&self, column: u16, row: u16) -> (u16, usize) {
+        let area = self.conv_area;
+        let last = self.conv_len.saturating_sub(1);
+        if row < area.top() {
+            return (0, self.conv_start.min(last));
+        }
+        if row >= area.bottom() {
+            let bottom = self.conv_start + usize::from(area.height).saturating_sub(1);
+            return (area.width.saturating_sub(1), bottom.min(last));
+        }
+        self.content_pos(column, row)
+    }
+
+    /// While the button is held above or below the conversation the view
+    /// scrolls a row a tick and the selection grows with it; true means
+    /// something moved and a frame should go out.
+    fn tick_selection_scroll(&mut self) -> bool {
+        let Some((column, row)) = self.drag_pointer else {
+            return false;
+        };
+        let area = self.conv_area;
+        if area.width == 0 || area.height == 0 {
+            return false;
+        }
+        let up = if row < area.top() {
+            true
+        } else if row >= area.bottom() {
+            false
+        } else {
+            return false;
+        };
+        let head = self.drag_head(column, row);
+        let chat = &mut self.tabs[self.active].chat;
+        let Some((_, current)) = chat.text_selection.as_mut() else {
+            return false;
+        };
+        let moved = *current != head;
+        *current = head;
+        let before = chat.scroll_from_bottom;
+        chat.scroll_by(1, up);
+        chat.scroll_from_bottom != before || moved
     }
 
     /// The release copies a real selection (a press that never moved
@@ -562,15 +639,29 @@ impl Screen {
         (true, false)
     }
 
-    /// The selected text from the last frame, with the highlight dropped;
-    /// `None` when nothing was dragged.
+    /// The selected text, rows rebuilt at the last frame's width so a
+    /// scrolled-out end is still copied; the highlight is dropped and
+    /// `None` means nothing was dragged.
     fn finish_selection(&mut self) -> Option<String> {
+        // A pointer held past an edge selects to that edge with the last
+        // frame's rows; inside the conversation the head is already the
+        // content it was dragged to, and a scroll does not move it.
+        let area = self.conv_area;
+        let refreshed = self
+            .drag_pointer
+            .take()
+            .filter(|&(_, row)| area.height > 0 && (row < area.top() || row >= area.bottom()))
+            .map(|(column, row)| self.drag_head(column, row));
         let chat = &mut self.tabs[self.active].chat;
+        if let (Some(head), Some((_, current))) = (refreshed, chat.text_selection.as_mut()) {
+            *current = head;
+        }
         let (start, head) = chat.text_selection.take()?;
         if start == head {
             return None;
         }
-        let text = selection_text(&self.drawn_rows, self.conv_area, start, head);
+        let rows = render::conversation_text_rows(chat, usize::from(self.conv_area.width));
+        let text = selection_text(&rows, start, head);
         (!text.trim().is_empty()).then_some(text)
     }
 
@@ -1835,56 +1926,36 @@ impl Screen {
     }
 }
 
-/// The conversation's drawn text as one cell symbol per column, blank
-/// cells included, for turning a mouse selection back into text.
-fn rows_from_buffer(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
-    if area.width == 0 || area.height == 0 {
-        return Vec::new();
-    }
-    (area.top()..area.bottom())
-        .map(|y| {
-            (area.left()..area.right())
-                .map(|x| {
-                    buffer
-                        .cell((x, y))
-                        .map(|cell| cell.symbol().to_string())
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .collect()
-}
-
 /// The text between two cells of the conversation (both ends included,
 /// low to high): the rows between them cut to the selected columns, with
 /// trailing blanks dropped. `rows` is the frame's drawn conversation.
-fn selection_text(rows: &[Vec<String>], area: Rect, start: (u16, u16), head: (u16, u16)) -> String {
-    if rows.is_empty() || area.width == 0 || area.height == 0 {
+/// The text between two content positions (column, row) in the laid-out
+/// conversation rows, both ends included and trailing blanks dropped.
+fn selection_text(rows: &[String], start: (u16, usize), head: (u16, usize)) -> String {
+    if rows.is_empty() {
         return String::new();
     }
-    let (a, b) = if start <= head {
+    // Ordered by row first: the column only breaks a tie inside one row.
+    let (a, b) = if (start.1, start.0) <= (head.1, head.0) {
         (start, head)
     } else {
         (head, start)
     };
-    let first_row = usize::from(a.1.saturating_sub(area.top())).min(rows.len() - 1);
-    let last_row = usize::from(b.1.saturating_sub(area.top())).min(rows.len() - 1);
+    let first = a.1.min(rows.len() - 1);
+    let last = b.1.min(rows.len() - 1);
     let mut lines = Vec::new();
-    for (offset, row) in rows[first_row..=last_row].iter().enumerate() {
-        let index = first_row + offset;
-        let from = if index == first_row {
-            usize::from(a.0.saturating_sub(area.left()))
+    for (offset, row) in rows[first..=last].iter().enumerate() {
+        let index = first + offset;
+        let chars: Vec<char> = row.chars().collect();
+        let from = if index == first { usize::from(a.0) } else { 0 };
+        let to = if index == last {
+            usize::from(b.0) + 1
         } else {
-            0
+            chars.len()
         };
-        let to = if index == last_row {
-            usize::from(b.0.saturating_sub(area.left())) + 1
-        } else {
-            row.len()
-        };
-        let from = from.min(row.len());
-        let to = to.min(row.len()).max(from);
-        let line: String = row[from..to].concat();
+        let from = from.min(chars.len());
+        let to = to.min(chars.len()).max(from);
+        let line: String = chars[from..to].iter().collect();
         lines.push(line.trim_end().to_string());
     }
     lines.join("\n")
@@ -4695,17 +4766,16 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         screen.draw(&mut terminal);
         let area = screen.conv_area;
-        let (index, line) = screen
-            .drawn_rows
+        let rows = render::conversation_text_rows(&screen.tabs[0].chat, usize::from(area.width));
+        let (index, line) = rows
             .iter()
             .enumerate()
             .find_map(|(index, row)| {
-                let text: String = row.concat();
-                text.contains("hello selection")
-                    .then(|| (index, text.trim_end().to_string()))
+                row.contains("hello selection")
+                    .then(|| (index, row.clone()))
             })
-            .expect("the line is on screen");
-        let row = area.top() + index as u16;
+            .expect("the line is laid out");
+        let row = area.top() + u16::try_from(index - screen.conv_start).expect("on screen");
         let column_of = |needle: &str| {
             let byte = line.find(needle).unwrap();
             u16::try_from(line[..byte].chars().count()).unwrap() + area.left()
@@ -4787,38 +4857,15 @@ mod tests {
 
     #[test]
     fn a_press_that_never_drags_copies_nothing_and_a_selection_spans_rows() {
-        let rows = vec![
-            vec![
-                "a".to_string(),
-                "b".to_string(),
-                " ".to_string(),
-                "c".to_string(),
-            ],
-            vec![
-                "d".to_string(),
-                " ".to_string(),
-                "e".to_string(),
-                " ".to_string(),
-            ],
-            vec![
-                "f".to_string(),
-                "g".to_string(),
-                " ".to_string(),
-                " ".to_string(),
-            ],
-        ];
-        let area = Rect::new(10, 5, 4, 3);
+        let rows = vec!["ab c".to_string(), "d e".to_string(), "fg".to_string()];
 
         // From row 0's `b` to row 1's `e`: the rest of the first row, then
         // row 1 up to `e`, trailing blanks dropped.
-        assert_eq!(selection_text(&rows, area, (11, 5), (12, 6)), "b c\nd e");
+        assert_eq!(selection_text(&rows, (1, 0), (2, 1)), "b c\nd e");
         // Reversed (bottom-right to top-left) gives the same text.
-        assert_eq!(selection_text(&rows, area, (12, 6), (11, 5)), "b c\nd e");
+        assert_eq!(selection_text(&rows, (2, 1), (1, 0)), "b c\nd e");
         // A full three-row drag keeps the middle row whole.
-        assert_eq!(
-            selection_text(&rows, area, (10, 5), (11, 7)),
-            "ab c\nd e\nfg"
-        );
+        assert_eq!(selection_text(&rows, (0, 0), (1, 2)), "ab c\nd e\nfg");
 
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
@@ -4835,5 +4882,116 @@ mod tests {
             "an unmoved press selects nothing"
         );
         assert!(screen.tabs[0].chat.text_selection.is_none());
+    }
+
+    /// Every cell drawn reversed on the screen, row by row.
+    fn reversed_cells(buffer: &ratatui::buffer::Buffer) -> Vec<(u16, u16)> {
+        let mut cells = Vec::new();
+        for y in buffer.area.top()..buffer.area.bottom() {
+            for x in buffer.area.left()..buffer.area.right() {
+                if buffer[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+                {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn scrolling_the_conversation_mid_drag_keeps_the_selection_on_its_text() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut lines: Vec<String> = (0..40).map(|index| format!("filler {index:02}")).collect();
+        lines.push("onerig  hello selection".to_string());
+        lines.extend((0..8).map(|index| format!("after {index}")));
+        screen.tabs[0].chat.push_lines(lines);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen.draw(&mut terminal);
+        let area = screen.conv_area;
+        let rows = render::conversation_text_rows(&screen.tabs[0].chat, usize::from(area.width));
+        let (index, line) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| {
+                row.contains("hello selection")
+                    .then(|| (index, row.clone()))
+            })
+            .expect("the line is laid out");
+        let row = area.top() + u16::try_from(index - screen.conv_start).expect("on screen");
+        let column_of = |needle: &str| {
+            let byte = line.find(needle).unwrap();
+            u16::try_from(line[..byte].chars().count()).unwrap() + area.left()
+        };
+        screen.on_mouse_down(column_of("hello"), row);
+        screen.on_mouse_drag(column_of("selection") + 8, row);
+        screen.draw(&mut terminal);
+        let before = reversed_cells(terminal.backend().buffer());
+        assert_eq!(before.len(), "hello selection".chars().count());
+
+        screen.tabs[0].chat.scroll_from_bottom = 5;
+        screen.draw(&mut terminal);
+        let buffer = terminal.backend().buffer().clone();
+        let after = reversed_cells(&buffer);
+        assert_eq!(after.len(), before.len(), "the highlight did not change");
+        for (_, y) in &after {
+            let text: String = (buffer.area.left()..buffer.area.right())
+                .map(|x| buffer[(x, *y)].symbol())
+                .collect();
+            assert!(
+                text.contains("hello selection"),
+                "row {y} still holds the selected words: {text:?}"
+            );
+        }
+        assert_ne!(after, before, "the text moved on screen");
+        assert_eq!(
+            screen.finish_selection().as_deref(),
+            Some("hello selection"),
+            "scrolling does not change what is copied"
+        );
+    }
+
+    #[test]
+    fn a_drag_past_the_bottom_edge_scrolls_the_conversation_and_grows_the_selection() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0]
+            .chat
+            .push_lines((0..80).map(|index| format!("line {index:02}")));
+        screen.tabs[0].chat.scroll_from_bottom = 20;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen.draw(&mut terminal);
+        let area = screen.conv_area;
+        let rows = render::conversation_text_rows(&screen.tabs[0].chat, usize::from(area.width));
+        let anchor = screen.conv_start + 2;
+        let anchor_row = area.top() + 2;
+        assert!(rows[anchor].contains("line "), "{:?}", rows[anchor]);
+
+        screen.on_mouse_down(area.left(), anchor_row);
+        screen.on_mouse_drag(area.left() + 3, area.bottom() + 2);
+        for _ in 0..5 {
+            screen.apply_frame(&mut terminal, None).unwrap();
+        }
+        assert_eq!(
+            screen.tabs[0].chat.scroll_from_bottom, 15,
+            "five ticks scrolled the view down five rows"
+        );
+        let bottom = (screen.conv_start + usize::from(area.height) - 1).min(screen.conv_len - 1);
+        let text = screen.finish_selection().expect("a selection");
+        let picked: Vec<&str> = text.lines().collect();
+        let expected: Vec<String> = (anchor..=bottom)
+            .map(|row| rows[row].trim_end().to_string())
+            .collect();
+        assert_eq!(
+            picked,
+            expected.iter().map(String::as_str).collect::<Vec<&str>>()
+        );
+        assert!(
+            picked.len() > usize::from(area.height),
+            "more rows than one screenful: {}",
+            picked.len()
+        );
     }
 }

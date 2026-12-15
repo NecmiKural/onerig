@@ -5,6 +5,36 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The mouse selection is kept in the conversation's content rows, not
+  screen cells, and a drag held past the top or bottom edge scrolls the
+  view (owner, 2026-12-15: "kaydırırken beraber seçili alan da kaydığı
+  için ... büyümüyor"): `Chat::text_selection` is now
+  `Option<((u16, usize), (u16, usize))>` — column from the conversation's
+  left, row from the top of the whole conversation; `ScrollBounds`
+  carries `start`/`total` and `render::conversation_text_rows` rebuilds
+  every laid-out row at the frame's width, so `finish_selection` copies
+  rows that have been scrolled out and the highlight travels with its
+  text on a wheel or PgUp/PgDn scroll mid-drag. `Screen::content_pos` /
+  `drag_head` map a screen cell to a content cell (a pointer past an
+  edge selects to the start or end of the edge row), `apply_frame`'s
+  idle tick calls `tick_selection_scroll` (one row a tick while the
+  pointer stays outside), and `selection_text` / `paint_selection` order
+  positions row-first so a reversed drag paints and copies every row.
+  Tests: `a_selection_stays_on_its_rows_when_the_conversation_scrolls`,
+  `scrolling_the_conversation_mid_drag_keeps_the_selection_on_its_text`,
+  `a_drag_past_the_bottom_edge_scrolls_the_conversation_and_grows_the_selection`.
+- macOS Option keys (owner, 2026-12-15: "option sağ veya sol ... o
+  kelimeyi atlar ... option del ... o kelimeyi siler ... garip garip
+  işaretler"): the terminals send Esc b / Esc f / Esc d (iTerm2 natural
+  editing, readline) or an Esc-prefixed arrow — Terminal.app's Option as
+  Esc+ delivers Option+Left as Esc Esc [ D, which crossterm parses as
+  Alt+`[` then `D` — and those letters were typed into the input.
+  `Chat::meta_escape` swallows the rest of such an arrow (parameters
+  included) and reads D/C/A/B as word-left/word-right/line start/end;
+  Alt+b/f jump, Alt+d deletes the word after, Alt+Backspace and a raw
+  DEL with Option delete the word before. Test:
+  `mac_option_b_f_d_and_escaped_arrows_jump_words_and_delete_them`.
+
 - Words typed while the tab works are steered, not refused (owner's ask,
   2026-12-15: "eğer hali hazırda çalışıyorsa ... mesajı steer etsin veya
   query'ye eklesin"): `Chat::submit_line` returns the new

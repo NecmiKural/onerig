@@ -405,7 +405,12 @@ Inside interactive chat:
   Left/Right jump a word, Shift with the arrows or Home/End selects, typing
   or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
   remove a word, Ctrl+U clears to the start of the line, Ctrl+A/E go to the
-  line's ends. Text pastes whole, newlines included.
+  line's ends. Text pastes whole, newlines included. On macOS the Option
+  chords work whichever way the terminal sends them: iTerm2's natural
+  editing and Terminal.app's Option-as-Esc+ deliver Option+Left/Right as
+  `Esc b`/`Esc f` or as an Esc-prefixed arrow, and onerig reads both as a
+  word jump instead of typing their letters; Option+Delete deletes the
+  word before, `Esc d` the word after.
 - A message sent while the tab is already working is never refused: it is
   shown and recorded at once, a running lead gets it with its next tool
   result (`owner_steer`) so it can change course mid-turn, and words the
@@ -496,7 +501,11 @@ Inside interactive chat:
   starts with them off. While clicks are on, drag over the conversation to
   select text: the selection is drawn reversed and copied to the clipboard
   when the button is released (hold Shift — Option in iTerm2, Fn in macOS
-  Terminal — for the terminal's own selection instead).
+  Terminal — for the terminal's own selection instead). The highlight is
+  kept on the conversation's own rows, so it stays on its text when the
+  wheel or PgUp/PgDn scrolls the view, and a drag held past the top or
+  bottom edge scrolls the conversation a row at a time and grows the
+  selection with it — a whole long answer can be picked in one drag.
 - `/update` installs a newer onerig with `cargo install` and reopens your tabs;
   the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
   daily check off).

@@ -409,10 +409,18 @@ pub struct Chat {
     /// Whether the owner picked the chooser's typing row (or just began
     /// typing): the modal is away and the input box answers the question.
     pub question_typing: bool,
-    /// A mouse selection over the conversation in screen cells: the
-    /// press's cell and the cell the pointer is at now. Drawn reversed
-    /// and copied when the button is released.
-    pub text_selection: Option<((u16, u16), (u16, u16))>,
+    /// A mouse selection over the conversation in content cells: the
+    /// column counted from the conversation's left, the row from the
+    /// top of the whole conversation. The press's cell and the cell
+    /// the pointer reaches are kept, so the highlight stays on its
+    /// text while the conversation scrolls. Drawn reversed and copied
+    /// when the button is released.
+    pub text_selection: Option<((u16, usize), (u16, usize))>,
+    /// A terminal that sends an arrow as Esc-prefixed meta (macOS
+    /// Terminal.app's "Option as Esc+") delivers Option+Left as Alt+`[`
+    /// followed by the rest of the arrow's letters: the rest is read
+    /// as a word move instead of typed text.
+    meta_escape: bool,
     /// Images attached to the message being typed: the `[image N]` token
     /// shown in the input and the file that holds the image.
     pub attachments: Vec<(String, std::path::PathBuf)>,
@@ -452,6 +460,7 @@ impl Chat {
             question_selected: 0,
             question_typing: false,
             text_selection: None,
+            meta_escape: false,
             attachments: Vec::new(),
         };
         chat.refresh_config(config);
@@ -1143,14 +1152,42 @@ impl Chat {
     /// One key that edits the input: plain moves, word jumps with Ctrl/Alt
     /// (Option on macOS) or Cmd, Shift extends a selection, and Ctrl/Alt
     /// Backspace/Delete removes a word. A Ctrl chord with no binding is
-    /// swallowed instead of typing its letter.
+    /// swallowed instead of typing its letter. macOS terminals send the
+    /// Option chords either as Alt+Char (`b`/`f`/`d` from readline's
+    /// bindings) or as an Esc-prefixed arrow; both are read as word moves.
     fn edit_key(&mut self, key: KeyEvent) {
+        let key = if matches!(key.code, KeyCode::Char('\u{7f}')) {
+            KeyEvent::new(KeyCode::Backspace, key.modifiers)
+        } else {
+            key
+        };
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let shift = mods.contains(KeyModifiers::SHIFT);
         let command = mods.contains(KeyModifiers::SUPER);
         let total = self.input.chars().count();
+        if self.meta_escape {
+            self.meta_escape = false;
+            if let KeyCode::Char(ch) = key.code {
+                match ch.to_ascii_lowercase() {
+                    '1' | '3' | ';' | '[' | 'o' => self.meta_escape = true,
+                    'd' => {
+                        let to = word_left(&self.input, self.cursor);
+                        self.move_caret_to(to, shift);
+                    }
+                    'c' => {
+                        let to = word_right(&self.input, self.cursor);
+                        self.move_caret_to(to, shift);
+                    }
+                    'a' => self.move_caret_to(0, shift),
+                    'b' => self.move_caret_to(total, shift),
+                    _ => {}
+                }
+            }
+            self.slash_selected = 0;
+            return;
+        }
         match key.code {
             KeyCode::Left => {
                 let to = if alt || ctrl || command {
@@ -1194,11 +1231,31 @@ impl Chat {
                     }
                 }
             }
-            // Option on macOS types characters of its own: Option+e then e
-            // is é, and it arrives as Alt+Char carrying that character.
-            KeyCode::Char(ch) if alt && !ctrl && !command => {
-                self.insert_str(&ch.to_string());
-            }
+            // Option on macOS: iTerm2's natural editing and readline send
+            // Esc b / Esc f / Esc d / Esc [ for word moves, and Terminal.app
+            // with Option as Esc+ sends Esc Esc [ D, which arrives as
+            // Alt+`[` then the arrow's letters. Other Option chords type
+            // the characters of their own (Option+e then e is é).
+            KeyCode::Char(ch) if alt && !ctrl && !command => match ch.to_ascii_lowercase() {
+                'b' => {
+                    let to = word_left(&self.input, self.cursor);
+                    self.move_caret_to(to, shift);
+                }
+                'f' => {
+                    let to = word_right(&self.input, self.cursor);
+                    self.move_caret_to(to, shift);
+                }
+                'd' => {
+                    if !self.delete_selection() {
+                        let end = word_right(&self.input, self.cursor);
+                        if end > self.cursor {
+                            self.replace_range(self.cursor, end, "");
+                        }
+                    }
+                }
+                '[' | 'o' => self.meta_escape = true,
+                _ => self.insert_str(&ch.to_string()),
+            },
             KeyCode::Char(ch) if ctrl || command => match ch.to_ascii_lowercase() {
                 'a' => self.move_caret_to(0, shift),
                 'e' => self.move_caret_to(total, shift),
@@ -3356,6 +3413,46 @@ mod tests {
         assert_eq!(chat.cursor, 7);
         press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::SUPER);
         assert_eq!(chat.cursor, 13);
+    }
+
+    #[test]
+    fn mac_option_b_f_d_and_escaped_arrows_jump_words_and_delete_them() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "one two three");
+
+        // iTerm2's natural editing and readline send Esc b / Esc f.
+        press(&mut chat, &cfg, KeyCode::Char('b'), KeyModifiers::ALT);
+        assert_eq!(chat.cursor, 8, "Alt+B jumps a word left");
+        assert_eq!(chat.input, "one two three", "and types no letter");
+        press(&mut chat, &cfg, KeyCode::Char('f'), KeyModifiers::ALT);
+        assert_eq!(chat.cursor, 13, "Alt+F jumps a word right");
+
+        // Terminal.app's Option as Esc+ sends Esc Esc [ D, which arrives
+        // as Alt+`[` and then the arrow's letters.
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('D'), KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 8, "the escaped arrow jumps a word left");
+        assert_eq!(chat.input, "one two three", "and types nothing");
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('C'), KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 13, "and the right one a word right");
+
+        // A CSI arrow with parameters arrives letter by letter too.
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        for ch in ['1', ';', '3', 'D'] {
+            press(&mut chat, &cfg, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(chat.cursor, 8);
+        assert_eq!(chat.input, "one two three");
+
+        // Option+Delete reaches the same word delete in every dialect.
+        press(&mut chat, &cfg, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert_eq!(chat.input, "one two ", "Alt+D deletes the word after");
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(chat.input, "one ", "Alt+Backspace deletes the word before");
+        press(&mut chat, &cfg, KeyCode::Char('\u{7f}'), KeyModifiers::ALT);
+        assert_eq!(chat.input, "", "a raw DEL with Option too");
     }
 
     #[test]
