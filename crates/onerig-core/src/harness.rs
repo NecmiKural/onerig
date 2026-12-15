@@ -24,6 +24,8 @@ pub struct HarnessRunner {
     guard: Option<PathBuf>,
     /// Keep every job's raw output, not only a failed one's.
     keep_raw: bool,
+    /// `[run] worker_push`: the guard lets a worker job's `git push` through.
+    worker_push: bool,
 }
 
 impl HarnessRunner {
@@ -42,7 +44,14 @@ impl HarnessRunner {
             probe_cwd,
             guard,
             keep_raw,
+            worker_push: false,
         }
+    }
+
+    /// Hands the guard a job's `worker_push` setting; `[run] worker_push`.
+    pub fn with_worker_push(mut self, push_allowed: bool) -> HarnessRunner {
+        self.worker_push = push_allowed;
+        self
     }
 
     /// Runs a probe or quota call; `Err` when it gives no output to judge.
@@ -102,7 +111,12 @@ impl Runner for HarnessRunner {
         let Some(adapter) = self.adapters.get(lane) else {
             return Outcome::failed(FailureKind::Unknown, format!("lane {lane} has no adapter"));
         };
-        let spawn = with_guard(adapter.spawn(job), self.guard.as_deref(), job);
+        let spawn = with_guard(
+            adapter.spawn(job),
+            self.guard.as_deref(),
+            job,
+            self.worker_push,
+        );
         let limits = Limits {
             idle: adapter.idle_timeout().unwrap_or(self.limits.idle),
             total: self.limits.total,
@@ -136,7 +150,7 @@ impl Runner for HarnessRunner {
 /// Worker jobs get the guard scripts first on `PATH` and the job's root, so
 /// the scripts can tell a safe `rm` from a destructive one. Adapter entries
 /// come first, so these win.
-fn with_guard(spawn: Spawn, guard: Option<&Path>, job: &Job) -> Spawn {
+fn with_guard(spawn: Spawn, guard: Option<&Path>, job: &Job, worker_push: bool) -> Spawn {
     let Some(dir) = guard.filter(|_| job.role == Role::Worker) else {
         return spawn;
     };
@@ -150,6 +164,11 @@ fn with_guard(spawn: Spawn, guard: Option<&Path>, job: &Job) -> Spawn {
         "ONERIG_GUARD_ROOT".to_string(),
         job.cwd.to_string_lossy().into_owned(),
     ));
+    if worker_push {
+        spawn
+            .env_set
+            .push(("ONERIG_GUARD_PUSH".to_string(), "1".to_string()));
+    }
     spawn
 }
 
@@ -550,11 +569,22 @@ mod tests {
     }
 
     fn guarded(job: &Job, guard: Option<&Path>) -> std::collections::BTreeMap<String, String> {
+        guarded_pushing(job, guard, false)
+    }
+
+    fn guarded_pushing(
+        job: &Job,
+        guard: Option<&Path>,
+        worker_push: bool,
+    ) -> std::collections::BTreeMap<String, String> {
         let spawn = Spawn {
             program: "/bin/sh".into(),
             ..Spawn::default()
         };
-        with_guard(spawn, guard, job).env_set.into_iter().collect()
+        with_guard(spawn, guard, job, worker_push)
+            .env_set
+            .into_iter()
+            .collect()
     }
 
     #[test]
@@ -576,6 +606,25 @@ mod tests {
         let first = std::env::split_paths(&env["PATH"]).next().unwrap();
         assert_eq!(first, guard);
         assert!(env["PATH"].starts_with("/data/onerig/guard/abc"));
+    }
+
+    #[test]
+    fn worker_push_hands_the_guard_the_push_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Path::new("/data/onerig/guard/abc");
+        let job = job(dir.path());
+
+        let off = guarded(&job, Some(guard));
+        assert!(!off.contains_key("ONERIG_GUARD_PUSH"));
+
+        let on = guarded_pushing(&job, Some(guard), true);
+        assert_eq!(on.get("ONERIG_GUARD_PUSH").map(String::as_str), Some("1"));
+
+        let planner = Job {
+            role: Role::Planner,
+            ..job
+        };
+        assert!(guarded_pushing(&planner, Some(guard), true).is_empty());
     }
 
     #[test]

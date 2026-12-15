@@ -23,10 +23,17 @@ fn shown_command(program: &str, args: &[String]) -> String {
     line.replace(['\n', '\r'], " ")
 }
 
-pub fn decide(program: &str, args: &[String], cwd: &Path, root: &Path, temp: &Path) -> Verdict {
+pub fn decide(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    root: &Path,
+    temp: &Path,
+    push_allowed: bool,
+) -> Verdict {
     let blocked = match program {
         "sudo" => true,
-        "git" => git_is_blocked(args),
+        "git" => git_is_blocked(args, push_allowed),
         "rm" => rm_is_blocked(args, cwd, root, temp),
         _ => false,
     };
@@ -86,12 +93,12 @@ fn git_clean_forces(arg: &str) -> bool {
     arg == "--force" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('f'))
 }
 
-fn git_is_blocked(args: &[String]) -> bool {
+fn git_is_blocked(args: &[String], push_allowed: bool) -> bool {
     let Some((subcommand, later)) = git_subcommand(args).and_then(|rest| rest.split_first()) else {
         return false;
     };
     match subcommand.as_str() {
-        "push" => true,
+        "push" => !push_allowed,
         "reset" => later.iter().any(|arg| arg == "--hard"),
         "clean" => later.iter().any(|arg| git_clean_forces(arg)),
         _ => false,
@@ -246,6 +253,8 @@ pub struct ShimEnv {
     pub temp: PathBuf,
     pub path: Option<std::ffi::OsString>,
     pub guard_dir: Option<PathBuf>,
+    /// `ONERIG_GUARD_PUSH=1`: the job's `[run] worker_push` lets `git push`.
+    pub push_allowed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,7 +270,9 @@ const GUARD_MARK: &[u8] = b"__guard";
 
 /// What `run_shim` would do for one command line, decided without side effects.
 pub fn plan_shim(name: &str, args: &[String], env: &ShimEnv) -> ShimAction {
-    if let Verdict::Block(shown) = decide(name, args, &env.cwd, &env.root, &env.temp) {
+    if let Verdict::Block(shown) =
+        decide(name, args, &env.cwd, &env.root, &env.temp, env.push_allowed)
+    {
         return ShimAction::Block(shown);
     }
     match find_program(name, env) {
@@ -308,6 +319,7 @@ fn shim_env() -> ShimEnv {
         temp: std::env::temp_dir(),
         path: std::env::var_os("PATH"),
         guard_dir: std::env::var_os("ONERIG_GUARD_DIR").map(PathBuf::from),
+        push_allowed: std::env::var_os("ONERIG_GUARD_PUSH").is_some_and(|value| value == "1"),
     }
 }
 
@@ -378,6 +390,18 @@ mod tests {
             Path::new(ROOT),
             Path::new(ROOT),
             Path::new(TEMP),
+            false,
+        )
+    }
+
+    fn decide_pushing(program: &str, values: &[&str]) -> Verdict {
+        decide(
+            program,
+            &args(values),
+            Path::new(ROOT),
+            Path::new(ROOT),
+            Path::new(TEMP),
+            true,
         )
     }
 
@@ -437,6 +461,23 @@ mod tests {
     #[test]
     fn git_status_is_allowed() {
         assert_eq!(decide_in("git", &["status"]), Verdict::Allow);
+    }
+
+    #[test]
+    fn worker_push_allows_the_push_but_keeps_the_other_blocks() {
+        assert_eq!(decide_pushing("git", &["push"]), Verdict::Allow);
+        assert_eq!(
+            decide_pushing("git", &["push", "origin", "HEAD:dev"]),
+            Verdict::Allow
+        );
+        assert_eq!(
+            decide_pushing("git", &["reset", "--hard"]),
+            blocked("git", &["reset", "--hard"])
+        );
+        assert_eq!(
+            decide_pushing("sudo", &["rm", "-rf", "/"]),
+            blocked("sudo", &["rm", "-rf", "/"])
+        );
     }
 
     #[test]
@@ -652,6 +693,7 @@ mod tests {
             temp: dir.join("tmp"),
             path: None,
             guard_dir: None,
+            push_allowed: false,
         }
     }
 

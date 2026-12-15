@@ -57,6 +57,8 @@ pub struct Freehand {
     model: String,
     base_url: Option<String>,
     effort: Option<&'static str>,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Freehand {
@@ -66,6 +68,7 @@ impl Freehand {
             model: lane.model.clone().unwrap_or_default(),
             base_url: lane.base_url.clone(),
             effort: lane.effort.map(crate::config::Effort::as_str),
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -140,6 +143,9 @@ fn result_of(output: &Output) -> Option<Value> {
 }
 
 impl Adapter for Freehand {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         vec![self.command(vec!["--version".to_string()])]
     }

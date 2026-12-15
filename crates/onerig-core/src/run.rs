@@ -334,6 +334,7 @@ fn new_state(
         approved: false,
         issues: Vec::new(),
         last_output_tail: String::new(),
+        revised_diff: None,
         last_steps: Vec::new(),
         session: None,
         last_worker_session: None,
@@ -860,6 +861,7 @@ impl<'a> Machine<'a> {
         state.lane = None;
         state.skipped.clear();
         state.issues.clear();
+        state.revised_diff = None;
         state.last_output_tail.clear();
         state.last_steps.clear();
         state.session = None;
@@ -1153,6 +1155,9 @@ impl<'a> Machine<'a> {
             ));
         }
         self.state.phase = Phase::Paused;
+        // A pause is the owner's turn: whatever diff was last reviewed can be
+        // edited before the next review, so the stuck check starts over.
+        self.state.revised_diff = None;
         self.state.paused = Some(Paused {
             reason,
             resume_phase,

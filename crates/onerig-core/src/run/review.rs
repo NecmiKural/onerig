@@ -16,10 +16,27 @@ impl Machine<'_> {
         if !matches!(self.check_before_review()?, Some(true)) {
             return Ok(());
         }
-        let Some(prompt) = self.review_prompt()? else {
+        let Some((prompt, diff)) = self.review_prompt()? else {
             return Ok(());
         };
-        self.ask_reviewer(&prompt)
+        // The reviewer already asked for changes on this very diff; asking
+        // again would only buy the same verdict (the owner's 2026-12-15
+        // log: five identical "not pushed" reviews before the budget ran
+        // out). The worker gets another go after the owner resumes.
+        if self.state.revised_diff.as_deref() == Some(diff.as_str()) {
+            let asked = self
+                .state
+                .issues
+                .iter()
+                .map(|issue| format!("{}: {}", issue.file, issue.note))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let message = format!(
+                "the reviewer asked for the same changes twice and the diff did not change: {asked}. Nothing was attempted since; change the code or the criteria, then resume"
+            );
+            return self.pause(PauseReason::Stuck, Phase::Executing, message, None);
+        }
+        self.ask_reviewer(&prompt, &diff)
     }
 
     /// `Some(true)` to go on to the reviewer, `Some(false)` when a failed
@@ -38,7 +55,7 @@ impl Machine<'_> {
         }
     }
 
-    fn ask_reviewer(&mut self, prompt: &str) -> Result<(), RunError> {
+    fn ask_reviewer(&mut self, prompt: &str, diff: &str) -> Result<(), RunError> {
         let lanes = self.review_lanes();
         if lanes.is_empty() {
             let worker = self.state.lane.clone().unwrap_or_default();
@@ -56,7 +73,7 @@ impl Machine<'_> {
             VERDICT_SCHEMA,
             parse_verdict,
         )? {
-            Asked::Answer(verdict) => self.apply_verdict(verdict),
+            Asked::Answer(verdict) => self.apply_verdict(verdict, diff),
             Asked::Pause(reason, message, until) => {
                 self.pause(reason, Phase::Reviewing, message, until)
             }
@@ -93,18 +110,21 @@ impl Machine<'_> {
     }
 
     /// `None` when the run has paused or failed instead.
-    fn review_prompt(&mut self) -> Result<Option<String>, RunError> {
+    /// The reviewer's prompt and the fingerprint of the diff it shows;
+    /// `None` when the run has paused or failed instead.
+    fn review_prompt(&mut self) -> Result<Option<(String, String)>, RunError> {
         let (Some(task), Some(base)) = (self.task().cloned(), self.state.task_base.clone()) else {
             self.fail("the run has no current task to review".to_string())?;
             return Ok(None);
         };
         match self.review_changes(&base) {
-            Ok((stat, diff)) => Ok(Some(prompt::reviewer_prompt(
-                &self.state.goal,
-                &task,
-                &stat,
-                &diff,
-            ))),
+            Ok((stat, diff)) => {
+                let fingerprint = crate::shadow::stable_hash(format!("{stat}\n{diff}").as_bytes());
+                Ok(Some((
+                    prompt::reviewer_prompt(&self.state.goal, &task, &stat, &diff),
+                    format!("{fingerprint:016x}"),
+                )))
+            }
             Err(error) => {
                 self.pause(
                     PauseReason::GitError,
@@ -130,7 +150,7 @@ impl Machine<'_> {
         Ok((diff.stat, diff.diff))
     }
 
-    fn apply_verdict(&mut self, verdict: Verdict) -> Result<(), RunError> {
+    fn apply_verdict(&mut self, verdict: Verdict, diff: &str) -> Result<(), RunError> {
         self.note(LogEntry::State(StateEvent::Verdict {
             verdict: verdict.verdict,
             summary: verdict.summary.clone(),
@@ -139,11 +159,15 @@ impl Machine<'_> {
         match verdict.verdict {
             VerdictKind::Approve => {
                 self.state.approved = true;
+                self.state.revised_diff = None;
                 self.state.session = None;
                 self.save()?;
                 self.commit()
             }
-            VerdictKind::Revise => self.revise(verdict.issues, LastEnd::Revise),
+            VerdictKind::Revise => {
+                self.state.revised_diff = Some(diff.to_string());
+                self.revise(verdict.issues, LastEnd::Revise)
+            }
         }
     }
 

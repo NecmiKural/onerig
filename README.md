@@ -79,6 +79,13 @@ answering another project's `ask_project` starts its plan at once whatever
 the switch says (`delegated by <project>`). With `/yolo off` a plan in your
 own tab keeps waiting for `/go`, and its line says so.
 
+By default a run never pushes: worker jobs may not run `git push` (the
+Claude worker rules, the OpenCode worker permissions and the PATH guard
+each block it), so a criterion that ends in "pushed to <branch>" can only
+be met by the lead (`/yolo`) or by you. `[run] worker_push = true` lifts
+that block for worker jobs of every harness; `sudo`, `git reset --hard`,
+`git clean -f` and destructive `rm` stay blocked.
+
 When a worker's quota runs out, the task moves to the next worker lane with a
 hand-over: the task, the diff so far, the previous agent's last output and any
 review issues. When no lane is left, the run pauses and `onerig resume`
@@ -176,6 +183,11 @@ probe = ["llm", "--version"]            # optional
 quota_signs = ["rate limit"]            # optional: these failures move on
 idle_timeout = "10m"                    # optional, for tools that answer at the end
 ```
+
+`idle_timeout` works on any lane, not only `command`: a worker lane whose
+harness runs long silent test commands can be given more than the global
+`[run] idle_timeout`, for example `lanes.deepseek` with
+`idle_timeout = "15m"`.
 
 As a planner or reviewer it must answer with the JSON it is asked for.
 
@@ -375,6 +387,8 @@ onerig                     open the interactive chat screen
 onerig --continue          reopen the latest chat session in this repository
 onerig run "<goal>"        start a run in the current repository
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
+onerig resume --all        resume every paused or interrupted run of this folder in turn
+onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)
 onerig undo                in a folder that is not a git repository, put back

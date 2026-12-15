@@ -327,6 +327,7 @@ pub(crate) fn pause_reason_word(reason: PauseReason) -> &'static str {
         PauseReason::Interrupted => "interrupted",
         PauseReason::CostLimit => "cost_limit",
         PauseReason::Rewound => "rewound",
+        PauseReason::Stuck => "stuck",
     }
 }
 

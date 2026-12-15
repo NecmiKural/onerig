@@ -175,6 +175,7 @@ mod tests {
             last_end: None,
             approved: false,
             issues: vec![],
+            revised_diff: None,
             last_output_tail: String::new(),
             last_steps: vec![],
             session: None,

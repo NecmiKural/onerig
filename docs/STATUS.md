@@ -5,6 +5,52 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `onerig runs [--all]` and `onerig resume --all` (the owner had nine
+  paused runs under `~/projects` with no way to see or resume them
+  together): `store::resumable_runs` lists every unfinished run id newest
+  first (`latest_resumable` now reads it) and `store::runs` reads every
+  state; `runs` prints `id  paused (reason)  task n  age  goal` plus
+  the pause message's first line; `resume --all` walks them in turn
+  (Ctrl-C stops after the current one) and refuses a run id beside
+  `--all`. Tests: `resumable_runs_lists_every_unfinished_run_newest_first`.
+
+- Any lane may set its own `idle_timeout` (owner's runs kept dying on
+  `pnpm exec playwright test` printing nothing for the 5 min global
+  limit): `config.rs` `lane_idle_timeout(name, raw)` no longer refuses
+  non-`command` harnesses, the key rule lists every kind, and
+  `out_lane` writes it for any lane. Every harness adapter (claude,
+  codex, opencode, agy, pi, copilot, freehand) keeps `lane.idle_timeout`
+  and reports it through `Adapter::idle_timeout()`, which
+  `HarnessRunner::run` already prefers over `[run] idle_timeout`.
+  Tests: `any_harness_lane_can_set_its_own_idle_timeout`,
+  `an_opencode_lane_reports_its_own_idle_timeout_to_the_runner`.
+
+- The same diff is not reviewed twice (owner's log, 2026-12-15: five
+  identical "not pushed" revise verdicts in run fe68, ~$3.59). `State` gains
+  `revised_diff`, the fingerprint (sha of stat + diff through
+  `shadow::stable_hash`) the last `revise` verdict judged; `review()` asks
+  the reviewer only once per diff and, shown the same fingerprint again,
+  pauses `PauseReason::Stuck` (resume phase Executing, so the worker gets
+  another go) with a message naming the issues. It clears on approve, on a
+  new task and on any pause (a person may edit the worktree before the next
+  review). `pause_reason_word` and `chat/format.rs` map it to `stuck`. Test:
+  `the_same_diff_reviewed_twice_pauses_as_stuck_without_a_third_review`.
+
+- `[run] worker_push = true` lets a worker job run `git push` (owner's
+  ask, 2026-12-15: "OpenCode izinlerinde git push'a izin verelim"). Off
+  by default; when on it lifts the push block in the OpenCode worker
+  permissions (`worker_permissions(push_allowed)`), the Claude worker
+  `--disallowedTools` list (`WORKER_PUSH_ALLOWED`) and the PATH guard
+  (`guard::decide` takes `push_allowed`; the shim reads
+  `ONERIG_GUARD_PUSH=1`, set by `with_guard` from `HarnessRunner`'s
+  `worker_push`). `lanes.rs` builds the adapters and the runner with
+  `config.run.worker_push`; `to_toml` writes it only when on. Tests:
+  `worker_push_is_off_unless_the_file_turns_it_on`,
+  `worker_push_lifts_the_git_push_deny_and_keeps_the_rest`,
+  `worker_push_lifts_the_git_push_rule_for_a_worker`,
+  `worker_push_allows_the_push_but_keeps_the_other_blocks`,
+  `worker_push_hands_the_guard_the_push_setting`.
+
 - A lead task bases the next task on its commit, not its branch: three
   jobs in the owner's log failed instantly with `worktree add ... fatal:
   invalid reference: onerig/...` because the branch the message was

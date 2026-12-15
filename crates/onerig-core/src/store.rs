@@ -94,6 +94,11 @@ pub struct State {
     /// before it was recorded, and on a plain folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// A fingerprint of the task diff the last `revise` verdict judged.
+    /// When the reviewer would be shown the very same diff again, the run
+    /// pauses as `stuck` instead of paying for another identical review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_diff: Option<String>,
 }
 
 /// Tokens by kind, known cost and the number of unpriced jobs.
@@ -217,6 +222,9 @@ pub enum PauseReason {
     CostLimit,
     /// The owner took the run back to an earlier task (rewind design 4).
     Rewound,
+    /// The reviewer asked for changes twice on the same diff: the next
+    /// attempt would loop, so the run pauses for the owner to step in.
+    Stuck,
 }
 
 /// How the last worker attempt ended; gives the next hand-over its reason.
@@ -801,8 +809,28 @@ pub fn latest_run(repo: &Path) -> Result<Option<State>, StoreError> {
 /// The greatest run id whose phase is neither done nor failed. Runs that
 /// cannot be read are skipped.
 pub fn latest_resumable(repo: &Path) -> Result<Option<String>, StoreError> {
-    let ids = sorted_entries(&runs_root(repo))?;
-    Ok(ids.into_iter().find(|id| is_resumable(repo, id)))
+    Ok(resumable_runs(repo)?.into_iter().next())
+}
+
+/// Every run id whose phase is neither done nor failed, newest first.
+/// Runs that cannot be read are skipped.
+pub fn resumable_runs(repo: &Path) -> Result<Vec<String>, StoreError> {
+    Ok(sorted_entries(&runs_root(repo))?
+        .into_iter()
+        .filter(|id| is_resumable(repo, id))
+        .collect())
+}
+
+/// Every readable run state of the folder, newest first.
+pub fn runs(repo: &Path) -> Result<Vec<State>, StoreError> {
+    Ok(sorted_entries(&runs_root(repo))?
+        .into_iter()
+        .filter_map(|id| {
+            RunDir::open(repo, &id)
+                .and_then(|dir| dir.read_state())
+                .ok()
+        })
+        .collect())
 }
 
 fn is_resumable(repo: &Path, run_id: &str) -> bool {
@@ -1277,6 +1305,7 @@ mod tests {
             last_end: None,
             approved: false,
             issues: vec![],
+            revised_diff: None,
             last_output_tail: String::new(),
             last_steps: vec![],
             session: None,
@@ -1507,6 +1536,31 @@ mod tests {
         RunDir::create(repo.path(), "r4").unwrap();
 
         assert_eq!(latest_resumable(repo.path()).unwrap(), Some("r2".into()));
+    }
+
+    #[test]
+    fn resumable_runs_lists_every_unfinished_run_newest_first() {
+        let repo = tempfile::tempdir().unwrap();
+        for (id, phase) in [
+            ("r1", Phase::Paused),
+            ("r2", Phase::Executing),
+            ("r3", Phase::Done),
+            ("r5", Phase::Failed),
+        ] {
+            RunDir::create(repo.path(), id)
+                .unwrap()
+                .write_state(&sample_state(id, phase))
+                .unwrap();
+        }
+
+        assert_eq!(
+            resumable_runs(repo.path()).unwrap(),
+            vec!["r2".to_string(), "r1".to_string()]
+        );
+        let states = runs(repo.path()).unwrap();
+        assert_eq!(states.len(), 4);
+        assert_eq!(states[0].run_id, "r5", "newest first");
+        assert!(states.iter().any(|state| state.run_id == "r3"));
     }
 
     #[test]

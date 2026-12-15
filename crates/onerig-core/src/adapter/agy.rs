@@ -67,6 +67,8 @@ pub struct Agy {
     bin: String,
     model: String,
     quota_group: String,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Agy {
@@ -75,6 +77,7 @@ impl Agy {
             bin: lane.bin.clone(),
             model: lane.model.clone().unwrap_or_default(),
             quota_group: lane.quota_group.clone().unwrap_or_default(),
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -89,6 +92,9 @@ impl Agy {
 }
 
 impl Adapter for Agy {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         // `agy models` needs the sign-in and spends no quota.
         vec![self.command(&["--version"]), self.command(&["models"])]

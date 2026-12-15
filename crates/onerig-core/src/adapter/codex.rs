@@ -62,6 +62,8 @@ pub struct Codex {
     account_home: Option<PathBuf>,
     /// The lane's reasoning effort; only an OpenAI lane takes one.
     effort: Option<Effort>,
+    /// The lane's own idle limit (`lanes.<name>.idle_timeout`).
+    idle_timeout: Option<std::time::Duration>,
 }
 
 impl Codex {
@@ -84,6 +86,7 @@ impl Codex {
             } else {
                 None
             },
+            idle_timeout: lane.idle_timeout,
         }
     }
 
@@ -265,6 +268,9 @@ fn key_check(variable: &str) -> Spawn {
 }
 
 impl Adapter for Codex {
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
+    }
     fn probe_spawns(&self) -> Vec<Spawn> {
         let version = self.command(&["--version"]);
         let help = self.command(&["exec", "--help"]);
