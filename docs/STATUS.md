@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The phone names a lead turn's timeout instead of only pointing at the
+  terminal: `lead_failure_line(&error)` sends `lead turn failed: <error>` for
+  onerig's own timeout words (`no output for ...`, `still running after
+  ...`) and keeps the generic `lead turn failed. See the terminal for
+  details.` for anything else, which can carry the harness's own words. Test
+  in `remote.rs`: a turn that hits `still running after 2h` says so on its
+  topic.
+
 - A lead turn is no longer killed by the workers' 30-minute job timeout
   (owner's screenshot, 2026-12-15: Telegram got `lead turn failed. See the
   terminal for details.`, 03:21; the transcript said `lead turn failed: still
