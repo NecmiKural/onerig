@@ -5,6 +5,17 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A live pty run of the paste path caught `Screen::on_key`'s bool being the
+  quit flag, not `changed`: `on_event` returns `(true, on_key(..)?)` for a
+  key, so `paste_clipboard` answering `Ok(true)` quit the screen on the
+  first Ctrl+V. `paste_clipboard` now returns `()` and `on_key` answers
+  `Ok(false)`; `on_paste` keeps its `changed` bool for the `Paste` arm. The
+  same run (debug build, a scratch repo under the temp dir) read a 12-byte
+  text and a 137-byte PNG from the Windows clipboard through Ctrl+V, saved
+  the copy under `.onerig/attachments/<session>/img-…png`, drew
+  `attached [image 1]` and `[image 1]` in the input, and stayed alive; the
+  `chat` `paste` debug record (kind, bytes) stays as the trace.
+
 - An image on the clipboard pastes into the TUI message as a reference
   (owner's ask, 2026-12-15: "resim kopyalandıysa panomda yapıştırabilmem
   lazım referans olarak"): bracketed paste is on (`terminal.rs` enables

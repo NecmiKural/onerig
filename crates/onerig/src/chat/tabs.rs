@@ -414,7 +414,8 @@ impl Screen {
             return Ok(false);
         }
         if text.trim().is_empty() {
-            return self.paste_clipboard();
+            self.paste_clipboard()?;
+            return Ok(true);
         }
         let clean = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(source) = crate::attachments::image_from_text(&clean) {
@@ -427,23 +428,46 @@ impl Screen {
 
     /// Ctrl+V's own paste: the clipboard's image is attached, else its text
     /// lands in the input, else a line says there was nothing to paste.
-    fn paste_clipboard(&mut self) -> anyhow::Result<bool> {
+    fn paste_clipboard(&mut self) -> anyhow::Result<()> {
         match crate::clipboard::image() {
             Ok(Some(bytes)) => {
+                self.log_paste("image", Some(bytes.len()));
                 self.attach_image_bytes(&bytes);
-                return Ok(true);
+                return Ok(());
             }
             Ok(None) => {}
             Err(error) => self.say(&format!("cannot read a clipboard image: {error}")),
         }
         match crate::clipboard::text() {
             Ok(Some(text)) if !text.is_empty() => {
+                self.log_paste("text", Some(text.len()));
                 self.tabs[self.active].chat.insert_paste(&text);
             }
-            Ok(_) => self.say("nothing on the clipboard to paste"),
-            Err(error) => self.say(&format!("cannot read the clipboard: {error}")),
+            Ok(_) => {
+                self.log_paste("empty", None);
+                self.say("nothing on the clipboard to paste");
+            }
+            Err(error) => {
+                self.log_paste("error", None);
+                self.say(&format!("cannot read the clipboard: {error}"));
+            }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Records a paste in onerig's own debug log: which way the clipboard
+    /// answered and how much came back.
+    fn log_paste(&self, kind: &str, bytes: Option<usize>) {
+        onerig_core::debuglog::record(
+            &self.base.data_home,
+            "chat",
+            "paste",
+            serde_json::json!({
+                "session": self.tabs[self.active].session_id(),
+                "kind": kind,
+                "bytes": bytes,
+            }),
+        );
     }
 
     /// Where the active tab keeps the images its messages attach: in the
@@ -630,7 +654,8 @@ impl Screen {
             return Ok(self.on_session_key(key));
         }
         if is_paste_key(key) && !self.modal_open() {
-            return self.paste_clipboard();
+            self.paste_clipboard()?;
+            return Ok(false);
         }
         let action = {
             // The tab's own configuration: `/model` updates it, not the base.
