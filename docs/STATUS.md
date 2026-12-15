@@ -5,6 +5,25 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A lane named after its harness follows the harness it now runs (owner's ask,
+  2026-12-15: "bir provider model seçtiğimizde lane adı da otomatik update
+  olsun uyumlu olması için ... claude'dan codex'e geçtim ama hala claude-opus
+  diyor"): `follow_model_rename` renamed only a lane whose name equalled
+  `lane_slug(before)`, and `lane_slug` took the model id's first token, which
+  for `claude-opus-5-5` was `claude` (`claude-claude`) and for
+  `opencode-go/deepseek-v4.1-flash` was `opencode` (`opencode-opencode`), so
+  the owner's `claude`, `claude-opus` and `claude-3` lanes never moved. Now
+  `lane_slug` drops the provider prefix and skips a first token that is the
+  harness's own name (`claude-opus-5-5` names `claude-opus`,
+  `opencode-go/deepseek-...` names `opencode-deepseek`), any lane named
+  `<harness>` or `<harness>-...` follows its new harness and model
+  (`auto_named`), and a wanted name another lane already holds takes `-2`,
+  `-3` ... (`free_lane_name`) instead of being skipped. Names the owner chose
+  for their own sake (`plan`, `work1`, `deepseek` on opencode) still never
+  move. Tests in `config.rs`: the owner's claude-opus to codex case, a bare
+  harness name following a model switch, a desired name already in use taking
+  a suffix, and `lane_slug` across harnesses.
+
 - A live pty run of the paste path caught `Screen::on_key`'s bool being the
   quit flag, not `changed`: `on_event` returns `(true, on_key(..)?)` for a
   key, so `paste_clipboard` answering `Ok(true)` quit the screen on the
