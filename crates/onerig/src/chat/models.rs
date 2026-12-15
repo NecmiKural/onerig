@@ -28,13 +28,15 @@ pub(crate) struct Fetched {
 /// binary.
 pub(crate) type ModelFetch = fn(&str) -> Fetched;
 
-/// The providers whose lists are fetched live. Agy handover shares Agy's list
-/// and Claude's CLI has no model list, so neither is here.
-pub(crate) const FETCHED_PROVIDERS: [ProviderId; 4] = [
+/// The providers whose lists are fetched live: the three CLIs that list
+/// their models (Agy handover shares Agy's list) and Claude Code's own
+/// cached model catalog, read from `~/.claude/cache/model-catalog`.
+pub(crate) const FETCHED_PROVIDERS: [ProviderId; 5] = [
     ProviderId::AgyDirect,
     ProviderId::OpenCode,
     ProviderId::CodexOpenai,
     ProviderId::CodexDeepseek,
+    ProviderId::Claude,
 ];
 
 /// The provider whose fetched list `provider` shows.
@@ -53,6 +55,7 @@ pub(crate) fn model_fetcher(provider: ProviderId) -> Option<(HarnessKind, ModelF
         ProviderId::OpenCode => Some((HarnessKind::OpenCode, fetch_opencode_models)),
         ProviderId::CodexOpenai => Some((HarnessKind::Codex, fetch_codex_models)),
         ProviderId::CodexDeepseek => Some((HarnessKind::Codex, fetch_deepseek_models)),
+        ProviderId::Claude => Some((HarnessKind::Claude, fetch_claude_models)),
         _ => None,
     }
 }
@@ -113,6 +116,111 @@ pub fn fetch_opencode_models(bin: &str) -> Fetched {
         models: opencode::parse_models(&fetch_cli_models(bin, &["models"], None)),
         efforts: ModelEfforts::new(),
     }
+}
+
+/// The models Claude Code itself offers, read from the catalog it caches
+/// at `~/.claude/cache/model-catalog/*-cc.json` (an org or token file;
+/// the newest wins). onerig only reads it, so no network call and no
+/// model turn: each alias comes with the model it picks today
+/// (`opus  (Opus 5.5 · claude-opus-5-5)`) and then the concrete model ids
+/// with their display names. A machine with no cache falls back to the
+/// catalog's bare alias list.
+pub fn fetch_claude_models(_bin: &str) -> Fetched {
+    let rows = claude_config_dir()
+        .map(|dir| dir.join("cache").join("model-catalog"))
+        .and_then(|dir| newest_claude_catalog(&dir))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|catalog| claude_rows(&catalog))
+        .unwrap_or_default();
+    Fetched {
+        models: rows,
+        efforts: ModelEfforts::new(),
+    }
+}
+
+/// Claude Code's configuration directory: `CLAUDE_CONFIG_DIR` when set,
+/// else `~/.claude`.
+fn claude_config_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    std::env::home_dir().map(|home| home.join(".claude"))
+}
+
+/// The newest `*-cc.json` in Claude Code's model-catalog cache.
+fn newest_claude_catalog(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with("-cc.json") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+/// The picker's rows from a Claude model catalog: each alias with the
+/// concrete model it resolves to (`opus` -> `Opus 5.5 · claude-opus-5-5`),
+/// in the catalog's main-model order, then every concrete model id with
+/// its display name. A catalog without an alias table gives the models
+/// alone.
+fn claude_rows(catalog: &Value) -> Vec<(String, String)> {
+    let config = &catalog["catalog"]["config"];
+    let models: Vec<(&str, &str)> = config["models"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|model| {
+                    let id = model["id"].as_str().filter(|id| !id.is_empty())?;
+                    let name = model["name"].as_str().unwrap_or(id);
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let name_of = |id: &str| {
+        models
+            .iter()
+            .find(|(model, _)| *model == id)
+            .map(|(_, name)| *name)
+            .unwrap_or("")
+    };
+    let position = |id: &str| {
+        models
+            .iter()
+            .position(|(model, _)| *model == id)
+            .unwrap_or(usize::MAX)
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Some(aliases) = config["provider_alias_targets"].as_object() {
+        let mut list: Vec<(&String, &Value)> = aliases.iter().collect();
+        list.sort_by_key(|(alias, target)| {
+            let resolved = target["default"].as_str().unwrap_or("");
+            (position(resolved), alias.as_str())
+        });
+        for (alias, target) in list {
+            let Some(resolved) = target["default"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let name = name_of(resolved);
+            let label = match name {
+                "" => resolved.to_string(),
+                _ => format!("{name} · {resolved}"),
+            };
+            rows.push((alias.clone(), label));
+        }
+    }
+    for (id, name) in &models {
+        rows.push((id.to_string(), name.to_string()));
+    }
+    rows
 }
 
 /// The Codex config file the CLI reads: `CODEX_HOME/config.toml` when
@@ -331,7 +439,77 @@ mod tests {
                 fetch_deepseek_models as ModelFetch as usize
             ))
         );
-        assert_eq!(fetcher(ProviderId::Claude), None);
+        assert_eq!(
+            fetcher(ProviderId::Claude),
+            Some((
+                HarnessKind::Claude,
+                fetch_claude_models as ModelFetch as usize
+            ))
+        );
+    }
+
+    #[test]
+    fn claude_rows_name_what_each_alias_picks_today_before_the_model_ids() {
+        let catalog = json!({
+            "catalog": {"config": {
+                "models": [
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main"},
+                    {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "section": "main"},
+                    {"id": "claude-opus-4-6", "name": "Opus 4.6", "section": "overflow"},
+                ],
+                "provider_alias_targets": {
+                    "sonnet": {"default": "claude-sonnet-5-5"},
+                    "opus": {"default": "claude-opus-5-5"},
+                    "fable": {"default": "claude-fable-5-2"},
+                }
+            }}
+        });
+
+        assert_eq!(
+            claude_rows(&catalog),
+            vec![
+                ("opus".to_string(), "Opus 5.5 · claude-opus-5-5".to_string()),
+                (
+                    "sonnet".to_string(),
+                    "Sonnet 5.5 · claude-sonnet-5-5".to_string()
+                ),
+                ("fable".to_string(), "claude-fable-5-2".to_string()),
+                ("claude-opus-5-5".to_string(), "Opus 5.5".to_string()),
+                ("claude-sonnet-5-5".to_string(), "Sonnet 5.5".to_string()),
+                ("claude-opus-4-6".to_string(), "Opus 4.6".to_string()),
+            ]
+        );
+        // A catalog without an alias table still lists its models.
+        let bare = json!({"catalog": {"config": {"models": [{"id": "claude-opus-5-5"}]}}});
+        assert_eq!(
+            claude_rows(&bare),
+            vec![("claude-opus-5-5".to_string(), "claude-opus-5-5".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_newest_claude_catalog_file_wins_and_other_caches_are_ignored() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, minutes_ago: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "{}").unwrap();
+            let when = SystemTime::now() - Duration::from_secs(minutes_ago * 60);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
+        };
+        write("org-old-cc.json", 120);
+        let newest = write("org-new-cc.json", 5);
+        write("tok-1-ccd.json", 1);
+        write("published-floor.json", 0);
+
+        assert_eq!(newest_claude_catalog(dir.path()), Some(newest));
+        assert_eq!(newest_claude_catalog(&dir.path().join("missing")), None);
     }
 
     #[test]

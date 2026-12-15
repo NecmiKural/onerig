@@ -5,6 +5,26 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The model picker says which model an alias picks (owner's ask, 2026-12-15:
+  "model seçerken de mesela opus seçtim ama opus ne yani 5.5 mi başka bir şey
+  mi onu da görmek lazım"): Claude Code caches the model catalog it fetches at
+  `~/.claude/cache/model-catalog/*-cc.json` (org and token files, newest
+  wins) with each model's id/name and the `provider_alias_targets` table that
+  resolves `opus` to `claude-opus-5-5`. onerig now reads that cache as
+  Claude's live list (`chat/models.rs` `fetch_claude_models`, added to
+  `FETCHED_PROVIDERS`, `Claude => Some((HarnessKind::Claude, ...))` in
+  `model_fetcher`; nothing leaves the machine): the model step shows
+  `opus  (Opus 5.5 · claude-opus-5-5)`, `sonnet  (Sonnet 5.5 ·
+  claude-sonnet-5-5)` and so on, then each concrete id with its display
+  name, and the effort step's title repeats the resolved name
+  (`planner lane · opus (Opus 5.5 · claude-opus-5-5): effort`). A machine
+  with no cache keeps the catalog's bare alias list. Tests in
+  `chat/models.rs` (`claude_rows` ordering and labels, a catalog without an
+  alias table, the newest `-cc.json` winning, other cache files ignored) and
+  `chat/picker.rs` (the model rows and the effort title). The real cache on
+  this machine read 4 aliases and 13 model ids, `opus` -> `Opus 5.5 ·
+  claude-opus-5-5`.
+
 - A lane named after its harness follows the harness it now runs (owner's ask,
   2026-12-15: "bir provider model seçtiğimizde lane adı da otomatik update
   olsun uyumlu olması için ... claude'dan codex'e geçtim ama hala claude-opus
