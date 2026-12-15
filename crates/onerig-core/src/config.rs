@@ -741,25 +741,63 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
 }
 
 /// The name a lane would have if it were named after its harness and model:
-/// `claude-opus`, `codex-gpt`, `agy-gemini`, `opencode-deepseek`. Empty when
-/// the lane names no model.
+/// `claude-opus`, `codex-gpt`, `agy-gemini`, `opencode-deepseek`. A
+/// provider prefix is dropped (`opencode-go/deepseek-v4.1-flash` names
+/// `deepseek`), and a first token that is the harness's own name is
+/// skipped (`claude-opus-5-5` on `claude` names `opus`, not
+/// `claude-claude`). Empty when the lane names no model.
 fn lane_slug(lane: &Lane) -> String {
     let Some(model) = lane.model.as_deref() else {
         return String::new();
     };
-    let head = model.split(['-', '/', '.']).next().unwrap_or(model).trim();
+    let harness = lane.harness.name();
+    let short = model.rsplit('/').next().unwrap_or(model).trim();
+    let mut tokens = short
+        .split(['-', '.'])
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    let first = tokens.next().unwrap_or("");
+    let head = if first.eq_ignore_ascii_case(harness) {
+        tokens.next().unwrap_or("")
+    } else {
+        first
+    };
     if head.is_empty() {
         return String::new();
     }
-    format!("{}-{}", lane.harness.name(), head.to_ascii_lowercase())
+    format!("{harness}-{}", head.to_ascii_lowercase())
 }
 
-/// Renames the lanes whose name was made from their old harness and model, so
-/// a lane the owner pointed at another harness or model stops calling itself
-/// by the old one (owner's ask, 2026-12-14: `codex-gpt` running `agy`). A name
-/// the owner chose — `plan`, `work1` — is never touched, and a target name
-/// already in use is left alone. Every reference follows: the role chains, the
-/// profiles and `[run] kibitzer`. Returns what moved, `(from, to)`.
+/// Whether a lane's name says which harness it runs: the bare harness
+/// name (`claude`) or anything starting with that name (`claude-opus`,
+/// `codex-gpt-2`). Such a name follows the lane to its new harness and
+/// model; a name the owner chose for its own sake (`plan`, `work1`,
+/// `deepseek`) is not one of these and never moves.
+fn auto_named(name: &str, lane: &Lane) -> bool {
+    let harness = lane.harness.name();
+    name == harness || name.starts_with(&format!("{harness}-"))
+}
+
+/// `wanted`, or `wanted-2`, `wanted-3` … when another lane already holds
+/// that name; `None` when the first hundred are all taken.
+fn free_lane_name(config: &Config, wanted: &str) -> Option<String> {
+    if !config.lanes.contains_key(wanted) {
+        return Some(wanted.to_string());
+    }
+    (2..100)
+        .map(|step| format!("{wanted}-{step}"))
+        .find(|candidate| !config.lanes.contains_key(candidate))
+}
+
+/// Renames the lanes whose name says which harness they run, so a lane the
+/// owner pointed at another harness or model stops calling itself by the old
+/// one (owner's ask, 2026-12-14: `codex-gpt` running `agy`; 2026-12-15: a
+/// `claude-opus` lane switched to codex kept the old name). A lane named
+/// `claude`, `claude-opus` or `codex-gpt` is renamed to its new
+/// `<harness>-<model family>` (with `-2`, `-3` … when that name is taken); a
+/// name the owner chose for its own sake — `plan`, `work1`, `deepseek` — is
+/// never touched. Every reference follows: the role chains, the profiles and
+/// `[run] kibitzer`. Returns what moved, `(from, to)`.
 pub fn follow_model_rename(old: &Config, new: &mut Config) -> Vec<(String, String)> {
     let mut moves: Vec<(String, String)> = Vec::new();
     for (name, before) in &old.lanes {
@@ -769,13 +807,16 @@ pub fn follow_model_rename(old: &Config, new: &mut Config) -> Vec<(String, Strin
         if before.harness == after.harness && before.model == after.model {
             continue;
         }
-        if *name != lane_slug(before) {
+        if !auto_named(name, before) {
             continue;
         }
         let wanted = lane_slug(after);
-        if wanted.is_empty() || wanted == *name || new.lanes.contains_key(&wanted) {
+        if wanted.is_empty() || wanted == *name {
             continue;
         }
+        let Some(wanted) = free_lane_name(new, &wanted) else {
+            continue;
+        };
         moves.push((name.clone(), wanted));
     }
     for (from, to) in &moves {
@@ -4247,7 +4288,8 @@ script = "s.json"
         let moves = follow_model_rename(&old, &mut new);
         assert_eq!(new.run.kibitzer.as_deref(), Some("agy-gemini"), "{moves:?}");
 
-        // A target already in use is never overwritten.
+        // A target already in use is never overwritten: the lane takes the
+        // next free suffix instead, and the other lane keeps its name.
         let old = slug_config();
         let mut busy = old.clone();
         let mut taken = old.lanes["codex-gpt"].clone();
@@ -4256,8 +4298,102 @@ script = "s.json"
         let lane = busy.lanes.get_mut("codex-gpt").unwrap();
         lane.harness = HarnessKind::Agy;
         lane.model = Some("gemini-4-hydrogen-medium".into());
-        assert!(follow_model_rename(&old, &mut busy).is_empty());
-        assert!(busy.lanes.contains_key("codex-gpt"));
+        assert_eq!(
+            follow_model_rename(&old, &mut busy),
+            vec![("codex-gpt".to_string(), "agy-gemini-2".to_string())]
+        );
+        assert!(!busy.lanes.contains_key("codex-gpt"));
+        assert!(busy.lanes.contains_key("agy-gemini"));
+        assert!(busy.roles.worker.iter().any(|lane| lane == "agy-gemini-2"));
+    }
+
+    /// A lane named after the harness it runs (`claude`, `claude-opus`) —
+    /// the owner's own configuration at the time of the ask.
+    fn harness_named(name: &str, harness: HarnessKind, model: &str) -> Config {
+        let mut config = parse(EXAMPLE, false).unwrap();
+        let mut lane = config.lanes.remove("plan").unwrap();
+        lane.harness = harness;
+        lane.model = Some(model.to_string());
+        config.lanes.insert(name.to_string(), lane);
+        for chain in [
+            &mut config.roles.planner,
+            &mut config.roles.reviewer,
+            &mut config.roles.worker,
+            &mut config.roles.lead,
+        ] {
+            for slot in chain.iter_mut() {
+                if slot == "plan" {
+                    *slot = name.to_string();
+                }
+            }
+        }
+        config
+    }
+
+    #[test]
+    fn a_lane_named_after_its_harness_follows_a_model_switch_to_another_harness() {
+        // The owner's case: `claude-opus` running claude-opus-5-5 moved to
+        // codex/openai gpt-6.3-astra.
+        let old = harness_named("claude-opus", HarnessKind::Claude, "claude-opus-5-5");
+        let mut new = old.clone();
+        let lane = new.lanes.get_mut("claude-opus").unwrap();
+        lane.harness = HarnessKind::Codex;
+        lane.model = Some("gpt-6.3-astra".into());
+
+        assert_eq!(
+            follow_model_rename(&old, &mut new),
+            vec![("claude-opus".to_string(), "codex-gpt".to_string())]
+        );
+        assert!(new.lanes.contains_key("codex-gpt"));
+        assert!(!new.lanes.contains_key("claude-opus"));
+        assert!(new.roles.planner.iter().any(|name| name == "codex-gpt"));
+    }
+
+    #[test]
+    fn a_bare_harness_name_follows_its_model_too_and_other_names_stay() {
+        let old = harness_named("claude", HarnessKind::Claude, "opus");
+        let mut new = old.clone();
+        new.lanes.get_mut("claude").unwrap().model = Some("sonnet".into());
+        assert_eq!(
+            follow_model_rename(&old, &mut new),
+            vec![("claude".to_string(), "claude-sonnet".to_string())]
+        );
+
+        // A lane the owner named after the model it runs (`deepseek` on
+        // opencode) keeps its name when its model changes.
+        let old = parse(EXAMPLE, false).unwrap();
+        let mut new = old.clone();
+        let lane = new.lanes.get_mut("deepseek").unwrap();
+        lane.model = Some("opencode-go/kimi-k3.1-pro".into());
+        assert!(follow_model_rename(&old, &mut new).is_empty());
+        assert!(new.lanes.contains_key("deepseek"));
+    }
+
+    #[test]
+    fn a_model_id_names_its_own_family_for_every_harness() {
+        let slug = |harness: HarnessKind, model: &str| {
+            let mut config = parse(EXAMPLE, false).unwrap();
+            let lane = config.lanes.get_mut("plan").unwrap();
+            lane.harness = harness;
+            lane.model = Some(model.to_string());
+            lane_slug(&config.lanes["plan"])
+        };
+        assert_eq!(slug(HarnessKind::Claude, "claude-opus-5-5"), "claude-opus");
+        assert_eq!(slug(HarnessKind::Claude, "opus"), "claude-opus");
+        assert_eq!(
+            slug(HarnessKind::Claude, "claude-sonnet-5-5"),
+            "claude-sonnet"
+        );
+        assert_eq!(slug(HarnessKind::Codex, "gpt-6.3-astra"), "codex-gpt");
+        assert_eq!(
+            slug(HarnessKind::OpenCode, "opencode-go/deepseek-v4.1-flash"),
+            "opencode-deepseek"
+        );
+        assert_eq!(
+            slug(HarnessKind::Agy, "gemini-4-hydrogen-medium"),
+            "agy-gemini"
+        );
+        assert_eq!(slug(HarnessKind::Claude, ""), "");
     }
 
     #[test]

@@ -5,6 +5,87 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The input frame says whose turn it is: amber while an agent works,
+  magenta for a plan waiting on `/go`, the accent when the input belongs to
+  the owner (`render_input`); test
+  `the_input_frame_turns_amber_while_working_and_magenta_for_a_waiting_plan`
+  in `chat/render.rs`.
+
+- The modal overlays match the new chat look (owner's ask, 2026-12-15:
+  the picker and the lead's question as cool cards, model lists that
+  never overflow): `render_picker_view` now draws an accent rounded
+  frame with an accent bold title, the selected row reversed and bold,
+  the `✎` typing row muted italic, and the footer muted. Claude's live
+  list is 17 rows and agy's is 8, so a list longer than the popup
+  scrolls: `list_window(total, selected, room)` keeps the selected row
+  in view and gives the cut sides an `↑ N more` / `↓ N more` row each
+  (a side with nothing hidden hands its row to one more item; both
+  sides cut gives 8 items in a 10-row list). The slash popup's frame
+  and title take the accent too and its selected row is bold. Tests in
+  `chat/render.rs`: `list_window` at the top, middle and bottom of a
+  long list, and a 30-row modal at 100x24 drawing the `↑ N more` hint,
+  keeping row 25 on screen, hiding row 00, and styling its title.
+
+- A cooler chat screen (owner's ask, 2026-12-15: "terminalin eğlenceli ve
+  cool olması lazım ... kullanıcı akışı hissetmeli", with Claude Code's and
+  the reference CLIs' looks in mind): the owner's own lines now read as a
+  shell-style prompt (`❯ the message`, bold accent chevron, wrapped rows
+  under two spaces) while agent lines keep their role-coloured `┃` gutter;
+  edit and command tool icons are amber and reads stay muted; the active tab
+  is a solid accent pill (black on cyan, bold) and `+ New` is accent bold;
+  the status bar's `○ ready` is green; the Tasks/Lanes titles are accent
+  bold; the input box has an accent rounded frame carrying a mode/model chip
+  in its top border (` lead · claude · opus · medium ` from
+  `Chat.context_chip`, set by `refresh_config` with `context_chip(config)`),
+  a bold `›` prompt and a ghost hint while empty (`Message onerig…  ·  /
+  commands  ·  @lane task  ·  Ctrl+V pastes an image`); the footer hints
+  colour keys in the accent and part the groups with `  ·  `.
+  Tests updated and added: `chat/style.rs` (owner prompt vs
+  agent bar, amber edit/command icon), `chat/state.rs` (the chip for lead,
+  pipeline and a provider-prefixed model), `chat/render.rs` (the pill's
+  black-on-accent cells, the chip and ghost hint, the accent+bold prompt,
+  the footer key colours, the owner prompt's accent chevron, the margin
+  column from `❯`).
+
+- The model picker says which model an alias picks (owner's ask, 2026-12-15:
+  "model seçerken de mesela opus seçtim ama opus ne yani 5.5 mi başka bir şey
+  mi onu da görmek lazım"): Claude Code caches the model catalog it fetches at
+  `~/.claude/cache/model-catalog/*-cc.json` (org and token files, newest
+  wins) with each model's id/name and the `provider_alias_targets` table that
+  resolves `opus` to `claude-opus-5-5`. onerig now reads that cache as
+  Claude's live list (`chat/models.rs` `fetch_claude_models`, added to
+  `FETCHED_PROVIDERS`, `Claude => Some((HarnessKind::Claude, ...))` in
+  `model_fetcher`; nothing leaves the machine): the model step shows
+  `opus  (Opus 5.5 · claude-opus-5-5)`, `sonnet  (Sonnet 5.5 ·
+  claude-sonnet-5-5)` and so on, then each concrete id with its display
+  name, and the effort step's title repeats the resolved name
+  (`planner lane · opus (Opus 5.5 · claude-opus-5-5): effort`). A machine
+  with no cache keeps the catalog's bare alias list. Tests in
+  `chat/models.rs` (`claude_rows` ordering and labels, a catalog without an
+  alias table, the newest `-cc.json` winning, other cache files ignored) and
+  `chat/picker.rs` (the model rows and the effort title). The real cache on
+  this machine read 4 aliases and 13 model ids, `opus` -> `Opus 5.5 ·
+  claude-opus-5-5`.
+
+- A lane named after its harness follows the harness it now runs (owner's ask,
+  2026-12-15: "bir provider model seçtiğimizde lane adı da otomatik update
+  olsun uyumlu olması için ... claude'dan codex'e geçtim ama hala claude-opus
+  diyor"): `follow_model_rename` renamed only a lane whose name equalled
+  `lane_slug(before)`, and `lane_slug` took the model id's first token, which
+  for `claude-opus-5-5` was `claude` (`claude-claude`) and for
+  `opencode-go/deepseek-v4.1-flash` was `opencode` (`opencode-opencode`), so
+  the owner's `claude`, `claude-opus` and `claude-3` lanes never moved. Now
+  `lane_slug` drops the provider prefix and skips a first token that is the
+  harness's own name (`claude-opus-5-5` names `claude-opus`,
+  `opencode-go/deepseek-...` names `opencode-deepseek`), any lane named
+  `<harness>` or `<harness>-...` follows its new harness and model
+  (`auto_named`), and a wanted name another lane already holds takes `-2`,
+  `-3` ... (`free_lane_name`) instead of being skipped. Names the owner chose
+  for their own sake (`plan`, `work1`, `deepseek` on opencode) still never
+  move. Tests in `config.rs`: the owner's claude-opus to codex case, a bare
+  harness name following a model switch, a desired name already in use taking
+  a suffix, and `lane_slug` across harnesses.
+
 - A live pty run of the paste path caught `Screen::on_key`'s bool being the
   quit flag, not `changed`: `on_event` returns `(true, on_key(..)?)` for a
   key, so `paste_clipboard` answering `Ok(true)` quit the screen on the

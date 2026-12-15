@@ -28,6 +28,9 @@ const MAX_INPUT_ROWS: usize = 8;
 /// under it. Both are two columns, so every row has the same text width.
 const INPUT_PROMPT: &str = "› ";
 const INPUT_INDENT: &str = "  ";
+/// The ghost hint in an empty input box: what can be typed or done there.
+const INPUT_PLACEHOLDER: &str =
+    "Message onerig…  ·  / commands  ·  @lane task  ·  Ctrl+V pastes an image";
 /// The frame's own rows above and below the text.
 const INPUT_BORDER_ROWS: u16 = 2;
 
@@ -154,13 +157,16 @@ fn label_parts(labels: &[TabLabel], active: usize, title_width: usize) -> Vec<Ba
 
 fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool) -> BarPart {
     let title = fit(&label.title, title_width);
+    // The active tab is a solid pill: black on the accent, so the eye
+    // finds where it is in one glance.
+    let pill = Style::new()
+        .fg(Color::Black)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD);
     let mut spans = if active {
         vec![
-            Span::styled(
-                format!("{} ", index + 1),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{} ", index + 1), pill),
+            Span::styled(title, pill),
         ]
     } else {
         vec![Span::styled(
@@ -243,8 +249,11 @@ fn assemble(mut parts: Vec<BarPart>, room: usize) -> TabBar {
     }
     targets.push((to_u16(column + 3)..to_u16(column + 8), TabTarget::New));
     spans.push(Span::raw("   "));
-    spans.push(Span::styled("+", Style::new().fg(ACCENT)));
-    spans.push(Span::styled(" New", Style::new().fg(MUTED)));
+    spans.push(Span::styled(
+        "+",
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(" New", Style::new().fg(ACCENT)));
     TabBar {
         line: Line::from(spans),
         targets,
@@ -357,7 +366,7 @@ fn status_spans(view: &View) -> Vec<Span<'static>> {
         (None, false) if chat.waiting_plan.is_some() => {
             ("◇ plan waiting · /go".to_string(), Color::Magenta)
         }
-        (None, false) => ("○ ready".to_string(), MUTED),
+        (None, false) => ("○ ready".to_string(), Color::Green),
     };
     let mut spans = vec![Span::styled(text, Style::new().fg(color))];
     if let Some(elapsed) = chat.busy_for() {
@@ -573,12 +582,12 @@ fn render_panel(chat: &Chat, frame: &mut Frame, area: Rect) {
         " Lanes "
     };
     let lanes = Paragraph::new(panel_lane_lines(chat, lanes_area))
-        .block(style::frame().title(Line::from(lanes_title).bold()));
+        .block(style::frame().title(Line::from(lanes_title).fg(ACCENT).bold()));
     frame.render_widget(lanes, lanes_area);
 }
 
 fn tasks_block(chat: &Chat) -> Block<'static> {
-    let block = style::frame().title(Line::from(" Tasks ").bold());
+    let block = style::frame().title(Line::from(" Tasks ").fg(ACCENT).bold());
     if let Some(run) = &chat.active_run {
         let done = run
             .tasks
@@ -832,26 +841,46 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     let (cursor_row, column) = input_caret(&chat.input, chat.cursor, width);
     let (start, shown) = input_window(rows.len(), area.height, cursor_row);
     let selection = chat.selection();
+    let empty = chat.input.is_empty() && chat.picker.is_none() && !modal;
     let lines: Vec<Line<'static>> = rows[start..start + shown]
         .iter()
         .enumerate()
         .map(|(index, text)| {
             let row = start + index;
             let lead = if row == 0 {
-                Span::styled(INPUT_PROMPT, Style::new().fg(ACCENT))
+                Span::styled(
+                    INPUT_PROMPT,
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::raw(INPUT_INDENT)
             };
             let mut spans = vec![lead];
-            spans.extend(selected_spans(
-                text,
-                starts.get(row).copied().unwrap_or(0),
-                selection,
-            ));
+            if row == 0 && empty {
+                spans.push(Span::styled(INPUT_PLACEHOLDER, Style::new().fg(MUTED)));
+            } else {
+                spans.extend(selected_spans(
+                    text,
+                    starts.get(row).copied().unwrap_or(0),
+                    selection,
+                ));
+            }
             Line::from(spans)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(style::frame()), area);
+    // The frame says whose turn it is: amber while an agent works, magenta
+    // for a plan waiting on `/go`, the accent when the input is the owner's.
+    let frame_color = if chat.is_busy() {
+        Color::Yellow
+    } else if chat.waiting_plan.is_some() {
+        Color::Magenta
+    } else {
+        ACCENT
+    };
+    let block = style::frame()
+        .border_style(Style::new().fg(frame_color))
+        .title(Line::from(chat.context_chip.clone()).style(Style::new().fg(MUTED)));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
     if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
         let prompt = to_u16(INPUT_INDENT.len());
         let column = to_u16(column);
@@ -936,8 +965,12 @@ fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
 fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (i, (key, description)) in hints.iter().enumerate() {
-        let gap = if i == 0 { " " } else { "   " };
-        spans.push(Span::raw(format!("{gap}{key}")));
+        if i == 0 {
+            spans.push(Span::raw(" "));
+        } else {
+            spans.push(Span::styled("  ·  ", Style::new().fg(MUTED)));
+        }
+        spans.push(Span::styled((*key).to_string(), Style::new().fg(ACCENT)));
         spans.push(Span::styled(
             format!(" {description}"),
             Style::new().fg(MUTED),
@@ -993,6 +1026,50 @@ fn question_view(chat: &Chat) -> Option<PickerView> {
     })
 }
 
+/// The slice of a list a popup of `room` rows shows: the selected row
+/// stays in view, and rows out of view are counted on `↑ N more` /
+/// `↓ N more` lines that take one row each from the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListWindow {
+    start: usize,
+    end: usize,
+    above: usize,
+    below: usize,
+}
+
+fn list_window(total: usize, selected: usize, room: usize) -> ListWindow {
+    let room = room.max(1);
+    if total <= room {
+        return ListWindow {
+            start: 0,
+            end: total,
+            above: 0,
+            below: 0,
+        };
+    }
+    let selected = selected.min(total - 1);
+    // Two rows are kept for the `more` lines of a list cut on both
+    // sides; a side with nothing hidden hands its row to one more item.
+    let items = room.saturating_sub(2).max(1);
+    let start = selected.saturating_sub(items / 2).min(total - items);
+    let mut window = ListWindow {
+        start,
+        end: start + items,
+        above: start,
+        below: total - (start + items),
+    };
+    if room >= 3 {
+        if window.above == 0 && window.below > 0 {
+            window.end += 1;
+            window.below = total - window.end;
+        } else if window.below == 0 && window.above > 0 {
+            window.start -= 1;
+            window.above = window.start;
+        }
+    }
+    window
+}
+
 fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     if area.width < 12 || area.height < 5 {
         return;
@@ -1011,24 +1088,48 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     };
     frame.render_widget(Clear, popup);
 
-    let mut lines: Vec<Line<'_>> = view
+    let total = view.lines.len();
+    let selected = view
         .lines
         .iter()
-        .map(|item| {
-            let prefix = if item.selected { " ▸ " } else { "   " };
-            let style = if item.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            Line::styled(format!("{prefix}{}", item.text), style)
-        })
-        .collect();
+        .position(|line| line.selected)
+        .unwrap_or(0);
+    let room = usize::from(height.saturating_sub(4)).max(1);
+    let window = list_window(total, selected, room);
+    let more = |count: usize, arrow: &str| {
+        Line::styled(format!("   {arrow} {count} more"), Style::new().fg(MUTED))
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if window.above > 0 {
+        lines.push(more(window.above, "↑"));
+    }
+    for item in &view.lines[window.start..window.end] {
+        let prefix = if item.selected { " ▸ " } else { "   " };
+        let style = if item.selected {
+            Style::default()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD)
+        } else if item.text.starts_with('✎') {
+            Style::new().fg(MUTED).add_modifier(Modifier::ITALIC)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("{prefix}{}", item.text), style));
+    }
+    if window.below > 0 {
+        lines.push(more(window.below, "↓"));
+    }
     lines.push(Line::from(""));
-    lines.push(Line::from(format!(" {}", view.footer)));
+    lines.push(Line::styled(
+        format!(" {}", view.footer),
+        Style::new().fg(MUTED),
+    ));
 
+    let block = style::frame()
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(view.title.clone()).fg(ACCENT).bold());
     let widget = Paragraph::new(lines)
-        .block(style::frame().title(view.title.clone()))
+        .block(block)
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
 }
@@ -1058,7 +1159,11 @@ fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
     };
     frame.render_widget(Clear, popup);
     let lines = slash_popup_lines(&matches[offset..end], selected - offset);
-    let block = style::frame().title(" Commands (Tab fill · Enter run) ");
+    let block = style::frame().border_style(Style::new().fg(ACCENT)).title(
+        Line::from(" Commands (Tab fill · Enter run) ")
+            .fg(ACCENT)
+            .bold(),
+    );
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
@@ -1069,7 +1174,9 @@ fn slash_popup_lines<'a>(matches: &[&'static SlashCommand], selected: usize) -> 
         .map(|(i, cmd)| {
             let prefix = if i == selected { " ▸ " } else { "   " };
             let style = if i == selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .add_modifier(Modifier::REVERSED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -1243,7 +1350,7 @@ mod tests {
         assert!(wide.contains("Lanes"));
         assert!(wide.contains("t1 Add subtract"));
         assert!(!narrow.contains("Lanes"));
-        assert!(narrow.contains("owner → planner: add sub"));
+        assert!(narrow.contains("❯ add sub"));
     }
 
     #[test]
@@ -1270,12 +1377,13 @@ mod tests {
             assert!(!screen.contains("○ ready"));
 
             let y = (0..buffer.area.height)
-                .find(|&y| row_text(&buffer, y).contains("owner → planner"))
+                .find(|&y| row_text(&buffer, y).contains("❯ add sub"))
                 .expect("the owner message is on screen");
             let x = (0..buffer.area.width)
-                .find(|&x| buffer[(x, y)].symbol() == "┃")
-                .expect("the message has a bar");
-            assert_eq!(buffer[(x, y)].fg, Color::Green);
+                .find(|&x| buffer[(x, y)].symbol() == "❯")
+                .expect("the message has its prompt");
+            assert_eq!(buffer[(x, y)].fg, ACCENT);
+            assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
 
             chat.main_busy = None;
             assert!(screen_text(&chat, width, 30).contains("○ ready"));
@@ -1550,7 +1658,14 @@ mod tests {
         let last = screen.lines().last().expect("a footer row");
 
         assert!(last.starts_with(" Enter send"));
-        assert!(screen.contains("send   /model providers"));
+        assert!(screen.contains("send  ·  /model providers"));
+        // Keys are the accent, descriptions muted, groups parted by dots.
+        let buffer = screen_buffer(&chat, 100, 30);
+        let last_y = buffer.area.height - 1;
+        let entry = column_of(&row_text(&buffer, last_y), "Enter");
+        assert_eq!(buffer[(entry, last_y)].fg, ACCENT);
+        let hint = column_of(&row_text(&buffer, last_y), "send");
+        assert_eq!(buffer[(hint, last_y)].fg, MUTED);
     }
 
     #[test]
@@ -1646,10 +1761,12 @@ mod tests {
         assert!(row.contains("│ 3 new session"), "row: {row}");
         assert!(!row.contains("v0."), "row: {row}");
         let number = column_of(&row, "2 fix login");
-        assert_eq!(buffer[(number, 0)].fg, ACCENT);
+        assert_eq!(buffer[(number, 0)].fg, Color::Black);
+        assert_eq!(buffer[(number, 0)].bg, ACCENT, "the active tab is a pill");
         assert!(buffer[(number, 0)].modifier.contains(Modifier::BOLD));
         let title = column_of(&row, "fix login");
         assert!(buffer[(title, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(title, 0)].bg, ACCENT);
         let inactive = column_of(&row, "1 add retries");
         assert_eq!(buffer[(inactive, 0)].fg, MUTED);
         let spinner = column_of(&row, "⠋");
@@ -1988,7 +2105,8 @@ mod tests {
         let buffer = bar_buffer(&labels, 1, 30);
         let cell = &buffer[(4, 0)];
 
-        assert_eq!(cell.fg, ACCENT);
+        assert_eq!(cell.fg, Color::Black);
+        assert_eq!(cell.bg, ACCENT);
         assert!(cell.modifier.contains(Modifier::BOLD));
     }
 
@@ -2111,7 +2229,7 @@ mod tests {
         });
 
         let buffer = screen_buffer(&chat, 100, 30);
-        let (bar, _) = position_of(&buffer, "┃");
+        let (bar, _) = position_of(&buffer, "❯");
 
         assert_eq!(bar, 1);
     }
@@ -2707,6 +2825,134 @@ mod tests {
             })
             .unwrap();
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn the_input_frame_turns_amber_while_working_and_magenta_for_a_waiting_plan() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let border = |chat: &Chat| {
+            let buffer = screen_buffer(chat, 100, 30);
+            let row = (0..buffer.area.height)
+                .find(|&y| row_text(&buffer, y).contains(" lead · claude · opus · medium "))
+                .expect("the input frame's top border is on screen");
+            let dash = column_of(&row_text(&buffer, row), "─");
+            buffer[(dash, row)].fg
+        };
+        assert_eq!(border(&chat), ACCENT, "the owner's turn is the accent");
+
+        chat.main_busy = Some("lead".into());
+        assert_eq!(border(&chat), Color::Yellow, "working is amber");
+
+        chat.main_busy = None;
+        chat.waiting_plan = Some(Proposal {
+            goal: "g".into(),
+            plan: Plan { tasks: vec![] },
+        });
+        assert_eq!(border(&chat), Color::Magenta, "a waiting plan is magenta");
+    }
+
+    #[test]
+    fn an_empty_input_box_carries_the_mode_chip_and_a_ghost_hint() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+
+        let text = screen_text(&chat, 100, 30);
+
+        assert!(
+            text.contains(" lead · claude · opus · medium "),
+            "the chip on the input frame: {text}"
+        );
+        assert!(text.contains("Message onerig…"), "{text}");
+        assert!(text.contains("Ctrl+V pastes an image"), "{text}");
+        // The frame around the input is the accent, the prompt is bold.
+        let buffer = screen_buffer(&chat, 100, 30);
+        let row = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("Message onerig…"))
+            .expect("the input row is on screen");
+        let prompt_x = column_of(&row_text(&buffer, row), "›");
+        let cell = &buffer[(prompt_x, row)];
+        assert_eq!(cell.fg, ACCENT);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+
+        // Typing replaces the ghost hint with the text itself.
+        let mut typed = Chat::new(&cfg);
+        typed.input = "hi".into();
+        typed.cursor = 2;
+        let text = screen_text(&typed, 100, 30);
+        assert!(!text.contains("Message onerig…"), "{text}");
+        assert!(text.contains("› hi"), "{text}");
+    }
+
+    #[test]
+    fn a_long_modal_list_keeps_the_selection_in_view_and_counts_the_rest() {
+        let full = list_window(5, 2, 10);
+        assert_eq!(
+            full,
+            ListWindow {
+                start: 0,
+                end: 5,
+                above: 0,
+                below: 0
+            }
+        );
+
+        // A list cut at both sides gives a row to each `more` line.
+        let middle = list_window(30, 15, 10);
+        assert_eq!(middle.end - middle.start, 8);
+        assert!(middle.above > 0 && middle.below > 0);
+        assert!(middle.start <= 15 && 15 < middle.end);
+        assert_eq!(
+            middle.above + (middle.end - middle.start) + middle.below,
+            30
+        );
+
+        // At the top only `below` is shown, which buys one more row.
+        let top = list_window(30, 0, 10);
+        assert_eq!((top.start, top.above), (0, 0));
+        assert_eq!(top.end - top.start, 9);
+        assert_eq!(top.below, 21);
+
+        // The last row stays visible.
+        let bottom = list_window(30, 29, 10);
+        assert_eq!((bottom.end, bottom.below), (30, 0));
+        assert!(bottom.start <= 29);
+        assert_eq!(bottom.start, 21);
+        assert_eq!(bottom.above, 21);
+    }
+
+    #[test]
+    fn a_long_modal_list_draws_more_hints_and_keeps_the_selected_row_on_screen() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let lines: Vec<PickerLine> = (0..30)
+            .map(|i| PickerLine {
+                text: format!("row {i:02}"),
+                selected: i == 25,
+            })
+            .collect();
+        let view = View {
+            chat: &chat,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
+            modal: Some(PickerView {
+                title: " Long ".into(),
+                lines,
+                footer: "Enter pick".into(),
+            }),
+            remote: None,
+        };
+
+        let screen = screen_text_of(&view, 100, 24);
+
+        assert!(screen.contains("row 25"), "{screen}");
+        assert!(screen.contains("↑ "), "{screen}");
+        assert!(screen.contains(" more"), "{screen}");
+        assert!(!screen.contains("row 00"), "{screen}");
+        // The modal's frame is the accent and its title the accent bold.
+        let buffer = screen_buffer_of(&view, 100, 24);
+        let (x, y) = position_of(&buffer, "Long");
+        assert_eq!(buffer[(x, y)].fg, ACCENT);
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]

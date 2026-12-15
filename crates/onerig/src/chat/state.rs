@@ -381,6 +381,9 @@ pub struct Chat {
     pub active_run: Option<RunPanel>,
     pub lanes: Vec<PanelLane>,
     pub role_summary: [String; 3],
+    /// The label the input box carries in its frame: the mode and where
+    /// the next message goes (` lead · claude · opus (xhigh) `).
+    pub context_chip: String,
     pub picker: Option<ModelPicker>,
     pub models: ModelLists,
     /// Each codex model's reasoning levels, from the live list.
@@ -432,6 +435,7 @@ impl Chat {
             active_run: None,
             lanes: Vec::new(),
             role_summary: [String::new(), String::new(), String::new()],
+            context_chip: String::new(),
             picker: None,
             models: ModelLists::new(),
             efforts: ModelEfforts::new(),
@@ -562,6 +566,7 @@ impl Chat {
             ),
             format!("work: {}", role_chain_summary(config, &config.roles.worker)),
         ];
+        self.context_chip = context_chip(config);
         if let Some(picker) = &mut self.picker {
             picker.sync_config(config.clone());
         }
@@ -1793,6 +1798,27 @@ impl Chat {
             self.selection_anchor = None;
         }
     }
+}
+
+/// The label the input box carries in its frame: the mode and where the
+/// next message goes, e.g. ` lead · claude · opus (xhigh) `. The model
+/// drops its provider prefix (`opencode-go/deepseek-v4.1-flash` reads
+/// `deepseek-v4.1-flash`).
+fn context_chip(config: &Config) -> String {
+    let (mode, chain) = match config.run.mode {
+        WorkMode::Lead => ("lead", &config.roles.lead),
+        WorkMode::Pipeline => ("pipeline", &config.roles.planner),
+    };
+    let Some(lane) = chain.first().and_then(|name| config.lanes.get(name)) else {
+        return format!(" {mode} ");
+    };
+    let model = lane.model.as_deref().unwrap_or("default");
+    let short = model.rsplit('/').next().unwrap_or(model);
+    let effort = lane
+        .effort
+        .map(|effort| format!(" · {}", effort.as_str()))
+        .unwrap_or_default();
+    format!(" {mode} · {} · {short}{effort} ", lane.harness.name())
 }
 
 fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
@@ -3586,6 +3612,25 @@ mod tests {
             press_action(&mut other, &cfg, KeyCode::Enter, KeyModifiers::NONE),
             CommandAction::None
         );
+    }
+
+    #[test]
+    fn the_context_chip_names_the_mode_and_the_lane_that_takes_the_message() {
+        let cfg = cfg();
+        let chat = Chat::new(&cfg);
+        assert_eq!(chat.context_chip, " lead · claude · opus · medium ");
+
+        let mut pipeline = cfg.clone();
+        pipeline.run.mode = WorkMode::Pipeline;
+        let chat = Chat::new(&pipeline);
+        assert_eq!(chat.context_chip, " pipeline · claude · opus · medium ");
+
+        let mut opencode = cfg.clone();
+        opencode.lanes.get_mut("plan").unwrap().model =
+            Some("opencode-go/deepseek-v4.1-flash".into());
+        opencode.lanes.get_mut("plan").unwrap().effort = None;
+        let chat = Chat::new(&opencode);
+        assert_eq!(chat.context_chip, " lead · claude · deepseek-v4.1-flash ");
     }
 
     #[test]

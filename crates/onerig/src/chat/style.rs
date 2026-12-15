@@ -73,6 +73,20 @@ fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) ->
     }
     if let Some((from, to, rest)) = message_parts(line) {
         *bar = who_color(&from, lanes);
+        if from == "owner" {
+            // The owner's own words read as a prompt, the way a shell
+            // prompt does: `❯ the message`, wrapped under two spaces.
+            let body = rest.trim_start_matches([':', ' ']);
+            return StyledLine {
+                first: vec![Span::styled(
+                    "❯ ",
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )],
+                next: vec![Span::raw("  ")],
+                content: vec![(body.to_string(), Style::default())],
+                blank_before: index > 0,
+            };
+        }
         return message_line(&from, &to, &rest, lanes, index == 0);
     }
     StyledLine {
@@ -104,10 +118,19 @@ fn message_line(from: &str, to: &str, rest: &str, lanes: &[PanelLane], first: bo
 
 fn tool_line(text: &str, color: Color) -> StyledLine {
     let bar = Span::styled(BAR, Style::new().fg(color));
+    // Edits and commands are the acts; reads stay quiet.
+    let icon_color = if matches!(tool_icon(text), "✎" | "$") {
+        Color::Yellow
+    } else {
+        MUTED
+    };
     StyledLine {
         first: vec![
             bar.clone(),
-            Span::styled(format!(" {} ", tool_icon(text)), Style::new().fg(MUTED)),
+            Span::styled(
+                format!(" {} ", tool_icon(text)),
+                Style::new().fg(icon_color),
+            ),
         ],
         next: vec![bar, Span::raw("   ")],
         content: vec![(text.to_string(), Style::new().fg(MUTED))],
@@ -445,19 +468,37 @@ mod tests {
     }
 
     #[test]
-    fn a_message_line_gets_a_bar_and_name_in_the_speakers_colour() {
-        let rows = rows(&["owner → planner: add sub"], 60);
+    fn the_owners_message_reads_as_a_prompt_and_an_agent_line_keeps_its_bar() {
+        let owners = rows(&["owner → planner: add sub"], 60);
+        let agents = rows(&["planner → owner: Two tasks"], 60);
 
-        assert_eq!(rows.len(), 1);
-        assert_eq!(text(&rows[0]), "┃ owner → planner: add sub");
-        assert_eq!(rows[0].spans[0].style.fg, Some(Color::Green));
-        assert_eq!(rows[0].spans[1].content, "owner");
-        assert_eq!(rows[0].spans[1].style.fg, Some(Color::Green));
-        assert!(rows[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(rows[0].spans[2].content, " → ");
-        assert_eq!(rows[0].spans[2].style.fg, Some(MUTED));
-        assert_eq!(rows[0].spans[3].content, "planner");
-        assert_eq!(rows[0].spans[3].style.fg, Some(Color::Magenta));
+        assert_eq!(text(&agents[0]), "┃ planner → owner: Two tasks");
+        assert_eq!(agents[0].spans[0].style.fg, Some(Color::Magenta));
+        assert_eq!(agents[0].spans[1].content, "planner");
+        assert_eq!(agents[0].spans[1].style.fg, Some(Color::Magenta));
+        assert!(
+            agents[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(agents[0].spans[2].content, " → ");
+        assert_eq!(agents[0].spans[2].style.fg, Some(MUTED));
+        assert_eq!(agents[0].spans[3].content, "owner");
+        assert_eq!(agents[0].spans[3].style.fg, Some(Color::Green));
+
+        // The owner's line is a prompt: a bold accent chevron and the
+        // words themselves, with no role arrow.
+        assert_eq!(text(&owners[0]), "❯ add sub");
+        assert_eq!(owners[0].spans[0].content, "❯ ");
+        assert_eq!(owners[0].spans[0].style.fg, Some(ACCENT));
+        assert!(
+            owners[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(owners[0].spans[1].content, "add sub");
     }
 
     #[test]
@@ -476,7 +517,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "┃ owner → planner: hi",
+                "❯ hi",
                 "",
                 "┃ planner → owner: Two tasks",
                 "┃ proposed plan: X",
@@ -485,6 +526,20 @@ mod tests {
         );
         assert_eq!(rows[3].spans[0].style.fg, Some(Color::Magenta));
         assert_eq!(rows[4].spans[0].style.fg, Some(Color::Magenta));
+    }
+
+    #[test]
+    fn edits_and_commands_show_an_amber_icon_and_reads_stay_quiet() {
+        let rows = rows(
+            &[
+                "  deepseek  edit_file src/http.rs",
+                "  deepseek  read src/a.rs",
+            ],
+            60,
+        );
+
+        assert_eq!(rows[0].spans[1].style.fg, Some(Color::Yellow));
+        assert_eq!(rows[1].spans[1].style.fg, Some(MUTED));
     }
 
     #[test]
@@ -563,17 +618,11 @@ mod tests {
     fn long_lines_wrap_at_spaces_keeping_bar_and_indent() {
         let at_spaces = rows(&["owner → planner: alpha beta gamma delta"], 20);
         let texts: Vec<String> = at_spaces.iter().map(text).collect();
-        assert_eq!(
-            texts,
-            ["┃ owner → planner:", "┃ alpha beta gamma", "┃ delta"]
-        );
+        assert_eq!(texts, ["❯ alpha beta gamma", "  delta"]);
 
         let long_word = rows(&["owner → planner: abcdefghijklmnopqrstuvwxyz"], 20);
         let texts: Vec<String> = long_word.iter().map(text).collect();
-        assert_eq!(
-            texts,
-            ["┃ owner → planner:", "┃ abcdefghijklmnopqr", "┃ stuvwxyz",]
-        );
+        assert_eq!(texts, ["❯ abcdefghijklmnopqr", "  stuvwxyz",]);
 
         let cont = rows(&["owner → planner: x", "    t1: one two three four"], 16);
         let tail: Vec<String> = cont.iter().map(text).rev().take(2).rev().collect();

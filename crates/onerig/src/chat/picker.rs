@@ -1330,9 +1330,27 @@ impl ModelPicker {
             },
         });
         PickerView {
-            title: format!(" {} · {model}: effort ", target_label(target)),
+            title: format!(
+                " {} · {}: effort ",
+                target_label(target),
+                self.model_detail(provider, model)
+            ),
             lines: to_picker_lines(rows, selected),
             footer: effort_footer(provider, ultracode),
+        }
+    }
+
+    /// The model as the picker's own list labels it when that says more than
+    /// the id: `opus` becomes `opus (Opus 5.5 · claude-opus-5-5)` once
+    /// Claude Code's catalog has been read.
+    fn model_detail(&self, provider: ProviderId, model: &str) -> String {
+        match self.models.get(&list_key(provider)).and_then(|list| {
+            list.iter()
+                .find(|(id, _)| id == model)
+                .map(|(_, label)| label.as_str())
+        }) {
+            Some(label) if label != model => format!("{model} ({label})"),
+            _ => model.to_string(),
         }
     }
 
@@ -1905,6 +1923,41 @@ mod tests {
             panic!("expected Apply on y");
         };
         assert!(updated.lanes[&updated.roles.reviewer[0]].accept_vendor_terms_risk);
+    }
+
+    #[test]
+    fn the_effort_step_names_the_model_a_claude_alias_picks() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut picker = ModelPicker::new(cfg, Vec::new());
+        picker.set_models(
+            ProviderId::Claude,
+            Fetched {
+                models: vec![
+                    ("opus".into(), "Opus 5.5 · claude-opus-5-5".into()),
+                    ("sonnet".into(), "Sonnet 5.5 · claude-sonnet-5-5".into()),
+                ],
+                efforts: ModelEfforts::new(),
+            },
+        );
+
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Enter));
+        let rows: Vec<String> = picker.view().lines.iter().map(|l| l.text.clone()).collect();
+        assert!(
+            rows.iter()
+                .any(|row| row == "opus  (Opus 5.5 · claude-opus-5-5)"),
+            "{rows:?}"
+        );
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(
+            picker
+                .view()
+                .title
+                .contains("opus (Opus 5.5 · claude-opus-5-5)"),
+            "{}",
+            picker.view().title
+        );
     }
 
     #[test]
