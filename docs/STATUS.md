@@ -5,6 +5,27 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A cooler chat screen (owner's ask, 2026-12-15: "terminalin eğlenceli ve
+  cool olması lazım ... kullanıcı akışı hissetmeli", with Claude Code's and
+  the reference CLIs' looks in mind): the owner's own lines now read as a
+  shell-style prompt (`❯ the message`, bold accent chevron, wrapped rows
+  under two spaces) while agent lines keep their role-coloured `┃` gutter;
+  edit and command tool icons are amber and reads stay muted; the active tab
+  is a solid accent pill (black on cyan, bold) and `+ New` is accent bold;
+  the status bar's `○ ready` is green; the Tasks/Lanes titles are accent
+  bold; the input box has an accent rounded frame carrying a mode/model chip
+  in its top border (` lead · claude · opus · medium ` from
+  `Chat.context_chip`, set by `refresh_config` with `context_chip(config)`),
+  a bold `›` prompt and a ghost hint while empty (`Message onerig…  ·  /
+  commands  ·  @lane task  ·  Ctrl+V pastes an image`); the footer hints
+  colour keys in the accent and part the groups with `  ·  `.
+  Tests updated and added: `chat/style.rs` (owner prompt vs
+  agent bar, amber edit/command icon), `chat/state.rs` (the chip for lead,
+  pipeline and a provider-prefixed model), `chat/render.rs` (the pill's
+  black-on-accent cells, the chip and ghost hint, the accent+bold prompt,
+  the footer key colours, the owner prompt's accent chevron, the margin
+  column from `❯`).
+
 - The model picker says which model an alias picks (owner's ask, 2026-12-15:
   "model seçerken de mesela opus seçtim ama opus ne yani 5.5 mi başka bir şey
   mi onu da görmek lazım"): Claude Code caches the model catalog it fetches at
