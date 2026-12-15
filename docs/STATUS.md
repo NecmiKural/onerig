@@ -5,6 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The modal overlays match the new chat look (owner's ask, 2026-12-15:
+  the picker and the lead's question as cool cards, model lists that
+  never overflow): `render_picker_view` now draws an accent rounded
+  frame with an accent bold title, the selected row reversed and bold,
+  the `✎` typing row muted italic, and the footer muted. Claude's live
+  list is 17 rows and agy's is 8, so a list longer than the popup
+  scrolls: `list_window(total, selected, room)` keeps the selected row
+  in view and gives the cut sides an `↑ N more` / `↓ N more` row each
+  (a side with nothing hidden hands its row to one more item; both
+  sides cut gives 8 items in a 10-row list). The slash popup's frame
+  and title take the accent too and its selected row is bold. Tests in
+  `chat/render.rs`: `list_window` at the top, middle and bottom of a
+  long list, and a 30-row modal at 100x24 drawing the `↑ N more` hint,
+  keeping row 25 on screen, hiding row 00, and styling its title.
+
 - A cooler chat screen (owner's ask, 2026-12-15: "terminalin eğlenceli ve
   cool olması lazım ... kullanıcı akışı hissetmeli", with Claude Code's and
   the reference CLIs' looks in mind): the owner's own lines now read as a

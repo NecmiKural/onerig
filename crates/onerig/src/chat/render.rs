@@ -1017,6 +1017,50 @@ fn question_view(chat: &Chat) -> Option<PickerView> {
     })
 }
 
+/// The slice of a list a popup of `room` rows shows: the selected row
+/// stays in view, and rows out of view are counted on `↑ N more` /
+/// `↓ N more` lines that take one row each from the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListWindow {
+    start: usize,
+    end: usize,
+    above: usize,
+    below: usize,
+}
+
+fn list_window(total: usize, selected: usize, room: usize) -> ListWindow {
+    let room = room.max(1);
+    if total <= room {
+        return ListWindow {
+            start: 0,
+            end: total,
+            above: 0,
+            below: 0,
+        };
+    }
+    let selected = selected.min(total - 1);
+    // Two rows are kept for the `more` lines of a list cut on both
+    // sides; a side with nothing hidden hands its row to one more item.
+    let items = room.saturating_sub(2).max(1);
+    let start = selected.saturating_sub(items / 2).min(total - items);
+    let mut window = ListWindow {
+        start,
+        end: start + items,
+        above: start,
+        below: total - (start + items),
+    };
+    if room >= 3 {
+        if window.above == 0 && window.below > 0 {
+            window.end += 1;
+            window.below = total - window.end;
+        } else if window.below == 0 && window.above > 0 {
+            window.start -= 1;
+            window.above = window.start;
+        }
+    }
+    window
+}
+
 fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     if area.width < 12 || area.height < 5 {
         return;
@@ -1035,24 +1079,48 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     };
     frame.render_widget(Clear, popup);
 
-    let mut lines: Vec<Line<'_>> = view
+    let total = view.lines.len();
+    let selected = view
         .lines
         .iter()
-        .map(|item| {
-            let prefix = if item.selected { " ▸ " } else { "   " };
-            let style = if item.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            Line::styled(format!("{prefix}{}", item.text), style)
-        })
-        .collect();
+        .position(|line| line.selected)
+        .unwrap_or(0);
+    let room = usize::from(height.saturating_sub(4)).max(1);
+    let window = list_window(total, selected, room);
+    let more = |count: usize, arrow: &str| {
+        Line::styled(format!("   {arrow} {count} more"), Style::new().fg(MUTED))
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if window.above > 0 {
+        lines.push(more(window.above, "↑"));
+    }
+    for item in &view.lines[window.start..window.end] {
+        let prefix = if item.selected { " ▸ " } else { "   " };
+        let style = if item.selected {
+            Style::default()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD)
+        } else if item.text.starts_with('✎') {
+            Style::new().fg(MUTED).add_modifier(Modifier::ITALIC)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("{prefix}{}", item.text), style));
+    }
+    if window.below > 0 {
+        lines.push(more(window.below, "↓"));
+    }
     lines.push(Line::from(""));
-    lines.push(Line::from(format!(" {}", view.footer)));
+    lines.push(Line::styled(
+        format!(" {}", view.footer),
+        Style::new().fg(MUTED),
+    ));
 
+    let block = style::frame()
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(view.title.clone()).fg(ACCENT).bold());
     let widget = Paragraph::new(lines)
-        .block(style::frame().title(view.title.clone()))
+        .block(block)
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
 }
@@ -1082,7 +1150,11 @@ fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
     };
     frame.render_widget(Clear, popup);
     let lines = slash_popup_lines(&matches[offset..end], selected - offset);
-    let block = style::frame().title(" Commands (Tab fill · Enter run) ");
+    let block = style::frame().border_style(Style::new().fg(ACCENT)).title(
+        Line::from(" Commands (Tab fill · Enter run) ")
+            .fg(ACCENT)
+            .bold(),
+    );
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
@@ -1093,7 +1165,9 @@ fn slash_popup_lines<'a>(matches: &[&'static SlashCommand], selected: usize) -> 
         .map(|(i, cmd)| {
             let prefix = if i == selected { " ▸ " } else { "   " };
             let style = if i == selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .add_modifier(Modifier::REVERSED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -2774,6 +2848,77 @@ mod tests {
         let text = screen_text(&typed, 100, 30);
         assert!(!text.contains("Message onerig…"), "{text}");
         assert!(text.contains("› hi"), "{text}");
+    }
+
+    #[test]
+    fn a_long_modal_list_keeps_the_selection_in_view_and_counts_the_rest() {
+        let full = list_window(5, 2, 10);
+        assert_eq!(
+            full,
+            ListWindow {
+                start: 0,
+                end: 5,
+                above: 0,
+                below: 0
+            }
+        );
+
+        // A list cut at both sides gives a row to each `more` line.
+        let middle = list_window(30, 15, 10);
+        assert_eq!(middle.end - middle.start, 8);
+        assert!(middle.above > 0 && middle.below > 0);
+        assert!(middle.start <= 15 && 15 < middle.end);
+        assert_eq!(
+            middle.above + (middle.end - middle.start) + middle.below,
+            30
+        );
+
+        // At the top only `below` is shown, which buys one more row.
+        let top = list_window(30, 0, 10);
+        assert_eq!((top.start, top.above), (0, 0));
+        assert_eq!(top.end - top.start, 9);
+        assert_eq!(top.below, 21);
+
+        // The last row stays visible.
+        let bottom = list_window(30, 29, 10);
+        assert_eq!((bottom.end, bottom.below), (30, 0));
+        assert!(bottom.start <= 29);
+        assert_eq!(bottom.start, 21);
+        assert_eq!(bottom.above, 21);
+    }
+
+    #[test]
+    fn a_long_modal_list_draws_more_hints_and_keeps_the_selected_row_on_screen() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let lines: Vec<PickerLine> = (0..30)
+            .map(|i| PickerLine {
+                text: format!("row {i:02}"),
+                selected: i == 25,
+            })
+            .collect();
+        let view = View {
+            chat: &chat,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
+            modal: Some(PickerView {
+                title: " Long ".into(),
+                lines,
+                footer: "Enter pick".into(),
+            }),
+            remote: None,
+        };
+
+        let screen = screen_text_of(&view, 100, 24);
+
+        assert!(screen.contains("row 25"), "{screen}");
+        assert!(screen.contains("↑ "), "{screen}");
+        assert!(screen.contains(" more"), "{screen}");
+        assert!(!screen.contains("row 00"), "{screen}");
+        // The modal's frame is the accent and its title the accent bold.
+        let buffer = screen_buffer_of(&view, 100, 24);
+        let (x, y) = position_of(&buffer, "Long");
+        assert_eq!(buffer[(x, y)].fg, ACCENT);
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]

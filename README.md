@@ -416,6 +416,13 @@ Inside interactive chat:
   OpenCode groups, and ordered fail-over chains. Press `s` in Roles to switch
   between `default config` (`config.toml`) and `this session`
   (`.onerig/sessions/<id>/models.toml`), or `r` to reset session overrides.
+  Claude's model step reads the catalog Claude Code caches and names what
+  each alias picks (`opus  (Opus 5.5 · claude-opus-5-5)`), then lists the
+  concrete ids. A lane named after its harness (`claude`, `claude-opus`,
+  `codex-gpt`) is renamed to its new harness and model family when you
+  point it elsewhere (`codex-gpt`, or `codex-gpt-2` when that name is
+  taken), and its role chains follow; names you chose yourself (`plan`,
+  `work1`) stay.
 - Tabs: each tab is its own session, and tabs work at the same time.
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
