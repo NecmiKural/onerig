@@ -5,6 +5,32 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Words typed while the tab works are steered, not refused (owner's ask,
+  2026-12-15: "eğer hali hazırda çalışıyorsa ... mesajı steer etsin veya
+  query'ye eklesin"): `Chat::submit_line` returns the new
+  `CommandAction::Steer(text)` for plain busy text (a `/` command still
+  says `busy: ...` and keeps the input); `Tab::steer_text` records the
+  owner line at once (`owner_recorded` keeps it from being recorded
+  again), pushes it into `LeadTools::steer` when a lead turn runs and
+  always keeps it in `Tab::queue`. A running lead gets the words with
+  its next tool result (`owner_steer`), `wait` wakes early on a steer
+  and does not call that a timeout; `on_lead_turn_done` /
+  `on_lead_turn_panicked` call `trim_delivered_steers`, so consumed
+  words start no second turn and unseen ones do. `drain_bg` runs
+  `drain_queue` every tick: when the tab is idle it sends the queued
+  words (joined) through `submit_text`, so `@lane` still works; `/stop`
+  clears the queue and `LeadTools::clear_steer`; `LEAD_ROLE` tells the
+  lead what `owner_steer` means. Remote sends take the same path
+  (`new_turn` includes Steer). Tests: core `a_steered_message_rides_
+  along_with_the_next_tool_result_once`,
+  `a_steer_wakes_a_waiting_wait_without_calling_it_a_timeout`,
+  `a_new_message_and_a_stop_drop_unsent_steered_words`; app
+  `busy_plain_text_is_taken_as_a_steer_and_slash_commands_wait_for_idle`,
+  `words_typed_while_busy_are_queued_and_sent_as_the_next_turn`,
+  `a_stop_drops_the_queued_words_instead_of_sending_them`,
+  `words_while_the_lead_runs_are_steered_to_its_next_tool_result`,
+  `a_steer_the_lead_never_saw_stays_queued_for_the_next_turn`.
+
 - `onerig runs [--all]` and `onerig resume --all` (the owner had nine
   paused runs under `~/projects` with no way to see or resume them
   together): `store::resumable_runs` lists every unfinished run id newest

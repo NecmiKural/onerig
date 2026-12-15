@@ -345,6 +345,7 @@ impl Tab {
         self.runner = Some(runner);
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
+        self.trim_delivered_steers();
         self.chat.close_question();
         self.mark_finished();
         match result {
@@ -429,6 +430,15 @@ impl Tab {
         self.clear_lead_session();
         self.chat.close_question();
         self.on_main_panic(&format!("lead turn {err}"));
+        self.trim_delivered_steers();
+    }
+
+    /// Steered words the lead already saw in a tool result need no turn of
+    /// their own; the ones it never saw stay queued and are sent next.
+    pub(super) fn trim_delivered_steers(&mut self) {
+        if let Some(lead) = &self.lead {
+            self.queue = lead.tools().steer_pending();
+        }
     }
 }
 
