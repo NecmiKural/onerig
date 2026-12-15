@@ -5,6 +5,17 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The same diff is not reviewed twice (owner's log, 2026-12-15: five
+  identical "not pushed" revise verdicts in run fe68, ~$3.59). `State` gains
+  `revised_diff`, the fingerprint (sha of stat + diff through
+  `shadow::stable_hash`) the last `revise` verdict judged; `review()` asks
+  the reviewer only once per diff and, shown the same fingerprint again,
+  pauses `PauseReason::Stuck` (resume phase Executing, so the worker gets
+  another go) with a message naming the issues. It clears on approve, on a
+  new task and on any pause (a person may edit the worktree before the next
+  review). `pause_reason_word` and `chat/format.rs` map it to `stuck`. Test:
+  `the_same_diff_reviewed_twice_pauses_as_stuck_without_a_third_review`.
+
 - `[run] worker_push = true` lets a worker job run `git push` (owner's
   ask, 2026-12-15: "OpenCode izinlerinde git push'a izin verelim"). Off
   by default; when on it lifts the push block in the OpenCode worker

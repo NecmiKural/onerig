@@ -476,6 +476,54 @@ fn a_revise_gives_the_next_attempt_the_issues_on_the_same_lane() {
 }
 
 #[test]
+fn the_same_diff_reviewed_twice_pauses_as_stuck_without_a_third_review() {
+    let f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![
+            plan(1),
+            work("w1", "a.txt"),
+            revise("Use b."),
+            // The second attempt changes nothing: same file, same bytes.
+            work("w1", "a.txt"),
+            revise("Use b."),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    let finished = result.unwrap();
+
+    let pause = paused(&finished);
+    assert_eq!(pause.reason, PauseReason::Stuck);
+    assert!(
+        pause.message.contains("the same changes twice"),
+        "{}",
+        pause.message
+    );
+    assert!(pause.message.contains("a.txt: Use b."), "{}", pause.message);
+    assert_eq!(pause.resume_phase, Phase::Executing);
+    // One reviewer call for the unchanged diff, not two.
+    let reviews = f
+        .jobs()
+        .iter()
+        .filter(|job| job["role"] == "reviewer")
+        .count();
+    assert_eq!(reviews, 1, "{:?}", f.jobs());
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.entry,
+            LogEntry::State(StateEvent::Paused {
+                reason: PauseReason::Stuck,
+                ..
+            })
+        )),
+        "the pause is in the log"
+    );
+    // The pause message names the way by hand, as every executing pause does.
+    assert!(pause.message.contains("onerig resume"), "{}", pause.message);
+}
+
+#[test]
 fn a_revise_resumes_the_same_lane_with_the_short_prompt() {
     let f = fixture(
         r#"["w1", "w2"]"#,

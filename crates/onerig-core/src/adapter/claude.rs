@@ -1247,12 +1247,7 @@ mod tests {
 
         assert!(!worker.args.iter().any(|a| a == "Bash(git push:*)"));
         assert!(worker.args.iter().any(|a| a == "Bash(sudo:*)"));
-        assert!(
-            worker
-                .args
-                .iter()
-                .any(|a| a == "Bash(git reset --hard:*)")
-        );
+        assert!(worker.args.iter().any(|a| a == "Bash(git reset --hard:*)"));
         assert!(worker.args.iter().any(|a| a == "Bash(git clean -f:*)"));
 
         // A planner never carried the worker rules, with or without the switch.

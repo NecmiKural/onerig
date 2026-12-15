@@ -278,6 +278,7 @@ mod tests {
             last_end: Some(store::LastEnd::Failed),
             approved: true,
             issues: vec![],
+            revised_diff: None,
             last_output_tail: "tail".into(),
             last_steps: vec![],
             session: None,

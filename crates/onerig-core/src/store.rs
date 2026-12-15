@@ -94,6 +94,11 @@ pub struct State {
     /// before it was recorded, and on a plain folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// A fingerprint of the task diff the last `revise` verdict judged.
+    /// When the reviewer would be shown the very same diff again, the run
+    /// pauses as `stuck` instead of paying for another identical review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_diff: Option<String>,
 }
 
 /// Tokens by kind, known cost and the number of unpriced jobs.
@@ -217,6 +222,9 @@ pub enum PauseReason {
     CostLimit,
     /// The owner took the run back to an earlier task (rewind design 4).
     Rewound,
+    /// The reviewer asked for changes twice on the same diff: the next
+    /// attempt would loop, so the run pauses for the owner to step in.
+    Stuck,
 }
 
 /// How the last worker attempt ended; gives the next hand-over its reason.
@@ -1277,6 +1285,7 @@ mod tests {
             last_end: None,
             approved: false,
             issues: vec![],
+            revised_diff: None,
             last_output_tail: String::new(),
             last_steps: vec![],
             session: None,

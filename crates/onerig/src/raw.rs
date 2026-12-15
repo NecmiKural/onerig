@@ -852,6 +852,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         last_end: None,
         approved: false,
         issues: Vec::new(),
+        revised_diff: None,
         last_output_tail: String::new(),
         last_steps: Vec::new(),
         session: None,
