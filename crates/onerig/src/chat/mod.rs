@@ -1603,9 +1603,10 @@ fn read_next_event() -> anyhow::Result<Event> {
     Ok(event::read()?)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalEvent {
     Key(ratatui::crossterm::event::KeyEvent),
+    Paste(String),
     Click { column: u16, row: u16 },
     Drag { column: u16, row: u16 },
     MouseUp,
@@ -1617,6 +1618,7 @@ enum TerminalEvent {
 fn classify_event(ev: Event) -> TerminalEvent {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => TerminalEvent::Key(key),
+        Event::Paste(text) => TerminalEvent::Paste(text),
         Event::Mouse(mouse) => mouse_event(mouse),
         Event::Resize(_, _) => TerminalEvent::Resize,
         _ => TerminalEvent::Ignore,
@@ -2365,6 +2367,10 @@ mod tests {
         assert_eq!(panic_text(Box::new(42usize)), "worker thread panicked");
         assert_eq!(classify_event(Event::FocusGained), TerminalEvent::Ignore);
         assert_eq!(classify_event(Event::Resize(80, 24)), TerminalEvent::Resize);
+        assert_eq!(
+            classify_event(Event::Paste("hello\r\nworld".into())),
+            TerminalEvent::Paste("hello\r\nworld".into())
+        );
     }
 
     #[test]

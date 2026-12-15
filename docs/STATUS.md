@@ -5,6 +5,45 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- An image on the clipboard pastes into the TUI message as a reference
+  (owner's ask, 2026-12-15: "resim kopyalandıysa panomda yapıştırabilmem
+  lazım referans olarak"): bracketed paste is on (`terminal.rs` enables
+  it with `EnterAlternateScreen` and disables it on suspend, drop and
+  the panic restore), and `TerminalEvent::Paste(String)` lands in the
+  input whole, newlines included (`Chat::insert_paste` normalises
+  `\r\n` and replaces a selection, so multi-line text no longer
+  submits at its first line). A terminal sends nothing for an
+  image-only clipboard, so `Screen` answers Ctrl+V (Alt+V or Cmd+V
+  where the terminal hands the key over) and an empty paste itself:
+  `clipboard::image()` asks PowerShell's `GetImage` on Windows,
+  `osascript`'s PNGf on macOS and `wl-paste`/`xclip` on Linux, and
+  `clipboard::text()` falls back to the clipboard's text; exit code 3
+  means "nothing there". The bytes are checked by signature
+  (`attachments::extension`: PNG, JPEG, GIF, WebP) and saved by
+  `attachments::save` into the active tab's
+  `<main_repo>/.onerig/attachments/<session>/` under a fresh
+  `img-<millis>-<n>.<ext>` name up to 10 MB — `.onerig/` is already the
+  ignored set, so nothing is committed. `attachments::image_from_text`
+  makes a pasted or dragged image path attach that file's copy too.
+  `Chat` gains `attachments` (`[image N]` token, file path):
+  `attach_image` puts the token at the caret, `expanded_message` takes
+  the tokens out at send time and names each file after the message
+  (`Attached image(s) for reference (open them with your file reader):
+  - [image 1]: <path>`; an image-only message says `See the attached
+  image(s) for reference.`), and `clear_input` drops the attachments.
+  The message itself is unchanged, so the lead, the planner and every
+  harness's file reader see the image; native per-harness image input
+  (`-i`/`-f`/image blocks), Telegram photos, the web page and the
+  worktree copy stay the rest of step 44. Tests: `clipboard.rs`
+  (unchanged), `attachments.rs` (signature, fresh names, non-image
+  refusal, pasted path), `chat/state.rs` (token and sent path, an
+  image-only message and clear, paste replacing a selection),
+  `chat/mod.rs` (paste classifies), `chat/tabs.rs` (a pasted line
+  lands whole, a pasted image path attaches, the paste keys). The
+  Windows clipboard image and text paths were run for real on this
+  machine (a PNG and a UTF-8 text read back byte-for-byte). README's
+  input and paste bullets say so.
+
 - Text selected with the mouse in the conversation can be copied (owner's
   ask, 2026-12-15: "terminalden kopyalama da olsun, yazı seçip
   kopyalamaca"): `TerminalEvent` gains `Drag { column, row }` and

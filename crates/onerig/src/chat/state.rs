@@ -406,6 +406,9 @@ pub struct Chat {
     /// press's cell and the cell the pointer is at now. Drawn reversed
     /// and copied when the button is released.
     pub text_selection: Option<((u16, u16), (u16, u16))>,
+    /// Images attached to the message being typed: the `[image N]` token
+    /// shown in the input and the file that holds the image.
+    pub attachments: Vec<(String, std::path::PathBuf)>,
 }
 
 impl Chat {
@@ -441,6 +444,7 @@ impl Chat {
             question_selected: 0,
             question_typing: false,
             text_selection: None,
+            attachments: Vec::new(),
         };
         chat.refresh_config(config);
         chat
@@ -1253,6 +1257,51 @@ impl Chat {
         self.selection_anchor = None;
     }
 
+    /// Attaches `path` to the message being typed and puts its `[image N]`
+    /// token at the caret; returns the token that was shown.
+    pub fn attach_image(&mut self, path: std::path::PathBuf) -> String {
+        let label = format!("[image {}]", self.attachments.len() + 1);
+        self.insert_str(&format!("{label} "));
+        self.attachments.push((label.clone(), path));
+        label
+    }
+
+    /// Text pasted into the input (bracketed paste or the clipboard): it
+    /// replaces a selection and keeps its own newlines, so a multi-line
+    /// paste arrives whole. A paste while the lead's question is on screen
+    /// counts as typing the answer.
+    pub fn insert_paste(&mut self, text: &str) {
+        if self.question_modal_open() {
+            self.question_typing = true;
+        }
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.insert_str(&clean);
+    }
+
+    /// The line that is sent: every `[image N]` token taken out, and the
+    /// attached files named after the message so the agent opens them as
+    /// a reference (an image-only message still says something).
+    fn expanded_message(&self, raw: &str) -> String {
+        if self.attachments.is_empty() {
+            return raw.to_string();
+        }
+        let mut text = raw.to_string();
+        for (label, _) in &self.attachments {
+            text = text.replace(label.as_str(), "");
+        }
+        let text = text.trim();
+        let mut body = if text.is_empty() {
+            "See the attached image(s) for reference.".to_string()
+        } else {
+            text.to_string()
+        };
+        body.push_str("\n\nAttached image(s) for reference (open them with your file reader):");
+        for (label, path) in &self.attachments {
+            body.push_str(&format!("\n- {label}: {}", path.display()));
+        }
+        body
+    }
+
     /// Types `text` at the caret, replacing a selection.
     fn insert_str(&mut self, text: &str) {
         self.delete_selection();
@@ -1273,7 +1322,7 @@ impl Chat {
 
     fn submit(&mut self, config: &Config) -> CommandAction {
         let raw = self.input.trim().to_string();
-        if raw.is_empty() {
+        if raw.is_empty() && self.attachments.is_empty() {
             return CommandAction::None;
         }
         let (action, consumed) = self.submit_line(&raw, config, true);
@@ -1297,6 +1346,8 @@ impl Chat {
         config: &Config,
         record_history: bool,
     ) -> (CommandAction, bool) {
+        let expanded = self.expanded_message(raw);
+        let raw = expanded.as_str();
         if raw.is_empty() {
             return (CommandAction::None, false);
         }
@@ -1700,6 +1751,7 @@ impl Chat {
         self.input.clear();
         self.cursor = 0;
         self.selection_anchor = None;
+        self.attachments.clear();
         self.history_pos = None;
         self.scroll_from_bottom = 0;
         self.slash_selected = 0;
@@ -3469,5 +3521,93 @@ mod tests {
         mods: KeyModifiers,
     ) -> CommandAction {
         chat.handle_key(KeyEvent::new(code, mods), cfg)
+    }
+
+    #[test]
+    fn an_attached_image_shows_a_token_and_the_sent_message_names_its_file() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let image = std::path::PathBuf::from(r"C:\tmp\shot.png");
+
+        let label = chat.attach_image(image.clone());
+
+        assert_eq!(label, "[image 1]");
+        assert_eq!(chat.input, "[image 1] ");
+        with_input(&mut chat, &cfg, "what is this?");
+        let action = press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE);
+        let CommandAction::SendPlanner(text) = action else {
+            panic!("{action:?}");
+        };
+        assert!(text.starts_with("what is this?"), "{text}");
+        assert!(
+            text.contains("- [image 1]: C:\\tmp\\shot.png"),
+            "the file is named after the message: {text}"
+        );
+        assert!(
+            !text.contains("[image 1] "),
+            "the token itself is gone: {text}"
+        );
+        assert!(
+            chat.attachments.is_empty(),
+            "sending clears the attachments"
+        );
+        assert!(chat.input.is_empty());
+        assert_eq!(chat.cursor, 0);
+    }
+
+    #[test]
+    fn an_image_only_message_still_sends_the_file_and_clearing_the_input_drops_it() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.attach_image(std::path::PathBuf::from("/tmp/one.png"));
+        // The owner deleted the token by hand: the attachment stays.
+        chat.input.clear();
+        chat.cursor = 0;
+
+        let action = press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE);
+
+        let CommandAction::SendPlanner(text) = action else {
+            panic!("{action:?}");
+        };
+        assert!(
+            text.starts_with("See the attached image(s) for reference."),
+            "{text}"
+        );
+        assert!(text.contains("- [image 1]: /tmp/one.png"), "{text}");
+
+        let mut other = Chat::new(&cfg);
+        other.attach_image(std::path::PathBuf::from("/tmp/two.png"));
+        other.clear_input();
+        assert!(
+            other.attachments.is_empty(),
+            "a cleared input drops its images"
+        );
+        assert_eq!(
+            press_action(&mut other, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::None
+        );
+    }
+
+    #[test]
+    fn paste_inserts_multi_line_text_whole_and_replaces_a_selection() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "hello world");
+        press(
+            &mut chat,
+            &cfg,
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+
+        chat.insert_paste("line one\r\nline two");
+
+        assert_eq!(chat.input, "hello line one\nline two");
+        assert_eq!(chat.cursor, "hello line one\nline two".chars().count());
+        assert_eq!(chat.selection(), None);
+        assert_eq!(
+            press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::SendPlanner("hello line one\nline two".to_string())
+        );
     }
 }

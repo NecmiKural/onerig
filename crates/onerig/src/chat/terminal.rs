@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -25,7 +25,8 @@ impl TerminalGuard {
     /// Raw mode, the alternate screen, mouse reporting when `mouse`; the panic hook.
     pub(super) fn enter(mouse: bool) -> std::io::Result<TerminalGuard> {
         install_panic_hook();
-        enable_raw_mode().and_then(|()| execute!(stdout(), EnterAlternateScreen, Show))?;
+        enable_raw_mode()
+            .and_then(|()| execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, Show))?;
         apply_keyboard_reporting();
         let mut guard = TerminalGuard {
             mouse: false,
@@ -59,6 +60,7 @@ impl TerminalGuard {
         let _ = execute!(
             stdout(),
             PopKeyboardEnhancementFlags,
+            DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
         );
@@ -69,7 +71,7 @@ impl TerminalGuard {
     /// is drawn again.
     pub(super) fn resume(&mut self) {
         let _ = enable_raw_mode();
-        let _ = execute!(stdout(), EnterAlternateScreen, Show);
+        let _ = execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, Show);
         apply_keyboard_reporting();
         if self.finish_resume() {
             apply_mouse(true);
@@ -93,6 +95,7 @@ impl Drop for TerminalGuard {
         let _ = execute!(
             stdout(),
             PopKeyboardEnhancementFlags,
+            DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
         );
@@ -129,6 +132,7 @@ fn restore_terminal() {
     let _ = execute!(
         stdout(),
         DisableMouseCapture,
+        DisableBracketedPaste,
         PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         Show

@@ -391,7 +391,13 @@ Inside interactive chat:
   Left/Right jump a word, Shift with the arrows or Home/End selects, typing
   or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
   remove a word, Ctrl+U clears to the start of the line, Ctrl+A/E go to the
-  line's ends.
+  line's ends. Text pastes whole, newlines included.
+- An image on the clipboard pastes as a reference: `Ctrl+V` (or `Alt+V`
+  where the terminal keeps Ctrl+V for itself) attaches the picture; it
+  shows as `[image 1]` in the input and the sent message names the saved
+  file (under `<repo>/.onerig/attachments/<session>/`, never committed) so
+  the agent can open it. Pasting an image file's path (a file dragged into
+  the terminal) attaches that file too; PNG, JPEG, GIF and WebP up to 10 MB.
 - `/mode [lead|pipeline]` shows or switches the mode.
 - `/yolo [on|off]` shows or switches whether the lead may run any command
   (merge and push included) or only read-only git.

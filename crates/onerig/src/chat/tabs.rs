@@ -396,6 +396,7 @@ impl Screen {
     fn on_event(&mut self, event: TerminalEvent) -> anyhow::Result<(bool, bool)> {
         match event {
             TerminalEvent::Key(key) => Ok((true, self.on_key(key)?)),
+            TerminalEvent::Paste(text) => Ok((self.on_paste(&text)?, false)),
             TerminalEvent::Click { column, row } => Ok(self.on_mouse_down(column, row)),
             TerminalEvent::Drag { column, row } => Ok(self.on_mouse_drag(column, row)),
             TerminalEvent::MouseUp => Ok(self.on_mouse_up()),
@@ -403,6 +404,84 @@ impl Screen {
             TerminalEvent::Resize => Ok((true, false)),
             TerminalEvent::Ignore => Ok((false, false)),
         }
+    }
+
+    /// A bracketed paste: an image file's path attaches that file, other
+    /// text lands in the input whole, and an empty paste asks the clipboard
+    /// (Windows Terminal sends one for Ctrl+V when only a picture is there).
+    fn on_paste(&mut self, text: &str) -> anyhow::Result<bool> {
+        if self.modal_open() {
+            return Ok(false);
+        }
+        if text.trim().is_empty() {
+            return self.paste_clipboard();
+        }
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(source) = crate::attachments::image_from_text(&clean) {
+            self.attach_image_file(&source);
+            return Ok(true);
+        }
+        self.tabs[self.active].chat.insert_paste(&clean);
+        Ok(true)
+    }
+
+    /// Ctrl+V's own paste: the clipboard's image is attached, else its text
+    /// lands in the input, else a line says there was nothing to paste.
+    fn paste_clipboard(&mut self) -> anyhow::Result<bool> {
+        match crate::clipboard::image() {
+            Ok(Some(bytes)) => {
+                self.attach_image_bytes(&bytes);
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(error) => self.say(&format!("cannot read a clipboard image: {error}")),
+        }
+        match crate::clipboard::text() {
+            Ok(Some(text)) if !text.is_empty() => {
+                self.tabs[self.active].chat.insert_paste(&text);
+            }
+            Ok(_) => self.say("nothing on the clipboard to paste"),
+            Err(error) => self.say(&format!("cannot read the clipboard: {error}")),
+        }
+        Ok(true)
+    }
+
+    /// Where the active tab keeps the images its messages attach: in the
+    /// repo's `.onerig/attachments/<session>` (never committed).
+    fn attachments_dir(&self) -> (usize, std::path::PathBuf) {
+        let tab = &self.tabs[self.active];
+        let dir = tab
+            .main_repo
+            .join(".onerig")
+            .join("attachments")
+            .join(tab.session_id());
+        (self.active, dir)
+    }
+
+    fn attach_image_bytes(&mut self, bytes: &[u8]) {
+        let (index, dir) = self.attachments_dir();
+        match crate::attachments::save(&dir, bytes) {
+            Ok(path) => self.attached(index, path),
+            Err(error) => self.say(&format!("cannot attach the image: {error}")),
+        }
+    }
+
+    fn attach_image_file(&mut self, source: &std::path::Path) {
+        let (index, dir) = self.attachments_dir();
+        match crate::attachments::save_file(&dir, source) {
+            Ok(path) => self.attached(index, path),
+            Err(error) => self.say(&format!("cannot attach {}: {error}", source.display())),
+        }
+    }
+
+    /// Puts the `[image N]` token in the tab's input and says where the
+    /// copy lives.
+    fn attached(&mut self, index: usize, path: std::path::PathBuf) {
+        let label = self.tabs[index].chat.attach_image(path.clone());
+        self.say(&format!(
+            "attached {label} ({}) — sent with the message",
+            path.display()
+        ));
     }
 
     /// A mouse press: row 0 is the tab bar's click; inside the conversation
@@ -540,13 +619,18 @@ impl Screen {
     }
 
     /// Keys reach the session list while it is open and the active tab
-    /// otherwise; the screen answers the tab commands and the update check.
+    /// otherwise; the screen answers the tab commands and the update check,
+    /// and Ctrl+V (Alt+V where the terminal keeps Ctrl+V) pastes the
+    /// clipboard itself since a terminal sends nothing for an image.
     fn on_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
         if self.palette.is_some() {
             return self.on_palette_key(key);
         }
         if self.sessions.is_some() {
             return Ok(self.on_session_key(key));
+        }
+        if is_paste_key(key) && !self.modal_open() {
+            return self.paste_clipboard();
         }
         let action = {
             // The tab's own configuration: `/model` updates it, not the base.
@@ -1761,8 +1845,8 @@ fn selection_text(rows: &[Vec<String>], area: Rect, start: (u16, u16), head: (u1
     let first_row = usize::from(a.1.saturating_sub(area.top())).min(rows.len() - 1);
     let last_row = usize::from(b.1.saturating_sub(area.top())).min(rows.len() - 1);
     let mut lines = Vec::new();
-    for index in first_row..=last_row {
-        let row = &rows[index];
+    for (offset, row) in rows[first_row..=last_row].iter().enumerate() {
+        let index = first_row + offset;
         let from = if index == first_row {
             usize::from(a.0.saturating_sub(area.left()))
         } else {
@@ -1779,6 +1863,15 @@ fn selection_text(rows: &[Vec<String>], area: Rect, start: (u16, u16), head: (u1
         lines.push(line.trim_end().to_string());
     }
     lines.join("\n")
+}
+
+/// Ctrl+V, or Alt+V / Cmd+V where the terminal hands the key to onerig
+/// instead of pasting itself.
+fn is_paste_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
 /// One terminal bell (BEL): a terminal that ignores it loses nothing else.
@@ -4609,6 +4702,62 @@ mod tests {
             "the release's text is exactly what was dragged over"
         );
         assert!(screen.tabs[0].chat.text_selection.is_none());
+    }
+
+    #[test]
+    fn a_pasted_line_lands_whole_and_a_pasted_image_path_attaches_the_file() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        screen
+            .apply_frame(&mut terminal, Some(Event::Paste("first\r\nsecond".into())))
+            .unwrap();
+
+        assert_eq!(screen.tabs[0].chat.input, "first\nsecond");
+
+        let source = tempfile::tempdir().unwrap();
+        let png = source.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        screen
+            .apply_frame(&mut terminal, Some(Event::Paste(png.display().to_string())))
+            .unwrap();
+
+        let tab = &screen.tabs[0];
+        assert!(
+            tab.chat.input.contains("[image 1]"),
+            "input: {}",
+            tab.chat.input
+        );
+        let (label, saved) = tab.chat.attachments.first().expect("the image is attached");
+        assert_eq!(label, "[image 1]");
+        assert!(
+            saved.starts_with(tab.main_repo.join(".onerig").join("attachments")),
+            "the copy lives under the repo's .onerig: {}",
+            saved.display()
+        );
+        assert_eq!(std::fs::read(saved).unwrap(), b"\x89PNG\r\n\x1a\nfake");
+        assert!(
+            tab.chat
+                .lines
+                .iter()
+                .any(|line| line.contains("attached [image 1]")),
+            "{:?}",
+            tab.chat.lines
+        );
+    }
+
+    #[test]
+    fn ctrl_v_alt_v_and_cmd_v_are_the_paste_key() {
+        let key = |code, mods| KeyEvent::new(code, mods);
+        assert!(is_paste_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL)));
+        assert!(is_paste_key(key(KeyCode::Char('v'), KeyModifiers::ALT)));
+        assert!(is_paste_key(key(KeyCode::Char('v'), KeyModifiers::SUPER)));
+        assert!(!is_paste_key(key(KeyCode::Char('v'), KeyModifiers::NONE)));
+        assert!(!is_paste_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The `onerig` command: no subcommand opens the interactive chat screen,
 //! `run` starts a one-shot run, `resume` continues one, `doctor` checks lanes.
 
+mod attachments;
 mod chat;
 mod clipboard;
 mod doctor;
