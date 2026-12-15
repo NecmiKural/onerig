@@ -809,8 +809,28 @@ pub fn latest_run(repo: &Path) -> Result<Option<State>, StoreError> {
 /// The greatest run id whose phase is neither done nor failed. Runs that
 /// cannot be read are skipped.
 pub fn latest_resumable(repo: &Path) -> Result<Option<String>, StoreError> {
-    let ids = sorted_entries(&runs_root(repo))?;
-    Ok(ids.into_iter().find(|id| is_resumable(repo, id)))
+    Ok(resumable_runs(repo)?.into_iter().next())
+}
+
+/// Every run id whose phase is neither done nor failed, newest first.
+/// Runs that cannot be read are skipped.
+pub fn resumable_runs(repo: &Path) -> Result<Vec<String>, StoreError> {
+    Ok(sorted_entries(&runs_root(repo))?
+        .into_iter()
+        .filter(|id| is_resumable(repo, id))
+        .collect())
+}
+
+/// Every readable run state of the folder, newest first.
+pub fn runs(repo: &Path) -> Result<Vec<State>, StoreError> {
+    Ok(sorted_entries(&runs_root(repo))?
+        .into_iter()
+        .filter_map(|id| {
+            RunDir::open(repo, &id)
+                .and_then(|dir| dir.read_state())
+                .ok()
+        })
+        .collect())
 }
 
 fn is_resumable(repo: &Path, run_id: &str) -> bool {
@@ -1516,6 +1536,31 @@ mod tests {
         RunDir::create(repo.path(), "r4").unwrap();
 
         assert_eq!(latest_resumable(repo.path()).unwrap(), Some("r2".into()));
+    }
+
+    #[test]
+    fn resumable_runs_lists_every_unfinished_run_newest_first() {
+        let repo = tempfile::tempdir().unwrap();
+        for (id, phase) in [
+            ("r1", Phase::Paused),
+            ("r2", Phase::Executing),
+            ("r3", Phase::Done),
+            ("r5", Phase::Failed),
+        ] {
+            RunDir::create(repo.path(), id)
+                .unwrap()
+                .write_state(&sample_state(id, phase))
+                .unwrap();
+        }
+
+        assert_eq!(
+            resumable_runs(repo.path()).unwrap(),
+            vec!["r2".to_string(), "r1".to_string()]
+        );
+        let states = runs(repo.path()).unwrap();
+        assert_eq!(states.len(), 4);
+        assert_eq!(states[0].run_id, "r5", "newest first");
+        assert!(states.iter().any(|state| state.run_id == "r3"));
     }
 
     #[test]

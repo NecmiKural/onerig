@@ -387,6 +387,8 @@ onerig                     open the interactive chat screen
 onerig --continue          reopen the latest chat session in this repository
 onerig run "<goal>"        start a run in the current repository
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
+onerig resume --all        resume every paused or interrupted run of this folder in turn
+onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)
 onerig undo                in a folder that is not a git repository, put back

@@ -5,6 +5,15 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `onerig runs [--all]` and `onerig resume --all` (the owner had nine
+  paused runs under `~/projects` with no way to see or resume them
+  together): `store::resumable_runs` lists every unfinished run id newest
+  first (`latest_resumable` now reads it) and `store::runs` reads every
+  state; `runs` prints `id  paused (reason)  task n  age  goal` plus
+  the pause message's first line; `resume --all` walks them in turn
+  (Ctrl-C stops after the current one) and refuses a run id beside
+  `--all`. Tests: `resumable_runs_lists_every_unfinished_run_newest_first`.
+
 - Any lane may set its own `idle_timeout` (owner's runs kept dying on
   `pnpm exec playwright test` printing nothing for the 5 min global
   limit): `config.rs` `lane_idle_timeout(name, raw)` no longer refuses

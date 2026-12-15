@@ -69,8 +69,17 @@ enum Command {
     /// Continue a paused or interrupted run (the latest one by default).
     Resume {
         run_id: Option<String>,
+        /// Resume every paused or interrupted run of this folder in turn.
+        #[arg(long)]
+        all: bool,
         #[command(flatten)]
         options: Options,
+    },
+    /// List the runs of this folder: the paused or interrupted ones by
+    /// default, every run with `--all`.
+    Runs {
+        #[arg(long)]
+        all: bool,
     },
     /// Check that every lane can run. Makes no model call.
     Doctor,
@@ -113,7 +122,7 @@ enum Command {
     },
 }
 
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 struct Options {
     /// Print one line per event instead of the terminal UI.
     #[arg(long)]
@@ -322,6 +331,22 @@ fn dispatch_command(
     data: &Path,
     stop: &Halt,
 ) -> anyhow::Result<ExitCode> {
+    if let Command::Runs { all } = command {
+        return run_runs(cwd, *all);
+    }
+    match command {
+        Command::Resume {
+            run_id: Some(_),
+            all: true,
+            ..
+        } => bail!("`--all` resumes every paused run; leave the run id out"),
+        Command::Resume {
+            run_id: None,
+            all: true,
+            ..
+        } => return resume_all(command, config, cwd, data, stop),
+        _ => {}
+    }
     let mut runner = lanes::Lanes::build(config, stop, cwd, data)?;
     if let Some(warning) = runner.guard_warning() {
         eprintln!("{warning}");
@@ -339,6 +364,7 @@ fn dispatch_command(
         | Command::Mcp { .. } => {
             unreachable!("login, undo, raw, gateway and mcp are answered before a run starts")
         }
+        Command::Runs { .. } => unreachable!("runs is answered before a run starts"),
     };
     let session = Session {
         command,
@@ -348,6 +374,118 @@ fn dispatch_command(
         stop,
     };
     run_session(&session, &mut runner, plain_wanted)
+}
+
+/// `onerig runs`: the folder's paused or interrupted runs, or every run.
+fn run_runs(cwd: &Path, all: bool) -> anyhow::Result<ExitCode> {
+    let git = Git::new();
+    let (main, _) = git.workspace(cwd)?;
+    let states = onerig_core::store::runs(&main)?;
+    let shown: Vec<&onerig_core::store::State> = states
+        .iter()
+        .filter(|state| {
+            all || !matches!(
+                state.phase,
+                onerig_core::store::Phase::Done | onerig_core::store::Phase::Failed
+            )
+        })
+        .collect();
+    if shown.is_empty() {
+        println!("no paused or interrupted runs in {}", main.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let now = now_ms();
+    for state in shown {
+        println!(
+            "{:<18} {:<26} task {:<2} {:>7}  {}",
+            state.run_id,
+            run_status(state),
+            state.task_index.unwrap_or(0),
+            age_text(now, state.updated_at),
+            clip_goal(&state.goal, 70)
+        );
+        if let Some(paused) = &state.paused {
+            let first = paused.message.lines().next().unwrap_or_default();
+            println!("                   {}", clip_goal(first, 100));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How a run reads in `onerig runs`: its pause reason, or what it is doing.
+fn run_status(state: &onerig_core::store::State) -> String {
+    match &state.paused {
+        Some(paused) => format!(
+            "paused ({})",
+            crate::chat::format::pause_reason_word(paused.reason)
+        ),
+        None => format!("{:?}", state.phase).to_lowercase(),
+    }
+}
+
+/// `12s ago`, `5m ago`, `3h ago`, `2d ago`.
+fn age_text(now: u64, at: u64) -> String {
+    let secs = now.saturating_sub(at) / 1000;
+    match secs {
+        0..60 => format!("{secs}s ago"),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+/// One line of text, cut to `max` characters with an ellipsis.
+fn clip_goal(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or_default().replace('\t', " ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut out: String = line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// `onerig resume --all`: each paused or interrupted run of the folder,
+/// one after the other, until every one ends or the owner stops it.
+fn resume_all(
+    command: &Command,
+    config: &Config,
+    cwd: &Path,
+    data: &Path,
+    stop: &Halt,
+) -> anyhow::Result<ExitCode> {
+    let Command::Resume { options, .. } = command else {
+        unreachable!("resume_all is only called for Resume")
+    };
+    let git = Git::new();
+    let (main, _) = git.workspace(cwd)?;
+    let ids = onerig_core::store::resumable_runs(&main)?;
+    if ids.is_empty() {
+        println!("no paused or interrupted runs in {}", main.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{} paused or interrupted run(s) in {}; Ctrl-C stops after the current one",
+        ids.len(),
+        main.display()
+    );
+    let mut code = ExitCode::SUCCESS;
+    for id in ids {
+        if stop.is_set() {
+            break;
+        }
+        println!("== resuming {id}");
+        let one = Command::Resume {
+            run_id: Some(id.clone()),
+            all: false,
+            options: options.clone(),
+        };
+        match dispatch_command(&one, config, cwd, data, stop) {
+            Ok(exit) => code = exit,
+            Err(error) => eprintln!("{id}: {error:#}"),
+        }
+    }
+    Ok(code)
 }
 
 /// What the chat screen needs from the command line besides the configuration.
@@ -742,9 +880,10 @@ fn dispatch<'a>(
         | Command::Undo
         | Command::Raw { .. }
         | Command::Gateway { .. }
-        | Command::Mcp { .. } => {
+        | Command::Mcp { .. }
+        | Command::Runs { .. } => {
             unreachable!(
-                "doctor, login, undo, raw, gateway and mcp are answered before a run starts"
+                "doctor, login, undo, raw, gateway, mcp and runs are answered before a run starts"
             )
         }
     }
