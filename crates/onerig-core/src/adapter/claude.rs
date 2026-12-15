@@ -54,10 +54,18 @@ const STANDALONE_NOTE: &str = "You are running inside onerig as a standalone job
 const HOOKS_OFF: &str = r#"{"disableAllHooks":true}"#;
 
 /// Bash rules a worker gets on top of the user-question denial. `rm` is left
-/// to the shared guard, whose rule depends on the targets.
+/// to the shared guard, whose rule depends on the targets. `git push` stays
+/// denied unless the owner turned `[run] worker_push` on.
 const WORKER_DISALLOWED: [&str; 4] = [
     "Bash(sudo:*)",
     "Bash(git push:*)",
+    "Bash(git reset --hard:*)",
+    "Bash(git clean -f:*)",
+];
+
+/// The worker rules without the push block, for `[run] worker_push`.
+const WORKER_PUSH_ALLOWED: [&str; 3] = [
+    "Bash(sudo:*)",
     "Bash(git reset --hard:*)",
     "Bash(git clean -f:*)",
 ];
@@ -138,10 +146,14 @@ fn permission_mode(job: &Job) -> &'static str {
     }
 }
 
-fn disallowed_args(role: Role) -> Vec<&'static str> {
+fn disallowed_args(role: Role, push_allowed: bool) -> Vec<&'static str> {
     let mut values = vec!["--disallowedTools", "AskUserQuestion", "Agent"];
     if role == Role::Worker {
-        values.extend(WORKER_DISALLOWED);
+        values.extend(if push_allowed {
+            WORKER_PUSH_ALLOWED.as_slice()
+        } else {
+            WORKER_DISALLOWED.as_slice()
+        });
     }
     if role == Role::Lead {
         // A lead asks the owner through onerig's `ask_owner`, and delegates
@@ -195,6 +207,8 @@ pub struct Claude {
     account_home: Option<PathBuf>,
     /// Where Claude Code's configuration lives, when it can be found.
     home: Option<ClaudeHome>,
+    /// `[run] worker_push`: the worker's rules let `git push` through.
+    worker_push: bool,
 }
 
 impl Claude {
@@ -218,7 +232,14 @@ impl Claude {
             gateway_key,
             account_home,
             home,
+            worker_push: false,
         }
+    }
+
+    /// Lets a worker run `git push`; `[run] worker_push`.
+    pub fn with_worker_push(mut self, push_allowed: bool) -> Claude {
+        self.worker_push = push_allowed;
+        self
     }
 
     /// One `mcp__<server>` rule per server a worker or a lead would load; the
@@ -338,7 +359,7 @@ impl Adapter for Claude {
         args.extend(["--append-system-prompt", &system_note]);
         args.extend(tool_args(job.role));
         args.extend(server_rules.iter().map(String::as_str));
-        args.extend(disallowed_args(job.role));
+        args.extend(disallowed_args(job.role, self.worker_push));
         args.extend(mcp_args(job.role, &mcp_path));
         if let Some(id) = job.resume.as_deref() {
             args.extend(["--resume", id]);
@@ -1216,6 +1237,29 @@ mod tests {
         let planner = claude().spawn(&job(Role::Planner, None));
         assert!(!planner.args.iter().any(|a| a == "Bash(sudo:*)"));
         assert!(!planner.args.iter().any(|a| a == "Bash(git push:*)"));
+    }
+
+    #[test]
+    fn worker_push_lifts_the_git_push_rule_for_a_worker() {
+        let worker = claude()
+            .with_worker_push(true)
+            .spawn(&job(Role::Worker, None));
+
+        assert!(!worker.args.iter().any(|a| a == "Bash(git push:*)"));
+        assert!(worker.args.iter().any(|a| a == "Bash(sudo:*)"));
+        assert!(
+            worker
+                .args
+                .iter()
+                .any(|a| a == "Bash(git reset --hard:*)")
+        );
+        assert!(worker.args.iter().any(|a| a == "Bash(git clean -f:*)"));
+
+        // A planner never carried the worker rules, with or without the switch.
+        let planner = claude()
+            .with_worker_push(true)
+            .spawn(&job(Role::Planner, None));
+        assert!(!planner.args.iter().any(|a| a == "Bash(sudo:*)"));
     }
 
     #[test]

@@ -140,6 +140,12 @@ pub struct RunSettings {
     /// attempt names the task's traps (kibitzer design section 4); `None` when
     /// `[run] kibitzer` is unset or "off".
     pub kibitzer: Option<String>,
+    /// Whether a worker job may run `git push`. Off by default: a run never
+    /// pushes, and the worker guard, the Claude worker rules and the OpenCode
+    /// worker permissions each block it. On (`[run] worker_push = true`) all
+    /// three lift that block together, so a task whose criteria end in
+    /// "pushed to <branch>" can meet them.
+    pub worker_push: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -630,6 +636,7 @@ struct RawRun {
     max_cost_usd: Option<f64>,
     review_other_model: Option<bool>,
     kibitzer: Option<String>,
+    worker_push: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -737,6 +744,7 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         review_other_model: raw.review_other_model.unwrap_or(false),
         mode: mode_setting(raw.mode.as_deref())?,
         kibitzer: kibitzer_setting(raw.kibitzer.as_deref())?,
+        worker_push: raw.worker_push.unwrap_or(false),
     })
 }
 
@@ -1834,6 +1842,7 @@ pub fn to_toml(config: &Config) -> String {
             max_cost_usd: config.run.max_cost_usd,
             review_other_model: config.run.review_other_model.then_some(true),
             kibitzer: config.run.kibitzer.clone(),
+            worker_push: config.run.worker_push.then_some(true),
         },
         lead: (config.lead
             != LeadSettings {
@@ -2007,6 +2016,8 @@ struct OutRun {
     review_other_model: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kibitzer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_push: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -2300,6 +2311,20 @@ model = "deepseek-flash"
         let text = to_toml(&default);
         assert!(!text.contains("[lead]"), "{text}");
         assert!(!text.contains("yolo"), "{text}");
+    }
+
+    #[test]
+    fn worker_push_is_off_unless_the_file_turns_it_on() {
+        let config = parse(BASE, false).unwrap();
+        assert!(!config.run.worker_push);
+
+        let on = parse(&with("\n[run]\nworker_push = true"), false).unwrap();
+
+        assert!(on.run.worker_push);
+        let text = to_toml(&on);
+        assert!(text.contains("worker_push = true"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), on);
+        assert!(!to_toml(&config).contains("worker_push"));
     }
 
     #[test]

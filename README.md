@@ -79,6 +79,13 @@ answering another project's `ask_project` starts its plan at once whatever
 the switch says (`delegated by <project>`). With `/yolo off` a plan in your
 own tab keeps waiting for `/go`, and its line says so.
 
+By default a run never pushes: worker jobs may not run `git push` (the
+Claude worker rules, the OpenCode worker permissions and the PATH guard
+each block it), so a criterion that ends in "pushed to <branch>" can only
+be met by the lead (`/yolo`) or by you. `[run] worker_push = true` lifts
+that block for worker jobs of every harness; `sudo`, `git reset --hard`,
+`git clean -f` and destructive `rm` stay blocked.
+
 When a worker's quota runs out, the task moves to the next worker lane with a
 hand-over: the task, the diff so far, the previous agent's last output and any
 review issues. When no lane is left, the run pauses and `onerig resume`

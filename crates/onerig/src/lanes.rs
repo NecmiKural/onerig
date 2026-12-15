@@ -87,7 +87,8 @@ impl Lanes {
                 cwd.to_path_buf(),
                 guard,
                 keep_raw,
-            ),
+            )
+            .with_worker_push(config.run.worker_push),
             guard_warning,
         })
     }
@@ -137,9 +138,10 @@ fn sort_lanes(config: &Config, data_home: &Path) -> anyhow::Result<Sorted> {
             sorted.scripted_lanes.insert(name.clone());
             sorted.script = lane.script.clone().or(sorted.script);
         } else {
-            sorted
-                .adapters
-                .insert(name.clone(), adapter_for(name, lane, data_home)?);
+            sorted.adapters.insert(
+                name.clone(),
+                adapter_for(name, lane, data_home, config.run.worker_push)?,
+            );
         }
     }
     Ok(sorted)
@@ -163,12 +165,21 @@ pub fn lanes_in_roles(config: &Config) -> Vec<&String> {
     names
 }
 
-fn adapter_for(name: &str, lane: &Lane, data_home: &Path) -> anyhow::Result<Box<dyn Adapter>> {
+fn adapter_for(
+    name: &str,
+    lane: &Lane,
+    data_home: &Path,
+    worker_push: bool,
+) -> anyhow::Result<Box<dyn Adapter>> {
     match lane.harness {
-        HarnessKind::Claude => Ok(Box::new(Claude::new(lane, data_home))),
+        HarnessKind::Claude => Ok(Box::new(
+            Claude::new(lane, data_home).with_worker_push(worker_push),
+        )),
         HarnessKind::Codex => Ok(Box::new(Codex::new(name, lane, data_home))),
         HarnessKind::Agy => Ok(Box::new(Agy::new(lane))),
-        HarnessKind::OpenCode => Ok(Box::new(OpenCode::new(lane, data_home))),
+        HarnessKind::OpenCode => Ok(Box::new(
+            OpenCode::new(lane, data_home).with_worker_push(worker_push),
+        )),
         HarnessKind::Pi => Ok(Box::new(Pi::new(name, lane, data_home))),
         // The capture showed that a one-shot Hermes turn runs in the Hermes
         // gateway, so killing the CLI leaves the turn and its commands running.
@@ -279,7 +290,8 @@ pub fn cost_warning(config: &Config, data_home: &Path) -> Option<String> {
         if lane.is_off() || lane.is_manual() {
             return false;
         }
-        lane.price.is_some() || adapter_for(name, lane, data_home).is_ok_and(|a| a.reports_cost())
+        lane.price.is_some()
+            || adapter_for(name, lane, data_home, false).is_ok_and(|a| a.reports_cost())
     });
     (!can_price).then(|| {
         format!(
@@ -372,7 +384,7 @@ mod tests {
             ("http://127.0.0.1:3425", "onerig"),
         ] {
             let lane = claude_gateway_lane(base_url);
-            let adapter = adapter_for("gw", &lane, data.path()).unwrap();
+            let adapter = adapter_for("gw", &lane, data.path(), false).unwrap();
             let spawn = adapter.spawn(&job);
             assert!(
                 spawn
@@ -546,7 +558,7 @@ command = ["llm", "-m", "qwen-coder"]
                     [lanes.h]\nharness = \"hermes\"\nmodel = \"deepseek-v4-flash\"\n";
         let config = config::parse(text, false).unwrap();
 
-        let error = adapter_for("h", &config.lanes["h"], Path::new("/data"))
+        let error = adapter_for("h", &config.lanes["h"], Path::new("/data"), false)
             .err()
             .unwrap()
             .to_string();

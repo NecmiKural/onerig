@@ -111,25 +111,32 @@ const NON_OVERFLOW_PHRASES: &[&[&str]] = &[
 ];
 
 /// Worker-only bash permissions, layered on top of `--auto`. `rm` is left to
-/// the shared guard, whose rule depends on the targets.
-fn worker_permissions() -> Value {
-    json!({
-        "permission": {
-            "bash": {
-                "*": "allow",
-                "sudo *": "deny",
-                "git push*": "deny",
-                "git reset --hard*": "deny",
-                "git clean -f*": "deny"
-            }
-        }
-    })
+/// the shared guard, whose rule depends on the targets. `git push` stays
+/// denied unless the owner turned `[run] worker_push` on, which lifts the
+/// block here, in the Claude worker rules and in the PATH guard together.
+fn worker_permissions(push_allowed: bool) -> Value {
+    let mut bash = json!({
+        "*": "allow",
+        "sudo *": "deny",
+        "git reset --hard*": "deny",
+        "git clean -f*": "deny"
+    });
+    if !push_allowed {
+        bash["git push*"] = json!("deny");
+    }
+    json!({ "permission": { "bash": bash } })
 }
 
 /// The `OPENCODE_CONFIG_CONTENT` of a gateway lane: onerig's own OpenAI-
 /// compatible provider, carrying the gateway's model, plus a worker's bash
 /// permissions. Built with `serde_json` so a model name cannot break it.
-fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value {
+fn gateway_config(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    worker: bool,
+    push_allowed: bool,
+) -> Value {
     let mut config = json!({
         "enabled_providers": [GATEWAY_PROVIDER],
         "small_model": format!("{GATEWAY_PROVIDER}/{model}"),
@@ -146,7 +153,7 @@ fn gateway_config(base_url: &str, model: &str, key: &str, worker: bool) -> Value
         }
     });
     if worker {
-        config["permission"] = worker_permissions()["permission"].clone();
+        config["permission"] = worker_permissions(push_allowed)["permission"].clone();
     }
     config
 }
@@ -207,6 +214,8 @@ pub struct OpenCode {
     gateway_key: String,
     /// The lane's own `XDG_DATA_HOME` on an account lane.
     account_home: Option<PathBuf>,
+    /// `[run] worker_push`: the worker's bash rules let `git push` through.
+    worker_push: bool,
 }
 
 impl OpenCode {
@@ -220,7 +229,14 @@ impl OpenCode {
             base_url,
             gateway_key,
             account_home,
+            worker_push: false,
         }
+    }
+
+    /// Lets a worker's bash rules run `git push`; `[run] worker_push`.
+    pub fn with_worker_push(mut self, push_allowed: bool) -> OpenCode {
+        self.worker_push = push_allowed;
+        self
     }
 
     fn command(&self, args: &[&str]) -> Spawn {
@@ -265,8 +281,9 @@ impl OpenCode {
                 &self.model,
                 &self.gateway_key,
                 role == Role::Worker,
+                self.worker_push,
             )),
-            None if role == Role::Worker => Some(worker_permissions()),
+            None if role == Role::Worker => Some(worker_permissions(self.worker_push)),
             None => None,
         };
         let config = match (role, lead) {
@@ -1086,8 +1103,34 @@ mod tests {
         let worker = adapter.spawn(&job(Role::Worker, None));
         assert_eq!(
             config_of(&worker)["permission"],
-            worker_permissions()["permission"]
+            worker_permissions(false)["permission"]
         );
+    }
+
+    #[test]
+    fn worker_push_lifts_the_git_push_deny_and_keeps_the_rest() {
+        let blocked = config_of(&opencode().spawn(&job(Role::Worker, None)));
+        assert_eq!(blocked["permission"]["bash"]["git push*"], "deny");
+
+        let allowed = config_of(
+            &opencode()
+                .with_worker_push(true)
+                .spawn(&job(Role::Worker, None)),
+        );
+        let bash = &allowed["permission"]["bash"];
+        assert!(bash.get("git push*").is_none(), "{bash}");
+        assert_eq!(bash["*"], "allow");
+        assert_eq!(bash["sudo *"], "deny");
+        assert_eq!(bash["git reset --hard*"], "deny");
+        assert_eq!(bash["git clean -f*"], "deny");
+
+        // The gateway lane's worker permissions follow the same switch.
+        let gateway = config_of(
+            &gateway()
+                .with_worker_push(true)
+                .spawn(&job(Role::Worker, None)),
+        );
+        assert!(gateway["permission"]["bash"].get("git push*").is_none());
     }
 
     #[test]

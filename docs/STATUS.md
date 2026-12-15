@@ -5,6 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `[run] worker_push = true` lets a worker job run `git push` (owner's
+  ask, 2026-12-15: "OpenCode izinlerinde git push'a izin verelim"). Off
+  by default; when on it lifts the push block in the OpenCode worker
+  permissions (`worker_permissions(push_allowed)`), the Claude worker
+  `--disallowedTools` list (`WORKER_PUSH_ALLOWED`) and the PATH guard
+  (`guard::decide` takes `push_allowed`; the shim reads
+  `ONERIG_GUARD_PUSH=1`, set by `with_guard` from `HarnessRunner`'s
+  `worker_push`). `lanes.rs` builds the adapters and the runner with
+  `config.run.worker_push`; `to_toml` writes it only when on. Tests:
+  `worker_push_is_off_unless_the_file_turns_it_on`,
+  `worker_push_lifts_the_git_push_deny_and_keeps_the_rest`,
+  `worker_push_lifts_the_git_push_rule_for_a_worker`,
+  `worker_push_allows_the_push_but_keeps_the_other_blocks`,
+  `worker_push_hands_the_guard_the_push_setting`.
+
 - A lead task bases the next task on its commit, not its branch: three
   jobs in the owner's log failed instantly with `worktree add ... fatal:
   invalid reference: onerig/...` because the branch the message was
