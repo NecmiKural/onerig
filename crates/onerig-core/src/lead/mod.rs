@@ -532,9 +532,20 @@ impl LeadTools {
             task.review = outcome.review;
             task.paused = outcome.paused;
             task.message = outcome.message;
-            // The next task builds on a committed one, inside the same message.
-            (task.state == TaskState::Committed && !task.branch.is_empty())
-                .then(|| task.branch.clone())
+            // The next task builds on a committed one, inside the same
+            // message. Its commit is the base, not its branch: a branch
+            // the owner merged and deleted while the message ran made
+            // `worktree add` fail with `invalid reference`, while the
+            // commit is still reachable from the branch it was merged
+            // into. A task with no recorded commit keeps its branch.
+            (task.state == TaskState::Committed)
+                .then(|| {
+                    task.commit
+                        .clone()
+                        .filter(|commit| !commit.is_empty())
+                        .unwrap_or_else(|| task.branch.clone())
+                })
+                .filter(|base| !base.is_empty())
         };
         inner.message_tokens = inner.message_tokens.saturating_add(outcome.tokens);
         if let Some(branch) = next_base {

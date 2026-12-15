@@ -654,12 +654,29 @@ pub fn earlier_task_line(number: usize, task: &Task, files: &[String]) -> String
 fn add_previous(parts: &mut Parts, previous: &Previous<'_>, worktree: &Path) {
     parts.state = Some(format!(
         "# State\nAnother agent started this task and stopped ({}).\n\
-         Its changes are already in this directory. Continue from them; do not start over.",
-        reason_text(previous.reason)
+         Its changes are already in this directory. Continue from them; do not start over.{}",
+        reason_text(previous.reason),
+        timeout_hint(previous.reason),
     ));
     add_changes(parts, previous);
     add_steps(parts, previous, worktree);
     add_output(parts, previous);
+}
+
+/// After a silence timeout the next attempt is told what lost its turn:
+/// the harness kills a command that prints nothing for the idle limit
+/// (`run.idle_timeout`), which a test runner reporting only at the end
+/// does on its own.
+fn timeout_hint(reason: LastEnd) -> &'static str {
+    match reason {
+        LastEnd::Timeout => {
+            "\nIt was stopped because a command printed nothing for the whole idle limit \
+             (a long test run or build). Do not rerun it silently: run long commands with \
+             progress output, split them into smaller parts, or start them in the \
+             background and read their log."
+        }
+        _ => "",
+    }
 }
 
 /// The capped stat and diff, and the whole diff when either was cut.
@@ -2136,6 +2153,29 @@ Left out: a worker of this run changed .onerig/memory.md; the owner has been tol
         assert!(!prompt.contains("# Changes so far"));
         assert!(!prompt.contains("# Last output"));
         assert!(!prompt.contains("# Review issues"));
+    }
+
+    #[test]
+    fn a_timeout_hand_over_tells_the_next_attempt_to_keep_long_commands_talking() {
+        let task = task();
+        let input = WorkerPrompt {
+            previous: Some(Previous {
+                reason: LastEnd::Timeout,
+                diff_stat: "",
+                diff: "",
+                last_output: "",
+                full_output: None,
+                steps: &[],
+                show_steps: false,
+            }),
+            ..first_attempt(&task)
+        };
+
+        let prompt = worker_prompt(&input);
+
+        assert!(prompt.contains("(timed out)"), "{prompt}");
+        assert!(prompt.contains("printed nothing"), "{prompt}");
+        assert!(prompt.contains("background"), "{prompt}");
     }
 
     #[test]

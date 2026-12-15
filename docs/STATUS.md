@@ -5,6 +5,39 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A lead task bases the next task on its commit, not its branch: three
+  jobs in the owner's log failed instantly with `worktree add ... fatal:
+  invalid reference: onerig/...` because the branch the message was
+  chained on had been merged and deleted (and re-created seconds later).
+  `lead/mod.rs` `finish` now hands `inner.base` the committed task's
+  commit hash; a task with no recorded commit keeps its branch, and a
+  task that did not commit changes no base. Tests:
+  `a_committed_task_bases_the_next_one_on_its_commit_not_its_branch`,
+  `a_committed_task_with_no_recorded_commit_keeps_its_branch_as_base`.
+
+- A silent command no longer costs the only worker lane its run: the
+  owner's log of 2026-12-15 showed `pnpm exec playwright test` printing
+  nothing for 5 min, the lane skipped for the task and the run paused
+  `no_lane` (twice in one afternoon, and 8 paused tasks in one session).
+  `policy::after_failure` now retries a `Timeout` on the same lane once
+  (a second consecutive timeout still skips it), and `prompt::timeout_hint`
+  tells the continuation that its last attempt was killed for silence and
+  to run long commands with progress output, split them, or start them in
+  the background. Tests: `a_timeout_retries_the_lane_once_then_skips_it`,
+  `a_timeout_hand_over_tells_the_next_attempt_to_keep_long_commands_talking`.
+
+- Agent messages render markdown in the chat instead of showing the
+  markers (owner's screenshot, 2026-12-15: `**Engel:**` literally on
+  screen): `chat/style.rs` `body_spans` / `inline_markdown` turn bold,
+  italic, inline code (yellow) and `[label](url)` (accent, underlined)
+  into styled spans, drop the hashes of a `#` heading (accent bold), draw
+  dash/star bullets as `•` and trade a code fence for a muted `┄ rust`
+  marker, keeping the fenced text as typed (yellow). Markers that never
+  close or hug a space stay literal, and the owner's own prompt text is
+  never parsed. Tests: `stars_backticks_and_links_render_as_styles_not_markers`,
+  `an_unclosed_or_spaced_star_stays_literal`,
+  `a_bullet_becomes_a_dot_a_heading_loses_its_hashes_and_a_fence_marks_code`.
+
 - The input frame says whose turn it is: amber while an agent works,
   magenta for a plan waiting on `/go`, the accent when the input belongs to
   the owner (`render_input`); test
