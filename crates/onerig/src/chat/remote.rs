@@ -6046,6 +6046,21 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_turn_names_its_timeout_on_the_phone() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        let tab = &mut screen.tabs[1];
+        let runner = tab.runner.take().unwrap();
+        tab.on_lead_turn_done(runner, Err("still running after 2h".into()));
+        assert_eq!(
+            text_threads(&outbound_all(&out)),
+            [(Some(66), "lead turn failed: still running after 2h".into()),]
+        );
+    }
+
+    #[test]
     fn a_delivery_failure_is_visible_only_on_the_affected_tab() {
         let case = fixture(vec![]);
         let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);

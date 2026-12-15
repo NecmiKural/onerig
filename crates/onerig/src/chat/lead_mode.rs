@@ -382,7 +382,7 @@ impl Tab {
             }
             Err(error) => {
                 self.clear_lead_session();
-                self.tap("lead turn failed. See the terminal for details.");
+                self.tap(&lead_failure_line(&error));
                 self.append_record(TranscriptEntry::System {
                     text: format!("lead turn failed: {error}"),
                 });
@@ -409,6 +409,17 @@ impl Tab {
         self.clear_lead_session();
         self.chat.pending_question = None;
         self.on_main_panic(&format!("lead turn {err}"));
+    }
+}
+
+/// What the phone hears about a failed lead turn: the timeout reasons onerig
+/// wrote itself (they name no output), the generic line for anything else,
+/// which can carry the harness's own words.
+fn lead_failure_line(error: &str) -> String {
+    if error.starts_with("no output for ") || error.starts_with("still running after ") {
+        format!("lead turn failed: {error}")
+    } else {
+        "lead turn failed. See the terminal for details.".to_string()
     }
 }
 
