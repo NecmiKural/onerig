@@ -5,6 +5,22 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The chat input takes the editing keys the owner expects (owner's ask,
+  2026-12-15: control/option/command ile sağa sola atlama, Shift ile seçme):
+  Ctrl/Alt (Option on macOS)/Cmd+Left and Right jump a word (`word_left` and
+  `word_right` in `chat/state.rs` skip the whitespace then one run of word
+  characters or punctuation), Shift+Left/Right/Home/End extend a selection
+  across the wrapped rows (`Chat.selection_anchor`, drawn reversed by
+  `selected_spans` in `chat/render.rs`), typing or Backspace/Delete replaces
+  it, Ctrl/Alt Backspace/Delete and Ctrl+W remove a word, Ctrl+U clears to
+  the start of the caret's line, Ctrl+A/E are the line's start and end, and
+  a Ctrl chord with no binding is swallowed instead of typed as its letter
+  (Ctrl+B used to insert a `b`). `edit_input` became `edit_key(KeyEvent)`;
+  Alt+Char still types the character Option produced. Tests in
+  `chat/state.rs` (word jumps, Ctrl chords, word deletes, Ctrl+U on a second
+  line, selection replace, selection deletes, Alt+Char) and `chat/render.rs`
+  (the reversed selection on its row and over a wrapped row).
+
 - A lead turn runs in the project folder, not in the last finished run's
   worktree (PMS-Backend session, 2026-12-15 03:39: the lead's MCP link came
   up as `Connection closed`, so it could not delegate t3):

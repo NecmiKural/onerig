@@ -694,6 +694,52 @@ fn input_wrapped(input: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// The character index each `input_wrapped` row starts at, so the
+/// selection (in characters) can be highlighted on the drawn rows.
+fn input_row_starts(input: &str, width: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut line_start = 0;
+    let lines: Vec<&str> = input.split('\n').collect();
+    let last = lines.len() - 1;
+    for (index, line) in lines.iter().enumerate() {
+        let chars = line.chars().count();
+        for chunk in 0..chars.div_ceil(width).max(1) {
+            starts.push(line_start + chunk * width);
+        }
+        if index == last && chars > 0 && chars.is_multiple_of(width) {
+            // The extra row a full last line gives the caret.
+            starts.push(line_start + chars);
+        }
+        line_start += chars + 1;
+    }
+    starts
+}
+
+/// One row of the input as spans: the selected part reversed, so
+/// Shift+Left or Ctrl+Shift+Right shows what the next key replaces.
+fn selected_spans(
+    text: &str,
+    row_start: usize,
+    selection: Option<(usize, usize)>,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let Some((low, high)) = selection else {
+        return vec![Span::raw(text.to_string())];
+    };
+    let row_end = row_start + chars.len();
+    let a = low.clamp(row_start, row_end) - row_start;
+    let b = high.clamp(row_start, row_end) - row_start;
+    if a >= b {
+        return vec![Span::raw(text.to_string())];
+    }
+    let part = |range: std::ops::Range<usize>| -> String { chars[range].iter().collect() };
+    vec![
+        Span::raw(part(0..a)),
+        Span::styled(part(a..b), Style::new().add_modifier(Modifier::REVERSED)),
+        Span::raw(part(b..chars.len())),
+    ]
+}
+
 /// The caret's `(row, column)` in `input_wrapped`'s rows for a character
 /// index: each line before the caret's moves the row on by its wrapped rows,
 /// and a line break starts a row of its own.
@@ -736,18 +782,27 @@ fn input_window(rows: usize, height: u16, cursor_row: usize) -> (usize, usize) {
 fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     let width = input_text_width(area.width);
     let rows = input_wrapped(&chat.input, width);
+    let starts = input_row_starts(&chat.input, width);
     let (cursor_row, column) = input_caret(&chat.input, chat.cursor, width);
     let (start, shown) = input_window(rows.len(), area.height, cursor_row);
+    let selection = chat.selection();
     let lines: Vec<Line<'static>> = rows[start..start + shown]
         .iter()
         .enumerate()
         .map(|(index, text)| {
-            let lead = if start + index == 0 {
+            let row = start + index;
+            let lead = if row == 0 {
                 Span::styled(INPUT_PROMPT, Style::new().fg(ACCENT))
             } else {
                 Span::raw(INPUT_INDENT)
             };
-            Line::from(vec![lead, Span::raw(text.clone())])
+            let mut spans = vec![lead];
+            spans.extend(selected_spans(
+                text,
+                starts.get(row).copied().unwrap_or(0),
+                selection,
+            ));
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).block(style::frame()), area);
@@ -2464,5 +2519,53 @@ mod tests {
             .draw(|frame| render_input(&chat, frame, Rect::new(0, 0, 40, 3), false))
             .unwrap();
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn a_shift_selection_shows_reversed_on_the_input_row_and_wraps_across_rows() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.input = "hello world".into();
+        chat.cursor = 11;
+        chat.selection_anchor = Some(6);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("hello world"))
+            .expect("the input row is drawn");
+        let start = column_of(&row_text(&buffer, row), "hello");
+        assert!(
+            !buffer[(start + 5, row)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        for offset in 0..5 {
+            assert!(
+                buffer[(start + 6 + offset, row)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "column {}",
+                start + 6 + offset
+            );
+        }
+
+        // A selection over a wrapped row is drawn on the second row too.
+        chat.input = format!("{} tail", "x".repeat(56));
+        chat.cursor = chat.input.chars().count();
+        chat.selection_anchor = Some(50);
+        let buffer = screen_buffer(&chat, 60, 12);
+        let rows: Vec<u16> = (0..buffer.area.height)
+            .filter(|&y| row_text(&buffer, y).contains("xxxx"))
+            .collect();
+        let reversed = rows
+            .iter()
+            .any(|&y| (0..60).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED)));
+        assert!(reversed, "the selection is drawn on the wrapped rows");
     }
 }

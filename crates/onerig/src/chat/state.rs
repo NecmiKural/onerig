@@ -365,6 +365,9 @@ pub struct Chat {
     pub page_rows: usize,
     pub input: String,
     pub cursor: usize,
+    /// The input's selection anchor in characters: the selection runs
+    /// between this and the caret. A plain move or an edit clears it.
+    pub selection_anchor: Option<usize>,
     pub history: Vec<String>,
     pub history_pos: Option<usize>,
     pub waiting_plan: Option<Proposal>,
@@ -404,6 +407,7 @@ impl Chat {
             page_rows: 0,
             input: String::new(),
             cursor: 0,
+            selection_anchor: None,
             history: Vec::new(),
             history_pos: None,
             waiting_plan: None,
@@ -845,12 +849,12 @@ impl Chat {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
             {
-                self.edit_input(KeyCode::Char('\n'));
+                self.insert_str("\n");
                 CommandAction::None
             }
             KeyCode::Enter => self.submit(config),
             _ => {
-                self.edit_input(key.code);
+                self.edit_key(key);
                 CommandAction::None
             }
         }
@@ -1000,7 +1004,7 @@ impl Chat {
             // Ctrl+J is the line feed terminals send when Shift+Enter cannot
             // be told from Enter; it starts a new line like Shift+Enter.
             KeyCode::Char('j') => {
-                self.edit_input(KeyCode::Char('\n'));
+                self.insert_str("\n");
                 Some(CommandAction::None)
             }
             // Ctrl-Home and Ctrl-End jump the conversation; plain Home and End
@@ -1017,35 +1021,148 @@ impl Chat {
         }
     }
 
-    fn edit_input(&mut self, code: KeyCode) {
+    /// One key that edits the input: plain moves, word jumps with Ctrl/Alt
+    /// (Option on macOS) or Cmd, Shift extends a selection, and Ctrl/Alt
+    /// Backspace/Delete removes a word. A Ctrl chord with no binding is
+    /// swallowed instead of typing its letter.
+    fn edit_key(&mut self, key: KeyEvent) {
+        let mods = key.modifiers;
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        let command = mods.contains(KeyModifiers::SUPER);
         let total = self.input.chars().count();
-        match code {
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(total),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = total,
-            KeyCode::Backspace => self.delete_char(true),
-            KeyCode::Delete => self.delete_char(false),
-            KeyCode::Char(c) => {
-                let byte = char_to_byte(&self.input, self.cursor);
-                self.input.insert(byte, c);
-                self.cursor += 1;
+        match key.code {
+            KeyCode::Left => {
+                let to = if alt || ctrl || command {
+                    word_left(&self.input, self.cursor)
+                } else {
+                    self.cursor.saturating_sub(1)
+                };
+                self.move_caret_to(to, shift);
             }
+            KeyCode::Right => {
+                let to = if alt || ctrl || command {
+                    word_right(&self.input, self.cursor)
+                } else {
+                    (self.cursor + 1).min(total)
+                };
+                self.move_caret_to(to, shift);
+            }
+            KeyCode::Home => self.move_caret_to(0, shift),
+            KeyCode::End => self.move_caret_to(total, shift),
+            KeyCode::Backspace => {
+                if !self.delete_selection() {
+                    let start = if ctrl || alt || command {
+                        word_left(&self.input, self.cursor)
+                    } else {
+                        self.cursor.saturating_sub(1)
+                    };
+                    if start < self.cursor {
+                        self.replace_range(start, self.cursor, "");
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if !self.delete_selection() {
+                    let end = if ctrl || alt || command {
+                        word_right(&self.input, self.cursor)
+                    } else {
+                        (self.cursor + 1).min(total)
+                    };
+                    if end > self.cursor {
+                        self.replace_range(self.cursor, end, "");
+                    }
+                }
+            }
+            // Option on macOS types characters of its own: Option+e then e
+            // is é, and it arrives as Alt+Char carrying that character.
+            KeyCode::Char(ch) if alt && !ctrl && !command => {
+                self.insert_str(&ch.to_string());
+            }
+            KeyCode::Char(ch) if ctrl || command => match ch.to_ascii_lowercase() {
+                'a' => self.move_caret_to(0, shift),
+                'e' => self.move_caret_to(total, shift),
+                'u' => {
+                    let start = self.line_start();
+                    self.replace_range(start, self.cursor, "");
+                }
+                'w' => {
+                    let start = word_left(&self.input, self.cursor);
+                    self.replace_range(start, self.cursor, "");
+                }
+                _ => {}
+            },
+            KeyCode::Char(ch) => self.insert_str(&ch.to_string()),
             _ => {}
         }
         self.slash_selected = 0;
     }
 
-    fn delete_char(&mut self, backward: bool) {
-        let total = self.input.chars().count();
-        if backward && self.cursor > 0 {
-            self.cursor -= 1;
-            let byte = char_to_byte(&self.input, self.cursor);
-            self.input.remove(byte);
-        } else if !backward && self.cursor < total {
-            let byte = char_to_byte(&self.input, self.cursor);
-            self.input.remove(byte);
+    /// Moves the caret to `to`, starting or keeping a selection for Shift
+    /// and dropping it otherwise.
+    fn move_caret_to(&mut self, to: usize, extend: bool) {
+        let to = to.min(self.input.chars().count());
+        if extend {
+            let anchor = self.selection_anchor.unwrap_or(self.cursor);
+            self.cursor = to;
+            self.selection_anchor = (anchor != to).then_some(anchor);
+        } else {
+            self.cursor = to;
+            self.selection_anchor = None;
         }
+    }
+
+    /// The selected character range, low to high, when there is one.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        let (low, high) = if anchor <= self.cursor {
+            (anchor, self.cursor)
+        } else {
+            (self.cursor, anchor)
+        };
+        (low < high).then_some((low, high))
+    }
+
+    /// Deletes the selected characters; true when there was a selection.
+    fn delete_selection(&mut self) -> bool {
+        let Some((low, high)) = self.selection() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        self.replace_range(low, high, "");
+        true
+    }
+
+    /// Replaces the characters `start..end` with `with` and leaves the
+    /// caret after it; the selection is dropped.
+    fn replace_range(&mut self, start: usize, end: usize, with: &str) {
+        let start = start.min(end);
+        let end_byte = char_to_byte(&self.input, end);
+        let start_byte = char_to_byte(&self.input, start);
+        if start_byte <= end_byte {
+            self.input.replace_range(start_byte..end_byte, with);
+        }
+        self.cursor = start + with.chars().count();
+        self.selection_anchor = None;
+    }
+
+    /// Types `text` at the caret, replacing a selection.
+    fn insert_str(&mut self, text: &str) {
+        self.delete_selection();
+        let byte = char_to_byte(&self.input, self.cursor);
+        self.input.insert_str(byte, text);
+        self.cursor += text.chars().count();
+        self.slash_selected = 0;
+    }
+
+    /// The character index just after the last newline before the caret.
+    fn line_start(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().take(self.cursor).collect();
+        chars
+            .iter()
+            .rposition(|ch| *ch == '\n')
+            .map_or(0, |index| index + 1)
     }
 
     fn submit(&mut self, config: &Config) -> CommandAction {
@@ -1475,6 +1592,7 @@ impl Chat {
     fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
         self.history_pos = None;
         self.scroll_from_bottom = 0;
         self.slash_selected = 0;
@@ -1497,6 +1615,7 @@ impl Chat {
         self.history_pos = Some(next);
         self.input = self.history[next].clone();
         self.cursor = self.input.chars().count();
+        self.selection_anchor = None;
     }
 
     fn history_down(&mut self) {
@@ -1512,6 +1631,7 @@ impl Chat {
             self.history_pos = Some(next);
             self.input = self.history[next].clone();
             self.cursor = self.input.chars().count();
+            self.selection_anchor = None;
         }
     }
 }
@@ -1562,6 +1682,50 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map_or(text.len(), |(byte, _)| byte)
+}
+
+/// Where the word left of `from` starts: the whitespace just before it
+/// skipped, then the run of the same kind (word characters or
+/// punctuation). A word jump lands where the next word begins.
+fn word_left(text: &str, from: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = from.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i > 0 {
+        let kind = char_kind(chars[i - 1]);
+        while i > 0 && !chars[i - 1].is_whitespace() && char_kind(chars[i - 1]) == kind {
+            i -= 1;
+        }
+    }
+    i
+}
+
+/// Where the word right of `from` ends: the whitespace just after it
+/// skipped, then the run of the same kind. A word jump lands after the
+/// word. A trailing run of whitespace moves to the end of the text.
+fn word_right(text: &str, from: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = from.min(chars.len());
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i < chars.len() {
+        let kind = char_kind(chars[i]);
+        while i < chars.len() && !chars[i].is_whitespace() && char_kind(chars[i]) == kind {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn char_kind(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        0
+    } else {
+        1
+    }
 }
 
 /// The tab commands; `Some` only for commands that work while a tab is busy.
@@ -2954,5 +3118,150 @@ mod tests {
             );
         }
         assert!(chat.lines.last().unwrap().contains("usage: /raw"));
+    }
+
+    /// Types `text` as plain keys and leaves the caret at `cursor`.
+    fn with_input(chat: &mut Chat, cfg: &Config, text: &str) {
+        for ch in text.chars() {
+            chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), cfg);
+        }
+    }
+
+    fn press(chat: &mut Chat, cfg: &Config, code: KeyCode, mods: KeyModifiers) {
+        chat.handle_key(KeyEvent::new(code, mods), cfg);
+    }
+
+    #[test]
+    fn ctrl_alt_and_cmd_left_right_jump_word_by_word() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "add two words");
+
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(chat.cursor, 8, "Ctrl+Left jumps over the last word");
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::ALT);
+        assert_eq!(chat.cursor, 4, "Alt+Left (Option on macOS) too");
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::SUPER);
+        assert_eq!(chat.cursor, 0, "Cmd+Left jumps to the start");
+
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(chat.cursor, 3, "Alt+Right lands after the word");
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(chat.cursor, 7);
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::SUPER);
+        assert_eq!(chat.cursor, 13);
+    }
+
+    #[test]
+    fn ctrl_home_end_and_a_e_move_the_line_and_an_unbound_ctrl_letter_is_swallowed() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "hello world");
+
+        press(&mut chat, &cfg, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(chat.cursor, 0, "Ctrl+A is the line start");
+        press(&mut chat, &cfg, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(chat.cursor, 11, "Ctrl+E is the line end");
+        press(&mut chat, &cfg, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(chat.input, "hello world", "Ctrl+B types no letter");
+        press(&mut chat, &cfg, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(chat.input, "hello world");
+        press(&mut chat, &cfg, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 0);
+        press(&mut chat, &cfg, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 11);
+    }
+
+    #[test]
+    fn ctrl_backspace_and_ctrl_w_delete_the_word_before_the_caret() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "one two three");
+
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert_eq!(chat.input, "one two ");
+        assert_eq!(chat.cursor, 8);
+        press(&mut chat, &cfg, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(chat.input, "one ");
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(chat.input, "");
+    }
+
+    #[test]
+    fn ctrl_u_clears_to_the_start_of_the_line_not_the_whole_input() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "first line");
+        press(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::SHIFT);
+        with_input(&mut chat, &cfg, "second line");
+
+        press(&mut chat, &cfg, KeyCode::Char('u'), KeyModifiers::CONTROL);
+
+        assert_eq!(chat.input, "first line\n");
+        assert_eq!(chat.cursor, 11);
+    }
+
+    #[test]
+    fn shift_left_and_right_select_and_typing_replaces_the_selection() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "hello world");
+
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::SHIFT);
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::SHIFT);
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(chat.selection(), Some((8, 11)), "Shift+Left selects `rld`");
+
+        // Shift+Right shrinks the selection back to nothing and drops it.
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::SHIFT);
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::SHIFT);
+        press(&mut chat, &cfg, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(chat.selection(), None);
+
+        press(
+            &mut chat,
+            &cfg,
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            chat.selection(),
+            Some((6, 11)),
+            "Ctrl+Shift+Left takes the word"
+        );
+
+        with_input(&mut chat, &cfg, "there");
+        assert_eq!(chat.input, "hello there");
+        assert_eq!(chat.cursor, 11);
+        assert_eq!(chat.selection(), None);
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_a_selection_and_ctrl_home_end_select_to_the_edges() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        with_input(&mut chat, &cfg, "abc def");
+
+        press(&mut chat, &cfg, KeyCode::Home, KeyModifiers::SHIFT);
+        assert_eq!(chat.selection(), Some((0, 7)));
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(chat.input, "");
+        assert_eq!(chat.cursor, 0);
+
+        with_input(&mut chat, &cfg, "abc def");
+        press(&mut chat, &cfg, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut chat, &cfg, KeyCode::Delete, KeyModifiers::CONTROL);
+        assert_eq!(chat.input, " def");
+    }
+
+    #[test]
+    fn an_alt_character_is_typed_as_itself() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        press(&mut chat, &cfg, KeyCode::Char('é'), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('a'), KeyModifiers::NONE);
+
+        assert_eq!(chat.input, "éa");
     }
 }
