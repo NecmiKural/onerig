@@ -94,7 +94,7 @@ SQLite, schema v58. The core tables:
 | decision gate | the lead's `pending_question` chooser (TUI and phone); a pipeline run has no gate bound to a task — only review verdicts and `PauseReason` |
 | heartbeat / progress | `last_steps`, `idle_timeout`, `job_seq`; no `progress_note`, `last_heartbeat_at`, `stop_reason` |
 | worker outcome | worker exit plus review verdict; "could not finish" and "finished, tests red" both burn an attempt (fe68 used all 5 attempts this way) |
-| resume | `onerig resume [id|--all]`; `--all` skips `attempts_exhausted` (fe68 had to be resumed by hand) and a missing worktree directory fails as `git_error` (seven PMS-Backend runs sit there) |
+| resume | `onerig resume [id|--all]`; `--all` takes every run that is not done or failed (fe68 only looked skipped once: the process running 8c82 died before reaching it). A missing worktree directory fails as `git_error` (seven PMS-Backend runs sit there, and their `onerig/<id>` branches were deleted too) |
 
 Review loop extras onerig has that Orca's schema does not show: `PauseReason::
 Stuck` when the reviewer asks for the same changes twice on an unchanged diff
@@ -134,14 +134,14 @@ running lead's next tool result, and the phone bridge.
    failed` with `failed` meaning only "could not finish"; a red check or review
    is `succeeded` plus problems, which becomes a `revise` instead of a burned
    attempt. Low; saves attempts.
-7. **CLI parity and idempotency.** `--json` on `runs`/`resume`; `resume --all`
-   covering `attempts_exhausted` too; a request id on mutations so a retried
-   command is not applied twice. Low (the `resume --all` gap is a bug).
+7. **CLI parity and idempotency.** `--json` on `runs`/`resume`; a request id on
+   mutations so a retried command is not applied twice. Low.
 8. **Resume with a missing worktree.** Orca creates a worker's worktree in
    `worker-start`; onerig's resume fails with `git_error` when the directory is
-   gone. Recreate `git worktree add <path> onerig/<run>` when the branch still
-   exists, or print an actionable "worktree was deleted, here is how to
-   recreate it" error. Low-medium.
+   gone. Restore it on resume: prune stale entries, check the branch out again
+   when `refs/heads/onerig/<run>` still exists, otherwise create it at the
+   run's `task_base` (or `base_commit`, or HEAD). Low-medium; unblocks the
+   seven PMS-Backend runs.
 9. **DAG deps, parent/child and a depth limit** (default 4, fail-closed) —
    only when the lead starts producing parallel plans. Later.
 
