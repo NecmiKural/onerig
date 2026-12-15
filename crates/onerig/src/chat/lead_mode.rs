@@ -263,15 +263,45 @@ impl Tab {
                 });
             }
             HostEvent::TaskDone { task, outcome } => self.on_lead_task_done(&task, *outcome),
-            HostEvent::ToolLine(line) => self.chat.push_system(&line),
+            HostEvent::ToolLine(line) => {
+                onerig_core::debuglog::record(
+                    &self.data_home,
+                    "lead",
+                    "tool",
+                    serde_json::json!({
+                        "session": self.session_id(),
+                        "line": onerig_core::debuglog::clip(&line, 240),
+                    }),
+                );
+                self.chat.push_system(&line);
+            }
             HostEvent::Question { text, choices } => {
+                onerig_core::debuglog::record(
+                    &self.data_home,
+                    "lead",
+                    "question",
+                    serde_json::json!({
+                        "session": self.session_id(),
+                        "text": onerig_core::debuglog::clip(&text, 240),
+                        "choices": choices
+                            .iter()
+                            .map(|choice| onerig_core::debuglog::clip(choice, 100))
+                            .collect::<Vec<_>>(),
+                    }),
+                );
                 let mut prompt = format!("Lead asks: {text}");
                 for choice in &choices {
                     prompt.push('\n');
                     prompt.push_str(choice);
                 }
                 prompt.push_str("\nReply here to answer.");
-                self.tap(&prompt);
+                if self.outbound.is_some() && !choices.is_empty() {
+                    // The screen sends these choices as buttons on the phone,
+                    // the way every other choice is sent (the question's offer).
+                    self.question_offer = Some((prompt, choices.clone()));
+                } else {
+                    self.tap(&prompt);
+                }
                 self.chat.pending_question = Some((text, choices));
                 self.chat
                     .push_system("the lead waits for an answer: type it, or Esc to decline");

@@ -189,6 +189,18 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
     for note in &ctx.start_notes {
         screen.say(note);
     }
+    onerig_core::debuglog::record(
+        &screen.base.data_home,
+        "app",
+        "open",
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "folder": folder_name(&screen.base.main_repo),
+            "mode": screen.base.config.run.mode.name(),
+            "sessions": screen.tabs.len(),
+            "resume": ctx.resume,
+        }),
+    );
     screen.update_result = ctx.update_result;
     Ok(screen)
 }
@@ -324,6 +336,10 @@ struct Tab {
     owner_recorded: bool,
     /// Set only on the remote target tab; what it does is sent to the phone.
     outbound: Option<OutboundTap>,
+    /// A lead question waiting for the screen to send its choices as phone
+    /// buttons: the prompt text and the choices. The screen takes it on its
+    /// next drain.
+    question_offer: Option<(String, Vec<String>)>,
     /// The progress line the phone currently shows for this tab, so a change
     /// is sent and the same line is not sent twice.
     progress_text: Option<String>,
@@ -461,6 +477,7 @@ impl Tab {
             rx,
             owner_recorded: false,
             outbound: None,
+            question_offer: None,
             progress_text: None,
             pending_undo: None,
             custom_title,
@@ -554,6 +571,9 @@ impl Tab {
     }
 
     fn on_main_record(&mut self, record: &LogRecord) {
+        if let LogEntry::State(event) = &record.entry {
+            self.log_state(event);
+        }
         if let LogEntry::State(StateEvent::Run { run_id, .. }) = &record.entry
             && let Some(from_owner) = self.record_next_run.take()
         {
@@ -788,6 +808,7 @@ impl Tab {
             | CommandAction::Copy { .. }
             | CommandAction::Diff(_)
             | CommandAction::Corrections(_)
+            | CommandAction::DebugLog(_)
             | CommandAction::Export(_)
             | CommandAction::Scroll { .. }
             | CommandAction::Palette
@@ -870,6 +891,16 @@ impl Tab {
             self.chat.push_system(&format!("cannot save config: {err}"));
             return false;
         }
+        onerig_core::debuglog::record(
+            &self.data_home,
+            "config",
+            "saved",
+            serde_json::json!({
+                "session": self.session_id(),
+                "summary": summary,
+                "project": self.is_project_config(),
+            }),
+        );
         if self.is_project_config() {
             let approved = std::fs::read(&self.config_path).and_then(|bytes| {
                 onerig_core::project_config::approve(&self.data_home, &self.launch_repo, &bytes)
@@ -1282,6 +1313,117 @@ impl Tab {
         self.transcript.push(rec);
         self.chat.apply_transcript_with(&entry, auto);
         self.tap_record(&entry, auto);
+        self.log_entry(&entry, auto);
+    }
+
+    /// One debug-log record per transcript entry, so `debug.log` reads like
+    /// the conversation did: the owner's words, the reply, the plan it
+    /// proposed, a run starting and every system note (meter rows, failures,
+    /// automatic approvals).
+    fn log_entry(&self, entry: &TranscriptEntry, auto: Option<&str>) {
+        use onerig_core::debuglog::{clip, record};
+        let session = self.session_id();
+        let repo = folder_name(&self.main_repo);
+        let fields = match entry {
+            TranscriptEntry::Owner { text, btw, remote } => serde_json::json!({
+                "session": session,
+                "repo": repo,
+                "text": clip(text, 200),
+                "btw": btw,
+                "remote": remote,
+            }),
+            TranscriptEntry::Planner { text, plan, btw } => {
+                let plan = plan.as_ref().map(|proposal| {
+                    serde_json::json!({
+                        "goal": clip(&proposal.goal, 120),
+                        "tasks": proposal.plan.tasks.len(),
+                    })
+                });
+                serde_json::json!({
+                    "session": session,
+                    "repo": repo,
+                    "text": clip(text, 200),
+                    "btw": btw,
+                    "plan": plan,
+                    "auto": auto,
+                })
+            }
+            TranscriptEntry::Run {
+                run,
+                from_owner,
+                lead,
+            } => serde_json::json!({
+                "session": session,
+                "repo": repo,
+                "run": run,
+                "from_owner": from_owner,
+                "lead": lead,
+            }),
+            TranscriptEntry::System { text } => serde_json::json!({
+                "session": session,
+                "repo": repo,
+                "text": clip(text, 240),
+            }),
+        };
+        let event = match entry {
+            TranscriptEntry::Owner { .. } => "owner",
+            TranscriptEntry::Planner { .. } => "reply",
+            TranscriptEntry::Run { .. } => "run_start",
+            TranscriptEntry::System { .. } => "note",
+        };
+        record(&self.data_home, "chat", event, fields);
+    }
+
+    /// The run's milestones in the debug log: start, verdicts, pauses, the end.
+    fn log_state(&self, event: &StateEvent) {
+        use onerig_core::debuglog::{clip, record};
+        let session = self.session_id();
+        match event {
+            StateEvent::Run { run_id, goal, .. } => record(
+                &self.data_home,
+                "run",
+                "run",
+                serde_json::json!({ "session": session, "run": run_id, "goal": clip(goal, 160) }),
+            ),
+            StateEvent::Verdict {
+                verdict, summary, ..
+            } => record(
+                &self.data_home,
+                "run",
+                "verdict",
+                serde_json::json!({
+                    "session": session,
+                    "verdict": match verdict {
+                        onerig_core::plan::VerdictKind::Approve => "approve",
+                        onerig_core::plan::VerdictKind::Revise => "revise",
+                    },
+                    "summary": clip(summary, 200),
+                }),
+            ),
+            StateEvent::Paused { reason, message } => record(
+                &self.data_home,
+                "run",
+                "paused",
+                serde_json::json!({
+                    "session": session,
+                    "reason": pause_reason_word(*reason),
+                    "message": clip(message, 200),
+                }),
+            ),
+            StateEvent::Done { branch } => record(
+                &self.data_home,
+                "run",
+                "done",
+                serde_json::json!({ "session": session, "branch": branch }),
+            ),
+            StateEvent::Failed { message } => record(
+                &self.data_home,
+                "run",
+                "failed",
+                serde_json::json!({ "session": session, "message": clip(message, 200) }),
+            ),
+            _ => {}
+        }
     }
 
     fn tap_record(&self, entry: &TranscriptEntry, auto: Option<&str>) {

@@ -197,6 +197,31 @@ pub(super) fn export(tab: &mut Tab, path: Option<&str>) {
     }
 }
 
+/// The most lines `/debuglog` prints.
+const DEBUGLOG_LINES: usize = 40;
+
+/// `/debuglog [<n>]`: the path of onerig's own debug log and its newest `n`
+/// lines (10 by default, at most `DEBUGLOG_LINES`), so the owner can read what
+/// happened without leaving the chat.
+pub(super) fn debuglog(tab: &mut Tab, lines: Option<usize>) {
+    let path = onerig_core::debuglog::path(&tab.data_home);
+    let count = lines.unwrap_or(10).clamp(1, DEBUGLOG_LINES);
+    let tail = onerig_core::debuglog::tail(&tab.data_home, count);
+    if tail.is_empty() {
+        tab.chat
+            .push_system(&format!("no debug log yet at {}", path.display()));
+        return;
+    }
+    tab.chat.push_system(&format!(
+        "debug log {} · last {} line(s):",
+        path.display(),
+        tail.len()
+    ));
+    for line in tail {
+        tab.chat.push_system(&line);
+    }
+}
+
 /// What the reviewer said after each attempt of the latest run, task by task:
 /// the Agentic Context Framework's corrections table, read from the run's own
 /// log instead of a second file
@@ -577,6 +602,38 @@ mod tests {
         assert!(target.exists(), "the named file is written");
         let text = std::fs::read_to_string(&target).unwrap();
         assert!(text.contains("# onerig session"), "{text}");
+    }
+
+    #[test]
+    fn debuglog_prints_the_newest_lines_and_says_when_there_are_none() {
+        let case = fixture(vec![]);
+        let mut tab = tab(&case);
+
+        debuglog(&mut tab, None);
+        assert!(
+            tab.chat.lines.last().unwrap().contains("no debug log yet"),
+            "{:?}",
+            tab.chat.lines.last()
+        );
+
+        for n in 0..5 {
+            onerig_core::debuglog::record(
+                &tab.data_home,
+                "test",
+                "line",
+                serde_json::json!({ "n": n }),
+            );
+        }
+        debuglog(&mut tab, Some(3));
+        let printed: Vec<&String> = tab
+            .chat
+            .lines
+            .iter()
+            .filter(|line| line.contains("\"area\":\"test\""))
+            .collect();
+        assert_eq!(printed.len(), 3, "{printed:?}");
+        assert!(printed[0].contains("\"n\":2"), "{}", printed[0]);
+        assert!(printed[2].contains("\"n\":4"), "{}", printed[2]);
     }
 
     #[test]

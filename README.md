@@ -172,6 +172,38 @@ idle_timeout = "10m"                    # optional, for tools that answer at the
 
 As a planner or reviewer it must answer with the JSON it is asked for.
 
+### The debug log
+
+onerig keeps its own debug log while it is used: one JSON object per line in
+`%LOCALAPPDATA%\onerig\debug.log` (`~/.local/share/onerig/debug.log` on Linux,
+`~/Library/Application Support/onerig/debug.log` on macOS — the same `onerig`
+folder `quota.json` lives in). It is there to look back at how onerig behaved:
+is it doing what was asked, did something go wrong, what is worth improving.
+
+Each record has `ts`, `v` (1), `area` and `event` beside its own fields:
+
+- `area: "app"` — `open` (version, folder, mode, sessions, resume) and `exit`
+  (`quit` or `update`).
+- `area: "chat"` — one record per transcript entry, with its `session` and
+  `repo`: `owner` (text clipped to 200 characters, btw, remote), `reply`
+  (clipped, with the proposed plan's goal and task count and the automatic
+  approval's reason when there was one), `run_start` (the run id) and `note`
+  (every system line: meter rows with lane, tokens, cost and elapsed;
+  failures; automatic approvals; task endings).
+- `area: "run"` — the run's milestones: `run`, `verdict` (approve/revise with
+  its summary), `paused` (reason and message), `done` (branch), `failed`.
+- `area: "lead"` — `tool` (each lead tool line, clipped), `question` (what
+  the lead asked and its choices).
+- `area: "config"` — `saved` (the summary `/model`, `/mode`, `/yolo` and the
+  rest print).
+- `area: "remote"` — `paired`, `send_failed`, `thread_gone`, `topic_made`,
+  `topic_failed`.
+
+The file is rotated to `debug.log.1` once it passes 1 MB, and a log that
+cannot be written never fails onerig. `/debuglog [<n>]` shows the newest lines
+in the chat; `onerig run` keeps its own per-run log in the run directory
+instead.
+
 ### Tokens, cost and a cost brake
 
 The panel, the dashboard and `--plain` show each run's tokens and its
@@ -406,6 +438,8 @@ Inside interactive chat:
   lines), or one committed task's patch when you name it. It stages nothing.
 - `/export [<path>]` writes this conversation as Markdown, by default to
   `<repo>/.onerig/exports/<session id>.md`, and names the file it wrote.
+- `/debuglog [<n>]` prints the path of onerig's own debug log and its newest
+  `n` lines (10 by default, at most 40).
 - The tab bar at the top takes the mouse: click a tab to switch to it, its
   `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
@@ -528,6 +562,11 @@ While the chat screen runs, you can follow and steer it from Telegram:
    openai <model> <effort|default>` sets an OpenAI codex lane's effort.
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
+
+When the lead asks the owner a question (`ask_owner`) and names choices, the
+phone gets the same prompt with one button per choice: a tap answers the
+question with the choice's own words, exactly as typing them would, and the
+buttons stop working once the question is answered (in the terminal too).
 
 Only your private chat is answered; everything else is ignored and counted
 (`/remote` shows it). The phone gets the planner's answers, whole proposals

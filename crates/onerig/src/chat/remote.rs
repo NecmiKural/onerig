@@ -517,6 +517,64 @@ impl Screen {
         changed
     }
 
+    /// The screen's part of a lead's question: the tab left `question_offer`
+    /// when the host asked, and the screen sends the text with its choices as
+    /// buttons on the phone (a tap answers the question with the choice's own
+    /// words, the way typing them would), plus the text on the web page.
+    pub(super) fn flush_question_offers(&mut self) {
+        for index in 0..self.tabs.len() {
+            let Some((prompt, choices)) = self.tabs[index].question_offer.take() else {
+                continue;
+            };
+            let Some(outbound) = &self.tabs[index].outbound else {
+                continue;
+            };
+            let thread = outbound.thread;
+            let telegram = outbound.telegram.clone();
+            let kept: Vec<String> = choices.into_iter().take(MAX_CHOICES).collect();
+            let offer = Offer::answer(kept.clone(), now_ms());
+            let offer_id = offer.id.clone();
+            if let Some(remote) = &mut self.remote {
+                remote.offers.insert(thread, offer);
+            }
+            if let Some((chat_id, tx)) = telegram {
+                let _ = tx.send(Outbound::Choices {
+                    chat_id,
+                    thread,
+                    text: prompt.clone(),
+                    offer: offer_id,
+                    labels: kept,
+                });
+            }
+            if let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state)
+                && let Ok(mut state) = state.lock()
+            {
+                state.push_outbound(&prompt);
+            }
+        }
+    }
+
+    /// Drops a question's buttons once its question is answered or declined
+    /// (typed in the terminal too), so a late tap cannot send the choice as a
+    /// new message.
+    pub(super) fn drop_answered_question_offers(&mut self) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        for tab in &self.tabs {
+            if tab.chat.pending_question.is_some() {
+                continue;
+            }
+            let Some(outbound) = &tab.outbound else {
+                continue;
+            };
+            let thread = outbound.thread;
+            if remote.offers.get(&thread).is_some_and(Offer::is_answer) {
+                remote.offers.remove(&thread);
+            }
+        }
+    }
+
     /// Keeps each tab's one progress line on the phone in step with what the
     /// tab is doing: sent when it changes (a new minute, a new step), removed
     /// when the tab stops working. Nothing is sent while no remote is live.
@@ -553,6 +611,12 @@ impl Screen {
     fn on_bot_event(&mut self, event: BotEvent) {
         match event {
             BotEvent::SendFailed { thread, error } => {
+                onerig_core::debuglog::record(
+                    &self.base.data_home,
+                    "remote",
+                    "send_failed",
+                    serde_json::json!({ "thread": thread, "error": error.to_string() }),
+                );
                 let index = thread
                     .and_then(|id| self.mapped_tab(id)?.1)
                     .unwrap_or(self.active);
@@ -563,9 +627,33 @@ impl Screen {
             }
             BotEvent::Me { topics, username } => self.on_me(topics, username),
             BotEvent::SettingsSaved { topics, ok } => self.on_settings_saved(topics, ok),
-            BotEvent::ThreadGone { thread } => self.on_thread_gone(thread),
-            BotEvent::TopicMade { session, thread } => self.on_topic_made(&session, thread),
-            BotEvent::TopicFailed { session } => self.on_topic_failed(&session),
+            BotEvent::ThreadGone { thread } => {
+                onerig_core::debuglog::record(
+                    &self.base.data_home,
+                    "remote",
+                    "thread_gone",
+                    serde_json::json!({ "thread": thread }),
+                );
+                self.on_thread_gone(thread);
+            }
+            BotEvent::TopicMade { session, thread } => {
+                onerig_core::debuglog::record(
+                    &self.base.data_home,
+                    "remote",
+                    "topic_made",
+                    serde_json::json!({ "session": session, "thread": thread }),
+                );
+                self.on_topic_made(&session, thread);
+            }
+            BotEvent::TopicFailed { session } => {
+                onerig_core::debuglog::record(
+                    &self.base.data_home,
+                    "remote",
+                    "topic_failed",
+                    serde_json::json!({ "session": session }),
+                );
+                self.on_topic_failed(&session);
+            }
             BotEvent::TopicRenameFailed { thread, name } => {
                 self.on_topic_rename_failed(thread, &name)
             }
@@ -931,6 +1019,12 @@ impl Screen {
             let _ = remote::clear_topics(&remote::topics_path(&remote.path));
             saved = Some(remote::save(&remote.path, &remote.config));
         }
+        onerig_core::debuglog::record(
+            &self.base.data_home,
+            "remote",
+            "paired",
+            serde_json::json!({ "chat": chat_id, "user": user_id }),
+        );
         self.refresh_remote_taps();
         if let Some(remote) = &self.remote {
             let _ = remote.out_tx.send(Outbound::Commands { chat_id });
@@ -5842,16 +5936,94 @@ mod tests {
             plan: None,
             btw: false,
         });
+        screen.flush_question_offers();
 
+        let queued = outbound_all(&out);
+        assert_eq!(text_threads(&queued), [(Some(55), "done".into())]);
+        let choices: Vec<(Option<i64>, String, Vec<String>)> = queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Choices {
+                    thread,
+                    text,
+                    labels,
+                    ..
+                } => Some((*thread, text.clone(), labels.clone())),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            text_threads(&outbound_all(&out)),
-            [
-                (
-                    Some(66),
-                    "Lead asks: Which branch?\nmain\ndev\nReply here to answer.".into()
-                ),
-                (Some(55), "done".into()),
-            ]
+            choices,
+            [(
+                Some(66),
+                "Lead asks: Which branch?\nmain\ndev\nReply here to answer.".into(),
+                vec!["main".into(), "dev".into()],
+            )]
+        );
+    }
+
+    #[test]
+    fn a_tap_on_a_question_button_answers_with_its_words() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        screen.tabs[1].on_host_event(onerig_core::lead::HostEvent::Question {
+            text: "Which branch?".into(),
+            choices: vec!["main".into(), "dev".into()],
+        });
+        screen.flush_question_offers();
+        let offer = offer_in(&screen, Some(66));
+        let _ = outbound_all(&out);
+
+        screen.inject_remote_update(tap_in_topic(66, &format!("{} 2", offer.id)));
+        screen.drain_remote();
+
+        // The tapped choice runs as the owner's text, and the question is
+        // still open, so that text is the answer to it.
+        let lines = screen.tabs[1].chat.lines.join("\n");
+        assert!(lines.contains("you (remote): dev"), "{lines}");
+        let queued = outbound_all(&out);
+        assert!(
+            queued
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::Answer { text: None, .. })),
+            "the honoured tap clears its button: {queued:?}"
+        );
+    }
+
+    #[test]
+    fn an_answered_question_drops_its_buttons() {
+        let case = fixture(vec![]);
+        let (mut screen, _out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        screen.tabs[1].on_host_event(onerig_core::lead::HostEvent::Question {
+            text: "Which branch?".into(),
+            choices: vec!["main".into(), "dev".into()],
+        });
+        screen.flush_question_offers();
+        assert!(
+            screen
+                .remote
+                .as_ref()
+                .unwrap()
+                .offers
+                .contains_key(&Some(66))
+        );
+
+        // The owner answered in the terminal instead.
+        screen.tabs[1].chat.pending_question = None;
+        screen.drop_answered_question_offers();
+
+        assert!(
+            !screen
+                .remote
+                .as_ref()
+                .unwrap()
+                .offers
+                .contains_key(&Some(66)),
+            "the buttons stop working once the question is answered"
         );
     }
 
