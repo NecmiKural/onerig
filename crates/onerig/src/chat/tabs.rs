@@ -14,7 +14,9 @@ use onerig_core::session::{SessionDir, TranscriptEntry};
 use onerig_core::store::{LockError, StoreError};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Position, Rect};
 
 use super::models::{FETCHED_PROVIDERS, Fetched, ModelEfforts, ModelLists};
 use super::palette::{Palette, PaletteAction};
@@ -168,6 +170,11 @@ pub(super) struct Screen {
     pub(super) models: ModelLists,
     /// The codex models' levels, shared like the lists.
     pub(super) efforts: ModelEfforts,
+    /// The conversation's text as the last frame drew it, one cell
+    /// symbol per column, so a mouse selection can become text.
+    drawn_rows: Vec<Vec<String>>,
+    /// Where the last frame drew the conversation, in screen cells.
+    conv_area: Rect,
 }
 
 impl Screen {
@@ -204,6 +211,8 @@ impl Screen {
             ring_pending: false,
             models: ModelLists::new(),
             efforts: ModelEfforts::new(),
+            drawn_rows: Vec::new(),
+            conv_area: Rect::default(),
         }
     }
 
@@ -311,12 +320,16 @@ impl Screen {
         self.sync_busy_clocks();
         let mut targets = Vec::new();
         let mut bounds = render::ScrollBounds::default();
+        let mut drawn = Vec::new();
         let _ = terminal.draw(|frame| {
             let (view, bar_targets) = self.view(frame.area().width);
             targets = bar_targets;
             bounds = render::render(&view, frame);
+            drawn = rows_from_buffer(frame.buffer_mut(), bounds.area);
         });
         self.targets = targets;
+        self.conv_area = bounds.area;
+        self.drawn_rows = drawn;
         // The conversation's own height is only known once it is drawn, and
         // the scroll it allows has to follow it, not its line count.
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -383,11 +396,79 @@ impl Screen {
     fn on_event(&mut self, event: TerminalEvent) -> anyhow::Result<(bool, bool)> {
         match event {
             TerminalEvent::Key(key) => Ok((true, self.on_key(key)?)),
-            TerminalEvent::Click { column, row } => Ok(self.on_click(column, row)),
+            TerminalEvent::Click { column, row } => Ok(self.on_mouse_down(column, row)),
+            TerminalEvent::Drag { column, row } => Ok(self.on_mouse_drag(column, row)),
+            TerminalEvent::MouseUp => Ok(self.on_mouse_up()),
             TerminalEvent::Scroll { up } => Ok((self.on_scroll(up), false)),
             TerminalEvent::Resize => Ok((true, false)),
             TerminalEvent::Ignore => Ok((false, false)),
         }
+    }
+
+    /// A mouse press: row 0 is the tab bar's click; inside the conversation
+    /// it starts a text selection, which a drag extends and the release
+    /// copies to the clipboard. A modal takes neither.
+    fn on_mouse_down(&mut self, column: u16, row: u16) -> (bool, bool) {
+        if self.modal_open() {
+            return (false, false);
+        }
+        if row == 0 {
+            return self.on_click(column, row);
+        }
+        let area = self.conv_area;
+        if area.width == 0 || area.height == 0 || !area.contains(Position::new(column, row)) {
+            return (false, false);
+        }
+        let cell = (column, row);
+        self.tabs[self.active].chat.text_selection = Some((cell, cell));
+        (false, false)
+    }
+
+    /// A drag with the button down extends the selection, clamped to the
+    /// conversation's text area.
+    fn on_mouse_drag(&mut self, column: u16, row: u16) -> (bool, bool) {
+        if self.modal_open() {
+            return (false, false);
+        }
+        let area = self.conv_area;
+        if area.width == 0 || area.height == 0 {
+            return (false, false);
+        }
+        let Some((_, head)) = self.tabs[self.active].chat.text_selection.as_mut() else {
+            return (false, false);
+        };
+        *head = (
+            column.clamp(area.left(), area.right().saturating_sub(1)),
+            row.clamp(area.top(), area.bottom().saturating_sub(1)),
+        );
+        (true, false)
+    }
+
+    /// The release copies a real selection (a press that never moved
+    /// selects nothing to copy) and clears the highlight.
+    fn on_mouse_up(&mut self) -> (bool, bool) {
+        let Some(text) = self.finish_selection() else {
+            return (false, false);
+        };
+        let chars = text.chars().count();
+        let said = match crate::clipboard::copy(&text) {
+            Ok(()) => format!("copied {chars} character(s) to the clipboard"),
+            Err(error) => format!("cannot copy: {error}"),
+        };
+        self.say(&said);
+        (true, false)
+    }
+
+    /// The selected text from the last frame, with the highlight dropped;
+    /// `None` when nothing was dragged.
+    fn finish_selection(&mut self) -> Option<String> {
+        let chat = &mut self.tabs[self.active].chat;
+        let (start, head) = chat.text_selection.take()?;
+        if start == head {
+            return None;
+        }
+        let text = selection_text(&self.drawn_rows, self.conv_area, start, head);
+        (!text.trim().is_empty()).then_some(text)
     }
 
     /// A click acts only on row 0, only on a target of the last draw, and
@@ -1643,6 +1724,61 @@ impl Screen {
         };
         (view, bar.targets)
     }
+}
+
+/// The conversation's drawn text as one cell symbol per column, blank
+/// cells included, for turning a mouse selection back into text.
+fn rows_from_buffer(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
+    if area.width == 0 || area.height == 0 {
+        return Vec::new();
+    }
+    (area.top()..area.bottom())
+        .map(|y| {
+            (area.left()..area.right())
+                .map(|x| {
+                    buffer
+                        .cell((x, y))
+                        .map(|cell| cell.symbol().to_string())
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The text between two cells of the conversation (both ends included,
+/// low to high): the rows between them cut to the selected columns, with
+/// trailing blanks dropped. `rows` is the frame's drawn conversation.
+fn selection_text(rows: &[Vec<String>], area: Rect, start: (u16, u16), head: (u16, u16)) -> String {
+    if rows.is_empty() || area.width == 0 || area.height == 0 {
+        return String::new();
+    }
+    let (a, b) = if start <= head {
+        (start, head)
+    } else {
+        (head, start)
+    };
+    let first_row = usize::from(a.1.saturating_sub(area.top())).min(rows.len() - 1);
+    let last_row = usize::from(b.1.saturating_sub(area.top())).min(rows.len() - 1);
+    let mut lines = Vec::new();
+    for index in first_row..=last_row {
+        let row = &rows[index];
+        let from = if index == first_row {
+            usize::from(a.0.saturating_sub(area.left()))
+        } else {
+            0
+        };
+        let to = if index == last_row {
+            usize::from(b.0.saturating_sub(area.left())) + 1
+        } else {
+            row.len()
+        };
+        let from = from.min(row.len());
+        let to = to.min(row.len()).max(from);
+        let line: String = row[from..to].concat();
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
 }
 
 /// One terminal bell (BEL): a terminal that ignores it loses nothing else.
@@ -4429,5 +4565,101 @@ mod tests {
         assert_eq!(tab.chat.efforts, efforts);
         assert!(tab.model_fetches.contains(&ProviderId::CodexOpenai));
         assert!(!tab.model_fetches.contains(&ProviderId::OpenCode));
+    }
+
+    #[test]
+    fn a_mouse_drag_over_the_conversation_selects_its_text_bit_by_bit() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0]
+            .chat
+            .push_lines(["onerig  hello selection".to_string()]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen.draw(&mut terminal);
+        let area = screen.conv_area;
+        let (index, line) = screen
+            .drawn_rows
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| {
+                let text: String = row.concat();
+                text.contains("hello selection")
+                    .then(|| (index, text.trim_end().to_string()))
+            })
+            .expect("the line is on screen");
+        let row = area.top() + index as u16;
+        let column_of = |needle: &str| {
+            let byte = line.find(needle).unwrap();
+            u16::try_from(line[..byte].chars().count()).unwrap() + area.left()
+        };
+
+        assert_eq!(
+            screen.on_mouse_down(column_of("hello"), row),
+            (false, false),
+            "the press starts a selection and needs no redraw yet"
+        );
+        assert_eq!(
+            screen.on_mouse_drag(column_of("selection") + 8, row),
+            (true, false),
+            "the drag extends and repaints the selection"
+        );
+        assert_eq!(
+            screen.finish_selection().as_deref(),
+            Some("hello selection"),
+            "the release's text is exactly what was dragged over"
+        );
+        assert!(screen.tabs[0].chat.text_selection.is_none());
+    }
+
+    #[test]
+    fn a_press_that_never_drags_copies_nothing_and_a_selection_spans_rows() {
+        let rows = vec![
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                " ".to_string(),
+                "c".to_string(),
+            ],
+            vec![
+                "d".to_string(),
+                " ".to_string(),
+                "e".to_string(),
+                " ".to_string(),
+            ],
+            vec![
+                "f".to_string(),
+                "g".to_string(),
+                " ".to_string(),
+                " ".to_string(),
+            ],
+        ];
+        let area = Rect::new(10, 5, 4, 3);
+
+        // From row 0's `b` to row 1's `e`: the rest of the first row, then
+        // row 1 up to `e`, trailing blanks dropped.
+        assert_eq!(selection_text(&rows, area, (11, 5), (12, 6)), "b c\nd e");
+        // Reversed (bottom-right to top-left) gives the same text.
+        assert_eq!(selection_text(&rows, area, (12, 6), (11, 5)), "b c\nd e");
+        // A full three-row drag keeps the middle row whole.
+        assert_eq!(
+            selection_text(&rows, area, (10, 5), (11, 7)),
+            "ab c\nd e\nfg"
+        );
+
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.tabs[0]
+            .chat
+            .push_lines(["onerig  hello selection".to_string()]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen.draw(&mut terminal);
+        let area = screen.conv_area;
+        screen.on_mouse_down(area.left() + 2, area.top());
+        assert_eq!(
+            screen.finish_selection(),
+            None,
+            "an unmoved press selects nothing"
+        );
+        assert!(screen.tabs[0].chat.text_selection.is_none());
     }
 }

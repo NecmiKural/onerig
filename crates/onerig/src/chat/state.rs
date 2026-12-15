@@ -402,6 +402,10 @@ pub struct Chat {
     /// Whether the owner picked the chooser's typing row (or just began
     /// typing): the modal is away and the input box answers the question.
     pub question_typing: bool,
+    /// A mouse selection over the conversation in screen cells: the
+    /// press's cell and the cell the pointer is at now. Drawn reversed
+    /// and copied when the button is released.
+    pub text_selection: Option<((u16, u16), (u16, u16))>,
 }
 
 impl Chat {
@@ -436,6 +440,7 @@ impl Chat {
             pending_question: None,
             question_selected: 0,
             question_typing: false,
+            text_selection: None,
         };
         chat.refresh_config(config);
         chat

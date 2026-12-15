@@ -5,6 +5,28 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Text selected with the mouse in the conversation can be copied (owner's
+  ask, 2026-12-15: "terminalden kopyalama da olsun, yazı seçip
+  kopyalamaca"): `TerminalEvent` gains `Drag { column, row }` and
+  `MouseUp` (`classify_event` reads `MouseEventKind::Drag(Left)` and
+  `Up(Left)`), a press inside the conversation's text area starts
+  `Chat.text_selection` (`on_mouse_down`, row 0 is still the tab bar's
+  click, a modal takes neither), a drag extends it clamped to the area
+  and repaints it (`on_mouse_drag`; `render.rs`'s `paint_selection`
+  reverses the cells between the ends), and the release copies the
+  selected text through `clipboard::copy` (`on_mouse_up` /
+  `finish_selection`: a press that never dragged copies nothing) and
+  says `copied <n> character(s) to the clipboard`. The text comes from
+  what the last frame actually drew: `Screen::draw` keeps
+  `drawn_rows` (one cell symbol per column in `conv_area`, onerig's
+  own glyphs included) and `selection_text` cuts the rows between the
+  two cells, trailing blanks dropped. `ScrollBounds` gains `area` (the
+  drawn text area) so the screen knows where to convert. Tests in
+  `chat/tabs.rs` (a drag selects exactly its text, an unmoved press
+  copies nothing, `selection_text` over several rows and reversed),
+  `chat/render.rs` (the reversed cells) and `chat/mod.rs` (the drag and
+  release classes). README's mouse bullet says drag selects and copies.
+
 - The lead's question is a chooser in the TUI too (owner's ask, 2026-12-15:
   "lead kullanıcıya soru sorduğunda normal yazı gibi görünüyor; seçenek gibi
   sorsun, kullanıcı seçebilsin veya yazabilsin"): `Chat` gains

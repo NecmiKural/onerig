@@ -1607,6 +1607,8 @@ fn read_next_event() -> anyhow::Result<Event> {
 enum TerminalEvent {
     Key(ratatui::crossterm::event::KeyEvent),
     Click { column: u16, row: u16 },
+    Drag { column: u16, row: u16 },
+    MouseUp,
     Scroll { up: bool },
     Resize,
     Ignore,
@@ -1627,6 +1629,11 @@ fn mouse_event(mouse: MouseEvent) -> TerminalEvent {
             column: mouse.column,
             row: mouse.row,
         },
+        MouseEventKind::Drag(MouseButton::Left) => TerminalEvent::Drag {
+            column: mouse.column,
+            row: mouse.row,
+        },
+        MouseEventKind::Up(MouseButton::Left) => TerminalEvent::MouseUp,
         MouseEventKind::ScrollUp => TerminalEvent::Scroll { up: true },
         MouseEventKind::ScrollDown => TerminalEvent::Scroll { up: false },
         _ => TerminalEvent::Ignore,
@@ -2384,8 +2391,15 @@ mod tests {
             classify(MouseEventKind::ScrollDown),
             TerminalEvent::Scroll { up: false }
         );
+        assert_eq!(
+            classify(MouseEventKind::Drag(MouseButton::Left)),
+            TerminalEvent::Drag { column: 7, row: 0 }
+        );
+        assert_eq!(
+            classify(MouseEventKind::Up(MouseButton::Left)),
+            TerminalEvent::MouseUp
+        );
         for kind in [
-            MouseEventKind::Up(MouseButton::Left),
             MouseEventKind::Down(MouseButton::Right),
             MouseEventKind::ScrollLeft,
             MouseEventKind::Moved,

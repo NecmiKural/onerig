@@ -276,6 +276,9 @@ fn narrow_bar(width: usize) -> TabBar {
 pub struct ScrollBounds {
     pub max: usize,
     pub page: usize,
+    /// Where the conversation's text was drawn, in screen cells: the
+    /// screen turns a mouse selection back into text with it.
+    pub area: Rect,
 }
 
 /// Draws one frame and returns the conversation's scroll limits.
@@ -421,6 +424,9 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> ScrollBoun
     let top = rows.len().saturating_sub(reach);
     let visible = visible_rows(rows, usize::from(text_area.height), chat.scroll_from_bottom);
     frame.render_widget(Paragraph::new(visible), text_area);
+    if let Some((start, head)) = chat.text_selection {
+        paint_selection(frame.buffer_mut(), text_area, start, head);
+    }
 
     if scrolled {
         let note = Rect {
@@ -436,6 +442,39 @@ fn render_conversation(chat: &Chat, frame: &mut Frame, area: Rect) -> ScrollBoun
     ScrollBounds {
         max: top,
         page: reach.max(1),
+        area: text_area,
+    }
+}
+
+/// Marks the cells between two screen positions (both ends included,
+/// low to high) reversed, the highlight a mouse selection shows.
+fn paint_selection(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    start: (u16, u16),
+    head: (u16, u16),
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (a, b) = if start <= head {
+        (start, head)
+    } else {
+        (head, start)
+    };
+    let last_col = area.right().saturating_sub(1);
+    let last_row = area.bottom().saturating_sub(1);
+    for y in area.top()..=last_row {
+        if y < a.1 || y > b.1 {
+            continue;
+        }
+        let from = if y == a.1 { a.0 } else { area.left() }.max(area.left());
+        let to = if y == b.1 { b.0 } else { last_col }.min(last_col);
+        for x in from..=to {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
     }
 }
 
@@ -2668,5 +2707,27 @@ mod tests {
             })
             .unwrap();
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn a_mouse_selection_paints_the_cells_between_its_ends_reversed() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines(["onerig  SELECTME here".to_string()]);
+        let before = screen_buffer(&chat, 100, 30);
+        let (x, y) = position_of(&before, "SELECTME");
+
+        // From the `L` to the `T`: "LECT".
+        chat.text_selection = Some(((x + 2, y), (x + 5, y)));
+        let buffer = screen_buffer(&chat, 100, 30);
+
+        assert!(!buffer[(x + 1, y)].modifier.contains(Modifier::REVERSED));
+        for column in x + 2..=x + 5 {
+            assert!(
+                buffer[(column, y)].modifier.contains(Modifier::REVERSED),
+                "column {column}"
+            );
+        }
+        assert!(!buffer[(x + 6, y)].modifier.contains(Modifier::REVERSED));
     }
 }

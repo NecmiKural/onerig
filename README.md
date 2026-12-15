@@ -387,6 +387,11 @@ Inside interactive chat:
   pipeline mode you talk with the planner until it proposes a plan.
   `Shift+Enter` (or `Ctrl+Enter`, and `Ctrl+J` on a terminal that cannot tell
   Shift+Enter from Enter) starts a new line in the message; `Enter` sends it.
+  The input edits like a shell prompt: Ctrl/Alt (Option on macOS)/Cmd with
+  Left/Right jump a word, Shift with the arrows or Home/End selects, typing
+  or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
+  remove a word, Ctrl+U clears to the start of the line, Ctrl+A/E go to the
+  line's ends.
 - `/mode [lead|pipeline]` shows or switches the mode.
 - `/yolo [on|off]` shows or switches whether the lead may run any command
   (merge and push included) or only read-only git.
@@ -454,8 +459,10 @@ Inside interactive chat:
 - The tab bar at the top takes the mouse: click a tab to switch to it, its
   `×` to close it, or `+ New` to open one; the wheel scrolls the conversation.
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
-  starts with them off. While clicks are on, hold Shift to select text
-  (Option in iTerm2, Fn in macOS Terminal).
+  starts with them off. While clicks are on, drag over the conversation to
+  select text: the selection is drawn reversed and copied to the clipboard
+  when the button is released (hold Shift — Option in iTerm2, Fn in macOS
+  Terminal — for the terminal's own selection instead).
 - `/update` installs a newer onerig with `cargo install` and reopens your tabs;
   the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
   daily check off).
@@ -578,6 +585,11 @@ When the lead asks the owner a question (`ask_owner`) and names choices, the
 phone gets the same prompt with one button per choice: a tap answers the
 question with the choice's own words, exactly as typing them would, and the
 buttons stop working once the question is answered (in the terminal too).
+In the terminal the question opens as a chooser over the conversation:
+Up/Down pick a row, a digit takes that choice, Enter answers the
+highlighted choice (or the last `✎ Type your own answer…` row), typing any
+other letter starts the owner's own answer in the input box, Esc from
+typing walks back to the chooser and Esc there declines the question.
 
 Only your private chat is answered; everything else is ignored and counted
 (`/remote` shows it). The phone gets the planner's answers and the lead's,
