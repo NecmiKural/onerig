@@ -5,6 +5,23 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Orca (stablyai/orca) read for inspiration (owner, 2026-12-15: "orca.dev";
+  `docs/designs/inspirations/orca.md`): its landing page, README and
+  orchestration docs were read, and the SQLite orchestration schema (v58:
+  `runs`, `messages`, `deliveries`, `tasks` with `deps`, `dispatch_contexts`
+  with `depth` and `circuit_broken`, `decision_gates`, `mutation_receipts`) was
+  read from the source at `main` — nothing installed, nothing run. The note
+  maps that onto onerig's `store::State`, linear `task_index` + `attempt`,
+  `log.jsonl` and the lead's `pending_question` chooser, then lists nine ideas
+  in the order they are worth doing, each with its cost: attempt as a
+  first-class dispatch record, a typed message inbox beside `log.jsonl` with
+  FIFO delivery and a run generation, a decision gate bound to a task,
+  heartbeat and a progress note, `stop_reason` (exited / lost / unverifiable),
+  outcome `succeeded` != tests pass, `--json` and idempotent mutations with
+  `resume --all` covering `attempts_exhausted`, resume when the worktree
+  directory is gone, and later DAG deps / parent-child / depth. Nothing is
+  implemented from it; the owner picks the order.
+
 - The mouse selection is kept in the conversation's content rows, not
   screen cells, and a drag held past the top or bottom edge scrolls the
   view (owner, 2026-12-15: "kaydırırken beraber seçili alan da kaydığı

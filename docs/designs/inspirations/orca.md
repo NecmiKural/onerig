@@ -9,8 +9,7 @@ create-core-tables-sql.ts`, `create-graph-tables-sql.ts`,
 `db/decision-gates/decision-gate-store.ts`, `db/messages/message-insert.ts` and
 `src/shared/rpc-contract/orchestration/orchestration-params.ts`. Nothing was
 installed and nothing ran; every claim below is read from the files or the
-docs, not observed. The Turkish working notes live outside the repo at
-`projects/onerig-notes/orca-orchestration-vs-onerig.md`.
+docs, not observed.
 
 ## 1. What it is
 
