@@ -396,6 +396,12 @@ pub struct Chat {
     /// The lead's open `ask_owner` question: the next submitted text answers
     /// it even while the tab is busy (step 46).
     pub pending_question: Option<(String, Vec<String>)>,
+    /// The row the question chooser highlights: a choice's index, or
+    /// `choices.len()` for the row that types the owner's own answer.
+    pub question_selected: usize,
+    /// Whether the owner picked the chooser's typing row (or just began
+    /// typing): the modal is away and the input box answers the question.
+    pub question_typing: bool,
 }
 
 impl Chat {
@@ -428,6 +434,8 @@ impl Chat {
             session_usage: UsageTotals::default(),
             push_count: 0,
             pending_question: None,
+            question_selected: 0,
+            question_typing: false,
         };
         chat.refresh_config(config);
         chat
@@ -824,6 +832,9 @@ impl Chat {
         if self.picker.is_some() {
             return self.handle_picker_key(key, config);
         }
+        if let Some(action) = self.handle_question_key(key) {
+            return action;
+        }
         if let Some(action) = self.handle_slash_key(key, config) {
             return action;
         }
@@ -832,7 +843,19 @@ impl Chat {
         }
         if key.code == KeyCode::Esc {
             if self.pending_question.is_some() {
-                return CommandAction::DeclineQuestion;
+                // Esc lifts a selection first, then leaves the typing
+                // row back to the chooser; the chooser's own Esc declines
+                // the question (step `handle_question_key`).
+                if self.selection_anchor.is_some() {
+                    self.selection_anchor = None;
+                } else {
+                    self.question_typing = false;
+                }
+                return CommandAction::None;
+            }
+            if self.selection_anchor.is_some() {
+                self.selection_anchor = None;
+                return CommandAction::None;
             }
             // Esc stops the lead's turn when nothing else wants it (step 46).
             if self.input.is_empty() {
@@ -858,6 +881,84 @@ impl Chat {
                 CommandAction::None
             }
         }
+    }
+
+    /// The lead's question as a chooser: Up/Down pick a row, a digit picks
+    /// that choice at once, Enter takes the highlighted choice (or the
+    /// last row, which puts the owner's own answer in the input box), Esc
+    /// declines, and any other printable character starts typing that
+    /// answer. `None` while the owner is typing, so the ordinary input
+    /// keys (Enter sends the answer) apply.
+    fn handle_question_key(&mut self, key: KeyEvent) -> Option<CommandAction> {
+        let choices = self.pending_question.as_ref()?.1.clone();
+        if self.question_typing {
+            return None;
+        }
+        let rows = choices.len() + 1;
+        self.question_selected = self.question_selected.min(rows - 1);
+        match key.code {
+            KeyCode::Up => {
+                self.question_selected = self.question_selected.saturating_sub(1);
+                Some(CommandAction::None)
+            }
+            KeyCode::Down => {
+                self.question_selected = (self.question_selected + 1).min(rows - 1);
+                Some(CommandAction::None)
+            }
+            KeyCode::Enter => {
+                if let Some(choice) = choices.get(self.question_selected) {
+                    Some(self.answer_question_with(choice.clone()))
+                } else {
+                    self.question_typing = true;
+                    Some(CommandAction::None)
+                }
+            }
+            KeyCode::Esc => Some(CommandAction::DeclineQuestion),
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let picked = ch
+                    .to_digit(10)
+                    .filter(|digit| *digit > 0)
+                    .and_then(|digit| choices.get(digit as usize - 1));
+                if let Some(choice) = picked {
+                    return Some(self.answer_question_with(choice.clone()));
+                }
+                self.question_typing = true;
+                self.insert_str(&ch.to_string());
+                Some(CommandAction::None)
+            }
+            _ => Some(CommandAction::None),
+        }
+    }
+
+    fn answer_question_with(&mut self, choice: String) -> CommandAction {
+        self.close_question();
+        CommandAction::AnswerQuestion(choice)
+    }
+
+    /// The lead asks `text` with `choices` (possibly none): the chooser
+    /// opens at its first row and the owner is not typing yet.
+    pub fn open_question(&mut self, text: String, choices: Vec<String>) {
+        self.pending_question = Some((text, choices));
+        self.question_selected = 0;
+        self.question_typing = false;
+    }
+
+    /// Closes the lead's question, whichever way it ended (answered,
+    /// declined, or the turn finished without one).
+    pub fn close_question(&mut self) {
+        self.pending_question = None;
+        self.question_selected = 0;
+        self.question_typing = false;
+    }
+
+    /// Whether the question chooser's modal is on screen (the owner is
+    /// picking a row rather than typing into the input box).
+    pub fn question_modal_open(&self) -> bool {
+        self.pending_question.is_some() && !self.question_typing
     }
 
     fn handle_slash_key(&mut self, key: KeyEvent, config: &Config) -> Option<CommandAction> {
@@ -1201,6 +1302,7 @@ impl Chat {
             return (CommandAction::Quit, true);
         }
         if self.pending_question.is_some() {
+            self.close_question();
             return (CommandAction::AnswerQuestion(raw.to_string()), true);
         }
         if let Some(parsed) = tab_command(raw) {
@@ -3263,5 +3365,104 @@ mod tests {
         press(&mut chat, &cfg, KeyCode::Char('a'), KeyModifiers::NONE);
 
         assert_eq!(chat.input, "éa");
+    }
+
+    fn asking(chat: &mut Chat) {
+        chat.open_question("which one?".into(), vec!["dev".into(), "prod".into()]);
+    }
+
+    #[test]
+    fn the_question_chooser_moves_with_the_arrows_and_enter_answers_the_highlighted_choice() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        asking(&mut chat);
+        assert!(chat.question_modal_open());
+
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(chat.question_selected, 1);
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(chat.question_selected, 2, "the typing row is last");
+        press(&mut chat, &cfg, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(chat.question_selected, 1);
+
+        let action = press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(action, CommandAction::AnswerQuestion("prod".into()));
+        assert!(
+            chat.pending_question.is_none(),
+            "answering closes the chooser"
+        );
+        assert!(!chat.question_typing);
+    }
+
+    #[test]
+    fn a_digit_answers_that_choice_at_once_and_a_letter_starts_typing_it() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        asking(&mut chat);
+
+        press(&mut chat, &cfg, KeyCode::Char('1'), KeyModifiers::NONE);
+
+        assert!(chat.pending_question.is_none());
+
+        asking(&mut chat);
+        press(&mut chat, &cfg, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(chat.input, "y");
+        assert!(!chat.question_modal_open(), "typing hides the chooser");
+        assert!(chat.question_typing);
+        chat.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &cfg);
+        chat.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &cfg);
+
+        assert_eq!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &cfg),
+            CommandAction::AnswerQuestion("yes".into())
+        );
+    }
+
+    #[test]
+    fn enter_on_the_typing_row_hands_the_input_back_and_esc_walks_back_to_the_chooser() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        asking(&mut chat);
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+
+        press(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(chat.question_typing);
+        assert!(!chat.question_modal_open());
+
+        press(&mut chat, &cfg, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            chat.question_modal_open(),
+            "Esc from typing returns to the chooser"
+        );
+        assert!(chat.pending_question.is_some());
+
+        let action = press_action(&mut chat, &cfg, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(action, CommandAction::DeclineQuestion);
+    }
+
+    #[test]
+    fn a_question_without_choices_opens_on_the_typing_row() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.open_question("what now?".into(), vec![]);
+        press(&mut chat, &cfg, KeyCode::Char('d'), KeyModifiers::NONE);
+        press(&mut chat, &cfg, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(chat.input, "do");
+        assert_eq!(
+            press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::AnswerQuestion("do".into())
+        );
+    }
+
+    /// The action `handle_key` returns, since `press` drops it.
+    fn press_action(
+        chat: &mut Chat,
+        cfg: &Config,
+        code: KeyCode,
+        mods: KeyModifiers,
+    ) -> CommandAction {
+        chat.handle_key(KeyEvent::new(code, mods), cfg)
     }
 }

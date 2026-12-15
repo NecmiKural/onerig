@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::chat::picker::PickerView;
+use crate::chat::picker::{PickerLine, PickerView};
 use crate::chat::state::{Chat, SlashCommand, spinner_frame};
 use crate::chat::style::{self, *};
 
@@ -307,13 +307,20 @@ pub fn render(view: &View, frame: &mut Frame) -> ScrollBounds {
     } else {
         render_conversation(chat, frame, body)
     };
-    render_input(chat, frame, input, view.modal.is_some());
+    render_input(
+        chat,
+        frame,
+        input,
+        view.modal.is_some() || chat.question_modal_open(),
+    );
     render_footer(chat, frame, footer);
 
     if let Some(picker) = &chat.picker {
         render_picker_view(&picker.view(), frame, full);
     } else if let Some(modal) = &view.modal {
         render_picker_view(modal, frame, full);
+    } else if let Some(question) = question_view(chat) {
+        render_picker_view(&question, frame, full);
     } else {
         render_slash_popup(chat, frame, input, full);
     }
@@ -854,7 +861,14 @@ fn busy_line(chat: &Chat) -> Line<'static> {
 }
 
 fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
-    let hints: &[(&str, &str)] = if chat.main_busy.is_some() {
+    let hints: &[(&str, &str)] = if chat.question_modal_open() {
+        &[
+            ("Enter", "choose"),
+            ("1-9", "pick"),
+            ("type", "own answer"),
+            ("Esc", "decline"),
+        ]
+    } else if chat.main_busy.is_some() {
         &[
             ("/btw <q>", "ask meanwhile"),
             ("/stop", "cancel"),
@@ -891,6 +905,53 @@ fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
         ));
     }
     spans
+}
+
+/// The last row of the question chooser: choosing it puts the caret in
+/// the input box, so the owner answers in their own words.
+const QUESTION_TYPE_ROW: &str = "✎ Type your own answer…";
+
+/// The lead's open question as a modal picker: the question's own
+/// lines, its numbered choices, and the typing row last. `None` while
+/// the owner is typing (the input box is theirs again).
+fn question_view(chat: &Chat) -> Option<PickerView> {
+    let (text, choices) = chat.pending_question.as_ref()?;
+    if chat.question_typing {
+        return None;
+    }
+    let mut lines: Vec<PickerLine> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| PickerLine {
+            text: line.trim().to_string(),
+            selected: false,
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(PickerLine {
+            text: "(no question text)".to_string(),
+            selected: false,
+        });
+    }
+    lines.push(PickerLine {
+        text: String::new(),
+        selected: false,
+    });
+    for (index, choice) in choices.iter().enumerate() {
+        lines.push(PickerLine {
+            text: format!("{}. {choice}", index + 1),
+            selected: index == chat.question_selected,
+        });
+    }
+    lines.push(PickerLine {
+        text: QUESTION_TYPE_ROW.to_string(),
+        selected: chat.question_selected >= choices.len(),
+    });
+    Some(PickerView {
+        title: " Lead asks ".to_string(),
+        lines,
+        footer: "Enter choose · type to answer · Esc decline".to_string(),
+    })
 }
 
 fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
@@ -2567,5 +2628,45 @@ mod tests {
             .iter()
             .any(|&y| (0..60).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED)));
         assert!(reversed, "the selection is drawn on the wrapped rows");
+    }
+
+    #[test]
+    fn the_lead_question_renders_as_a_numbered_chooser_with_a_typing_row() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.open_question(
+            "which database?".into(),
+            vec!["postgres".into(), "sqlite".into()],
+        );
+        chat.question_selected = 1;
+
+        let text = screen_text(&chat, 100, 30);
+
+        assert!(text.contains(" Lead asks "), "{text}");
+        assert!(text.contains("which database?"), "{text}");
+        assert!(text.contains("1. postgres"), "{text}");
+        assert!(text.contains("2. sqlite"), "{text}");
+        assert!(text.contains("✎ Type your own answer…"), "{text}");
+        let buffer = screen_buffer(&chat, 100, 30);
+        let (x, y) = position_of(&buffer, "2. sqlite");
+        assert!(buffer[(x - 3, y)].modifier.contains(Modifier::REVERSED));
+        let (x, y) = position_of(&buffer, "1. postgres");
+        assert!(!buffer[(x - 3, y)].modifier.contains(Modifier::REVERSED));
+
+        // While the owner types their own answer the chooser is away and the
+        // caret is back in the input box.
+        chat.question_typing = true;
+        chat.input = "mongo".into();
+        chat.cursor = 5;
+        let text = screen_text(&chat, 100, 30);
+        assert!(!text.contains(" Lead asks "), "{text}");
+        assert!(text.contains("mongo"), "{text}");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(&view(&chat), frame);
+            })
+            .unwrap();
+        assert!(terminal.backend().cursor_visible());
     }
 }

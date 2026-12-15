@@ -232,7 +232,7 @@ impl Tab {
             return;
         };
         lead.tools().answer(text);
-        self.chat.pending_question = None;
+        self.chat.close_question();
         if !self.owner_recorded {
             self.append_record(TranscriptEntry::Owner {
                 text: text.to_string(),
@@ -250,7 +250,7 @@ impl Tab {
             return;
         };
         lead.tools().decline();
-        self.chat.pending_question = None;
+        self.chat.close_question();
         let line = "lead → ask_owner declined";
         self.append_record(TranscriptEntry::System {
             text: line.to_string(),
@@ -309,7 +309,7 @@ impl Tab {
                 } else {
                     self.tap(&prompt);
                 }
-                self.chat.pending_question = Some((text, choices));
+                self.chat.open_question(text, choices);
                 self.chat
                     .push_system("the lead waits for an answer: type it, or Esc to decline");
             }
@@ -345,7 +345,7 @@ impl Tab {
         self.runner = Some(runner);
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
-        self.chat.pending_question = None;
+        self.chat.close_question();
         self.mark_finished();
         match result {
             Ok(answer) => {
@@ -427,7 +427,7 @@ impl Tab {
 
     pub(super) fn on_lead_turn_panicked(&mut self, err: &str) {
         self.clear_lead_session();
-        self.chat.pending_question = None;
+        self.chat.close_question();
         self.on_main_panic(&format!("lead turn {err}"));
     }
 }

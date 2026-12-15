@@ -5,6 +5,26 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The lead's question is a chooser in the TUI too (owner's ask, 2026-12-15:
+  "lead kullanıcıya soru sorduğunda normal yazı gibi görünüyor; seçenek gibi
+  sorsun, kullanıcı seçebilsin veya yazabilsin"): `Chat` gains
+  `question_selected` / `question_typing` and `open_question` /
+  `close_question`, and `render.rs`'s `question_view` draws the open question
+  as a modal picker (title ` Lead asks `, the question's own lines, `1. …`
+  choices and a last `✎ Type your own answer…` row) in place of the slash
+  popup, with its own footer hints and no caret behind it. Up/Down move, a
+  digit answers that choice at once, Enter takes the highlighted choice
+  (Enter on the last row, or typing any other letter, hands the input box
+  back and hides the modal), Esc from the modal declines while Esc from
+  typing walks back to the chooser, and the screen's `modal_open` stops
+  clicks and the wheel leaking through it. `HostEvent::Question` calls
+  `open_question`; every closed path (`answer_question`, `decline_question`,
+  a done or panicked lead turn, a submitted answer) clears the chooser
+  through `close_question`. Tests in `chat/state.rs` (arrows and Enter, a
+  digit, typing a letter, the typing row and Esc, a question with no
+  choices) and `chat/render.rs` (the chooser, its reversal and the typing
+  state's caret).
+
 - The chat input takes the editing keys the owner expects (owner's ask,
   2026-12-15: control/option/command ile sağa sola atlama, Shift ile seçme):
   Ctrl/Alt (Option on macOS)/Cmd+Left and Right jump a word (`word_left` and

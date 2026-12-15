@@ -449,11 +449,13 @@ impl Screen {
         true
     }
 
-    /// The session list and the `/model` picker take all clicks and the wheel.
+    /// The session list, the `/model` picker and the lead's question
+    /// chooser take all clicks and the wheel.
     fn modal_open(&self) -> bool {
         self.sessions.is_some()
             || self.palette.is_some()
             || self.tabs[self.active].chat.picker.is_some()
+            || self.tabs[self.active].chat.question_modal_open()
     }
 
     /// Keys reach the session list while it is open and the active tab
