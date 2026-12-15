@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::state::CommandAction;
 use crate::chat::test_support::fixture;
 use onerig_core::config::{HarnessKind, Mode};
 use onerig_core::lead::{Listener, PausedInfo, ReviewInfo};
@@ -385,6 +386,58 @@ fn answering_a_lead_question_records_an_ordinary_owner_message() {
             _ => None,
         });
     assert_eq!(owner, Some((false, false)));
+    tab.close();
+}
+
+#[test]
+fn words_while_the_lead_runs_are_steered_to_its_next_tool_result() {
+    let (_tmp, mut tab) = make_tab(vec![]);
+    assert!(tab.ensure_lead());
+    tab.chat.main_busy = Some("lead".into());
+
+    tab.handle_action(CommandAction::Steer("also the docs".into()))
+        .unwrap();
+
+    assert_eq!(tab.queue, vec!["also the docs".to_string()]);
+    let owners = tab
+        .transcript
+        .iter()
+        .filter(|record| {
+            matches!(&record.entry, TranscriptEntry::Owner { text, .. } if text == "also the docs")
+        })
+        .count();
+    assert_eq!(owners, 1, "shown and recorded at once");
+    assert!(
+        tab.chat
+            .lines
+            .iter()
+            .any(|line| line.contains("steering the lead")),
+        "{:?}",
+        tab.chat.lines
+    );
+    let tools = tab.lead.as_ref().unwrap().tools();
+    assert_eq!(tools.steer_pending(), vec!["also the docs".to_string()]);
+
+    // The lead's next tool result carries the words; then nothing is left
+    // for a second turn.
+    let listed = tools.call("list_projects", &json!({})).unwrap();
+    assert_eq!(listed["owner_steer"], json!(["also the docs"]));
+    tab.trim_delivered_steers();
+    assert!(tab.queue.is_empty());
+    tab.close();
+}
+
+#[test]
+fn a_steer_the_lead_never_saw_stays_queued_for_the_next_turn() {
+    let (_tmp, mut tab) = make_tab(vec![]);
+    assert!(tab.ensure_lead());
+    tab.chat.main_busy = Some("lead".into());
+
+    tab.handle_action(CommandAction::Steer("unseen words".into()))
+        .unwrap();
+    tab.trim_delivered_steers();
+
+    assert_eq!(tab.queue, vec!["unseen words".to_string()]);
     tab.close();
 }
 

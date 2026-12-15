@@ -62,7 +62,12 @@ that review.
 
 Keep tasks small, say what to change and what to leave alone, and give
 acceptance criteria a reviewer can check. Answer the owner with what you
-did and what you need, not with a restatement of the request.";
+did and what you need, not with a restatement of the request.
+
+The owner may write to you while you work. Those words arrive with your
+next tool result as `owner_steer`: they are the owner's latest
+instruction, so adjust what you are doing or answer them before you end
+your turn.";
 
 /// The longest `wait` a tool call may ask for.
 pub const MAX_WAIT_SECONDS: u64 = 120;
@@ -341,6 +346,9 @@ struct Inner {
     projects_path: Option<std::path::PathBuf>,
     stopping: bool,
     queue: Sender<TaskSpec>,
+    /// Owner words sent while the turn runs, waiting for the next tool
+    /// result (`owner_steer`).
+    steer: Vec<String>,
 }
 
 impl Inner {
@@ -401,6 +409,7 @@ impl LeadTools {
                 projects_path: None,
                 stopping: false,
                 queue,
+                steer: Vec::new(),
             }),
             ready: Condvar::new(),
             file: session_dir.join("tasks.json"),
@@ -451,6 +460,36 @@ impl LeadTools {
         inner.message_tokens = 0;
         inner.base = base;
         inner.stopping = false;
+        // Words left from the last turn are this message's text now.
+        inner.steer.clear();
+    }
+
+    /// Owner words that arrive while a lead turn runs: they ride along with
+    /// the next tool result under `owner_steer`, so the lead can steer
+    /// mid-turn. False when the link is stopping; the caller keeps them
+    /// queued for a turn of their own.
+    pub fn steer(&self, text: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.stopping {
+            return false;
+        }
+        inner.steer.push(text.to_string());
+        self.ready.notify_all();
+        true
+    }
+
+    /// The steered words no tool result has carried yet, oldest first.
+    pub fn steer_pending(&self) -> Vec<String> {
+        self.lock().steer.clone()
+    }
+
+    /// Drops unsent steered words; the owner stopped the turn.
+    pub fn clear_steer(&self) {
+        self.lock().steer.clear();
+    }
+
+    fn take_steer(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().steer)
     }
 
     /// Wakes every parked call; a new message clears it.
@@ -556,15 +595,21 @@ impl LeadTools {
     }
 
     /// One tool call from the link. `Err` is the sentence the lead sees.
+    /// Steered owner words ride along with the value of the next call.
     pub fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
-        match tool {
+        let mut out = match tool {
             "delegate" => self.delegate(args),
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
             "ask_project" => self.ask_project(args),
             "list_projects" => self.list_projects(),
-            other => Err(format!("there is no tool named {other}")),
+            other => return Err(format!("there is no tool named {other}")),
+        }?;
+        let steered = self.take_steer();
+        if !steered.is_empty() {
+            out["owner_steer"] = json!(steered);
         }
+        Ok(out)
     }
 
     fn delegate(&self, args: &Value) -> Result<Value, String> {
@@ -617,8 +662,15 @@ impl LeadTools {
             .limits
             .wait_seconds(args.get("seconds").and_then(Value::as_u64));
         let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut steered = false;
         loop {
             if inner.terminal(&ids) || inner.stopping {
+                break;
+            }
+            // The owner wrote while the lead waits: hand it over now, not
+            // after the wait's timeout.
+            if !inner.steer.is_empty() {
+                steered = true;
                 break;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -632,7 +684,7 @@ impl LeadTools {
             inner = guard;
         }
         let mut out = inner.tasks_json(&ids);
-        out["timed_out"] = json!(!inner.terminal(&ids) && !inner.stopping);
+        out["timed_out"] = json!(!inner.terminal(&ids) && !inner.stopping && !steered);
         Ok(out)
     }
 

@@ -336,6 +336,9 @@ struct Tab {
     /// The remote line already recorded, so starting its planner turn must
     /// not record a second owner message.
     owner_recorded: bool,
+    /// Owner messages taken while the tab was busy (already in the
+    /// transcript), oldest first: sent as the next turn when it is free.
+    queue: Vec<String>,
     /// Set only on the remote target tab; what it does is sent to the phone.
     outbound: Option<OutboundTap>,
     /// A lead question waiting for the screen to send its choices as phone
@@ -483,6 +486,7 @@ impl Tab {
             tx,
             rx,
             owner_recorded: false,
+            queue: Vec::new(),
             outbound: None,
             question_offer: None,
             finished: false,
@@ -562,7 +566,59 @@ impl Tab {
             changed = true;
             self.on_bg(msg);
         }
+        changed |= self.drain_queue();
         changed
+    }
+
+    /// Sends what the owner wrote while the tab was busy, now that nothing
+    /// else runs on it: the words were recorded when they were taken, so
+    /// the turn that starts must not record them a second time.
+    fn drain_queue(&mut self) -> bool {
+        if self.queue.is_empty() || !self.is_idle() {
+            return false;
+        }
+        let text = std::mem::take(&mut self.queue).join("\n");
+        self.owner_recorded = true;
+        let action = self.chat.submit_text(&text, &self.config);
+        if !matches!(action, CommandAction::SendPlanner(_)) {
+            self.owner_recorded = false;
+        }
+        if let Err(error) = self.handle_action(action) {
+            self.chat.push_system(&format!("queued message: {error}"));
+        }
+        true
+    }
+
+    /// Plain words typed while the tab is busy: shown and recorded at
+    /// once, handed to a running lead through its next tool result, and
+    /// kept in the queue in case the lead never looks again — then they
+    /// go as the next message when the tab is free.
+    fn steer_text(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if !std::mem::take(&mut self.owner_recorded) {
+            self.append_record(TranscriptEntry::Owner {
+                text: text.clone(),
+                btw: false,
+                remote: false,
+            });
+        }
+        let busy = self.chat.main_busy.clone().unwrap_or_default();
+        let steered = busy == "lead"
+            && self
+                .lead
+                .as_ref()
+                .is_some_and(|lead| lead.tools().steer(&text));
+        if steered {
+            self.chat
+                .push_system("steering the lead — it gets this with its next tool result");
+        } else {
+            self.chat
+                .push_system(&format!("queued — sent when {busy} finishes"));
+        }
+        self.queue.push(text);
     }
 
     fn on_bg(&mut self, msg: BgEvent) {
@@ -777,7 +833,10 @@ impl Tab {
                 self.main_halt.stop();
                 if let Some(lead) = &self.lead {
                     lead.tools().stop();
+                    lead.tools().clear_steer();
                 }
+                // Stopped is stopped: words still waiting are not sent.
+                self.queue.clear();
             }
             CommandAction::OpenModelPicker => self.open_model_picker(),
             CommandAction::SaveConfig(new_cfg, summary) => {
@@ -798,6 +857,7 @@ impl Tab {
                 let snapshot = self.chat.active_run_snapshot();
                 self.start_planner_turn(text, true, snapshot);
             }
+            CommandAction::Steer(text) => self.steer_text(text),
             CommandAction::Go => self.handle_go(),
             CommandAction::DirectLane { lane, text } => self.handle_direct_lane(&lane, &text),
             CommandAction::None
@@ -2103,6 +2163,77 @@ mod tests {
         assert!(!lines.contains("approved automatically"), "{lines}");
         assert!(h.tab.chat.waiting_plan.is_some(), "the plan still waits");
         assert!(!ran_a_run(&h.tab), "no run started");
+    }
+
+    #[test]
+    fn words_typed_while_busy_are_queued_and_sent_as_the_next_turn() {
+        let answer = json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "reply": "Noted.", "goal": "", "tasks": []
+            } }
+        });
+        let mut h = make_harness(vec![answer], false, "q1");
+        h.tab.chat.main_busy = Some("run".into());
+
+        h.tab
+            .handle_action(CommandAction::Steer("and add b.txt".into()))
+            .unwrap();
+
+        assert_eq!(h.tab.queue, vec!["and add b.txt".to_string()]);
+        assert!(h.tab.chat.main_busy.is_some(), "nothing starts while busy");
+        assert!(
+            h.tab
+                .chat
+                .lines
+                .iter()
+                .any(|line| line.contains("queued — sent when run finishes")),
+            "{:?}",
+            h.tab.chat.lines
+        );
+        let owners = |tab: &Tab| {
+            tab.transcript
+                .iter()
+                .filter(|record| {
+                    matches!(&record.entry, TranscriptEntry::Owner { text, .. }
+                        if text == "and add b.txt")
+                })
+                .count()
+        };
+        assert_eq!(owners(&h.tab), 1, "shown and recorded at once");
+
+        // The work in flight ends; the drain sends the queued words.
+        h.tab.chat.main_busy = None;
+        h.tab.drain_bg();
+        assert!(
+            h.tab.chat.main_busy.is_some(),
+            "the queued message started a turn"
+        );
+        wait_idle(&mut h.tab);
+
+        assert!(h.tab.queue.is_empty());
+        assert_eq!(owners(&h.tab), 1, "recorded once, not again by the turn");
+        assert!(
+            h.tab.chat.lines.iter().any(|line| line.contains("Noted.")),
+            "{:?}",
+            h.tab.chat.lines
+        );
+    }
+
+    #[test]
+    fn a_stop_drops_the_queued_words_instead_of_sending_them() {
+        let mut h = make_harness(vec![], false, "q2");
+        h.tab.chat.main_busy = Some("run".into());
+        h.tab
+            .handle_action(CommandAction::Steer("never mind".into()))
+            .unwrap();
+        assert_eq!(h.tab.queue.len(), 1);
+
+        h.tab.handle_action(CommandAction::StopMain).unwrap();
+        h.tab.chat.main_busy = None;
+        assert!(!h.tab.drain_bg(), "nothing was sent after the stop");
+        assert!(h.tab.queue.is_empty());
+        assert!(h.tab.chat.main_busy.is_none());
     }
 
     #[test]

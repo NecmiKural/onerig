@@ -644,6 +644,7 @@ fn inner_with(limits: LeadLimits) -> Inner {
         projects_path: None,
         stopping: false,
         queue,
+        steer: Vec::new(),
     }
 }
 
@@ -851,6 +852,72 @@ fn a_committed_task_with_no_recorded_commit_keeps_its_branch_as_base() {
     delegate(&tools, "Two").unwrap();
 
     assert_eq!(rx.recv().unwrap().base.as_deref(), Some("onerig/r1"));
+}
+
+#[test]
+fn a_steered_message_rides_along_with_the_next_tool_result_once() {
+    let (dir, tools, _rx) = tools(limits());
+    tools.set_projects_path(dir.path().join("projects.toml"));
+    tools.begin_message(None);
+
+    let plain = tools.call("list_projects", &json!({})).unwrap();
+    assert!(plain.get("owner_steer").is_none());
+
+    assert!(tools.steer("also fix the docs"));
+    assert_eq!(tools.steer_pending(), vec!["also fix the docs".to_string()]);
+    let steered = tools.call("list_projects", &json!({})).unwrap();
+    assert_eq!(steered["owner_steer"], json!(["also fix the docs"]));
+    assert!(tools.steer_pending().is_empty());
+    let after = tools.call("list_projects", &json!({})).unwrap();
+    assert!(after.get("owner_steer").is_none());
+}
+
+#[test]
+fn a_steer_wakes_a_waiting_wait_without_calling_it_a_timeout() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let steering = {
+        let tools = Arc::clone(&tools);
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(80));
+            assert!(tools.steer("stop after this task"));
+        })
+    };
+    let started = std::time::Instant::now();
+
+    let out = tools
+        .call("wait", &json!({ "task_ids": [id], "seconds": 30 }))
+        .unwrap();
+    steering.join().unwrap();
+
+    assert_eq!(out["owner_steer"], json!(["stop after this task"]));
+    assert_eq!(out["timed_out"], false);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the wait woke on the steer, not its timeout"
+    );
+}
+
+#[test]
+fn a_new_message_and_a_stop_drop_unsent_steered_words() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+    assert!(tools.steer("one"));
+    tools.begin_message(None);
+    assert!(
+        tools.steer_pending().is_empty(),
+        "a new message clears them"
+    );
+
+    assert!(tools.steer("two"));
+    tools.stop();
+    assert!(!tools.steer("three"), "a stopping link refuses the steer");
+    tools.clear_steer();
+    assert!(tools.steer_pending().is_empty());
 }
 
 #[test]

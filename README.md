@@ -406,6 +406,13 @@ Inside interactive chat:
   or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
   remove a word, Ctrl+U clears to the start of the line, Ctrl+A/E go to the
   line's ends. Text pastes whole, newlines included.
+- A message sent while the tab is already working is never refused: it is
+  shown and recorded at once, a running lead gets it with its next tool
+  result (`owner_steer`) so it can change course mid-turn, and words the
+  lead never saw — or messages sent while a run or a planner turn works —
+  go as the next message the moment the tab is free. Slash commands that
+  need an idle tab still wait for one, and `/btw` asks meanwhile without
+  steering.
 - An image on the clipboard pastes as a reference: `Ctrl+V` (or `Alt+V`
   where the terminal keeps Ctrl+V for itself) attaches the picture; it
   shows as `[image 1]` in the input and the sent message names the saved

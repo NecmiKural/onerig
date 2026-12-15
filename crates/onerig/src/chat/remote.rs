@@ -2119,7 +2119,10 @@ impl Screen {
             let config = tab.config.clone();
             tab.chat.submit_text(line, &config)
         };
-        let new_turn = matches!(action, super::state::CommandAction::SendPlanner(_));
+        let new_turn = matches!(
+            action,
+            super::state::CommandAction::SendPlanner(_) | super::state::CommandAction::Steer(_)
+        );
         if index < self.tabs.len() {
             self.tabs[index].owner_recorded = true;
             let _ = self.handle_action_on(index, action);

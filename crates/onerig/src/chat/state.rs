@@ -279,6 +279,10 @@ pub enum CommandAction {
         text: String,
     },
     Btw(String),
+    /// Plain words typed while the tab is busy: shown at once, steered
+    /// into a running lead's next tool result, or queued for the next
+    /// turn when the work in flight ends.
+    Steer(String),
     OpenModelPicker,
     SaveConfig(Config, String),
     SaveSessionConfig(Config, String),
@@ -1379,8 +1383,18 @@ impl Chat {
             return result;
         }
         if let Some(busy) = self.main_busy.clone() {
-            self.push_system(&format!("busy: {busy} — use /btw to ask meanwhile"));
-            return (CommandAction::None, false);
+            if raw.starts_with('/') {
+                // A command that needs an idle tab still waits for one.
+                self.push_system(&format!("busy: {busy} — use /btw to ask meanwhile"));
+                return (CommandAction::None, false);
+            }
+            // Plain words while the work runs are taken: a running lead
+            // gets them with its next tool result, the rest goes as the
+            // next message when the tab is free (owner's ask, 2026-12-15).
+            if record_history {
+                self.record_history(raw);
+            }
+            return (CommandAction::Steer(raw.to_string()), true);
         }
         (self.dispatch_idle(raw, config, record_history), true)
     }
@@ -2158,17 +2172,24 @@ mod tests {
     }
 
     #[test]
-    fn busy_action_refuses_text_keeping_input_and_allows_btw_and_stop() {
+    fn busy_plain_text_is_taken_as_a_steer_and_slash_commands_wait_for_idle() {
         let cfg = cfg();
         let mut chat = Chat::new(&cfg);
         chat.main_busy = Some("run".into());
 
-        assert_eq!(type_line(&mut chat, &cfg, "new goal"), CommandAction::None);
-        assert_eq!(chat.input, "new goal");
-        assert!(chat.lines.last().unwrap().contains("use /btw"));
+        assert_eq!(
+            type_line(&mut chat, &cfg, "new goal"),
+            CommandAction::Steer("new goal".into())
+        );
+        assert!(chat.input.is_empty(), "the taken words leave the input");
 
+        // A command that needs an idle tab still says busy and keeps its line.
+        assert_eq!(type_line(&mut chat, &cfg, "/update"), CommandAction::None);
+        assert!(chat.lines.last().unwrap().contains("busy: run"));
+        assert_eq!(chat.input, "/update");
         chat.input.clear();
         chat.cursor = 0;
+
         assert_eq!(
             type_line(&mut chat, &cfg, "/btw how far?"),
             CommandAction::Btw("how far?".into())
