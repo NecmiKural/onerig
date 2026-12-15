@@ -5,6 +5,18 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Agent messages render markdown in the chat instead of showing the
+  markers (owner's screenshot, 2026-12-15: `**Engel:**` literally on
+  screen): `chat/style.rs` `body_spans` / `inline_markdown` turn bold,
+  italic, inline code (yellow) and `[label](url)` (accent, underlined)
+  into styled spans, drop the hashes of a `#` heading (accent bold), draw
+  dash/star bullets as `•` and trade a code fence for a muted `┄ rust`
+  marker, keeping the fenced text as typed (yellow). Markers that never
+  close or hug a space stay literal, and the owner's own prompt text is
+  never parsed. Tests: `stars_backticks_and_links_render_as_styles_not_markers`,
+  `an_unclosed_or_spaced_star_stays_literal`,
+  `a_bullet_becomes_a_dot_a_heading_loses_its_hashes_and_a_fence_marks_code`.
+
 - The input frame says whose turn it is: amber while an agent works,
   magenta for a plan waiting on `/go`, the accent when the input belongs to
   the owner (`render_input`); test

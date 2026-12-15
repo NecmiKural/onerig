@@ -10,6 +10,8 @@ pub const ACCENT: Color = Color::Cyan;
 pub const MUTED: Color = Color::DarkGray;
 const LANE_COLORS: [Color; 4] = [Color::Cyan, Color::Blue, Color::LightCyan, Color::LightBlue];
 const BAR: &str = "┃ ";
+/// Inline code and fenced code blocks read in this colour.
+const CODE: Color = Color::Yellow;
 
 /// One conversation line split into what its rows need.
 struct StyledLine {
@@ -38,8 +40,9 @@ pub fn conversation_rows(
 ) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
     let mut bar = MUTED;
+    let mut code = false;
     for (index, line) in lines.iter().enumerate() {
-        let styled = style_line(line, lanes, index, &mut bar);
+        let styled = style_line(line, lanes, index, &mut bar, &mut code);
         if styled.blank_before {
             rows.push(Line::default());
         }
@@ -54,12 +57,20 @@ pub fn conversation_rows(
     rows
 }
 
-fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) -> StyledLine {
+fn style_line(
+    line: &str,
+    lanes: &[PanelLane],
+    index: usize,
+    bar: &mut Color,
+    code: &mut bool,
+) -> StyledLine {
     if let Some(text) = line.strip_prefix("onerig  ") {
+        *code = false;
         return notice_line(text);
     }
     if let Some((lane, text)) = tool_parts(line, lanes) {
         *bar = who_color(lane, lanes);
+        *code = false;
         return tool_line(text, *bar);
     }
     if let Some(text) = line.strip_prefix("  ") {
@@ -67,7 +78,7 @@ fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) ->
         return StyledLine {
             first: prefix.clone(),
             next: prefix,
-            content: vec![(text.to_string(), Style::default())],
+            content: body_spans(text, code),
             blank_before: false,
         };
     }
@@ -76,6 +87,7 @@ fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) ->
         if from == "owner" {
             // The owner's own words read as a prompt, the way a shell
             // prompt does: `❯ the message`, wrapped under two spaces.
+            *code = false;
             let body = rest.trim_start_matches([':', ' ']);
             return StyledLine {
                 first: vec![Span::styled(
@@ -87,8 +99,9 @@ fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) ->
                 blank_before: index > 0,
             };
         }
-        return message_line(&from, &to, &rest, lanes, index == 0);
+        return message_line(&from, &to, &rest, lanes, index == 0, code);
     }
+    *code = false;
     StyledLine {
         first: Vec::new(),
         next: Vec::new(),
@@ -97,23 +110,178 @@ fn style_line(line: &str, lanes: &[PanelLane], index: usize, bar: &mut Color) ->
     }
 }
 
-fn message_line(from: &str, to: &str, rest: &str, lanes: &[PanelLane], first: bool) -> StyledLine {
+fn message_line(
+    from: &str,
+    to: &str,
+    rest: &str,
+    lanes: &[PanelLane],
+    first: bool,
+    code: &mut bool,
+) -> StyledLine {
     let color = who_color(from, lanes);
     let prefix = bar_spans(color);
+    let separators = rest.len() - rest.trim_start_matches([':', ' ']).len();
+    let (lead, body) = rest.split_at(separators);
+    let mut content = vec![
+        (
+            from.to_string(),
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        (" → ".to_string(), Style::new().fg(MUTED)),
+        (to.to_string(), Style::new().fg(who_color(to, lanes))),
+    ];
+    if !lead.is_empty() {
+        content.push((lead.to_string(), Style::default()));
+    }
+    content.extend(body_spans(body, code));
     StyledLine {
         first: prefix.clone(),
         next: prefix,
-        content: vec![
-            (
-                from.to_string(),
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            (" → ".to_string(), Style::new().fg(MUTED)),
-            (to.to_string(), Style::new().fg(who_color(to, lanes))),
-            (rest.to_string(), Style::default()),
-        ],
+        content,
         blank_before: !first,
     }
+}
+
+/// One line of an agent's message body: a ```` ``` ```` fence toggles
+/// code mode and shows as `┄ rust`, inside the fence the text stays as
+/// typed, a heading drops its hashes and a bullet becomes `•`; the rest
+/// is inline markdown.
+fn body_spans(text: &str, code: &mut bool) -> Vec<(String, Style)> {
+    let trimmed = text.trim_start();
+    let mut spans: Vec<(String, Style)> = Vec::new();
+    let indent = text.len() - trimmed.len();
+    if indent > 0 {
+        spans.push((text[..indent].to_string(), Style::default()));
+    }
+    if let Some(language) = trimmed.strip_prefix("```") {
+        *code = !*code;
+        let language = language.trim();
+        let mark = if *code && !language.is_empty() {
+            format!("┄ {language}")
+        } else {
+            "┄".to_string()
+        };
+        spans.push((mark, Style::new().fg(MUTED)));
+        return spans;
+    }
+    if *code {
+        spans.push((trimmed.to_string(), Style::new().fg(CODE)));
+        return spans;
+    }
+    let hashes = trimmed.chars().take_while(|b| *b == '#').count();
+    if (1..=6).contains(&hashes)
+        && let Some(heading) = trimmed[hashes..].strip_prefix(' ')
+    {
+        let base = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        spans.extend(inline_markdown(heading.trim_start(), base));
+        return spans;
+    }
+    if let Some(item) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        spans.push(("• ".to_string(), Style::new().fg(ACCENT)));
+        spans.extend(inline_markdown(item, Style::default()));
+        return spans;
+    }
+    spans.extend(inline_markdown(trimmed, Style::default()));
+    spans
+}
+
+/// The inline markdown agents write — `**bold**`, `*italic*`,
+/// `` `code` `` and `[label](url)` — as styled spans. A marker that
+/// never closes or hugs a space stays as the literal text typed.
+fn inline_markdown(text: &str, base: Style) -> Vec<(String, Style)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`'
+            && let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`')
+            && end > i + 1
+        {
+            flush_plain(&mut plain, &mut out, base);
+            out.push((chars[i + 1..end].iter().collect(), base.fg(CODE)));
+            i = end + 1;
+            continue;
+        }
+        if c == '['
+            && let Some((label, end)) = link_at(&chars, i)
+        {
+            flush_plain(&mut plain, &mut out, base);
+            out.push((label, base.fg(ACCENT).add_modifier(Modifier::UNDERLINED)));
+            i = end;
+            continue;
+        }
+        if c == '*' {
+            let double = chars.get(i + 1) == Some(&'*');
+            let width = if double { 2 } else { 1 };
+            let opened = chars
+                .get(i + width)
+                .is_some_and(|next| !next.is_whitespace());
+            if opened && let Some(end) = closing_stars(&chars, i + width, width) {
+                let inner: String = chars[i + width..end].iter().collect();
+                if !inner.ends_with(' ') && !inner.is_empty() {
+                    flush_plain(&mut plain, &mut out, base);
+                    let style = if double {
+                        base.add_modifier(Modifier::BOLD)
+                    } else {
+                        base.add_modifier(Modifier::ITALIC)
+                    };
+                    out.extend(inline_markdown(&inner, style));
+                    i = end + width;
+                    continue;
+                }
+            }
+        }
+        plain.push(c);
+        i += 1;
+    }
+    flush_plain(&mut plain, &mut out, base);
+    out
+}
+
+fn flush_plain(plain: &mut String, out: &mut Vec<(String, Style)>, base: Style) {
+    if !plain.is_empty() {
+        out.push((std::mem::take(plain), base));
+    }
+}
+
+/// The closing `*`/`**` at or after `start`: a single star closes only a
+/// run of one, so the stars of a nested `**bold**` are not its end.
+fn closing_stars(chars: &[char], start: usize, width: usize) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] != '*' {
+            j += 1;
+            continue;
+        }
+        let run = chars[j..].iter().take_while(|c| **c == '*').count();
+        if (width == 2 && run >= 2) || (width == 1 && run == 1) {
+            return Some(j);
+        }
+        j += run;
+    }
+    None
+}
+
+/// `[label](url)` at `open`: the label and the index past the `)`.
+fn link_at(chars: &[char], open: usize) -> Option<(String, usize)> {
+    let close = (open + 1..chars.len()).find(|&j| chars[j] == ']')?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = (close + 2..chars.len()).find(|&j| chars[j] == ')')?;
+    let label: String = chars[open + 1..close]
+        .iter()
+        .filter(|c| **c != '\n')
+        .collect();
+    if label.is_empty() || chars[open + 1..close].contains(&'\n') {
+        return None;
+    }
+    Some((label, end + 1))
 }
 
 fn tool_line(text: &str, color: Color) -> StyledLine {
@@ -731,5 +899,105 @@ mod tests {
             lane_row(&lane, Color::Cyan, 60).spans[0].style.fg,
             Some(Color::Red)
         );
+    }
+    #[test]
+    fn stars_backticks_and_links_render_as_styles_not_markers() {
+        let rows = rows(
+            &["planner → owner: **Engel:** see `src/a.rs` and [docs](https://x) *now*"],
+            90,
+        );
+        let spans = &rows[0].spans;
+
+        assert_eq!(
+            text(&rows[0]),
+            "┃ planner → owner: Engel: see src/a.rs and docs now"
+        );
+        let bold = spans.iter().find(|span| span.content == "Engel:").unwrap();
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!bold.style.add_modifier.contains(Modifier::ITALIC));
+        let code = spans
+            .iter()
+            .find(|span| span.content == "src/a.rs")
+            .unwrap();
+        assert_eq!(code.style.fg, Some(CODE));
+        let link = spans.iter().find(|span| span.content == "docs").unwrap();
+        assert_eq!(link.style.fg, Some(ACCENT));
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+        let italic = spans.iter().find(|span| span.content == "now").unwrap();
+        assert!(italic.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn an_unclosed_or_spaced_star_stays_literal() {
+        let rows = rows(
+            &[
+                "planner → owner: 2 * 3 * 4 and **open ** x **y **z",
+                "  plain **star",
+            ],
+            90,
+        );
+
+        assert_eq!(
+            text(&rows[0]),
+            "┃ planner → owner: 2 * 3 * 4 and **open ** x **y **z"
+        );
+        // The body keeps its markers as typed and none of it is styled.
+        let body = rows[0].spans.last().unwrap();
+        assert!(
+            body.content.ends_with("2 * 3 * 4 and **open ** x **y **z"),
+            "{}",
+            body.content
+        );
+        assert!(!body.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!body.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(text(&rows[1]), "┃ plain **star");
+    }
+
+    #[test]
+    fn a_bullet_becomes_a_dot_a_heading_loses_its_hashes_and_a_fence_marks_code() {
+        let rows = rows(
+            &[
+                "planner → owner: ## Plan",
+                "  - **one**",
+                "  ```rust",
+                "  let **x** = `y`;",
+                "  ```",
+                "  done",
+            ],
+            60,
+        );
+        let texts: Vec<String> = rows.iter().map(text).collect();
+
+        assert_eq!(
+            texts,
+            [
+                "┃ planner → owner: Plan",
+                "┃ • one",
+                "┃ ┄ rust",
+                "┃ let **x** = `y`;",
+                "┃ ┄",
+                "┃ done",
+            ]
+        );
+        let heading = rows[0].spans.iter().find(|s| s.content == "Plan").unwrap();
+        assert_eq!(heading.style.fg, Some(ACCENT));
+        assert!(heading.style.add_modifier.contains(Modifier::BOLD));
+        let dot = rows[1].spans.iter().find(|s| s.content == "• ").unwrap();
+        assert_eq!(dot.style.fg, Some(ACCENT));
+        let one = rows[1].spans.iter().find(|s| s.content == "one").unwrap();
+        assert!(one.style.add_modifier.contains(Modifier::BOLD));
+        let body = rows[3]
+            .spans
+            .iter()
+            .find(|s| s.content.starts_with("let"))
+            .unwrap();
+        assert_eq!(body.style.fg, Some(CODE));
+        assert!(
+            !body.style.add_modifier.contains(Modifier::BOLD),
+            "code stays as typed"
+        );
+        let done = rows[5].spans.iter().find(|s| s.content == "done").unwrap();
+        assert_eq!(done.style.fg, None);
+        assert!(!done.style.add_modifier.contains(Modifier::BOLD));
     }
 }
