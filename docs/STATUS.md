@@ -5,6 +5,17 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A silent command no longer costs the only worker lane its run: the
+  owner's log of 2026-12-15 showed `pnpm exec playwright test` printing
+  nothing for 5 min, the lane skipped for the task and the run paused
+  `no_lane` (twice in one afternoon, and 8 paused tasks in one session).
+  `policy::after_failure` now retries a `Timeout` on the same lane once
+  (a second consecutive timeout still skips it), and `prompt::timeout_hint`
+  tells the continuation that its last attempt was killed for silence and
+  to run long commands with progress output, split them, or start them in
+  the background. Tests: `a_timeout_retries_the_lane_once_then_skips_it`,
+  `a_timeout_hand_over_tells_the_next_attempt_to_keep_long_commands_talking`.
+
 - Agent messages render markdown in the chat instead of showing the
   markers (owner's screenshot, 2026-12-15: `**Engel:**` literally on
   screen): `chat/style.rs` `body_spans` / `inline_markdown` turn bold,

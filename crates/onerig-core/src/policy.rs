@@ -287,6 +287,11 @@ pub fn after_failure(
             until: reset_at.map(|at| at.max(now_ms + MIN_EXHAUSTION_MS)),
         },
         FailureKind::Auth => AfterFailure::PauseAuth,
+        // A timed-out lane (a long test that printed nothing for the idle
+        // limit) gets one continuation with the hand-over's timeout note;
+        // only a second silent attempt in a row drops it. Losing the only
+        // worker lane here paused the run with `no_lane` every time.
+        FailureKind::Timeout if unknown_streak == 0 => AfterFailure::RetrySameLane,
         FailureKind::Timeout => AfterFailure::SkipLane,
         FailureKind::Unknown | FailureKind::ContextOverflow if unknown_streak == 0 => {
             AfterFailure::RetrySameLane
@@ -954,10 +959,12 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_skips_the_lane() {
-        let action = after_failure(FailureKind::Timeout, None, 0, NOW);
+    fn a_timeout_retries_the_lane_once_then_skips_it() {
+        let first = after_failure(FailureKind::Timeout, None, 0, NOW);
+        let second = after_failure(FailureKind::Timeout, None, 1, NOW);
 
-        assert_eq!(action, AfterFailure::SkipLane);
+        assert_eq!(first, AfterFailure::RetrySameLane);
+        assert_eq!(second, AfterFailure::SkipLane);
     }
 
     #[test]
