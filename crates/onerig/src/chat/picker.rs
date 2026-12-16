@@ -2603,7 +2603,9 @@ mod tests {
         assert_eq!(view_rows(&picker), ["[Custom model...]"]);
         picker.handle_key(key(KeyCode::Enter));
         assert!(
-            view_rows(&picker).contains(&"Model name: my-model_".to_string()),
+            view_rows(&picker)
+                .iter()
+                .any(|row| row == "Model name: my-model_"),
             "{:?}",
             view_rows(&picker)
         );
