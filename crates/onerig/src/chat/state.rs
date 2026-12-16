@@ -11,6 +11,7 @@ use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTota
 use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::chat::diff_view::DiffView;
 use crate::chat::format::{LogFormatter, format_transcript_entry};
 use crate::chat::models::{Fetched, ModelEfforts, ModelLists, list_key};
 use crate::chat::picker::{ModelPicker, ModelScope, PickerAction, role_chain_summary};
@@ -389,6 +390,8 @@ pub struct Chat {
     /// the next message goes (` lead · claude · opus (xhigh) `).
     pub context_chip: String,
     pub picker: Option<ModelPicker>,
+    /// `/diff`'s scrolling card while it is open.
+    pub diff: Option<DiffView>,
     pub models: ModelLists,
     /// Each codex model's reasoning levels, from the live list.
     pub efforts: ModelEfforts,
@@ -449,6 +452,7 @@ impl Chat {
             role_summary: [String::new(), String::new(), String::new()],
             context_chip: String::new(),
             picker: None,
+            diff: None,
             models: ModelLists::new(),
             efforts: ModelEfforts::new(),
             slash_selected: 0,
@@ -856,6 +860,9 @@ impl Chat {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, config: &Config) -> CommandAction {
+        if self.diff.is_some() {
+            return self.handle_diff_key(key);
+        }
         if self.picker.is_some() {
             return self.handle_picker_key(key, config);
         }
@@ -908,6 +915,33 @@ impl Chat {
                 CommandAction::None
             }
         }
+    }
+
+    /// Opens `/diff`'s card; the next key is handled by `handle_diff_key`.
+    pub fn open_diff(&mut self, view: DiffView) {
+        self.diff = Some(view);
+    }
+
+    /// The diff card's keys: arrows scroll a row, PgUp/PgDn (or Space) a
+    /// screenful, Home/End the ends, and Esc/Enter/q close it.
+    fn handle_diff_key(&mut self, key: KeyEvent) -> CommandAction {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            self.diff = None;
+            return CommandAction::None;
+        }
+        let Some(diff) = self.diff.as_mut() else {
+            return CommandAction::None;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => diff.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => diff.scroll_by(1),
+            KeyCode::PageUp | KeyCode::Char('b') => diff.scroll_by(-15),
+            KeyCode::PageDown | KeyCode::Char(' ') => diff.scroll_by(15),
+            KeyCode::Home => diff.scroll_to_top(),
+            KeyCode::End => diff.scroll_to_end(),
+            _ => {}
+        }
+        CommandAction::None
     }
 
     /// The lead's question as a chooser: Up/Down pick a row, a digit picks
@@ -3088,6 +3122,31 @@ mod tests {
             "{:?}",
             chat.lines.last()
         );
+    }
+
+    #[test]
+    fn the_diff_card_scrolls_and_closes_with_esc() {
+        use crate::chat::diff_view::{DiffLine, DiffLineKind};
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let lines: Vec<DiffLine> = (0..40)
+            .map(|index| DiffLine::new(DiffLineKind::Context, format!(" line {index}")))
+            .collect();
+        chat.open_diff(DiffView::new(" Diff ", lines));
+        assert!(chat.diff.is_some());
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        chat.handle_key(key(KeyCode::PageDown), &cfg);
+        assert_eq!(chat.diff.as_ref().unwrap().scroll, 15);
+        chat.handle_key(key(KeyCode::Down), &cfg);
+        assert_eq!(chat.diff.as_ref().unwrap().scroll, 16);
+        chat.handle_key(key(KeyCode::Home), &cfg);
+        assert_eq!(chat.diff.as_ref().unwrap().scroll, 0);
+        chat.handle_key(key(KeyCode::End), &cfg);
+        assert_eq!(chat.diff.as_ref().unwrap().scroll, 39);
+
+        chat.handle_key(key(KeyCode::Esc), &cfg);
+        assert!(chat.diff.is_none());
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub struct ModelPicker {
     installed: Option<Vec<HarnessKind>>,
     models: ModelLists,
     efforts: ModelEfforts,
+    /// What the owner has typed to filter the model list.
+    filter: String,
     step: Step,
 }
 
@@ -149,6 +151,7 @@ impl ModelPicker {
             installed,
             models,
             efforts,
+            filter: String::new(),
             step: Step::Roles {
                 selected: 0,
                 notice: None,
@@ -177,7 +180,7 @@ impl ModelPicker {
                 selected,
                 ..
             } if list_key(*provider) == key => {
-                let rows = self.listed_group_models(*provider, group.as_deref());
+                let rows = self.shown_models(*provider, group.as_deref());
                 Some(rows.get(*selected).map(|(id, _)| id.clone()))
             }
             Step::ChooseGroup {
@@ -204,7 +207,7 @@ impl ModelPicker {
                 custom,
                 ..
             } => {
-                let models = self.listed_group_models(provider, group.as_deref());
+                let models = self.shown_models(provider, group.as_deref());
                 let selected = row.map_or(models.len(), |id| {
                     models
                         .iter()
@@ -503,6 +506,7 @@ impl ModelPicker {
     }
 
     fn open_harness(&mut self, target: EditTarget) {
+        self.filter.clear();
         let list = self.harnesses_for_picker(target);
         let current = self.current_lane(target).and_then(harness_choice_of);
         let selected = current
@@ -693,6 +697,7 @@ impl ModelPicker {
         group: Option<String>,
         custom: Option<String>,
     ) {
+        self.filter.clear();
         let current_lane = self.current_lane(target);
         let models = self.listed_group_models(provider, group.as_deref());
         let selected = current_lane
@@ -724,10 +729,48 @@ impl ModelPicker {
             return self.confirm_model_row(target, provider, group, selected);
         }
         if key.code == KeyCode::Esc {
+            if !self.filter.is_empty() {
+                self.filter.clear();
+                self.step = Step::ChooseModel {
+                    target,
+                    provider,
+                    group,
+                    selected: 0,
+                    custom: None,
+                };
+                return PickerAction::None;
+            }
             self.back_from_model(target, provider, group);
             return PickerAction::None;
         }
-        let max_idx = self.listed_group_models(provider, group.as_deref()).len();
+        if key.code == KeyCode::Backspace && !self.filter.is_empty() {
+            self.filter.pop();
+            self.step = Step::ChooseModel {
+                target,
+                provider,
+                group,
+                selected: 0,
+                custom: None,
+            };
+            return PickerAction::None;
+        }
+        if let KeyCode::Char(ch) = key.code
+            && !ch.is_control()
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.filter.push(ch);
+            self.step = Step::ChooseModel {
+                target,
+                provider,
+                group,
+                selected: 0,
+                custom: None,
+            };
+            return PickerAction::None;
+        }
+        let max_idx = self.shown_models(provider, group.as_deref()).len();
         let (next_provider, next_sel) =
             step_model_options(key.code, target, provider, selected, max_idx);
         self.step = Step::ChooseModel {
@@ -741,6 +784,7 @@ impl ModelPicker {
     }
 
     fn back_from_model(&mut self, target: EditTarget, provider: ProviderId, group: Option<String>) {
+        self.filter.clear();
         if let Some(group) = group {
             let groups = opencode_groups(&self.models_for(ProviderId::OpenCode));
             let selected = groups.iter().position(|g| g == &group).unwrap_or(0);
@@ -777,18 +821,21 @@ impl ModelPicker {
         group: Option<String>,
         selected: usize,
     ) -> PickerAction {
-        let models = self.listed_group_models(provider, group.as_deref());
+        let models = self.shown_models(provider, group.as_deref());
         if selected >= models.len() {
+            let typed = self.filter.trim().to_string();
+            self.filter.clear();
             self.step = Step::ChooseModel {
                 target,
                 provider,
                 group,
                 selected,
-                custom: Some(String::new()),
+                custom: Some(typed),
             };
             return PickerAction::None;
         }
-        self.enter_effort(target, provider, group, models[selected].0.clone(), false)
+        let model = models[selected].0.clone();
+        self.enter_effort(target, provider, group, model, false)
     }
 
     /// Opens the effort step for `model`, or saves the lane when the provider
@@ -801,6 +848,7 @@ impl ModelPicker {
         model: String,
         custom: bool,
     ) -> PickerAction {
+        self.filter.clear();
         let choices = effort_choices(provider, self.efforts.get(&model));
         if choices.is_empty() {
             return self.commit_selection(target, provider, model, None, false);
@@ -911,6 +959,7 @@ impl ModelPicker {
         model: String,
         custom: bool,
     ) {
+        self.filter.clear();
         let models = self.listed_group_models(provider, group.as_deref());
         if custom {
             self.step = Step::ChooseModel {
@@ -946,6 +995,7 @@ impl ModelPicker {
                 if self.is_gateway_opencode(target) {
                     self.open_harness(target);
                 } else {
+                    self.filter.clear();
                     self.step = Step::ChooseModel {
                         target,
                         provider,
@@ -1146,6 +1196,22 @@ impl ModelPicker {
         }
     }
 
+    /// The models the model step draws: the provider's list cut down by
+    /// what the owner typed, matching the id or its label.
+    fn shown_models(&self, provider: ProviderId, group: Option<&str>) -> Vec<(String, String)> {
+        let models = self.listed_group_models(provider, group);
+        let needle = self.filter.trim().to_lowercase();
+        if needle.is_empty() {
+            return models;
+        }
+        models
+            .into_iter()
+            .filter(|(id, label)| {
+                id.to_lowercase().contains(&needle) || label.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
     pub fn view(&self) -> PickerView {
         match &self.step {
             Step::Roles { selected, notice } => self.view_roles(*selected, notice.as_deref()),
@@ -1321,14 +1387,26 @@ impl ModelPicker {
                 selected: true,
             });
         }
+        let filter = self.filter.trim();
+        let filter = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" · filter: {filter}")
+        };
         let title = match group {
-            Some(group) => format!(" Model — {} / {group} ", provider.label()),
-            None => format!(" Model — {} ", provider.label()),
+            Some(group) => format!(" Model — {} / {group}{filter} ", provider.label()),
+            None => format!(" Model — {}{filter} ", provider.label()),
+        };
+        let footer = model_footer(target, provider, custom.is_some());
+        let footer = if custom.is_some() {
+            footer
+        } else {
+            format!("type to filter  {footer}")
         };
         PickerView {
             title,
             lines,
-            footer: model_footer(target, provider, custom.is_some()),
+            footer,
         }
     }
 
@@ -1385,7 +1463,7 @@ impl ModelPicker {
 
     fn model_rows(&self, provider: ProviderId, group: Option<&str>) -> Vec<String> {
         let mut rows: Vec<String> = self
-            .listed_group_models(provider, group)
+            .shown_models(provider, group)
             .into_iter()
             .map(|(id, label)| {
                 if id == label {
@@ -2463,6 +2541,78 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect()
+    }
+
+    #[test]
+    fn typing_filters_the_model_list_and_enter_picks_the_match() {
+        let mut picker = claude_model_picker();
+        for ch in "son".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        let rows = view_rows(&picker);
+        assert!(rows[0].starts_with("sonnet"), "{rows:?}");
+        assert!(rows.iter().all(|row| !row.starts_with("opus")), "{rows:?}");
+        assert!(
+            picker.view().title.contains("filter: son"),
+            "{}",
+            picker.view().title
+        );
+
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+        assert!(picker.view().title.contains("effort"));
+        assert!(picker.view().title.contains("sonnet"));
+        picker.handle_key(key(KeyCode::Esc));
+        let all = view_rows(&picker);
+        assert!(all.iter().any(|row| row.starts_with("opus")), "{all:?}");
+        assert!(
+            !picker.view().title.contains("filter"),
+            "{}",
+            picker.view().title
+        );
+    }
+
+    #[test]
+    fn esc_clears_the_filter_before_leaving_the_model_list_and_backspace_edits_it() {
+        let mut picker = claude_model_picker();
+        for ch in "zzz".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(view_rows(&picker), ["[Custom model...]"]);
+
+        picker.handle_key(key(KeyCode::Backspace));
+        assert!(picker.view().title.contains("filter: zz"));
+        picker.handle_key(key(KeyCode::Esc));
+        assert!(
+            picker.view().title.contains("Model —"),
+            "{}",
+            picker.view().title
+        );
+        assert!(!picker.view().title.contains("filter"));
+        assert!(view_rows(&picker).iter().any(|row| row.starts_with("opus")));
+
+        picker.handle_key(key(KeyCode::Esc));
+        assert!(picker.view().title.contains("Harness for planner lane"));
+    }
+
+    #[test]
+    fn a_filter_with_no_matches_offers_the_typed_name_as_the_custom_model() {
+        let mut picker = claude_model_picker();
+        for ch in "my-model".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(view_rows(&picker), ["[Custom model...]"]);
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(
+            view_rows(&picker)
+                .iter()
+                .any(|row| row == "Model name: my-model_"),
+            "{:?}",
+            view_rows(&picker)
+        );
+        assert!(picker.view().footer.contains("Enter save"));
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(picker.view().title.contains("effort"));
+        assert!(picker.view().title.contains("my-model"));
     }
 
     #[test]

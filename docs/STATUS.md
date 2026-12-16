@@ -5,6 +5,62 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Tracker rows 60 and 61 record two owner asks (2026-12-16): a future
+  desktop UI built on Rune (<https://github.com/anomalyco/rune>; note
+  `docs/designs/inspirations/rune.md`; a separate package beside the GUI-free
+  core) and CI release packages for macOS, Windows and Linux with generated
+  version notes beside today's crates.io-only release workflow. Neither is
+  designed or built yet.
+
+- `/diff` now opens a scrollable patch card (owner, 2026-12-16: "önerdiğin
+  şekilde yapabiliriz"): the current task's diff is a modal titled
+  `Diff — run … · task …` with the branch and `--stat` as meta rows,
+  untracked files as notes, then the patch parsed into file/meta/hunk/
+  added/removed/context rows with a line-number gutter, hunk bars and tinted
+  add/remove rows that fill the card's inner width; `/diff <task>` shows the
+  committed patch under `Diff — task N: title`. Arrows or `j`/`k` scroll a
+  row, PgUp/PgDn or Space a screen, Home/End jump, Esc/Enter/q close, and the
+  bottom border carries `rows a–b of N · ↑↓ PgUp/PgDn · Esc close`; the
+  200-line cap is now a card note saying how many lines are left. Tests:
+  `a_patch_is_split_into_file_meta_hunk_added_removed_and_context_rows`,
+  `scrolling_stops_at_the_first_and_last_rows`,
+  `a_long_patch_stops_at_the_line_cap_and_says_how_much_is_left`,
+  `a_short_patch_is_kept_whole_with_its_numbered_rows`,
+  `a_diff_card_draws_gutter_numbers_tints_added_and_removed_and_closes`,
+  `a_long_diff_card_shows_the_visible_window_and_its_scroll_position`,
+  `the_diff_card_scrolls_and_closes_with_esc`.
+
+- The model list and dialogs get the searchable, sized treatment from the
+  inspiration note (owner, 2026-12-16: "önerdiğin şekilde yapabiliriz"): the
+  `/model` model step filters as the owner types (case-insensitive match on
+  the model id or its label; Backspace edits the filter, Esc clears it before
+  leaving the list, Enter with no match opens the custom-name field prefilled
+  with what was typed, the title carries `filter: …`, and a live list update
+  reselects inside the filtered rows). Picker modals take 60/88/116-column
+  width classes by content, capped two columns inside the screen, with a
+  tight layout (no blank row above the footer) under 18 rows; the selected
+  row is reversed across the popup's full inner width, and dialog footers
+  split into accent-keyed secondary hints on the left and primary
+  `Enter`/`y` actions right-aligned. Tests:
+  `typing_filters_the_model_list_and_enter_picks_the_match`,
+  `esc_clears_the_filter_before_leaving_the_model_list_and_backspace_edits_it`,
+  `a_filter_with_no_matches_offers_the_typed_name_as_the_custom_model`,
+  `dialogs_size_by_content_and_go_tight_on_short_screens`,
+  `a_dialog_footer_puts_secondary_hints_left_and_the_primary_action_right`,
+  `a_selected_modal_row_is_reversed_across_the_popup_width`.
+
+- The TUI's look pass after the OpenTUI/OpenCode/pi note (owner, 2026-12-16:
+  "önerdiğin şekilde yapabiliriz"): `chat/style.rs` gains semantic role
+  tokens (`OWNER`/`PLANNER`/`REVIEWER`, `SUCCESS`/`WARNING`/`ERROR`) and
+  tinted surface tokens, the owner's prompt now sits on a full-width tinted
+  block and edit/command tool strips on a tinted strip while the gutter bar
+  keeps its lane colour and reads stay quiet; the working spinner and its
+  elapsed time move into the input box's top border, right-aligned beside
+  the context chip (the status row keeps the compact spinner), so the box
+  itself reports the running action. Tests:
+  `owner_messages_and_active_tools_pad_their_surface_to_the_width`,
+  `working_state_sits_in_the_input_top_border_beside_the_chip`.
+
 - OpenTUI, OpenCode's TUI and pi's TUI read for the TUI's look (owner,
   2026-12-16: "TUI tasarımını güzel yapalım falan demiştik ya ... opentui.com
   ... opencode bunu kullanıyor ... sadelik açısından bu da çok iyi: pi";
@@ -1282,6 +1338,8 @@ to finish a task, and the owner's first live lane | done |
 | 57 | GitHub Copilot CLI as a native harness (owner's request, 2026-12-14; `docs/designs/copilot/design_draft.md`): `harness = "copilot"` drives `copilot --output-format json` with the prompt on stdin and `--resume=<id>` for a kept session, parsed from output captured with CLI 1.0.105 on the owner's Mac (`crates/onerig-core/tests/fixtures/copilot/`, `usage.json` and a real `rate_limit` line included); planner and reviewer are read-only (`--deny-tool write/shell/url`), a worker gets `--allow-all-tools`, a non-yolo lead reads, runs the five read-only git commands and uses onerig's MCP server through `--additional-mcp-config`, a yolo lead gets `--allow-all`, and every role excludes `task` subagents and removes `COPILOT_ALLOW_ALL`; the probe checks `--version` and `--help`'s `--output-format` (doctor reads `GitHub Copilot CLI 1.0.105.` after `installed_version` stopped treating the sentence-ending dot as a fourth part); `session.error` gives quota/auth (its own message is kept when there is no `result`), `result.exitCode` the outcome; the new `Adapter::job_usage` reads `--usage-output-file` after the process ends so a resumed session is not billed twice; config takes `bin`, `model`, `effort` and `price` only, `models.toml` may name a copilot lane, and the screen's and the phone's `/model` offer it with `auto` first and an effort step; accounts (the CLI's credential store is shared), BYOK/gateway, quota probes and a live model list stay out. Live 2026-12-14: a scratch repo with three copilot lanes planned, worked, reviewed, retried and committed; a resumed worker's usage showed `in 6 out 56`, not the session total. Gates: fmt, clippy, the workspace tests, `crapper --threshold 10` on the adapter (highest 7.1), no dryer duplicate, and mutation 32 of 32 on the adapter. | done |
 | 58 | The kibitzer (owner's choice, 2026-12-14, from `docs/designs/inspirations/pal-zen-and-omo.md` idea 1; design `docs/designs/kibitzer/design_draft.md` draft 1): one cheap call per run on `[run] kibitzer`'s lane with `Role::Reviewer` (read-only on every harness) reads the lessons against the current task and writes at most five trap lines into `state.json`'s `kibitz` and into the block that closes every worker hand-over after the 32 KiB budget; `NONE`, no lessons, a refused call or a stop only logs `kibitzer <lane> skipped: <why>` and never stops a run, a resumed run reuses the lines, and a missing or off lane is refused as `run.kibitzer` | built: `kibitz` (request and answer, 9 tests), config key with `to_toml` (2), the hand-over block (1); open: lead mode, per-task lines, a timeout knob, a scripted end-to-end run and the owner's live run |
 | 59 | Freehand as a worker harness (owner's request, 2026-12-14; `docs/designs/freehand/design_draft.md`, inspiration note `docs/designs/inspirations/freehand.md`): `harness = "freehand"` drives `freehand -p - --json` with the prompt on stdin (no argument limit), `--resume <id>` for a kept session, `--effort`, and a `base_url` as `--provider openai-chat --api-base <url> --api-key-env OPENAI_API_KEY`; each `text` line is a delta and is accumulated, each `tool_start` becomes a tool line from its `args.command`, and the closing `result` supplies the outcome (`done`, `error`, `interrupted`, and `stopped_usage_limit` → `FailureKind::Quota` by name; an `error` still goes through the sign tables) and the usage, with `cost_usd` turned into `cost_micros`, so the meter row shows a real price and `reports_cost()` is true; worker only, because there is no JSON-schema flag, so `auto_role_lanes` and `models.toml` refuse a Freehand planner or reviewer; config takes `bin`, `model`, `base_url`, `account` (`FREEHAND_HOME`), `effort` and `price` only; no `/raw` (its screen takes no first message), no `onerig login` (its own `login` is the way in), no quota probe, not on the `/model` picker. Built from a real capture — Freehand 0.1.5 in WSL2 Ubuntu, pointed at a local Ollama through an OpenAI-compatible endpoint, so no credential sits in `crates/onerig-core/tests/fixtures/freehand/` — with the wire contract read from the installed `ui.py` for the parts a run did not show (schema number, the four statuses, exit codes 0/2/1, `-p -`). Gates: fmt, clippy, the workspace tests (16 new: 12 in the adapter, 4 in the config). open: a `stopped_usage_limit` capture, a `--resume` capture, and the owner's first live lane | done |
+| 60 | A desktop UI on Rune (owner's idea, 2026-12-16: "ileride arayüz, UI geliştirebiliriz şunu kullanarak: https://github.com/anomalyco/rune"; note `docs/designs/inspirations/rune.md`): Rune is Anomaly's pre-release native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS, Android and the web, with its own renderer, text, layout and springs and headless PNG/element-tree rendering plus scripted input for agent checks; consumers pin a `dev` git rev and repeat its four `[patch.crates-io]` entries (`winit`, `parley_engine`, `wgpu-hal`, `naga`) at the same rev, and `rune-cli` provides `new`, `dev`, `check`, `doctor` and signed `bundle` packaging. Any UI would be a separate package/binary beside the core binary (which stays GUI-free, see the non-goals line), not a change inside `onerig`; pre-release pinning, per-OS toolchains and signing are the open costs | idea; note written, no brief or design |
+| 61 | Release packages and version notes from CI (owner's request, 2026-12-16: "release'lerde Mac, windows, linux için paket çıkartıp versiyon notlarını falan çıkartmak gerekir CI ile"): today `.github/workflows/release.yml` bumps the patch version, commits `chore: release X.Y.Z` and publishes the three crates only; add a matrix building archives for macOS, Windows and Linux with checksums, a GitHub Release at the version tag with notes generated from the commits/tracker since the previous tag, and keep the crates.io publish as it is. Decide the targets (for example macOS arm64/x86_64, Windows x86_64-msvc, Linux x86_64-gnu) and whether the packages come from the same workflow | idea; no design yet |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

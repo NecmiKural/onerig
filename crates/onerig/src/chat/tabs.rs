@@ -731,6 +731,7 @@ impl Screen {
             || self.palette.is_some()
             || self.tabs[self.active].chat.picker.is_some()
             || self.tabs[self.active].chat.question_modal_open()
+            || self.tabs[self.active].chat.diff.is_some()
     }
 
     /// Keys reach the session list while it is open and the active tab
