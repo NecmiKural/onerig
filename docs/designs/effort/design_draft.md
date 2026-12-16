@@ -203,3 +203,17 @@ needs nothing of its own.
 OpenCode variants (needs a source that lists them), codex `ultra` and
 `persistent`, DeepSeek reasoning settings, checking at run time that a saved
 effort still suits a model changed by hand.
+
+## 12. Addendum (2026-12-16): ultracode in both choosers
+
+Owner's ask: when choosing the effort for Claude Code, offer both the effort
+level and turning ultracode on and off, on the screen and on Telegram.
+Ultracode stays Claude-only: `u` still toggles it on the effort step, and the
+step now appends one `ultracode: off|on` row after the levels (Up/Down to it,
+Enter toggles it without saving; Enter on a level saves the effort and the
+toggle together). Telegram's Claude effort offer gets a matching toggle
+button; `<model> <ultracode|no-ultracode>` re-offers the efforts with the
+toggle flipped and `<model> <effort> <ultracode|no-ultracode>` saves both,
+while a bare effort word keeps the lane's current ultracode. The flag is
+only written into button commands when it differs from the lane's own state,
+and the saved lane summary reads `claude · <model> (<effort>, ultracode)`.

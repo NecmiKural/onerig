@@ -439,7 +439,8 @@ Inside interactive chat:
 - `/model` opens the harness-first modal picker (`Role -> Harness -> Model`)
   over planner, reviewer, worker and lead, lead taking only claude, codex,
   opencode or copilot. After the model, claude, copilot and OpenAI codex
-  lanes get an effort step: claude `low`..`max` with `u` for `ultracode`,
+  lanes get an effort step: claude `low`..`max` plus an `ultracode` row
+  (`u` or Enter on that row toggles it),
   copilot `default` plus `low`..`max`, codex `default` plus the levels the
   model takes (`low`, `medium`, `high` when unknown). It also
   offers Codex (`openai` / `deepseek`), Antigravity (`handover` / `direct`),
@@ -624,7 +625,10 @@ While the chat screen runs, you can follow and steer it from Telegram:
    and pipeline mode (`/config undo` on the screen reverts default saves),
    and `/update` asks first, then installs and
    restarts. Choices come as buttons in the bot's chat; `/model <role> codex
-   openai <model> <effort|default>` sets an OpenAI codex lane's effort.
+   openai <model> <effort|default>` sets an OpenAI codex lane's effort, and
+   `/model <role> claude <model>` offers its five efforts plus an `ultracode`
+   on/off button (`<model> <effort> [ultracode|no-ultracode]` saves it; a bare
+   effort word keeps the lane's current toggle).
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
 

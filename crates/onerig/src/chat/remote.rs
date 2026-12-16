@@ -4245,7 +4245,7 @@ mod tests {
         screen.drain_all();
         assert_eq!(
             offer_choices(&outbound_all(&out)),
-            ["low", "medium", "high", "xhigh", "max"]
+            ["low", "medium", "high", "xhigh", "max", "ultracode → off"]
         );
 
         screen.inject_remote_update(update_text(
