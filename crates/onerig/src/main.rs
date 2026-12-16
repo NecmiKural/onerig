@@ -186,7 +186,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(code);
     }
     let exe = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
+        .and_then(|path| onerig_core::worktree::canonical(&path))
         .context("cannot find onerig's own binary")?;
     if cfg!(windows) {
         update::remove_old_copies(&exe);

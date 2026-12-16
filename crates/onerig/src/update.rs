@@ -137,7 +137,7 @@ pub fn install_root(exe: &Path) -> Result<PathBuf, String> {
     if !crates.contains("\"onerig ") {
         return Err(not_installed());
     }
-    Ok(root.to_path_buf())
+    Ok(onerig_core::worktree::strip_verbatim(root.to_path_buf()))
 }
 
 pub fn install_command(cargo: &Path, root: &Path, cwd: &Path) -> Command {
@@ -507,6 +507,20 @@ mod tests {
             r#"{"installs":{"onerig-core 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
         );
         assert!(install_root(&core_exe).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_install_root_drops_the_windows_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cargo");
+        let exe = install_fixture(
+            &root,
+            r#"{"installs":{"onerig 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        );
+        let verbatim = PathBuf::from(format!(r"\\?\{}", exe.display()));
+
+        assert_eq!(install_root(&verbatim).unwrap(), root);
     }
 
     fn exe_in(dir: &Path) -> PathBuf {

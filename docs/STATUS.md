@@ -102,6 +102,14 @@ commit as the work it describes, so any agent can pick up from here.
   updated `claude_still_offers_its_five_efforts_and_saves_one` and
   `model_claude_offers_models_then_efforts_and_saves_effort`.
 
+- `/update` passed cargo a `\\?\` verbatim `--root` path (owner,
+  2026-12-16: cargo warned "be sure to add `\\?\C:\Users\...\.cargo\bin`
+  to your PATH"): `main` now canonicalizes its own binary through
+  `worktree::canonical`, and `install_root` strips the Windows verbatim
+  prefix before handing the root to cargo, so cargo recognizes the install
+  root already on `PATH`. Test:
+  `the_install_root_drops_the_windows_verbatim_prefix`.
+
 - Orca (stablyai/orca) read for inspiration (owner, 2026-12-15: "orca.dev";
   `docs/designs/inspirations/orca.md`): its landing page, README and
   orchestration docs were read, and the SQLite orchestration schema (v58:
