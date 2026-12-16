@@ -5,6 +5,26 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Claude's ultracode is now a visible choice in both effort choosers (owner,
+  2026-12-16: "efor seçerken Claude Code için hem efor seviyesini seçmece hem
+  de ultracode açıp kapamaca seçeneği olsun ... hem telegram hem de TUI"):
+  the screen's effort step appends an `ultracode: off|on` row after
+  `low`..`max` (Enter on it or `u` anywhere toggles it without saving; Enter
+  on a level still saves the effort and the toggle), and Telegram's Claude
+  offer adds an `ultracode → on|off` button with the grammar `/model <role>
+  claude <model> [<effort>] [ultracode|no-ultracode]` (`<model> <flag>`
+  re-offers the efforts with the toggle flipped, `<model> <effort> <flag>`
+  saves it, a bare effort keeps the lane's current toggle; the flag goes into
+  a button's command only when it differs from the lane's own, and a third
+  word that is not the flag answers `unknown ultracode option ...`). The saved
+  summary names it: `claude sonnet (max, ultracode)`. Tests:
+  `down_reaches_the_ultracode_row_and_up_returns_to_the_last_effort`,
+  `the_ultracode_row_is_claude_only`,
+  `claude_effort_buttons_carry_the_toggle_flag_only_when_it_moved`,
+  `claude_ultracode_toggles_and_saves_explicitly_from_the_phone`, plus the
+  updated `claude_still_offers_its_five_efforts_and_saves_one` and
+  `model_claude_offers_models_then_efforts_and_saves_effort`.
+
 - Orca (stablyai/orca) read for inspiration (owner, 2026-12-15: "orca.dev";
   `docs/designs/inspirations/orca.md`): its landing page, README and
   orchestration docs were read, and the SQLite orchestration schema (v58:

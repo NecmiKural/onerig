@@ -117,6 +117,16 @@ fn choice_words(choices: &[Option<Effort>]) -> String {
         .join(", ")
 }
 
+/// `ultracode` / `no-ultracode` after a Claude effort word (or alone after
+/// the model) says which way the ultracode toggle goes.
+fn parse_ultracode_flag(word: &str) -> Option<bool> {
+    match word {
+        "ultracode" => Some(true),
+        "no-ultracode" => Some(false),
+        _ => None,
+    }
+}
+
 /// The effort buttons for a harness whose model list is a plain list: each
 /// level `effort_choices` gives it, and `default` when the harness may run
 /// without one (Copilot). Claude always names a level.
@@ -142,9 +152,39 @@ fn effort_buttons(
         .collect()
 }
 
-#[cfg(test)]
-fn claude_effort_buttons(prefix: &str, role: RoleSlot, model: &str) -> Vec<(String, String)> {
-    effort_buttons(prefix, role, "claude", model, ProviderId::Claude)
+/// Claude's effort buttons plus its ultracode toggle. Each level's command
+/// carries the `ultracode` / `no-ultracode` flag only when the pending toggle
+/// differs from the lane's own, so the common choices stay short; the toggle
+/// button re-offers the same question with the flag flipped.
+fn claude_effort_buttons(
+    prefix: &str,
+    role: RoleSlot,
+    model: &str,
+    pending_ultracode: bool,
+    baseline_ultracode: bool,
+) -> Vec<(String, String)> {
+    let flag = if pending_ultracode == baseline_ultracode {
+        String::new()
+    } else if pending_ultracode {
+        " ultracode".to_string()
+    } else {
+        " no-ultracode".to_string()
+    };
+    let mut buttons: Vec<(String, String)> =
+        effort_buttons(prefix, role, "claude", model, ProviderId::Claude)
+            .into_iter()
+            .map(|(label, command)| (label, format!("{command}{flag}")))
+            .collect();
+    let (toggle_label, toggle_word) = if pending_ultracode {
+        ("ultracode → off", "no-ultracode")
+    } else {
+        ("ultracode → on", "ultracode")
+    };
+    buttons.push((
+        toggle_label.to_string(),
+        format!("{prefix} {} claude {model} {toggle_word}", role.label()),
+    ));
+    buttons
 }
 
 impl Screen {
@@ -370,7 +410,10 @@ impl Screen {
 
     /// A harness with a plain model list and an effort step, Claude and
     /// Copilot: `… <word> <model>` offers the efforts, and
-    /// `… <word> <model> <effort>|default` saves.
+    /// `… <word> <model> <effort>|default` saves. Claude adds the ultracode
+    /// toggle: `… <model> <ultracode|no-ultracode>` re-offers the efforts
+    /// with the toggle flipped, and `… <model> <effort>
+    /// <ultracode|no-ultracode>` saves it explicitly.
     #[allow(clippy::too_many_arguments)]
     fn remote_model_direct(
         &mut self,
@@ -398,19 +441,51 @@ impl Screen {
                 );
             }
             [model] => self.remote_model_direct_efforts(
-                index, raw, scope, role, &models, model, provider, word,
+                index, raw, scope, role, &models, model, provider, word, None,
             ),
-            [model, effort_word] => self.remote_model_direct_save(
-                index,
-                raw,
-                scope,
-                role,
-                &models,
-                model,
-                effort_word,
-                provider,
-                word,
-            ),
+            [model, second] => {
+                if provider == ProviderId::Claude
+                    && let Some(pending) = parse_ultracode_flag(second)
+                {
+                    self.remote_model_direct_efforts(
+                        index,
+                        raw,
+                        scope,
+                        role,
+                        &models,
+                        model,
+                        provider,
+                        word,
+                        Some(pending),
+                    );
+                    return;
+                }
+                self.remote_model_direct_save(
+                    index, raw, scope, role, &models, model, second, provider, word, None,
+                );
+            }
+            [model, effort_word, flag] if provider == ProviderId::Claude => {
+                let Some(explicit) = parse_ultracode_flag(flag) else {
+                    self.remote_record_and_answer(
+                        index,
+                        raw,
+                        &format!("unknown ultracode option {flag}; use ultracode or no-ultracode"),
+                    );
+                    return;
+                };
+                self.remote_model_direct_save(
+                    index,
+                    raw,
+                    scope,
+                    role,
+                    &models,
+                    model,
+                    effort_word,
+                    provider,
+                    word,
+                    Some(explicit),
+                );
+            }
             _ => {}
         }
     }
@@ -426,6 +501,7 @@ impl Screen {
         model: &str,
         provider: ProviderId,
         word: &str,
+        pending_ultracode: Option<bool>,
     ) {
         if !models.iter().any(|(id, _)| id == model) {
             let prefix = scope_prefix(scope);
@@ -438,13 +514,28 @@ impl Screen {
             );
             return;
         }
-        let choices = effort_buttons(scope_prefix(scope), role, word, model, provider);
-        self.remote_offer(
-            index,
-            raw,
-            &format!("{} {word} {model}: which effort?", role.label()),
-            choices,
-        );
+        let config = self.scope_config(index, scope);
+        let first_lane = role_lanes(&config, role)
+            .first()
+            .and_then(|name| config.lanes.get(name));
+        let (_, baseline) = initial_effort(first_lane, provider);
+        let pending = pending_ultracode.unwrap_or(baseline);
+        let (choices, text) = if provider == ProviderId::Claude {
+            (
+                claude_effort_buttons(scope_prefix(scope), role, model, pending, baseline),
+                format!(
+                    "{} {word} {model}: which effort? (ultracode: {})",
+                    role.label(),
+                    if pending { "on" } else { "off" }
+                ),
+            )
+        } else {
+            (
+                effort_buttons(scope_prefix(scope), role, word, model, provider),
+                format!("{} {word} {model}: which effort?", role.label()),
+            )
+        };
+        self.remote_offer(index, raw, &text, choices);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,6 +550,7 @@ impl Screen {
         effort_word: &str,
         provider: ProviderId,
         word: &str,
+        ultracode: Option<bool>,
     ) {
         if !models.iter().any(|(id, _)| id == model) {
             let prefix = scope_prefix(scope);
@@ -486,11 +578,22 @@ impl Screen {
                 }
             },
         };
+        let config = self.scope_config(index, scope);
+        let first_lane = role_lanes(&config, role)
+            .first()
+            .and_then(|name| config.lanes.get(name));
+        let (_, inherited_ultracode) = initial_effort(first_lane, provider);
+        let ultracode = ultracode.unwrap_or(inherited_ultracode) && provider == ProviderId::Claude;
         let desc = match effort {
+            Some(effort) if ultracode => {
+                format!("{word} {model} ({}, ultracode)", effort.as_str())
+            }
             Some(effort) => format!("{word} {model} ({})", effort.as_str()),
             None => format!("{word} {model}"),
         };
-        self.remote_model_save(index, raw, scope, role, provider, model, effort, &desc);
+        self.remote_model_save(
+            index, raw, scope, role, provider, model, effort, ultracode, &desc,
+        );
     }
 
     fn remote_model_codex(
@@ -612,6 +715,7 @@ impl Screen {
                 provider,
                 model,
                 None,
+                false,
                 &format!("codex/{sub} {model}"),
             );
             return;
@@ -669,7 +773,9 @@ impl Screen {
             Some(effort) => format!("codex/{sub} {model} ({})", effort.as_str()),
             None => format!("codex/{sub} {model}"),
         };
-        self.remote_model_save(index, raw, scope, role, provider, model, effort, &desc);
+        self.remote_model_save(
+            index, raw, scope, role, provider, model, effort, false, &desc,
+        );
     }
 
     fn remote_model_agy(
@@ -731,6 +837,7 @@ impl Screen {
                     provider,
                     model,
                     None,
+                    false,
                     &format!("antigravity {model}"),
                 );
             }
@@ -813,6 +920,7 @@ impl Screen {
                 ProviderId::OpenCode,
                 arg,
                 None,
+                false,
                 &format!("opencode {arg}"),
             );
             return;
@@ -862,6 +970,7 @@ impl Screen {
             ProviderId::OpenCode,
             &chosen,
             None,
+            false,
             &format!("opencode {chosen}"),
         );
     }
@@ -895,6 +1004,7 @@ impl Screen {
         provider: ProviderId,
         model: &str,
         effort: Option<Effort>,
+        ultracode: bool,
         desc: &str,
     ) {
         if let Some(line) = self.scope_refusal(index, scope) {
@@ -902,10 +1012,6 @@ impl Screen {
             return;
         }
         let config = self.scope_config(index, scope);
-        let first_lane = role_lanes(&config, role)
-            .first()
-            .and_then(|name| config.lanes.get(name));
-        let (_, ultracode) = initial_effort(first_lane, provider);
         let mut copy = config;
         set_chain_lane(
             &mut copy,
@@ -1304,7 +1410,7 @@ mod tests {
 
     #[test]
     fn claude_still_offers_its_five_efforts_and_saves_one() {
-        let expected: Vec<(String, String)> = ["low", "medium", "high", "xhigh", "max"]
+        let mut expected: Vec<(String, String)> = ["low", "medium", "high", "xhigh", "max"]
             .into_iter()
             .map(|word| {
                 (
@@ -1313,8 +1419,12 @@ mod tests {
                 )
             })
             .collect();
+        expected.push((
+            "ultracode → on".to_string(),
+            "/model default planner claude sonnet ultracode".to_string(),
+        ));
         assert_eq!(
-            claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet"),
+            claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet", false, false),
             expected
         );
 
@@ -1329,7 +1439,7 @@ mod tests {
             claude_step(RoleSlot::Planner, &["sonnet"]),
         );
         assert!(
-            lines(&screen).contains("planner claude sonnet: which effort?"),
+            lines(&screen).contains("planner claude sonnet: which effort? (ultracode: off)"),
             "{}",
             lines(&screen)
         );
@@ -1343,5 +1453,122 @@ mod tests {
         let config = &screen.tabs[0].config;
         let lane = &config.lanes[&config.roles.planner[0]];
         assert_eq!(lane.effort, Some(Effort::Max));
+    }
+
+    #[test]
+    fn claude_effort_buttons_carry_the_toggle_flag_only_when_it_moved() {
+        let same =
+            claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet", false, false);
+        assert_eq!(same[2].1, "/model default planner claude sonnet high");
+        assert_eq!(
+            same[5],
+            (
+                "ultracode → on".to_string(),
+                "/model default planner claude sonnet ultracode".to_string()
+            )
+        );
+
+        let on = claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet", true, false);
+        assert_eq!(
+            on[0].1,
+            "/model default planner claude sonnet low ultracode"
+        );
+        assert_eq!(on[5].0, "ultracode → off");
+        assert_eq!(on[5].1, "/model default planner claude sonnet no-ultracode");
+
+        let off = claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet", false, true);
+        assert_eq!(
+            off[0].1,
+            "/model default planner claude sonnet low no-ultracode"
+        );
+        assert_eq!(off[5].1, "/model default planner claude sonnet ultracode");
+
+        // Back on the lane's own state the flag drops out again.
+        let back = claude_effort_buttons("/model default", RoleSlot::Planner, "sonnet", true, true);
+        assert_eq!(back[0].1, "/model default planner claude sonnet low");
+        assert_eq!(back[5].0, "ultracode → off");
+    }
+
+    #[test]
+    fn claude_ultracode_toggles_and_saves_explicitly_from_the_phone() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let mut screen = model_screen(&case);
+
+        // The toggle re-offers the efforts and does not save on its own.
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet ultracode",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "ultracode"]),
+        );
+        assert!(
+            lines(&screen).contains("planner claude sonnet: which effort? (ultracode: on)"),
+            "{}",
+            lines(&screen)
+        );
+        let config = &screen.tabs[0].config;
+        let lane = &config.lanes[&config.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::High));
+        assert!(!lane.ultracode);
+
+        // An effort with the flag saves both.
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet max ultracode",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "max", "ultracode"]),
+        );
+        let config = &screen.tabs[0].config;
+        let lane = &config.lanes[&config.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::Max));
+        assert!(lane.ultracode);
+        assert!(
+            lines(&screen).contains("planner: claude sonnet (max, ultracode)"),
+            "{}",
+            lines(&screen)
+        );
+
+        // A plain effort word keeps the lane's ultracode.
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet high",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "high"]),
+        );
+        let config = &screen.tabs[0].config;
+        let lane = &config.lanes[&config.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::High));
+        assert!(lane.ultracode);
+
+        // `no-ultracode` saves the toggle off.
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet low no-ultracode",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "low", "no-ultracode"]),
+        );
+        let config = &screen.tabs[0].config;
+        let lane = &config.lanes[&config.roles.planner[0]];
+        assert_eq!(lane.effort, Some(Effort::Low));
+        assert!(!lane.ultracode);
+        assert!(
+            lines(&screen).contains("planner: claude sonnet (low)"),
+            "{}",
+            lines(&screen)
+        );
+
+        // A third word that is not a toggle flag is refused, not ignored.
+        screen.handle_remote_model(
+            0,
+            "/model planner claude sonnet high maybe",
+            false,
+            claude_step(RoleSlot::Planner, &["sonnet", "high", "maybe"]),
+        );
+        assert!(
+            lines(&screen).contains("unknown ultracode option maybe"),
+            "{}",
+            lines(&screen)
+        );
     }
 }

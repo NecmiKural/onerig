@@ -835,7 +835,14 @@ impl ModelPicker {
         ultracode: bool,
         custom: bool,
     ) -> PickerAction {
-        let last = choices.len().saturating_sub(1);
+        // Claude appends one `ultracode` row after the levels: moving to it
+        // and pressing Enter (or pressing `u` anywhere) toggles it instead of
+        // saving, and Enter on a level still saves the lane.
+        let last = if provider == ProviderId::Claude {
+            choices.len()
+        } else {
+            choices.len().saturating_sub(1)
+        };
         match key.code {
             KeyCode::Up | KeyCode::Down => {
                 let selected = if key.code == KeyCode::Up {
@@ -869,6 +876,19 @@ impl ModelPicker {
                 PickerAction::None
             }
             KeyCode::Enter => {
+                if provider == ProviderId::Claude && selected >= choices.len() {
+                    self.step = Step::ChooseEffort {
+                        target,
+                        provider,
+                        group,
+                        model,
+                        choices,
+                        selected,
+                        ultracode: !ultracode,
+                        custom,
+                    };
+                    return PickerAction::None;
+                }
                 let effort = choices.get(selected).copied().flatten();
                 let ultracode = ultracode && provider == ProviderId::Claude;
                 self.apply_spec(target, provider, model, effort, ultracode, false)
@@ -1322,13 +1342,22 @@ impl ModelPicker {
         ultracode: bool,
     ) -> PickerView {
         let known_default = self.efforts.get(model).and_then(|known| known.default);
-        let rows = choices.iter().map(|choice| match choice {
-            Some(effort) => effort.as_str().to_string(),
-            None => match known_default {
-                Some(default) => format!("default ({})", default.as_str()),
-                None => "default".to_string(),
-            },
-        });
+        let mut rows: Vec<String> = choices
+            .iter()
+            .map(|choice| match choice {
+                Some(effort) => effort.as_str().to_string(),
+                None => match known_default {
+                    Some(default) => format!("default ({})", default.as_str()),
+                    None => "default".to_string(),
+                },
+            })
+            .collect();
+        if provider == ProviderId::Claude {
+            rows.push(format!(
+                "ultracode: {}",
+                if ultracode { "on" } else { "off" }
+            ));
+        }
         PickerView {
             title: format!(
                 " {} · {}: effort ",
@@ -2448,6 +2477,7 @@ mod tests {
             picker.view().title
         );
         assert_eq!(selected_text(&picker), "medium");
+        assert!(view_rows(&picker).iter().any(|row| row == "ultracode: off"));
         assert!(picker.view().footer.contains("ultracode: off (u)"));
 
         picker.handle_key(key(KeyCode::Down));
@@ -2608,14 +2638,22 @@ mod tests {
     }
 
     #[test]
-    fn down_stops_at_the_last_effort_and_enter_saves_it() {
+    fn down_reaches_the_ultracode_row_and_up_returns_to_the_last_effort() {
         let mut picker = claude_model_picker();
         picker.handle_key(key(KeyCode::Enter)); // effort step
         for _ in 0..10 {
             picker.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(selected_text(&picker), "max");
+        assert_eq!(selected_text(&picker), "ultracode: off");
+        assert!(matches!(
+            picker.handle_key(key(KeyCode::Enter)),
+            PickerAction::None
+        ));
+        assert_eq!(selected_text(&picker), "ultracode: on");
+        assert!(picker.view().footer.contains("ultracode: on"));
 
+        picker.handle_key(key(KeyCode::Up));
+        assert_eq!(selected_text(&picker), "max");
         let PickerAction::Apply { config: saved, .. } = picker.handle_key(key(KeyCode::Enter))
         else {
             panic!("expected Apply");
@@ -2623,6 +2661,27 @@ mod tests {
         assert_eq!(
             saved.lanes[&saved.roles.planner[0]].effort,
             Some(Effort::Max)
+        );
+        assert!(saved.lanes[&saved.roles.planner[0]].ultracode);
+    }
+
+    #[test]
+    fn the_ultracode_row_is_claude_only() {
+        let mut claude = claude_model_picker();
+        claude.handle_key(key(KeyCode::Enter)); // effort step
+        assert_eq!(
+            view_rows(&claude),
+            ["low", "medium", "high", "xhigh", "max", "ultracode: off"]
+        );
+
+        let mut codex = openai_model_picker();
+        codex.handle_key(key(KeyCode::Enter)); // effort step
+        assert!(
+            view_rows(&codex)
+                .iter()
+                .all(|row| !row.contains("ultracode")),
+            "{:?}",
+            view_rows(&codex)
         );
     }
 

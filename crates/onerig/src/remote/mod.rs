@@ -856,12 +856,12 @@ fn parse_model(rest: &str) -> RemoteCommand {
     let Some(harness) = HarnessChoice::from_token(harness_word) else {
         return refused();
     };
-    // `codex openai <model> <effort>` is three words; every other harness
-    // takes two (a model, then at most its effort word).
-    let limit = if harness == HarnessChoice::Codex {
-        3
-    } else {
-        2
+    // `codex openai <model> <effort>` and `claude <model> <effort>
+    // <ultracode|no-ultracode>` are three words; every other harness takes
+    // two (a model, then at most its effort word).
+    let limit = match harness {
+        HarnessChoice::Codex | HarnessChoice::Claude => 3,
+        _ => 2,
     };
     if tail.len() > limit {
         return refused();
@@ -2183,6 +2183,15 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command("/model worker claude sonnet high ultracode", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                harness: HarnessChoice::Claude,
+                args: vec!["sonnet".into(), "high".into(), "ultracode".into()],
+            })
+        );
+        assert_eq!(
             parse_command("/model default worker agy gemini-4-neon-high", &lanes),
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Default,
@@ -2236,8 +2245,8 @@ mod tests {
             "/model worker nope",
             "/model worker gemini",
             "/model worker deepseek",
-            "/model worker claude a b c",
-            "/model worker claude sonnet high extra",
+            "/model worker claude a b c d",
+            "/model worker copilot auto high ultracode",
             "/model worker antigravity gemini-4-neon-high extra more",
             "/model worker opencode group model extra",
         ] {
