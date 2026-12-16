@@ -13,6 +13,36 @@ const BAR: &str = "┃ ";
 /// Inline code and fenced code blocks read in this colour.
 const CODE: Color = Color::Yellow;
 
+/// Semantic role colours; the base palette stays the terminal's own 16
+/// colours so light and dark themes both read them.
+pub const OWNER: Color = Color::Green;
+pub const PLANNER: Color = Color::Magenta;
+pub const REVIEWER: Color = Color::Yellow;
+pub const SUCCESS: Color = Color::Green;
+pub const WARNING: Color = Color::Yellow;
+pub const ERROR: Color = Color::Red;
+
+/// Tinted surfaces are fixed 256-colour wells that carry their own light
+/// foreground, so a card stays legible on a dark or a light terminal while
+/// the accents above keep using the terminal palette.
+pub const SURFACE_OWNER: Color = Color::Indexed(236);
+pub const SURFACE_OWNER_FG: Color = Color::Indexed(252);
+pub const SURFACE_TOOL: Color = Color::Indexed(237);
+pub const SURFACE_TOOL_FG: Color = Color::Indexed(250);
+pub const DIFF_ADD_BG: Color = Color::Indexed(22);
+pub const DIFF_ADD_FG: Color = Color::Indexed(194);
+pub const DIFF_DEL_BG: Color = Color::Indexed(52);
+pub const DIFF_DEL_FG: Color = Color::Indexed(217);
+pub const DIFF_HUNK_BG: Color = Color::Indexed(236);
+
+pub fn owner_surface() -> Style {
+    Style::new().fg(SURFACE_OWNER_FG).bg(SURFACE_OWNER)
+}
+
+pub fn tool_surface() -> Style {
+    Style::new().fg(SURFACE_TOOL_FG).bg(SURFACE_TOOL)
+}
+
 /// One conversation line split into what its rows need.
 struct StyledLine {
     first: Vec<Span<'static>>,
@@ -23,9 +53,9 @@ struct StyledLine {
 
 pub fn who_color(name: &str, lanes: &[PanelLane]) -> Color {
     match name {
-        "owner" => Color::Green,
-        "planner" => Color::Magenta,
-        "reviewer" => Color::Yellow,
+        "owner" => OWNER,
+        "planner" => PLANNER,
+        "reviewer" => REVIEWER,
         _ => lanes
             .iter()
             .position(|lane| lane.name == name)
@@ -86,16 +116,20 @@ fn style_line(
         *bar = who_color(&from, lanes);
         if from == "owner" {
             // The owner's own words read as a prompt, the way a shell
-            // prompt does: `❯ the message`, wrapped under two spaces.
+            // prompt does: `❯ the message`, wrapped under two spaces, on a
+            // tinted block that spans the conversation.
             *code = false;
             let body = rest.trim_start_matches([':', ' ']);
             return StyledLine {
                 first: vec![Span::styled(
                     "❯ ",
-                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::new()
+                        .fg(ACCENT)
+                        .bg(SURFACE_OWNER)
+                        .add_modifier(Modifier::BOLD),
                 )],
-                next: vec![Span::raw("  ")],
-                content: vec![(body.to_string(), Style::default())],
+                next: vec![Span::styled("  ", Style::new().bg(SURFACE_OWNER))],
+                content: vec![(body.to_string(), owner_surface())],
                 blank_before: index > 0,
             };
         }
@@ -286,23 +320,34 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, usize)> {
 
 fn tool_line(text: &str, color: Color) -> StyledLine {
     let bar = Span::styled(BAR, Style::new().fg(color));
-    // Edits and commands are the acts; reads stay quiet.
-    let icon_color = if matches!(tool_icon(text), "✎" | "$") {
-        Color::Yellow
+    let icon = tool_icon(text);
+    let active = matches!(icon, "✎" | "$");
+    // Edits and commands are the acts; they sit on a tinted strip and reads
+    // stay quiet.
+    let icon_color = if active { WARNING } else { MUTED };
+    if active {
+        StyledLine {
+            first: vec![
+                bar.clone(),
+                Span::styled(
+                    format!(" {} ", icon),
+                    Style::new().fg(icon_color).bg(SURFACE_TOOL),
+                ),
+            ],
+            next: vec![bar, Span::styled("   ", Style::new().bg(SURFACE_TOOL))],
+            content: vec![(text.to_string(), tool_surface())],
+            blank_before: false,
+        }
     } else {
-        MUTED
-    };
-    StyledLine {
-        first: vec![
-            bar.clone(),
-            Span::styled(
-                format!(" {} ", tool_icon(text)),
-                Style::new().fg(icon_color),
-            ),
-        ],
-        next: vec![bar, Span::raw("   ")],
-        content: vec![(text.to_string(), Style::new().fg(MUTED))],
-        blank_before: false,
+        StyledLine {
+            first: vec![
+                bar.clone(),
+                Span::styled(format!(" {} ", icon), Style::new().fg(icon_color)),
+            ],
+            next: vec![bar, Span::raw("   ")],
+            content: vec![(text.to_string(), Style::new().fg(MUTED))],
+            blank_before: false,
+        }
     }
 }
 
@@ -371,16 +416,16 @@ fn tool_icon(text: &str) -> &'static str {
 
 /// (pattern, at the start? else anywhere, icon, colour); the first match wins.
 const NOTICE_ICONS: [(&str, bool, &str, Color); 10] = [
-    ("check passed", true, "✓", Color::Green),
-    ("done", true, "✓", Color::Green),
-    ("check failed", true, "✗", Color::Red),
-    ("check timed out", true, "✗", Color::Red),
-    ("failed", true, "✗", Color::Red),
-    ("blocked", true, "✗", Color::Red),
+    ("check passed", true, "✓", SUCCESS),
+    ("done", true, "✓", SUCCESS),
+    ("check failed", true, "✗", ERROR),
+    ("check timed out", true, "✗", ERROR),
+    ("failed", true, "✗", ERROR),
+    ("blocked", true, "✗", ERROR),
     ("commit", true, "◆", ACCENT),
-    ("paused", true, "!", Color::Yellow),
-    ("out of quota", false, "!", Color::Yellow),
-    ("hand-over", false, "!", Color::Yellow),
+    ("paused", true, "!", WARNING),
+    ("out of quota", false, "!", WARNING),
+    ("hand-over", false, "!", WARNING),
 ];
 
 fn notice_icon(text: &str) -> (&'static str, Color) {
@@ -409,6 +454,7 @@ fn push_rows(
     width: usize,
 ) {
     let prefix_width = spans_width(first);
+    let fill = content.iter().find_map(|(_, style)| style.bg);
     let (indent, content) = strip_indent(content);
     let wrap_width = width.saturating_sub(prefix_width + indent).max(1);
     let chars: Vec<(char, Style)> = content
@@ -422,9 +468,16 @@ fn push_rows(
             next.to_vec()
         };
         if indent > 0 {
-            spans.push(Span::raw(" ".repeat(indent)));
+            let style = fill.map_or_else(Style::default, |bg| Style::new().bg(bg));
+            spans.push(Span::styled(" ".repeat(indent), style));
         }
         spans.extend(merge_spans(&row));
+        if let Some(bg) = fill {
+            let used = spans_width(&spans);
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), Style::new().bg(bg)));
+            }
+        }
         rows.push(Line::from(spans));
     }
 }
@@ -610,7 +663,9 @@ mod tests {
         line.spans
             .iter()
             .map(|span| span.content.as_ref())
-            .collect()
+            .collect::<String>()
+            .trim_end()
+            .to_string()
     }
 
     fn lanes() -> Vec<PanelLane> {
@@ -727,14 +782,56 @@ mod tests {
         assert_eq!(text(&rows[1]), "┃  $ run_command cargo test");
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Blue));
         assert_eq!(text(&rows[2]), "┃  · read src/a.rs");
-        for row in &rows {
+        // The edit strip is tinted; its bar stays the lane's colour and
+        // reads stay quiet.
+        for row in &rows[..2] {
+            assert_eq!(row.spans[2].style.fg, Some(SURFACE_TOOL_FG));
             assert!(
-                row.spans
+                row.spans[1..]
                     .iter()
-                    .skip(2)
-                    .all(|span| span.style.fg == Some(MUTED))
+                    .all(|span| span.style.bg == Some(SURFACE_TOOL))
             );
         }
+        assert!(rows[2].spans.iter().all(|span| span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn owner_messages_and_active_tools_pad_their_surface_to_the_width() {
+        let owners = rows(&["owner → planner: hi"], 20);
+        let width = |line: &Line| -> usize {
+            line.spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum()
+        };
+
+        assert_eq!(width(&owners[0]), 20);
+        assert!(
+            owners[0]
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(SURFACE_OWNER))
+        );
+        assert_eq!(owners[0].spans[1].style.fg, Some(SURFACE_OWNER_FG));
+
+        let tools = rows(
+            &[
+                "  deepseek  edit_file src/a.rs",
+                "  deepseek  read src/a.rs",
+            ],
+            60,
+        );
+        assert_eq!(width(&tools[0]), 60);
+        assert_eq!(
+            tools[0].spans[0].style.bg, None,
+            "the gutter bar is not tinted"
+        );
+        assert!(
+            tools[0].spans[1..]
+                .iter()
+                .all(|span| span.style.bg == Some(SURFACE_TOOL))
+        );
+        assert!(tools[1].spans.iter().all(|span| span.style.bg.is_none()));
     }
 
     #[test]

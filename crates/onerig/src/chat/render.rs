@@ -374,12 +374,6 @@ fn status_spans(view: &View) -> Vec<Span<'static>> {
         (None, false) => ("○ ready".to_string(), Color::Green),
     };
     let mut spans = vec![Span::styled(text, Style::new().fg(color))];
-    if let Some(elapsed) = chat.busy_for() {
-        spans.push(Span::styled(
-            format!(" · {}", busy_time(elapsed)),
-            Style::new().fg(MUTED),
-        ));
-    }
     if let Some(run) = &chat.active_run
         && !run.tasks.is_empty()
     {
@@ -919,9 +913,12 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
     } else {
         ACCENT
     };
-    let block = style::frame()
+    let mut block = style::frame()
         .border_style(Style::new().fg(frame_color))
         .title(Line::from(chat.context_chip.clone()).style(Style::new().fg(MUTED)));
+    if let Some(status) = input_status_title(chat) {
+        block = block.title(status);
+    }
     frame.render_widget(Paragraph::new(lines).block(block), area);
     if chat.picker.is_none() && !modal && area.width > 4 && area.height > 2 {
         let prompt = to_u16(INPUT_INDENT.len());
@@ -931,6 +928,31 @@ fn render_input(chat: &Chat, frame: &mut Frame, area: Rect, modal: bool) {
         let y = area.y + 1 + to_u16(cursor_row - start);
         frame.set_cursor_position((x, y));
     }
+}
+
+/// The working state in the input's top border: the spinner, the action and
+/// its elapsed time, right-aligned beside the context chip, so the box itself
+/// says the turn is running.
+fn input_status_title(chat: &Chat) -> Option<Line<'static>> {
+    let label = match (&chat.main_busy, chat.side_busy) {
+        (Some(main), true) => format!("{main} + btw"),
+        (Some(main), false) => main.clone(),
+        (None, true) => "btw".to_string(),
+        (None, false) => return None,
+    };
+    let mut spans = vec![Span::styled(
+        format!(" {} {}", chat.spinner(), label),
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(elapsed) = chat.busy_for() {
+        spans.push(Span::styled(
+            format!(" · {} ", busy_time(elapsed)),
+            Style::new().fg(MUTED),
+        ));
+    } else {
+        spans.push(Span::raw(" "));
+    }
+    Some(Line::from(spans).right_aligned())
 }
 
 /// How long an action has been running, short enough for the status line.
@@ -2700,6 +2722,29 @@ mod tests {
         let screen = screen_text(&chat, 100, 30);
         assert!(screen.contains("○ ready"), "{screen}");
         assert!(!screen.contains("is working"), "{screen}");
+    }
+
+    #[test]
+    fn working_state_sits_in_the_input_top_border_beside_the_chip() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.main_busy = Some("run".into());
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(12));
+
+        let buffer = screen_buffer(&chat, 100, 30);
+        let y = (0..buffer.area.height)
+            .find(|&y| row_text(&buffer, y).contains("lead · claude"))
+            .expect("the input border is on screen");
+        let row = row_text(&buffer, y);
+        assert!(row.contains("⠋ run · 12s"), "{row}");
+        let x = column_of(&row, "⠋");
+        assert_eq!(buffer[(x, y)].fg, ACCENT);
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+
+        chat.main_busy = None;
+        let idle = screen_text(&chat, 100, 30);
+        assert!(idle.contains("lead · claude"), "{idle}");
+        assert!(!idle.contains("⠋ run"), "{idle}");
     }
 
     #[test]

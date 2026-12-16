@@ -5,6 +5,18 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The TUI's look pass after the OpenTUI/OpenCode/pi note (owner, 2026-12-16:
+  "önerdiğin şekilde yapabiliriz"): `chat/style.rs` gains semantic role
+  tokens (`OWNER`/`PLANNER`/`REVIEWER`, `SUCCESS`/`WARNING`/`ERROR`) and
+  tinted surface tokens, the owner's prompt now sits on a full-width tinted
+  block and edit/command tool strips on a tinted strip while the gutter bar
+  keeps its lane colour and reads stay quiet; the working spinner and its
+  elapsed time move into the input box's top border, right-aligned beside
+  the context chip (the status row keeps the compact spinner), so the box
+  itself reports the running action. Tests:
+  `owner_messages_and_active_tools_pad_their_surface_to_the_width`,
+  `working_state_sits_in_the_input_top_border_beside_the_chip`.
+
 - OpenTUI, OpenCode's TUI and pi's TUI read for the TUI's look (owner,
   2026-12-16: "TUI tasarımını güzel yapalım falan demiştik ya ... opentui.com
   ... opencode bunu kullanıyor ... sadelik açısından bu da çok iyi: pi";
