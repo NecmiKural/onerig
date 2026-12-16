@@ -5,6 +5,27 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- OpenTUI, OpenCode's TUI and pi's TUI read for the TUI's look (owner,
+  2026-12-16: "TUI tasarımını güzel yapalım falan demiştik ya ... opentui.com
+  ... opencode bunu kullanıyor ... sadelik açısından bu da çok iyi: pi";
+  `docs/designs/inspirations/opentui-opencode-pi.md`): read opentui.com's
+  Getting started / Components / Rust binding install pages and README at
+  `514532a`, OpenCode's `packages/tui` theme, dialog, diff, spinner, sidebar
+  and session-frame sources at `35db9eb`, and pi's pi-tui README, theme docs
+  and footer/editor/tool/selector components at `72a60fa`; nothing installed
+  or run, no screenshots viewed, and OpenTUI's widgets page failed 503 (not
+  retried). The note records that OpenTUI now has a Rust binding but the
+  crates link a downloaded native library (platform archive, `OPENTUI_LIB_DIR`,
+  Yoga/FFmpeg notices, Windows DLL) so switching the ratatui screen is a
+  rewrite and distribution change, not a dependency swap; it maps pi's
+  two-line quiet footer/editor-border working state/tinted tool boxes/contrast
+  system theme and OpenCode's semantic surfaces/sized searchable dialogs/diff
+  gutters/wide sidebar onto onerig and recommends borrowing ideas 1-4 (semantic
+  colour tokens and tints, working state in the input border, searchable
+  described pickers and sized dialogs, a diff card for `/diff`) while refusing
+  a theme pack, fixed-RGB palettes, animation/media, an OpenTUI migration and
+  a vertical tab rail for now. The owner picks what to build.
+
 - Claude's ultracode is now a visible choice in both effort choosers (owner,
   2026-12-16: "efor seçerken Claude Code için hem efor seviyesini seçmece hem
   de ultracode açıp kapamaca seçeneği olsun ... hem telegram hem de TUI"):
