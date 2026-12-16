@@ -1134,22 +1134,120 @@ fn list_window(total: usize, selected: usize, room: usize) -> ListWindow {
     window
 }
 
-fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
-    if area.width < 12 || area.height < 5 {
-        return;
+/// Dialog width classes: medium, large, xlarge (the OpenCode sizes).
+const MODAL_MEDIUM: usize = 60;
+const MODAL_LARGE: usize = 88;
+const MODAL_XLARGE: usize = 116;
+
+/// How wide a picker's content wants to be: its longest row, title or
+/// footer plus the frame's padding.
+fn modal_content_width(view: &PickerView) -> usize {
+    view.lines
+        .iter()
+        .map(|line| line.text.chars().count())
+        .chain([view.title.chars().count(), view.footer.chars().count()])
+        .max()
+        .unwrap_or(0)
+        + 4
+}
+
+fn modal_desired_width(content: usize) -> u16 {
+    if content > MODAL_LARGE {
+        MODAL_XLARGE as u16
+    } else if content > MODAL_MEDIUM {
+        MODAL_LARGE as u16
+    } else {
+        MODAL_MEDIUM as u16
     }
-    let max_w = area.width.min(74);
-    let width = area.width.saturating_sub(6).clamp(12, max_w);
+}
+
+/// The popup rectangle for a picker: 60, 88 or 116 columns by its content,
+/// capped two columns inside the screen; short screens (under 18 rows) drop
+/// the blank row above the footer before a list row is cut.
+fn picker_popup(area: Rect, view: &PickerView) -> Option<Rect> {
+    if area.width < 12 || area.height < 5 {
+        return None;
+    }
+    let desired = modal_desired_width(modal_content_width(view));
+    let cap = area.width.saturating_sub(2);
+    let width = desired.min(cap).max(12.min(area.width));
+    let overhead = if area.height < 18 { 3 } else { 4 };
     let max_h = area.height.saturating_sub(2).max(5);
-    let height = u16::try_from(view.lines.len() + 4)
+    let height = u16::try_from(view.lines.len())
         .unwrap_or(14)
+        .saturating_add(overhead)
         .clamp(5, max_h);
-    let popup = Rect {
+    Some(Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
+    })
+}
+
+/// One footer chunk `Key description` as an accent key and muted rest; a
+/// chunk that is prose (`mode: …`) stays muted.
+fn footer_part_spans(part: &str) -> Vec<Span<'static>> {
+    match part.split_once(' ') {
+        Some((key, rest)) if !key.ends_with(':') => vec![
+            Span::styled(
+                key.to_string(),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {rest}"), Style::new().fg(MUTED)),
+        ],
+        _ => vec![Span::styled(part.to_string(), Style::new().fg(MUTED))],
+    }
+}
+
+fn footer_parts_spans(parts: &[&str]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", Style::new().fg(MUTED)));
+        }
+        spans.extend(footer_part_spans(part));
+    }
+    spans
+}
+
+/// A dialog footer split like OpenCode's: secondary hints on the left and
+/// the primary action(s) (`Enter …`, `y …`) right-aligned, keys in the
+/// accent. A footer without chunks stays one muted line.
+fn dialog_footer(footer: &str, width: usize) -> Line<'static> {
+    let parts: Vec<&str> = footer.split("  ").filter(|part| !part.is_empty()).collect();
+    let primary = |part: &str| part.starts_with("Enter") || part.starts_with("y ");
+    let left: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|part| !primary(part))
+        .collect();
+    let right: Vec<&str> = parts.iter().copied().filter(|part| primary(part)).collect();
+    if parts.len() < 2 || right.is_empty() {
+        return Line::styled(fit(&format!(" {footer}"), width), Style::new().fg(MUTED));
+    }
+    let left_text = left.join("  ");
+    let right_text = right.join("  ");
+    let gap = if left.is_empty() { 0 } else { 2 };
+    let used = 1 + left_text.chars().count() + gap + right_text.chars().count();
+    if used > width {
+        return Line::styled(fit(&format!(" {footer}"), width), Style::new().fg(MUTED));
+    }
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    spans.extend(footer_parts_spans(&left));
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used) + gap)));
+    spans.extend(footer_parts_spans(&right));
+    Line::from(spans)
+}
+
+fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
+    let Some(popup) = picker_popup(area, view) else {
+        return;
     };
+    let tight = area.height < 18;
+    let inner_width = usize::from(popup.width.saturating_sub(2)).max(1);
+    let overhead = if tight { 3 } else { 4 };
+    let room = usize::from(popup.height.saturating_sub(overhead)).max(1);
     frame.render_widget(Clear, popup);
 
     let total = view.lines.len();
@@ -1158,12 +1256,11 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
         .iter()
         .position(|line| line.selected)
         .unwrap_or(0);
-    let room = usize::from(height.saturating_sub(4)).max(1);
     let window = list_window(total, selected, room);
     let more = |count: usize, arrow: &str| {
         Line::styled(format!("   {arrow} {count} more"), Style::new().fg(MUTED))
     };
-    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut lines: Vec<Line<'static>> = Vec::new();
     if window.above > 0 {
         lines.push(more(window.above, "↑"));
     }
@@ -1178,16 +1275,22 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
         } else {
             Style::default()
         };
-        lines.push(Line::styled(format!("{prefix}{}", item.text), style));
+        let mut text = format!("{prefix}{}", item.text);
+        if item.selected {
+            let used = text.chars().count();
+            if used < inner_width {
+                text.push_str(&" ".repeat(inner_width - used));
+            }
+        }
+        lines.push(Line::styled(text, style));
     }
     if window.below > 0 {
         lines.push(more(window.below, "↓"));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::styled(
-        format!(" {}", view.footer),
-        Style::new().fg(MUTED),
-    ));
+    if !tight {
+        lines.push(Line::from(""));
+    }
+    lines.push(dialog_footer(&view.footer, inner_width));
 
     let block = style::frame()
         .border_style(Style::new().fg(ACCENT))
@@ -2455,15 +2558,130 @@ mod tests {
         chat.open_picker(&cfg);
 
         let width = 90u16;
-        let popup = width.saturating_sub(6).clamp(12, width.min(74));
-        let left = u16::try_from((usize::from(width) - usize::from(popup)) / 2).unwrap();
+        let view = chat.picker.as_ref().expect("the picker is open").view();
+        let popup = picker_popup(Rect::new(0, 0, width, 30), &view).expect("a popup");
         let buffer = screen_buffer(&chat, width, 30);
         let row = (0..buffer.area.height)
             .map(|y| row_text(&buffer, y))
             .find(|row| row.contains("Models & Providers"))
             .expect("the picker title is on screen");
 
-        assert_eq!(column_of(&row, "╭"), left, "row: {row}");
+        assert_eq!(column_of(&row, "╭"), popup.x, "row: {row}");
+    }
+
+    #[test]
+    fn dialogs_size_by_content_and_go_tight_on_short_screens() {
+        let view = |lines: usize, title: &str| PickerView {
+            title: title.to_string(),
+            lines: (0..lines)
+                .map(|index| PickerLine {
+                    text: format!(" row {index}"),
+                    selected: false,
+                })
+                .collect(),
+            footer: "Esc close".to_string(),
+        };
+        let area = Rect::new(0, 0, 100, 30);
+        assert_eq!(picker_popup(area, &view(2, " Small ")).unwrap().width, 60);
+        let wide = view(2, &format!(" {}", "x".repeat(70)));
+        assert_eq!(picker_popup(area, &wide).unwrap().width, 88);
+        let wider = view(2, &format!(" {}", "x".repeat(100)));
+        assert_eq!(
+            picker_popup(area, &wider).unwrap().width,
+            98,
+            "capped inside 100"
+        );
+        assert_eq!(
+            picker_popup(Rect::new(0, 0, 150, 30), &wider)
+                .unwrap()
+                .width,
+            116
+        );
+
+        // Four rows: normal leaves the blank row + footer (4 rows of
+        // overhead) while a 12-row screen drops the blank row (3).
+        let four = view(4, " Four ");
+        assert_eq!(picker_popup(area, &four).unwrap().height, 8);
+        assert_eq!(
+            picker_popup(Rect::new(0, 0, 100, 12), &four)
+                .unwrap()
+                .height,
+            7
+        );
+    }
+
+    #[test]
+    fn a_dialog_footer_puts_secondary_hints_left_and_the_primary_action_right() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let view = View {
+            chat: &chat,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
+            modal: Some(PickerView {
+                title: " Model ".into(),
+                lines: vec![PickerLine {
+                    text: "row".into(),
+                    selected: true,
+                }],
+                footer: "type to filter  Enter choose effort  Esc back".into(),
+            }),
+            remote: None,
+        };
+        let buffer = screen_buffer_of(&view, 100, 24);
+        let row_y = (0..buffer.area.height)
+            .find(|&y| {
+                let row = row_text(&buffer, y);
+                row.contains("type to filter") && row.contains("Enter choose effort")
+            })
+            .expect("the footer row is on screen");
+        let row = row_text(&buffer, row_y);
+        assert!(row.contains("Esc back"), "{row}");
+        let enter = column_of(&row, "Enter choose effort");
+        let esc = column_of(&row, "Esc back");
+        assert!(enter > esc, "primary action is on the right: {row}");
+        assert_eq!(buffer[(enter, row_y)].fg, ACCENT);
+        assert_eq!(buffer[(esc, row_y)].fg, ACCENT);
+        assert_eq!(buffer[(enter + 18, row_y)].fg, MUTED);
+    }
+
+    #[test]
+    fn a_selected_modal_row_is_reversed_across_the_popup_width() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let view = View {
+            chat: &chat,
+            bar: tab_bar(&[label("s1", false)], 0, 100).line,
+            modal: Some(PickerView {
+                title: " Pick ".into(),
+                lines: vec![
+                    PickerLine {
+                        text: "first".into(),
+                        selected: true,
+                    },
+                    PickerLine {
+                        text: "second".into(),
+                        selected: false,
+                    },
+                ],
+                footer: "Enter pick  Esc close".into(),
+            }),
+            remote: None,
+        };
+        let buffer = screen_buffer_of(&view, 100, 24);
+        let popup = picker_popup(Rect::new(0, 0, 100, 24), view.modal.as_ref().unwrap()).unwrap();
+        let (x, y) = position_of(&buffer, "first");
+        for column in x..popup.right() - 1 {
+            assert!(
+                buffer[(column, y)].modifier.contains(Modifier::REVERSED),
+                "column {column} at row {y}: {}",
+                row_text(&buffer, y)
+            );
+        }
+        let (_, second_y) = position_of(&buffer, "second");
+        assert!(
+            !buffer[(x, second_y)].modifier.contains(Modifier::REVERSED),
+            "an unselected row is plain"
+        );
     }
 
     #[test]
@@ -2484,6 +2702,7 @@ mod tests {
             modal: Some(modal),
             remote: None,
         };
+        let popup = picker_popup(Rect::new(0, 0, 90, 30), view.modal.as_ref().unwrap()).unwrap();
 
         let buffer = screen_buffer_of(&view, 90, 30);
         let y = (0..buffer.area.height)
@@ -2491,9 +2710,9 @@ mod tests {
             .expect("the wrapped line is on screen");
         let row = row_text(&buffer, y);
 
-        // Popup left column 8, its border, the "   " prefix and the text's own
-        // three leading spaces: "word" starts at column 15.
-        assert_eq!(column_of(&row, "word"), 15, "row: {row}");
+        // The popup's border, the "   " prefix and the text's own three
+        // leading spaces: "word" starts after all six spaces.
+        assert_eq!(column_of(&row, "word"), popup.x + 7, "row: {row}");
     }
 
     #[test]

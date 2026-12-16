@@ -5,6 +5,25 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The model list and dialogs get the searchable, sized treatment from the
+  inspiration note (owner, 2026-12-16: "önerdiğin şekilde yapabiliriz"): the
+  `/model` model step filters as the owner types (case-insensitive match on
+  the model id or its label; Backspace edits the filter, Esc clears it before
+  leaving the list, Enter with no match opens the custom-name field prefilled
+  with what was typed, the title carries `filter: …`, and a live list update
+  reselects inside the filtered rows). Picker modals take 60/88/116-column
+  width classes by content, capped two columns inside the screen, with a
+  tight layout (no blank row above the footer) under 18 rows; the selected
+  row is reversed across the popup's full inner width, and dialog footers
+  split into accent-keyed secondary hints on the left and primary
+  `Enter`/`y` actions right-aligned. Tests:
+  `typing_filters_the_model_list_and_enter_picks_the_match`,
+  `esc_clears_the_filter_before_leaving_the_model_list_and_backspace_edits_it`,
+  `a_filter_with_no_matches_offers_the_typed_name_as_the_custom_model`,
+  `dialogs_size_by_content_and_go_tight_on_short_screens`,
+  `a_dialog_footer_puts_secondary_hints_left_and_the_primary_action_right`,
+  `a_selected_modal_row_is_reversed_across_the_popup_width`.
+
 - The TUI's look pass after the OpenTUI/OpenCode/pi note (owner, 2026-12-16:
   "önerdiğin şekilde yapabiliriz"): `chat/style.rs` gains semantic role
   tokens (`OWNER`/`PLANNER`/`REVIEWER`, `SUCCESS`/`WARNING`/`ERROR`) and
