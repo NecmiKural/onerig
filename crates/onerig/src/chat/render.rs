@@ -10,6 +10,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
+use crate::chat::diff_view::{DiffLineKind, DiffView};
 use crate::chat::picker::{PickerLine, PickerView};
 use crate::chat::state::{Chat, SlashCommand, spinner_frame};
 use crate::chat::style::{self, *};
@@ -332,7 +333,9 @@ pub fn render(view: &View, frame: &mut Frame) -> ScrollBounds {
     );
     render_footer(chat, frame, footer);
 
-    if let Some(picker) = &chat.picker {
+    if let Some(diff) = &chat.diff {
+        render_diff_view(diff, frame, full);
+    } else if let Some(picker) = &chat.picker {
         render_picker_view(&picker.view(), frame, full);
     } else if let Some(modal) = &view.modal {
         render_picker_view(modal, frame, full);
@@ -1299,6 +1302,107 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
         .block(block)
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, popup);
+}
+
+/// The diff card's popup: the width class its widest row wants (up to 116
+/// columns), capped inside the screen, sized to hold up to the whole screen.
+fn diff_popup(area: Rect, view: &DiffView) -> Option<Rect> {
+    if area.width < 20 || area.height < 7 {
+        return None;
+    }
+    let widest = view
+        .lines
+        .iter()
+        .map(|line| line.text.chars().count() + 9)
+        .max()
+        .unwrap_or(20)
+        + 4;
+    let desired = modal_desired_width(widest);
+    let cap = area.width.saturating_sub(2);
+    let width = desired.min(cap).max(20.min(area.width));
+    let max_h = area.height.saturating_sub(2).max(7);
+    let height = u16::try_from(view.lines.len())
+        .unwrap_or(10)
+        .saturating_add(2)
+        .clamp(5, max_h);
+    Some(Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    })
+}
+
+/// `/diff`'s card: the patch rows with a line-number gutter, hunk bars,
+/// tinted added/removed rows, and a scrolling position in the bottom border.
+fn render_diff_view(view: &DiffView, frame: &mut Frame, area: Rect) {
+    let Some(popup) = diff_popup(area, view) else {
+        return;
+    };
+    let inner_width = usize::from(popup.width.saturating_sub(2)).max(1);
+    let room = usize::from(popup.height.saturating_sub(2)).max(1);
+    frame.render_widget(Clear, popup);
+
+    let total = view.lines.len();
+    let start = view.scroll.min(total.saturating_sub(room));
+    let end = (start + room).min(total);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line in view.lines.get(start..end).unwrap_or(&[]) {
+        let text = match line.number {
+            Some(number)
+                if matches!(
+                    line.kind,
+                    DiffLineKind::Added | DiffLineKind::Removed | DiffLineKind::Context
+                ) =>
+            {
+                format!(" {:>4} │ {}", number, line.text)
+            }
+            _ => format!("  {}", line.text),
+        };
+        let style = match line.kind {
+            DiffLineKind::File => Style::new().add_modifier(Modifier::BOLD),
+            DiffLineKind::Meta => Style::new().fg(MUTED),
+            DiffLineKind::Hunk => Style::new()
+                .fg(ACCENT)
+                .bg(DIFF_HUNK_BG)
+                .add_modifier(Modifier::BOLD),
+            DiffLineKind::Added => Style::new().fg(DIFF_ADD_FG).bg(DIFF_ADD_BG),
+            DiffLineKind::Removed => Style::new().fg(DIFF_DEL_FG).bg(DIFF_DEL_BG),
+            DiffLineKind::Context => Style::default(),
+            DiffLineKind::Note => Style::new().fg(WARNING),
+        };
+        let filled = matches!(
+            line.kind,
+            DiffLineKind::Hunk | DiffLineKind::Added | DiffLineKind::Removed
+        );
+        let mut text = fit(&text, inner_width);
+        if filled {
+            let used = text.chars().count();
+            if used < inner_width {
+                text.push_str(&" ".repeat(inner_width - used));
+            }
+        }
+        lines.push(Line::styled(text, style));
+    }
+    let footer = match total {
+        0 => " Esc close ".to_string(),
+        total if total > room => format!(
+            " rows {}–{} of {} · ↑↓ PgUp/PgDn · Esc close ",
+            start + 1,
+            end,
+            total
+        ),
+        _ => format!(" {total} rows · Esc close "),
+    };
+    let title = fit(
+        &view.title,
+        usize::from(popup.width.saturating_sub(4)).max(4),
+    );
+    let block = style::frame()
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(title).fg(ACCENT).bold())
+        .title_bottom(Line::from(footer).right_aligned().fg(MUTED));
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn render_slash_popup(chat: &Chat, frame: &mut Frame, input: Rect, full: Rect) {
@@ -2642,6 +2746,72 @@ mod tests {
         assert_eq!(buffer[(enter, row_y)].fg, ACCENT);
         assert_eq!(buffer[(esc, row_y)].fg, ACCENT);
         assert_eq!(buffer[(enter + 18, row_y)].fg, MUTED);
+    }
+
+    #[test]
+    fn a_diff_card_draws_gutter_numbers_tints_added_and_removed_and_closes() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let patch = r#"diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -9,2 +9,2 @@ fn x
+-old
++new
+ keep"#;
+        chat.open_diff(DiffView::new(
+            " Diff — run r1 · task 2 ",
+            DiffView::parse_patch(patch),
+        ));
+        let buffer = screen_buffer(&chat, 100, 20);
+        let screen = screen_text(&chat, 100, 20);
+        assert!(screen.contains("Diff — run r1 · task 2"), "{screen}");
+        assert!(screen.contains("9 │ -old"), "{screen}");
+        assert!(screen.contains("9 │ +new"), "{screen}");
+        assert!(screen.contains("10 │  keep"), "{screen}");
+        assert!(screen.contains("Esc close"), "{screen}");
+
+        let (add_x, add_y) = position_of(&buffer, "+new");
+        assert_eq!(buffer[(add_x, add_y)].bg, DIFF_ADD_BG);
+        assert_eq!(buffer[(add_x, add_y)].fg, DIFF_ADD_FG);
+        let (del_x, del_y) = position_of(&buffer, "-old");
+        assert_eq!(buffer[(del_x, del_y)].bg, DIFF_DEL_BG);
+        assert_eq!(buffer[(del_x, del_y)].fg, DIFF_DEL_FG);
+        let (hunk_x, hunk_y) = position_of(&buffer, "@@ -9,2 +9,2 @@");
+        assert_eq!(buffer[(hunk_x, hunk_y)].bg, DIFF_HUNK_BG);
+        let (keep_x, keep_y) = position_of(&buffer, "keep");
+        assert_ne!(buffer[(keep_x, keep_y)].bg, DIFF_ADD_BG);
+        assert_ne!(buffer[(keep_x, keep_y)].bg, DIFF_DEL_BG);
+        let popup = diff_popup(Rect::new(0, 0, 100, 20), chat.diff.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            buffer[(popup.right() - 2, add_y)].bg,
+            DIFF_ADD_BG,
+            "the added row fills the card's inner width"
+        );
+    }
+
+    #[test]
+    fn a_long_diff_card_shows_the_visible_window_and_its_scroll_position() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let lines: Vec<_> = (0..60)
+            .map(|index| {
+                crate::chat::diff_view::DiffLine::new(
+                    DiffLineKind::Context,
+                    format!(" line {index}"),
+                )
+            })
+            .collect();
+        chat.open_diff(DiffView::new(" Diff ", lines));
+        let text = screen_text(&chat, 100, 14);
+        assert!(text.contains("rows 1–"), "{text}");
+        assert!(text.contains("of 60"), "{text}");
+        assert!(!text.contains("line 59"), "{text}");
+
+        chat.diff.as_mut().unwrap().scroll_to_end();
+        let text = screen_text(&chat, 100, 14);
+        assert!(text.contains("line 59"), "{text}");
+        assert!(text.contains("of 60"), "{text}");
     }
 
     #[test]

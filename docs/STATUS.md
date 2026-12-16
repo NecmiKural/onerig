@@ -5,6 +5,24 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `/diff` now opens a scrollable patch card (owner, 2026-12-16: "önerdiğin
+  şekilde yapabiliriz"): the current task's diff is a modal titled
+  `Diff — run … · task …` with the branch and `--stat` as meta rows,
+  untracked files as notes, then the patch parsed into file/meta/hunk/
+  added/removed/context rows with a line-number gutter, hunk bars and tinted
+  add/remove rows that fill the card's inner width; `/diff <task>` shows the
+  committed patch under `Diff — task N: title`. Arrows or `j`/`k` scroll a
+  row, PgUp/PgDn or Space a screen, Home/End jump, Esc/Enter/q close, and the
+  bottom border carries `rows a–b of N · ↑↓ PgUp/PgDn · Esc close`; the
+  200-line cap is now a card note saying how many lines are left. Tests:
+  `a_patch_is_split_into_file_meta_hunk_added_removed_and_context_rows`,
+  `scrolling_stops_at_the_first_and_last_rows`,
+  `a_long_patch_stops_at_the_line_cap_and_says_how_much_is_left`,
+  `a_short_patch_is_kept_whole_with_its_numbered_rows`,
+  `a_diff_card_draws_gutter_numbers_tints_added_and_removed_and_closes`,
+  `a_long_diff_card_shows_the_visible_window_and_its_scroll_position`,
+  `the_diff_card_scrolls_and_closes_with_esc`.
+
 - The model list and dialogs get the searchable, sized treatment from the
   inspiration note (owner, 2026-12-16: "önerdiğin şekilde yapabiliriz"): the
   `/model` model step filters as the owner types (case-insensitive match on

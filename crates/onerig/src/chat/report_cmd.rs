@@ -13,12 +13,15 @@ use onerig_core::store::{self, LogEntry, StateEvent};
 use onerig_core::worktree::Git;
 
 use super::Tab;
+use super::diff_view::{DiffLine, DiffView};
 
-/// The most patch lines `/diff` prints before it stops and names the rest.
+/// The most patch lines `/diff` shows before its card ends with a note
+/// saying how much is left and where the whole patch is.
 const DIFF_LINES: usize = 200;
 
 /// `/diff [<task>]`: the current task's changes in the run's worktree, or the
-/// patch of the task numbered `<task>` when it is already committed.
+/// patch of the task numbered `<task>` when it is already committed, as a
+/// scrolling card.
 pub(super) fn diff(tab: &mut Tab, task: Option<usize>) {
     let repo = tab.folder().repo;
     let state = match store::latest_run(&repo) {
@@ -47,15 +50,15 @@ fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
         chat.push_system("the run has not started a task yet");
         return;
     };
-    let mut lines = vec![format!(
-        "onerig  run {} · task {index} · branch {}",
-        state.run_id,
+    let title = format!(" Diff — run {} · task {index} ", state.run_id);
+    let mut lines = vec![DiffLine::meta(format!(
+        "branch {}",
         if state.branch.is_empty() {
             "(plain folder)"
         } else {
             &state.branch
         }
-    )];
+    ))];
     let changes = match git.diff_against(&state.worktree, base) {
         Ok(changes) => changes,
         Err(error) => {
@@ -66,27 +69,27 @@ fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
     let untracked = git.untracked(&state.worktree).unwrap_or_default();
     let stat = changes.stat.trim_end();
     if stat.is_empty() && untracked.is_empty() {
-        lines.push(format!(
-            "onerig  no changes against {}: the worktree is clean",
+        lines.push(DiffLine::note(format!(
+            "no changes against {}: the worktree is clean",
             &base[..base.len().min(12)]
-        ));
-        chat.push_lines(lines);
+        )));
+        chat.open_diff(DiffView::new(title, lines));
         return;
     }
-    if !stat.is_empty() {
-        lines.extend(stat.lines().map(|line| format!("  {line}")));
-    }
+    lines.extend(stat.lines().map(|line| DiffLine::meta(line.to_string())));
     for path in untracked.iter().take(20) {
-        lines.push(format!("  ? {path} (new, not in the patch below)"));
+        lines.push(DiffLine::note(format!(
+            "? {path} (new, not in the patch below)"
+        )));
     }
     if untracked.len() > 20 {
-        lines.push(format!("  ? and {} more new files", untracked.len() - 20));
+        lines.push(DiffLine::note(format!(
+            "? and {} more new files",
+            untracked.len() - 20
+        )));
     }
-    let patch = clip(&changes.diff, &mut lines);
-    if !patch.is_empty() {
-        lines.extend(patch.lines().map(str::to_string));
-    }
-    chat.push_lines(lines);
+    append_patch(&mut lines, &changes.diff);
+    chat.open_diff(DiffView::new(title, lines));
 }
 
 /// The patch of task `<number>`, found by its commit in the run's log.
@@ -127,10 +130,11 @@ fn committed(
         ));
         return;
     };
-    let mut lines = vec![format!(
-        "onerig  task {number}: {title} ({})",
+    let title = format!(" Diff — task {number}: {title} ");
+    let mut lines = vec![DiffLine::meta(format!(
+        "commit {}",
         &hash[..hash.len().min(12)]
-    )];
+    ))];
     match git.show_commit(&state.worktree, hash) {
         Ok(shown) => {
             lines.extend(
@@ -138,31 +142,32 @@ fn committed(
                     .stat
                     .trim_end()
                     .lines()
-                    .map(|line| format!("  {line}")),
+                    .map(|line| DiffLine::meta(line.to_string())),
             );
-            let patch = clip(&shown.diff, &mut lines);
-            if !patch.is_empty() {
-                lines.extend(patch.lines().map(str::to_string));
-            }
+            append_patch(&mut lines, &shown.diff);
+            chat.open_diff(DiffView::new(title, lines));
         }
-        Err(error) => lines.push(format!("onerig  cannot show {hash}: {error}")),
+        Err(error) => chat.push_system(&format!("cannot show {hash}: {error}")),
     }
-    chat.push_lines(lines);
 }
 
-/// The patch's first [`DIFF_LINES`] lines; when there are more, one line says
-/// where the rest is.
-fn clip(patch: &str, lines: &mut Vec<String>) -> String {
+/// The patch rows, stopping after [`DIFF_LINES`] with one note that says how
+/// many lines are left and where the whole patch is.
+fn append_patch(lines: &mut Vec<DiffLine>, patch: &str) {
     let count = patch.lines().count();
+    if count == 0 {
+        return;
+    }
     if count <= DIFF_LINES {
-        return patch.trim_end().to_string();
+        lines.extend(DiffView::parse_patch(patch.trim_end()));
+        return;
     }
     let kept: Vec<&str> = patch.lines().take(DIFF_LINES).collect();
-    lines.push(format!(
-        "onerig  … {} more lines; the whole patch is in the run's worktree",
+    lines.extend(DiffView::parse_patch(&kept.join("\n")));
+    lines.push(DiffLine::note(format!(
+        "… {} more lines; the whole patch is in the run's worktree",
         count - DIFF_LINES
-    ));
-    kept.join("\n")
+    )));
 }
 
 /// `/export [<path>]`: the conversation as Markdown, under `.onerig/exports`
@@ -382,6 +387,7 @@ fn lane_provenance(tab: &Tab, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::diff_view::DiffLineKind;
     use crate::chat::test_support::fixture;
     use onerig_core::session::SessionDir;
 
@@ -396,21 +402,32 @@ mod tests {
         let patch: String = (0..250).map(|i| format!("+line {i}\n")).collect();
         let mut lines = Vec::new();
 
-        let kept = clip(&patch, &mut lines);
+        append_patch(&mut lines, &patch);
 
-        assert_eq!(kept.lines().count(), DIFF_LINES);
+        assert_eq!(lines.len(), DIFF_LINES + 1);
+        assert_eq!(lines[DIFF_LINES].kind, DiffLineKind::Note);
         assert_eq!(
-            lines,
-            vec!["onerig  … 50 more lines; the whole patch is in the run's worktree"]
+            lines[DIFF_LINES].text,
+            "… 50 more lines; the whole patch is in the run's worktree"
         );
     }
 
     #[test]
-    fn a_short_patch_is_printed_whole() {
+    fn a_short_patch_is_kept_whole_with_its_numbered_rows() {
         let mut lines = Vec::new();
 
-        assert_eq!(clip("+one\n+two\n", &mut lines), "+one\n+two");
-        assert!(lines.is_empty());
+        append_patch(&mut lines, "@@ -1,0 +1,2 @@\n+one\n+two\n");
+
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["@@ -1,0 +1,2 @@", "+one", "+two"]
+        );
+        assert_eq!(lines[1].kind, DiffLineKind::Added);
+        assert_eq!(lines[1].number, Some(1));
+        assert_eq!(lines[2].number, Some(2));
     }
 
     /// A run directory holding the records corrections reads, without a
