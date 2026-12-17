@@ -199,27 +199,27 @@ As a planner or reviewer it must answer with the JSON it is asked for.
 
 onerig keeps its own debug log while it is used: one JSON object per line in
 `%LOCALAPPDATA%\onerig\debug.log` (`~/.local/share/onerig/debug.log` on Linux,
-`~/Library/Application Support/onerig/debug.log` on macOS — the same `onerig`
+`~/Library/Application Support/onerig/debug.log` on macOS, in the same `onerig`
 folder `quota.json` lives in). It is there to look back at how onerig behaved:
 is it doing what was asked, did something go wrong, what is worth improving.
 
 Each record has `ts`, `v` (1), `area` and `event` beside its own fields:
 
-- `area: "app"` — `open` (version, folder, mode, sessions, resume) and `exit`
+- `area: "app"`: `open` (version, folder, mode, sessions, resume) and `exit`
   (`quit` or `update`).
-- `area: "chat"` — one record per transcript entry, with its `session` and
-  `repo`: `owner` (text clipped to 200 characters, btw, remote), `reply`
+- `area: "chat"`: one record per transcript entry, with its `session` and
+  `repo`. Events: `owner` (text clipped to 200 characters, btw, remote), `reply`
   (clipped, with the proposed plan's goal and task count and the automatic
   approval's reason when there was one), `run_start` (the run id) and `note`
   (every system line: meter rows with lane, tokens, cost and elapsed;
   failures; automatic approvals; task endings).
-- `area: "run"` — the run's milestones: `run`, `verdict` (approve/revise with
+- `area: "run"`: the run's milestones, `run`, `verdict` (approve/revise with
   its summary), `paused` (reason and message), `done` (branch), `failed`.
-- `area: "lead"` — `tool` (each lead tool line, clipped), `question` (what
+- `area: "lead"`: `tool` (each lead tool line, clipped), `question` (what
   the lead asked and its choices).
-- `area: "config"` — `saved` (the summary `/model`, `/mode`, `/yolo` and the
+- `area: "config"`: `saved` (the summary `/model`, `/mode`, `/yolo` and the
   rest print).
-- `area: "remote"` — `paired`, `send_failed`, `thread_gone`, `topic_made`,
+- `area: "remote"`: `paired`, `send_failed`, `thread_gone`, `topic_made`,
   `topic_failed`.
 
 The file is rotated to `debug.log.1` once it passes 1 MB, and a log that
@@ -423,7 +423,7 @@ Inside interactive chat:
 - A message sent while the tab is already working is never refused: it is
   shown and recorded at once, a running lead gets it with its next tool
   result (`owner_steer`) so it can change course mid-turn, and words the
-  lead never saw — or messages sent while a run or a planner turn works —
+  lead never saw (or messages sent while a run or a planner turn works)
   go as the next message the moment the tab is free. Slash commands that
   need an idle tab still wait for one, and `/btw` asks meanwhile without
   steering.
@@ -463,7 +463,7 @@ Inside interactive chat:
   `/new` (or `Ctrl-T`) opens one, `Ctrl-N` / `Ctrl-P` or `/tab <n>` switch,
   `/close` closes the current one, and `/sessions` reopens an earlier session
   of the current tab's folder in a tab (see Projects below). The list shows
-  each session as `2026-12-15 10:12  #ab12  title` — the `#ab12` is its short
+  each session as `2026-12-15 10:12  #ab12  title`, where `#ab12` is its short
   code. `/resume <id|code|title>` opens one directly: the id or a piece of it
   (`20261215-1012`), the short code with or without `#`, or the title (an
   exact one first, then a piece of it); when more than one matches, onerig
@@ -510,12 +510,12 @@ Inside interactive chat:
   `/mouse` turns clicks off and on, and `[ui] mouse = false` in `config.toml`
   starts with them off. While clicks are on, drag over the conversation to
   select text: the selection is drawn reversed and copied to the clipboard
-  when the button is released (hold Shift — Option in iTerm2, Fn in macOS
-  Terminal — for the terminal's own selection instead). The highlight is
+  when the button is released (hold Shift, or Option in iTerm2 and Fn in macOS
+  Terminal, for the terminal's own selection instead). The highlight is
   kept on the conversation's own rows, so it stays on its text when the
   wheel or PgUp/PgDn scrolls the view, and a drag held past the top or
   bottom edge scrolls the conversation a row at a time and grows the
-  selection with it — a whole long answer can be picked in one drag.
+  selection with it, so a whole long answer can be picked in one drag.
 - `/update` installs a newer onerig with `cargo install` and reopens your tabs;
   the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
   daily check off).
@@ -660,13 +660,13 @@ restarts; `/remote unpair` forgets the phone.
 
 While a tab works (a lead or planner turn, a run), the chat also shows
 Telegram's *typing…* indicator, renewed every four seconds until the tab
-stops. It keeps one progress message that is edited in place: `⏳ Working — 24 min — ask_project
-PMS` — the lead's latest tool call when there is one, else the busy label
-(`lead`, `planner`, `run`, `btw`), and which minute the work is in (`under a
-minute` first, then whole minutes, so the message changes at most once a
-minute). It is removed when the tab stops working. A reply longer than one
+stops. It keeps one progress message that is edited in place: `⏳ Working`, then
+which minute the work is in (`under a minute` first, then whole minutes such as
+`24 min`, so the message changes at most once a minute), then the lead's latest
+tool call when there is one (such as `ask_project PMS`), else the busy label
+(`lead`, `planner`, `run`, `btw`). It is removed when the tab stops working. A reply longer than one
 Telegram message is split at line boundaries and each part ends with its
-number — `(1/3)`, `(2/3)`, `(3/3)` — so a long answer stays in order.
+number, such as `(1/3)`, `(2/3)` and `(3/3)`, so a long answer stays in order.
 
 ### One topic, one session
 
