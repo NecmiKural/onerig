@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Command tool rows in the chat screen use `▶` instead of `$` (owner,
+  2026-12-17: the dollar sign reads like money next to the cost lines):
+  `chat/style.rs` `tool_icon` returns `▶` for run/bash/command/shell/exec
+  words and `tool_line` treats it as an active tinted row like `✎`; tests
+  `a_tool_line_uses_the_lanes_colour_and_an_icon` and
+  `each_tool_word_picks_its_icon` pin the glyph.
+
 - `order` routing keeps the worker chain order even when a later lane
   reports quota and a reset time (owner, 2026-12-17: on macOS OpenCode
   DeepSeek sat first in the worker chain but Antigravity Gemini, the only
