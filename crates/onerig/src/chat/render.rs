@@ -1164,6 +1164,71 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Wraps a picker line to `width` without trimming it: the first row keeps
+/// the line's own leading and inner spacing, and a word longer than a row
+/// is split. `width` counts characters.
+fn wrap_picker_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return vec![text.to_string()];
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        if chars.len() - start <= width {
+            rows.push(chars[start..].iter().collect());
+            break;
+        }
+        let limit = start + width;
+        let space = (start..limit)
+            .rev()
+            .find(|&index| chars[index] == ' ')
+            .filter(|&index| index > start);
+        let split = match space {
+            Some(space) => {
+                rows.push(chars[start..space].iter().collect());
+                space + 1
+            }
+            None => {
+                rows.push(chars[start..limit].iter().collect());
+                limit
+            }
+        };
+        start = split;
+    }
+    rows
+}
+
+/// One drawn row of a picker item: wrapped continuation rows carry the
+/// item's selection but no arrow.
+struct PickerRow {
+    text: String,
+    selected: bool,
+    arrow: bool,
+}
+
+/// Turns picker items into the rows the popup draws for `inner_width`:
+/// a line longer than the text measure (`inner_width - 3` for the ` ▸ `
+/// prefix) is word-wrapped into continuation rows. Sizing, `list_window`
+/// and rendering all count these rows, so a wrapped list still keeps the
+/// selected item in view instead of clipping it below the border.
+fn picker_rows(lines: &[PickerLine], inner_width: usize) -> Vec<PickerRow> {
+    let text_width = inner_width.saturating_sub(3).max(1);
+    let mut rows = Vec::new();
+    for line in lines {
+        let wrapped = wrap_picker_text(&line.text, text_width);
+        for (index, text) in wrapped.into_iter().enumerate() {
+            rows.push(PickerRow {
+                text,
+                selected: line.selected,
+                arrow: index == 0,
+            });
+        }
+    }
+    rows
+}
+
 /// The slice of a list a popup of `room` rows shows: the selected row
 /// stays in view, and rows out of view are counted on `↑ N more` /
 /// `↓ N more` lines that take one row each from the list.
@@ -1247,7 +1312,9 @@ fn picker_popup(area: Rect, view: &PickerView) -> Option<Rect> {
     let width = desired.min(cap).max(12.min(area.width));
     let overhead = if area.height < 18 { 3 } else { 4 };
     let max_h = area.height.saturating_sub(2).max(5);
-    let height = u16::try_from(view.lines.len())
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let rows = picker_rows(&view.lines, inner_width).len();
+    let height = u16::try_from(rows)
         .unwrap_or(14)
         .saturating_add(overhead)
         .clamp(5, max_h);
@@ -1324,12 +1391,11 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     let room = usize::from(popup.height.saturating_sub(overhead)).max(1);
     frame.render_widget(Clear, popup);
 
-    let total = view.lines.len();
-    let selected = view
-        .lines
-        .iter()
-        .position(|line| line.selected)
-        .unwrap_or(0);
+    let rows = picker_rows(&view.lines, inner_width);
+    let total = rows.len();
+    let first = rows.iter().position(|row| row.selected).unwrap_or(0);
+    let last = rows.iter().rposition(|row| row.selected).unwrap_or(first);
+    let selected = first + (last - first) / 2;
     let window = list_window(total, selected, room);
     let more = |count: usize, arrow: &str| {
         Line::styled(format!("   {arrow} {count} more"), Style::new().fg(MUTED))
@@ -1338,8 +1404,12 @@ fn render_picker_view(view: &PickerView, frame: &mut Frame, area: Rect) {
     if window.above > 0 {
         lines.push(more(window.above, "↑"));
     }
-    for item in &view.lines[window.start..window.end] {
-        let prefix = if item.selected { " ▸ " } else { "   " };
+    for item in &rows[window.start..window.end] {
+        let prefix = if item.selected && item.arrow {
+            " ▸ "
+        } else {
+            "   "
+        };
         let style = if item.selected {
             Style::default()
                 .add_modifier(Modifier::REVERSED)
@@ -1813,6 +1883,49 @@ mod tests {
         let expected = fit(&chat.role_summary[0], 33);
         assert!(expected.ends_with('…'));
         assert!(screen_text(&chat, 80, 30).contains(&expected));
+    }
+
+    #[test]
+    fn a_wrapped_picker_list_keeps_the_selected_row_in_view() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let chat = Chat::new(&cfg);
+        let filler =
+            "long session title words that need more than one row at this width ".repeat(2);
+        let lines: Vec<PickerLine> = (0..12)
+            .map(|index| PickerLine {
+                text: format!("session {index} {filler} tail-{index}"),
+                selected: index == 10,
+            })
+            .collect();
+        let modal = PickerView {
+            title: " Sessions · darphane ".into(),
+            lines,
+            footer: "Enter open · Esc close".into(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                let view = View {
+                    chat: &chat,
+                    bar: tab_bar(&[label("s1", false)], 0, 120).line,
+                    modal: Some(modal),
+                    remote: None,
+                };
+                render(&view, frame);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = (0..buffer.area.height)
+            .map(|y| row_text(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("tail-10"), "selected item shown: {text}");
+        let (_, y) = position_of(&buffer, "tail-10");
+        assert!(
+            (0..120).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED)),
+            "the selected item's row is highlighted"
+        );
     }
 
     #[test]
