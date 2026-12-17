@@ -5,6 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A session or picker list with long lines keeps its selected row in view
+  (owner, 2026-12-17, `/resume` on darphane: 5 sessions, only 2 shown and
+  moving down selected rows that were clipped below the popup): `picker_popup`
+  sized the box by `view.lines.len()` and `list_window` counted items, while
+  `Paragraph` wrapped a long session title into 3-4 drawn rows inside it, so
+  items past the border were invisible and the window never scrolled.
+  `picker_rows` now turns each item into its wrapped display rows for the
+  popup's inner measure (`wrap_picker_text` keeps leading/inner spaces and
+  splits a word longer than a row); continuation rows share the item's
+  selection style with the arrow only on the first, and both the popup height
+  and `render_picker_view`'s `list_window` count those rows. The lead
+  question chooser shares the same path. Tests:
+  `a_wrapped_picker_list_keeps_the_selected_row_in_view`,
+  `a_long_picker_line_wraps_without_trimming_its_leading_spaces`.
+
 - The newer-release note is visible again and a screen left open keeps
   checking (owner, 2026-12-17: "update geldiyse TUI'da update yazisi
   cikiyordu. artik cikmiyor goremiyorum"): the note only lived in the
