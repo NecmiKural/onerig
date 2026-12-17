@@ -2350,6 +2350,7 @@ mod tests {
                 working: false,
                 spin: 0,
                 finished: false,
+                asking: false,
             }],
             0,
             100,
