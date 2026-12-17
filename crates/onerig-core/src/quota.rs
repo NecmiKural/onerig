@@ -218,6 +218,7 @@ pub fn window_label(window: QuotaWindow) -> &'static str {
     match window {
         QuotaWindow::FiveHour => "5-hour",
         QuotaWindow::SevenDay => "7-day",
+        QuotaWindow::ThirtyDay => "30-day",
         QuotaWindow::Other => "quota",
     }
 }

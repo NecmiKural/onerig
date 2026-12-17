@@ -79,6 +79,7 @@ impl Usage {
 pub enum QuotaWindow {
     FiveHour,
     SevenDay,
+    ThirtyDay,
     Other,
 }
 

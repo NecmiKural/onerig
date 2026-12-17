@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn an_opencode_lane_gets_its_adapter() {
         let script = script();
-        let opencode = "\n[lanes.flash]\nharness = \"opencode\"\nmodel = \"opencode-go/deepseek-v4.1-flash\"\n";
+        let opencode = "\n[lanes.flash]\nharness = \"opencode\"\nmodel = \"opencode/big-pickle\"\n";
         let config = config_with("\"flash\"", opencode, script.path());
         let stop = Halt::new();
 

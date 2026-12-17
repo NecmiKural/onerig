@@ -1,6 +1,8 @@
 //! Harness adapters. An adapter knows one harness's command line and output
 //! format. Every method is pure: it starts nothing and reads nothing, so an
-//! adapter is tested with captured output alone.
+//! adapter is tested with captured output alone. The one exception is
+//! `quota`: a harness whose usage endpoint has no CLI command (OpenCode Go)
+//! reads its credential file and calls the endpoint there.
 
 use std::path::{Path, PathBuf};
 
@@ -154,6 +156,12 @@ pub trait Adapter: Send {
     fn probe_result(&self, outputs: &[Output]) -> Result<Probe, ProbeError>;
     fn quota_spawn(&self) -> Option<Spawn>;
     fn quota_result(&self, output: &Output) -> Option<QuotaReport>;
+    /// Remaining quota the adapter fetches itself, for a harness with no
+    /// quota command. Tried before `quota_spawn`; `None` means "ask the
+    /// spawn path" (or no report).
+    fn quota(&self) -> Option<QuotaReport> {
+        None
+    }
     fn spawn(&self, job: &Job) -> Spawn;
     /// The harness's own interactive command for `/raw`: the same program and
     /// environment its jobs use, an optional model and kept session, and the
