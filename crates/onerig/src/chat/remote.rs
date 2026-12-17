@@ -2777,8 +2777,15 @@ mod tests {
             .chat
             .push_system("lead → ask_project PMS \"Approved\" — waiting");
 
+        let progress = |out: &Receiver<Outbound>| -> Vec<Outbound> {
+            outbound_all(out)
+                .into_iter()
+                .filter(|outbound| !matches!(outbound, Outbound::Typing { .. }))
+                .collect()
+        };
+
         screen.drain_remote();
-        let sent = outbound_all(&out);
+        let sent = progress(&out);
         assert_eq!(sent.len(), 1, "{sent:?}");
         let Outbound::Progress {
             chat_id,
@@ -2797,12 +2804,12 @@ mod tests {
 
         // The same line again sends nothing.
         screen.drain_remote();
-        assert!(outbound_all(&out).is_empty());
+        assert!(progress(&out).is_empty());
 
         // A new minute is one update.
         screen.tabs[0].chat.busy_since = Some(Instant::now() - Duration::from_secs(25 * 60));
         screen.drain_remote();
-        let sent = outbound_all(&out);
+        let sent = progress(&out);
         assert!(
             matches!(&sent[0], Outbound::Progress { text: Some(text), .. } if text.contains("25 min")),
             "{sent:?}"
@@ -2811,7 +2818,7 @@ mod tests {
         // The tab stops working: the line is removed.
         screen.tabs[0].chat.main_busy = None;
         screen.drain_remote();
-        let sent = outbound_all(&out);
+        let sent = progress(&out);
         assert!(
             matches!(&sent[0], Outbound::Progress { text: None, .. }),
             "{sent:?}"

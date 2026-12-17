@@ -14,7 +14,7 @@ commit as the work it describes, so any agent can pick up from here.
   `TYPING_REFRESH_MS` (4 s, before Telegram's ~5 s indicator lapses) while
   `main_busy` or `side_busy`; an idle tab resets `typing_sent` and sends
   nothing. Typing is not a message, so it bypasses the one-a-second send
-  pace. Tests: `typing_is_sent_as_a_chat_action_with_its_topic`,
+  pace. README mentions it. Tests: `typing_is_sent_as_a_chat_action_with_its_topic`,
   `a_working_tab_shows_typing_on_the_phone_every_four_seconds`.
 
 - The lead's question chooser no longer pushes its choices out of sight
