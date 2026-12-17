@@ -5,6 +5,18 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A working onerig tab shows "typing..." in its Telegram chat/topic
+  (owner, 2026-12-17: "eger onerig'de o session calisiyorsa telegramda
+  typing gozuksun"): `Outbound::Typing { chat_id, thread }` goes to
+  `sendChatAction` `typing` (`BotApi::send_chat_action`,
+  `chat_action_payload` with `message_thread_id` only for a topic), and
+  `tick_progress` sends it on the first working tick and again every
+  `TYPING_REFRESH_MS` (4 s, before Telegram's ~5 s indicator lapses) while
+  `main_busy` or `side_busy`; an idle tab resets `typing_sent` and sends
+  nothing. Typing is not a message, so it bypasses the one-a-second send
+  pace. README mentions it. Tests: `typing_is_sent_as_a_chat_action_with_its_topic`,
+  `a_working_tab_shows_typing_on_the_phone_every_four_seconds`.
+
 - The lead's question chooser no longer pushes its choices out of sight
   when the question is long (owner, 2026-12-17: "TUI'da bazen secenekler
   soruyor ama goremiyorum. bazen gorebiliyorum"): `question_view` kept

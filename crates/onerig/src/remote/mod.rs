@@ -1103,6 +1103,10 @@ pub(crate) enum Outbound {
         thread: Option<i64>,
         text: Option<String>,
     },
+    /// `sendChatAction` `typing` in a chat or its topic while the tab works;
+    /// Telegram drops the indicator by itself after about five seconds, so
+    /// the screen sends it again while the tab stays busy.
+    Typing { chat_id: i64, thread: Option<i64> },
     /// The answer to a tap; `None` just stops the button spinning.
     Answer {
         callback_id: String,

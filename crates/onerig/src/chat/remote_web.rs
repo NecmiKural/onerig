@@ -620,6 +620,7 @@ mod tests {
             .filter_map(|outbound| match outbound {
                 crate::remote::Outbound::Text { text, .. } => Some(text),
                 crate::remote::Outbound::Progress { .. }
+                | crate::remote::Outbound::Typing { .. }
                 | crate::remote::Outbound::Choices { .. }
                 | crate::remote::Outbound::Answer { .. }
                 | crate::remote::Outbound::Commands { .. }
