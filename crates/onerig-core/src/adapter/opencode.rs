@@ -13,11 +13,17 @@ use super::{
 };
 use crate::config::{HarnessKind, Lane};
 use crate::runner::{
-    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Usage,
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, QuotaWindow,
+    QuotaWindowReport, Role, Usage,
 };
 
 /// The provider name onerig adds to OpenCode's configuration for a gateway.
 const GATEWAY_PROVIDER: &str = "onerig-gateway";
+
+/// OpenCode Go's plan usage endpoint (rolling 5h, weekly and monthly windows,
+/// used percent and reset time). Authenticated with the same API key as
+/// inference; it is not under the inference base, so it is fixed here.
+const GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 
 const QUOTA_SIGNS: [&str; 11] = [
     "429",
@@ -242,6 +248,19 @@ impl OpenCode {
         self
     }
 
+    /// The OpenCode API key for a Go-plan lane: the `opencode-go/` provider
+    /// talks to opencode.ai with the key OpenCode stores under `opencode` (or
+    /// `opencode-go`) in its data dir's `auth.json`. A gateway lane or another
+    /// provider has no Go plan to ask about.
+    fn usage_key(&self) -> Option<String> {
+        if self.base_url.is_some() || !self.model.starts_with("opencode-go/") {
+            return None;
+        }
+        let path = usage_auth_path(self.account_home.as_deref())?;
+        let text = std::fs::read_to_string(path).ok()?;
+        usage_key_from_auth(&text)
+    }
+
     fn command(&self, args: &[&str]) -> Spawn {
         let mut spawn = Spawn {
             program: self.bin.as_str().into(),
@@ -366,6 +385,12 @@ impl Adapter for OpenCode {
 
     fn quota_result(&self, _output: &Output) -> Option<QuotaReport> {
         None
+    }
+
+    fn quota(&self) -> Option<QuotaReport> {
+        let key = self.usage_key()?;
+        let body = fetch_go_usage(&key)?;
+        parse_go_usage(&body, crate::quota::now_ms())
     }
 
     fn spawn(&self, job: &Job) -> Spawn {
@@ -605,6 +630,152 @@ fn is_context_overflow(error_type: &str, message: &str) -> bool {
         && overflow::is_overflow(message, OVERFLOW_PHRASES, NON_OVERFLOW_PHRASES)
 }
 
+/// OpenCode's `auth.json` in a data root (`$XDG_DATA_HOME/opencode`, else
+/// `~/.local/share/opencode`, with the macOS and Windows fallbacks OpenCode
+/// may use). An account lane reads its own store, never the default login.
+fn usage_auth_path(account_home: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = account_home {
+        candidates.push(home.join("opencode").join("auth.json"));
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(xdg).join("opencode").join("auth.json"));
+        }
+        if let Some(home) = user_home() {
+            candidates.push(home.join(".local/share/opencode/auth.json"));
+            candidates.push(
+                home.join("Library/Application Support/opencode")
+                    .join("auth.json"),
+            );
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(local).join("opencode").join("auth.json"));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// `$HOME`, else `$USERPROFILE`.
+fn user_home() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// The API key in OpenCode's `auth.json`: `opencode-go` first, then
+/// `opencode`, whatever the entry's `type` says as long as it holds a key.
+fn usage_key_from_auth(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    ["opencode-go", "opencode"].iter().find_map(|name| {
+        value
+            .get(*name)?
+            .get("key")?
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Fetches the usage endpoint with the lane's API key; any network or HTTP
+/// failure is "no report", never an error for the lane.
+fn fetch_go_usage(key: &str) -> Option<String> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(GO_USAGE_URL)
+        .header("authorization", format!("Bearer {key}"))
+        .header("user-agent", "onerig")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    response.body_mut().read_to_string().ok()
+}
+
+/// A reset timestamp such as `2026-12-30T00:21:09.000Z` (the endpoint sends
+/// milliseconds) or `...09Z`.
+fn iso_reset_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let base = text
+        .strip_suffix('Z')
+        .or_else(|| text.strip_suffix("+00:00"))?;
+    let seconds = base.split('.').next()?;
+    crate::store::parse_utc_ms(&format!("{seconds}Z"))
+}
+
+/// A JSON number or a numeric string, as the endpoint's lenient fields allow.
+fn value_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+/// One usage window: its used `percent` (0-100) becomes what is left, and
+/// both the ISO `resetsAt` and the `reset_in_sec` variants are read.
+fn go_window(window: &Value, now_ms: u64) -> Option<(f64, Option<u64>)> {
+    let percent = ["percent", "usagePercent", "usage_percent"]
+        .iter()
+        .find_map(|name| window.get(*name))
+        .and_then(value_f64)?;
+    let reset_at = ["resetsAt", "resetAt"]
+        .iter()
+        .find_map(|name| window.get(*name).and_then(Value::as_str))
+        .and_then(iso_reset_ms)
+        .or_else(|| {
+            ["reset_in_sec", "resets_in_seconds"]
+                .iter()
+                .find_map(|name| window.get(*name))
+                .and_then(value_f64)
+                .filter(|seconds| *seconds > 0.0)
+                .map(|seconds| now_ms + (seconds * 1000.0) as u64)
+        });
+    Some(((1.0 - percent / 100.0).clamp(0.0, 1.0), reset_at))
+}
+
+/// Parses an OpenCode Go usage body into the tightest current window. The
+/// body may wrap its windows in `usage` or `windows`; `useBalance` means a
+/// Zen balance covers the overage.
+fn parse_go_usage(text: &str, now_ms: u64) -> Option<QuotaReport> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    let source = ["usage", "windows"]
+        .iter()
+        .find_map(|name| body.get(*name).filter(|value| value.is_object()))
+        .unwrap_or(&body);
+    let windows: Vec<QuotaWindowReport> = [
+        ("rolling", QuotaWindow::FiveHour),
+        ("weekly", QuotaWindow::SevenDay),
+        ("monthly", QuotaWindow::ThirtyDay),
+    ]
+    .into_iter()
+    .filter_map(|(name, window)| {
+        let (remaining_fraction, reset_at) = go_window(source.get(name)?, now_ms)?;
+        Some(QuotaWindowReport {
+            window,
+            remaining_fraction,
+            reset_at,
+        })
+    })
+    .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let overage = body
+        .get("useBalance")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    crate::quota::tightest(&windows, overage, now_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +930,64 @@ mod tests {
 
     fn error_line(kind: &str, message: &str) -> String {
         json!({ "type": "error", "error": { "type": kind, "message": message } }).to_string()
+    }
+
+    #[test]
+    fn go_usage_parses_the_tightest_window_with_its_reset() {
+        let body = r#"{"usage":{"rolling":{"status":"ok","percent":6,"resetsAt":"2026-12-17T02:21:56.000Z"},"weekly":{"status":"ok","percent":71,"resetsAt":"2026-12-21T00:00:00.000Z"},"monthly":{"status":"ok","percent":91,"resetsAt":"2026-12-30T00:21:09.000Z"}}}"#;
+        let now = crate::store::parse_utc_ms("2026-12-17T01:00:00Z").unwrap();
+
+        let report = parse_go_usage(body, now).unwrap();
+
+        assert!((report.remaining_fraction - 0.09).abs() < 1e-9);
+        assert_eq!(report.window, Some(QuotaWindow::ThirtyDay));
+        assert_eq!(
+            report.reset_at,
+            crate::store::parse_utc_ms("2026-12-30T00:21:09Z")
+        );
+        assert!(!report.overage);
+    }
+
+    #[test]
+    fn go_usage_reads_balance_overage_lenient_fields_and_flat_bodies() {
+        let body = r#"{"rolling":{"usage_percent":"25","reset_in_sec":600},"useBalance":true}"#;
+
+        let report = parse_go_usage(body, 1_000_000).unwrap();
+
+        assert_eq!(report.remaining_fraction, 0.75);
+        assert_eq!(report.window, Some(QuotaWindow::FiveHour));
+        assert_eq!(report.reset_at, Some(1_600_000));
+        assert!(report.overage);
+        assert!(parse_go_usage("{}", 1_000_000).is_none());
+        assert!(parse_go_usage("not json", 1_000_000).is_none());
+    }
+
+    #[test]
+    fn the_go_usage_key_prefers_opencode_go_then_opencode() {
+        assert_eq!(
+            usage_key_from_auth(
+                r#"{"opencode":{"type":"api","key":"zen"},"opencode-go":{"type":"api","key":"go"}}"#
+            ),
+            Some("go".into())
+        );
+        assert_eq!(
+            usage_key_from_auth(r#"{"opencode":{"type":"api","key":" zen "}}"#),
+            Some("zen".into())
+        );
+        assert_eq!(
+            usage_key_from_auth(r#"{"opencode":{"type":"oauth"}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn only_an_opencode_go_lane_without_a_gateway_asks_the_usage_endpoint() {
+        assert!(opencode_with("opencode/big-pickle").usage_key().is_none());
+        assert!(
+            gateway_with("opencode-go/deepseek-v4.1-flash")
+                .usage_key()
+                .is_none()
+        );
     }
 
     #[test]

@@ -5,6 +5,28 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- An `opencode-go/` lane now reports its Go plan quota (owner, 2026-12-17:
+  "opencode go limitini neden goremiyoruz? OnesoftQwQ/opencode-go-copilot
+  ... belki buna bakarak bir cozum bulabiliriz"): that extension's
+  `src/goUsage.ts` showed the official control-plane endpoint
+  `GET https://opencode.ai/zen/go/v1/usage` (Bearer API key, the same key
+  as inference), which returns used percent and reset time for the rolling
+  5-hour, weekly and monthly windows plus `useBalance`. `OpenCode::quota`
+  reads the key from OpenCode's data dir `opencode/auth.json` (`opencode-go`
+  then `opencode`; an account lane's own `XDG_DATA_HOME`, else
+  `$XDG_DATA_HOME` / `~/.local/share` / macOS Application Support /
+  `%LOCALAPPDATA%`) and fetches the endpoint with ureq (8 s timeout; any
+  failure is "no report"). Remaining is `100 - percent`; the tightest
+  unexpired window wins via `quota::tightest`, `useBalance` is overage, and
+  the monthly window gets a new `QuotaWindow::ThirtyDay` ("30-day").
+  `Adapter` gains `fn quota(&self)` (default `None`, tried before
+  `quota_spawn`), so `onerig doctor`, lane selection and the chat row's
+  `Policy::Quota` line see it. Tests:
+  `go_usage_parses_the_tightest_window_with_its_reset`,
+  `go_usage_reads_balance_overage_lenient_fields_and_flat_bodies`,
+  `the_go_usage_key_prefers_opencode_go_then_opencode`,
+  `only_an_opencode_go_lane_without_a_gateway_asks_the_usage_endpoint`.
+
 - Command tool rows in the chat screen use `▶` instead of `$` (owner,
   2026-12-17: the dollar sign reads like money next to the cost lines):
   `chat/style.rs` `tool_icon` returns `▶` for run/bash/command/shell/exec

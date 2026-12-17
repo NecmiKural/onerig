@@ -97,6 +97,9 @@ impl Runner for HarnessRunner {
 
     fn quota(&mut self, lane: &str) -> Option<QuotaReport> {
         let adapter = self.adapters.get(lane)?;
+        if let Some(report) = adapter.quota() {
+            return Some(report);
+        }
         let output = self.quick(&adapter.quota_spawn()?).ok()?;
         adapter.quota_result(&output)
     }
