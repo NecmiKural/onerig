@@ -5,6 +5,20 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The newer-release note is visible again and a screen left open keeps
+  checking (owner, 2026-12-17: "update geldiyse TUI'da update yazisi
+  cikiyordu. artik cikmiyor goremiyorum"): the note only lived in the
+  welcome banner, which scrolls out of view on any session with a
+  transcript, and `start_update_check` ran once at `run` with the answer
+  cached a day (the owner's screen had been open since the release that
+  wrote 0.2.39 into its cache). `render_footer` now prints `/update to
+  install vX` at the left of the footer whenever `chat.update_note` is
+  set, and `Screen::drain_updates` joins a finished check thread, schedules
+  the next in `UPDATE_RECHECK` (30 min), and starts a fresh one, keeping
+  the note only when it changes. Tests:
+  `the_update_note_stays_in_the_footer_after_the_banner_scrolls_away`,
+  `a_finished_update_check_schedules_the_next_one`.
+
 - A working onerig tab shows "typing..." in its Telegram chat/topic
   (owner, 2026-12-17: "eger onerig'de o session calisiyorsa telegramda
   typing gozuksun"): `Outbound::Typing { chat_id, thread }` goes to

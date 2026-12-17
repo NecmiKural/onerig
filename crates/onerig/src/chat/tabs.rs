@@ -34,6 +34,10 @@ use crate::raw;
 use crate::update;
 
 /// How long a second `×` click is taken as the same double click.
+/// How long a finished update check waits before the screen asks again;
+/// the answer itself is cached for a day (`update::FRESH_SECS`).
+const UPDATE_RECHECK: Duration = Duration::from_secs(30 * 60);
+
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// How often the busy spinner turns while an action runs.
@@ -143,6 +147,9 @@ pub(super) struct Screen {
     /// When the busy spinners last turned, so the loop draws them on time.
     last_anim: Instant,
     update_thread: Option<JoinHandle<()>>,
+    /// When the finished daily check makes way for the next one, so a screen
+    /// left open picks up a release that appeared after it started.
+    update_next_check: Option<Instant>,
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
     pub(super) update_note: Option<String>,
@@ -199,6 +206,7 @@ impl Screen {
             last_mouse_close: None,
             last_anim: Instant::now(),
             update_thread: None,
+            update_next_check: None,
             update_rx,
             update_tx,
             update_note: None,
@@ -1793,12 +1801,33 @@ impl Screen {
         }
     }
 
-    /// A newer release is a note on every tab, whatever it was doing.
+    /// A newer release is a note on every tab, whatever it was doing. The
+    /// daily check is started once at run and re-run every `UPDATE_RECHECK`
+    /// once its thread finishes, so a screen left open past a release's
+    /// cache lifetime still sees it.
     fn drain_updates(&mut self) -> bool {
         let mut changed = false;
+        if self
+            .update_thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            join_thread(&mut self.update_thread);
+            self.update_next_check = Some(Instant::now() + UPDATE_RECHECK);
+        }
+        if self.update_thread.is_none()
+            && self
+                .update_next_check
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            self.update_next_check = None;
+            self.start_update_check();
+        }
         while let Ok(note) = self.update_rx.try_recv() {
-            self.update_note = Some(note);
-            changed = true;
+            if self.update_note.as_deref() != Some(note.as_str()) {
+                self.update_note = Some(note);
+                changed = true;
+            }
         }
         if changed {
             let note = self.update_note.clone();
@@ -2395,6 +2424,34 @@ mod tests {
         for tab in &screen.tabs {
             assert_eq!(tab.chat.update_note.as_deref(), Some("9.9.9"));
         }
+    }
+
+    #[test]
+    fn a_finished_update_check_schedules_the_next_one() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        screen.update_thread = Some(std::thread::spawn(|| {}));
+        while !screen
+            .update_thread
+            .as_ref()
+            .expect("the check thread is set")
+            .is_finished()
+        {
+            std::thread::yield_now();
+        }
+
+        screen.drain_updates();
+
+        assert!(
+            screen.update_thread.is_none(),
+            "the finished thread is joined"
+        );
+        assert!(
+            screen
+                .update_next_check
+                .is_some_and(|at| at > std::time::Instant::now()),
+            "the next check is scheduled ahead"
+        );
     }
 
     #[test]
