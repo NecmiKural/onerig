@@ -5,6 +5,18 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `order` routing keeps the worker chain order even when a later lane
+  reports quota and a reset time (owner, 2026-12-17: on macOS OpenCode
+  DeepSeek sat first in the worker chain but Antigravity Gemini, the only
+  lane reporting quota, was chosen as worker #1 in every Algotrade run):
+  `policy::route` used to rank lanes with a usable report ahead of
+  unreported ones in every mode, so the default `order` mode did not mean
+  chain order. Now `Routing::Order` returns the candidates in chain order
+  and only moves lanes on paid overage last, as `smart`/`pace` still rank
+  reported lanes by their mode. Tests:
+  `order_routing_keeps_an_unreported_lane_ahead_of_a_later_reported_one`,
+  `order_routing_still_puts_paid_overage_lanes_last`.
+
 - Tracker rows 60 and 61 record two owner asks (2026-12-16): a future
   desktop UI built on Rune (<https://github.com/anomalyco/rune>; note
   `docs/designs/inspirations/rune.md`; a separate package beside the GUI-free

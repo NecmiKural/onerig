@@ -178,6 +178,14 @@ pub fn route(mode: Routing, candidates: &[&LaneView<'_>], now_ms: u64) -> Vec<us
     let in_group = |wanted: Group| {
         (0..candidates.len()).filter(move |&index| group(candidates[index]) == wanted)
     };
+    if mode == Routing::Order {
+        // `order` is the owner's chain order: a lane without a quota report is
+        // not promoted behind one that reports, only paid overage moves last.
+        return (0..candidates.len())
+            .filter(|&index| group(candidates[index]) != Group::Overage)
+            .chain(in_group(Group::Overage))
+            .collect();
+    }
     let mut reported: Vec<usize> = in_group(Group::Reported).collect();
     match mode {
         Routing::Order => {}
@@ -692,6 +700,34 @@ mod tests {
         ];
 
         assert_eq!(routed(Routing::Order, &lanes), ["later", "sooner"]);
+    }
+
+    #[test]
+    fn order_routing_keeps_an_unreported_lane_ahead_of_a_later_reported_one() {
+        let lanes = [
+            auto("opencode_deepseek"),
+            reporting("gemini", 0.8, Some(NOW + 5 * HOUR)),
+        ];
+
+        assert_eq!(
+            routed(Routing::Order, &lanes),
+            ["opencode_deepseek", "gemini"]
+        );
+        assert_eq!(
+            pick_with(&lanes, None, Routing::Order),
+            chosen("opencode_deepseek", false)
+        );
+    }
+
+    #[test]
+    fn order_routing_still_puts_paid_overage_lanes_last() {
+        let lanes = [
+            overage("paid", 0.8, Some(NOW + 5 * HOUR)),
+            auto("free"),
+            reporting("reported", 0.8, Some(NOW + 5 * HOUR)),
+        ];
+
+        assert_eq!(routed(Routing::Order, &lanes), ["free", "reported", "paid"]);
     }
 
     #[test]
