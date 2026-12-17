@@ -1135,7 +1135,6 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
         }
         if !current.is_empty() {
             rows.push(std::mem::take(&mut current));
-            current_len = 0;
         }
         while chars.len() > width {
             rows.push(chars[..width].iter().collect());
