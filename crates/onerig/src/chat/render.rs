@@ -339,7 +339,7 @@ pub fn render(view: &View, frame: &mut Frame) -> ScrollBounds {
         render_picker_view(&picker.view(), frame, full);
     } else if let Some(modal) = &view.modal {
         render_picker_view(modal, frame, full);
-    } else if let Some(question) = question_view(chat) {
+    } else if let Some(question) = question_view(chat, full.width) {
         render_picker_view(&question, frame, full);
     } else {
         render_slash_popup(chat, frame, input, full);
@@ -1051,21 +1051,26 @@ fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
 const QUESTION_TYPE_ROW: &str = "✎ Type your own answer…";
 
 /// The lead's open question as a modal picker: the question's own
-/// lines, its numbered choices, and the typing row last. `None` while
-/// the owner is typing (the input box is theirs again).
-fn question_view(chat: &Chat) -> Option<PickerView> {
+/// lines wrapped to the popup's measure, its numbered choices, and the
+/// typing row last. `None` while the owner is typing (the input box is
+/// theirs again). Wrapping to real rows matters: `picker_popup` sizes
+/// itself by `lines.len()`, so unwrapped prose overflowed the box and
+/// pushed the choices out of sight.
+fn question_view(chat: &Chat, screen_width: u16) -> Option<PickerView> {
     let (text, choices) = chat.pending_question.as_ref()?;
     if chat.question_typing {
         return None;
     }
-    let mut lines: Vec<PickerLine> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| PickerLine {
-            text: line.trim().to_string(),
-            selected: false,
-        })
-        .collect();
+    let width = question_text_width(screen_width);
+    let mut lines: Vec<PickerLine> = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        for row in wrap_words(line.trim(), width) {
+            lines.push(PickerLine {
+                text: row,
+                selected: false,
+            });
+        }
+    }
     if lines.is_empty() {
         lines.push(PickerLine {
             text: "(no question text)".to_string(),
@@ -1091,6 +1096,52 @@ fn question_view(chat: &Chat) -> Option<PickerView> {
         lines,
         footer: "Enter choose · type to answer · Esc decline".to_string(),
     })
+}
+
+/// The text width inside the question chooser's popup for a screen this
+/// wide: the xlarge class capped two columns inside the screen, minus the
+/// frame's two border columns and the ` ▸ ` row prefix.
+fn question_text_width(screen_width: u16) -> usize {
+    let popup = usize::from(screen_width.saturating_sub(2).min(MODAL_XLARGE as u16)).max(12);
+    popup.saturating_sub(5).max(8)
+}
+
+/// Splits `text` into rows no wider than `width` columns, at spaces and
+/// inside a word longer than a whole row (a path or URL).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for word in text.split_whitespace() {
+        let mut chars: Vec<char> = word.chars().collect();
+        let gap = usize::from(current_len > 0);
+        if current_len + gap + chars.len() <= width {
+            if gap == 1 {
+                current.push(' ');
+            }
+            current_len += gap + chars.len();
+            current.extend(chars);
+            continue;
+        }
+        if !current.is_empty() {
+            rows.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        while chars.len() > width {
+            rows.push(chars[..width].iter().collect());
+            chars.drain(..width);
+        }
+        current_len = chars.len();
+        current = chars.into_iter().collect();
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
 }
 
 /// The slice of a list a popup of `room` rows shows: the selected row
@@ -3311,6 +3362,31 @@ mod tests {
             })
             .unwrap();
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn a_long_question_wraps_so_its_choices_still_show() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        let question = "Bu uzun bir soru metni; secenekler hep gorunmeli. ".repeat(12);
+        chat.open_question(
+            question,
+            vec!["first choice".into(), "second choice".into()],
+        );
+
+        for (width, height) in [(100, 30), (60, 24)] {
+            let text = screen_text(&chat, width, height);
+            assert!(text.contains(" Lead asks "), "{width}x{height}: {text}");
+            assert!(text.contains("1. first choice"), "{width}x{height}: {text}");
+            assert!(
+                text.contains("2. second choice"),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                text.contains("Type your own answer"),
+                "{width}x{height}: {text}"
+            );
+        }
     }
 
     #[test]

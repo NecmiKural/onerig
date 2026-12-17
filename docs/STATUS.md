@@ -5,6 +5,23 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- The lead's question chooser no longer pushes its choices out of sight
+  when the question is long (owner, 2026-12-17: "TUI'da bazen secenekler
+  soruyor ama goremiyorum. bazen gorebiliyorum"): `question_view` kept
+  each source line as one `PickerLine`, while `picker_popup` sized the
+  box by `lines.len()` and the Paragraph wrapped the prose inside it, so
+  a question longer than one popup row overflowed the height and the
+  numbered choices and typing row were clipped below the border (short
+  questions filled the box and stayed visible). `question_view(chat,
+  screen_width)` now word-wraps the question text (long words included)
+  to the popup's inner measure (`question_text_width`: 116 class capped
+  inside the screen, minus borders and the ` ▸ ` prefix) as real
+  `PickerLine` rows, so the height accounts for every wrapped row and
+  list_window scrolls normally when even that is too tall. Test:
+  `a_long_question_wraps_so_its_choices_still_show` at 100x30 and 60x24
+  (fails before the fix: "1. first choice" and "2. second choice" are
+  clipped).
+
 - Shift+Enter starts a new line again on terminals that report it as a
   modified Enter other than SHIFT (owner, 2026-12-17: "shift enter yapinca
   mesaj gondermemesi, satir atlamasi gerekiyor TUI'da ... ara tekrar
