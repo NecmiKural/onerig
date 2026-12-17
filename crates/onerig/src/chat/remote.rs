@@ -30,6 +30,9 @@ use crate::remote::{
 };
 
 /// What to do when the bot token is missing: onerig reads it only at start.
+/// Telegram drops a chat-action typing indicator after about five seconds;
+/// the screen re-sends it at this interval while the tab is working.
+const TYPING_REFRESH_MS: u64 = 4_000;
 const TOKEN_MISSING: &str = "ONERIG_TELEGRAM_TOKEN is not set; onerig reads it only at start, so quit and start onerig with your bot token in it (README: Remote control).";
 
 /// The toast for a tap whose list is no longer the current one.
@@ -577,13 +580,28 @@ impl Screen {
 
     /// Keeps each tab's one progress line on the phone in step with what the
     /// tab is doing: sent when it changes (a new minute, a new step), removed
-    /// when the tab stops working. Nothing is sent while no remote is live.
+    /// when the tab stops working. A working tab also sends Telegram's typing
+    /// indicator again every few seconds, before its five seconds lapse.
+    /// Nothing is sent while no remote is live.
     fn tick_progress(&mut self) {
+        let now = now_ms();
         for tab in &mut self.tabs {
             let Some(outbound) = &tab.outbound else {
                 tab.progress_text = None;
+                tab.typing_sent = None;
                 continue;
             };
+            if tab.chat.main_busy.is_some() || tab.chat.side_busy {
+                let due = tab
+                    .typing_sent
+                    .is_none_or(|sent| now.saturating_sub(sent) >= TYPING_REFRESH_MS);
+                if due {
+                    outbound.typing();
+                    tab.typing_sent = Some(now);
+                }
+            } else {
+                tab.typing_sent = None;
+            }
             let text = tab.chat.progress_text();
             if text == tab.progress_text {
                 continue;
@@ -2800,6 +2818,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_working_tab_shows_typing_on_the_phone_every_four_seconds() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        screen.tabs[0].chat.main_busy = Some("lead".into());
+
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(
+            sent.iter().any(|outbound| matches!(
+                outbound,
+                Outbound::Typing {
+                    chat_id: 700,
+                    thread: None
+                }
+            )),
+            "the first working tick sends typing: {sent:?}"
+        );
+
+        // Not again before four seconds pass.
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(
+            !sent
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::Typing { .. })),
+            "no typing within the refresh interval: {sent:?}"
+        );
+
+        // Four seconds later it repeats, before the five-second indicator lapses.
+        screen.tabs[0].typing_sent = Some(now_ms().saturating_sub(TYPING_REFRESH_MS));
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(
+            sent.iter()
+                .any(|outbound| matches!(outbound, Outbound::Typing { .. })),
+            "typing repeats after four seconds: {sent:?}"
+        );
+
+        // When the tab stops working nothing more is sent.
+        screen.tabs[0].chat.main_busy = None;
+        screen.drain_remote();
+        let _ = outbound_all(&out);
+        screen.drain_remote();
+        let sent = outbound_all(&out);
+        assert!(sent.is_empty(), "an idle tab sends no typing: {sent:?}");
+    }
+
     fn paired_remote() -> RemoteConfig {
         RemoteConfig {
             telegram: Some(TelegramConfig {
@@ -2854,6 +2920,7 @@ mod tests {
             .filter_map(|outbound| match outbound {
                 Outbound::Text { text, .. } => Some(text),
                 Outbound::Progress { .. }
+                | Outbound::Typing { .. }
                 | Outbound::Choices { .. }
                 | Outbound::Answer { .. }
                 | Outbound::Commands { .. }

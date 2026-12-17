@@ -88,6 +88,9 @@ pub(crate) trait BotApi {
     ) -> Result<(), ApiError>;
     /// `deleteMessage` for the progress line of a tab that stopped working.
     fn delete_message(&mut self, chat_id: i64, message_id: i64) -> Result<(), ApiError>;
+    /// `sendChatAction` `typing` in a chat, or in its topic when `thread`
+    /// is set. The indicator lapses after about five seconds.
+    fn send_chat_action(&mut self, chat_id: i64, thread: Option<i64>) -> Result<(), ApiError>;
     fn answer_callback_query(
         &mut self,
         callback_id: &str,
@@ -260,6 +263,15 @@ fn create_topic_payload(chat_id: i64, name: &str) -> Value {
     json!({ "chat_id": chat_id, "name": name })
 }
 
+/// The `sendChatAction` body: typing in the chat, or in its topic.
+fn chat_action_payload(chat_id: i64, thread: Option<i64>) -> Value {
+    let mut payload = json!({ "chat_id": chat_id, "action": "typing" });
+    if let Some(thread) = thread {
+        payload["message_thread_id"] = json!(thread);
+    }
+    payload
+}
+
 /// The new topic's thread id out of a `createForumTopic` reply (design 11.4).
 fn forum_topic_thread(response: &Value) -> Result<i64, ApiError> {
     response["result"]["message_thread_id"]
@@ -324,6 +336,11 @@ impl BotApi for UreqBot {
             &json!({ "chat_id": chat_id, "message_id": message_id }),
         )
         .map(|_| ())
+    }
+
+    fn send_chat_action(&mut self, chat_id: i64, thread: Option<i64>) -> Result<(), ApiError> {
+        self.call("sendChatAction", &chat_action_payload(chat_id, thread))
+            .map(|_| ())
     }
 
     fn answer_callback_query(
@@ -685,6 +702,10 @@ fn send_round(
         } => {
             send_progress(api, clock, last_sent, statuses, (chat_id, thread), text);
         }
+        Outbound::Typing { chat_id, thread } => {
+            // Not a message: no one-a-second pace and no status to keep.
+            let _ = api.send_chat_action(chat_id, thread);
+        }
         Outbound::Answer { callback_id, text } => {
             let _ = api.answer_callback_query(&callback_id, text.as_deref());
         }
@@ -971,6 +992,8 @@ mod tests {
         edit_results: VecDeque<Result<(), ApiError>>,
         /// deleteMessage calls: chat, message id.
         deleted: Vec<(i64, i64)>,
+        /// sendChatAction typing calls: chat, thread.
+        typing: Vec<(i64, Option<i64>)>,
         /// The message id the next sendMessage answers with.
         next_message_id: i64,
     }
@@ -1001,6 +1024,7 @@ mod tests {
                 edits: Vec::new(),
                 edit_results: VecDeque::new(),
                 deleted: Vec::new(),
+                typing: Vec::new(),
                 next_message_id: 100,
             }
         }
@@ -1054,6 +1078,11 @@ mod tests {
             self.events.push("edit");
             self.edits.push((chat_id, message_id, text.to_string()));
             self.edit_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn send_chat_action(&mut self, chat_id: i64, thread: Option<i64>) -> Result<(), ApiError> {
+            self.typing.push((chat_id, thread));
+            Ok(())
         }
 
         fn delete_message(&mut self, chat_id: i64, message_id: i64) -> Result<(), ApiError> {
@@ -1731,6 +1760,41 @@ mod tests {
             vec![(700, 100, "⏳ Working — 1 min — lead".to_string())]
         );
         assert_eq!(api.deleted, vec![(700, 100)]);
+    }
+
+    #[test]
+    fn typing_is_sent_as_a_chat_action_with_its_topic() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Typing {
+            chat_id: 700,
+            thread: Some(9),
+        })
+        .unwrap();
+        tx.send(Outbound::Typing {
+            chat_id: 700,
+            thread: None,
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        drop(tx);
+
+        run_sender(&mut api, &rx, &clock, &|| false, &mut |_| {});
+
+        assert_eq!(api.typing, vec![(700, Some(9)), (700, None)]);
+        assert!(
+            api.sent.is_empty(),
+            "typing sends no message: {:?}",
+            api.sent
+        );
+        assert_eq!(
+            chat_action_payload(700, Some(9)),
+            json!({ "chat_id": 700, "action": "typing", "message_thread_id": 9 })
+        );
+        assert_eq!(
+            chat_action_payload(700, None),
+            json!({ "chat_id": 700, "action": "typing" })
+        );
     }
 
     #[test]

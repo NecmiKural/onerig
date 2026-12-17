@@ -273,6 +273,16 @@ impl OutboundTap {
         }
     }
 
+    /// Telegram's typing indicator for this tab's chat or topic.
+    fn typing(&self) {
+        if let Some((chat_id, tx)) = &self.telegram {
+            let _ = tx.send(crate::remote::Outbound::Typing {
+                chat_id: *chat_id,
+                thread: self.thread,
+            });
+        }
+    }
+
     /// Telegram needs a long text in parts; the web page takes it whole.
     fn send_parts(&self, text: &str) {
         if let Some((chat_id, tx)) = &self.telegram {
@@ -349,6 +359,9 @@ struct Tab {
     /// The progress line the phone currently shows for this tab, so a change
     /// is sent and the same line is not sent twice.
     progress_text: Option<String>,
+    /// When Telegram's typing indicator was last sent for this tab, so the
+    /// timer repeats it before the five-second indicator lapses.
+    typing_sent: Option<u64>,
     /// A project revision `/config undo` showed and `/config undo yes` restores.
     pending_undo: Option<config_cmd::PendingUndo>,
     /// Explicit custom title persisted in `title.txt` (overrides `owner_title`).
@@ -493,6 +506,7 @@ impl Tab {
             finished: false,
             ring: false,
             progress_text: None,
+            typing_sent: None,
             pending_undo: None,
             custom_title,
             auto_title_topic: false,
