@@ -321,7 +321,7 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, usize)> {
 fn tool_line(text: &str, color: Color) -> StyledLine {
     let bar = Span::styled(BAR, Style::new().fg(color));
     let icon = tool_icon(text);
-    let active = matches!(icon, "✎" | "$");
+    let active = matches!(icon, "✎" | "▶");
     // Edits and commands are the acts; they sit on a tinted strip and reads
     // stay quiet.
     let icon_color = if active { WARNING } else { MUTED };
@@ -408,7 +408,7 @@ fn tool_icon(text: &str) -> &'static str {
         || word.contains("shell")
         || word.contains("exec")
     {
-        "$"
+        "▶"
     } else {
         "·"
     }
@@ -779,7 +779,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(text(&rows[0]), "┃  ✎ edit_file src/http.rs");
         assert_eq!(rows[0].spans[0].style.fg, Some(Color::Cyan));
-        assert_eq!(text(&rows[1]), "┃  $ run_command cargo test");
+        assert_eq!(text(&rows[1]), "┃  ▶ run_command cargo test");
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Blue));
         assert_eq!(text(&rows[2]), "┃  · read src/a.rs");
         // The edit strip is tinted; its bar stays the lane's colour and
@@ -847,7 +847,7 @@ mod tests {
             let line = format!("  deepseek  {tool} x");
             assert_eq!(
                 text(&rows(&[line.as_str()], 60)[0]),
-                format!("┃  $ {tool} x")
+                format!("┃  ▶ {tool} x")
             );
         }
         assert_eq!(text(&rows(&["  deepseek  read x"], 60)[0]), "┃  · read x");
