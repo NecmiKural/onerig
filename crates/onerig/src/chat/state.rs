@@ -899,13 +899,9 @@ impl Chat {
         }
         match key.code {
             // Shift+Enter starts a new line in the message; so does Ctrl+Enter,
-            // and Ctrl+J for terminals that cannot tell them apart (see
-            // `control_key`).
-            KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
-            {
+            // Option/Alt+Enter (a terminal that cannot tell Shift+Enter apart
+            // often sends it as Esc+Enter) and Ctrl+J (see `control_key`).
+            KeyCode::Enter if !key.modifiers.is_empty() => {
                 self.insert_str("\n");
                 CommandAction::None
             }
@@ -966,7 +962,7 @@ impl Chat {
                 self.question_selected = (self.question_selected + 1).min(rows - 1);
                 Some(CommandAction::None)
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if key.modifiers.is_empty() => {
                 if let Some(choice) = choices.get(self.question_selected) {
                     Some(self.answer_question_with(choice.clone()))
                 } else {
@@ -1048,13 +1044,7 @@ impl Chat {
                 self.fill_slash_command(matches[idx]);
                 Some(CommandAction::None)
             }
-            KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
-            {
-                None
-            }
+            KeyCode::Enter if !key.modifiers.is_empty() => None,
             KeyCode::Enter if matches[idx].name == "/tab" => Some(self.submit(config)),
             KeyCode::Enter => Some(self.activate_slash_command(matches[idx], config)),
             _ => None,
@@ -1403,6 +1393,20 @@ impl Chat {
     }
 
     /// Types `text` at the caret, replacing a selection.
+    /// Whether the message ends in an odd run of backslashes at the caret,
+    /// with a caret at the end: the continuation that `submit` turns into a
+    /// newline (`\\` is a literal backslash).
+    fn continues_on_backslash(&self) -> bool {
+        let at_end = self.cursor == self.input.chars().count();
+        let trailing = self
+            .input
+            .chars()
+            .rev()
+            .take_while(|ch| *ch == '\\')
+            .count();
+        at_end && trailing % 2 == 1
+    }
+
     fn insert_str(&mut self, text: &str) {
         self.delete_selection();
         let byte = char_to_byte(&self.input, self.cursor);
@@ -1421,6 +1425,14 @@ impl Chat {
     }
 
     fn submit(&mut self, config: &Config) -> CommandAction {
+        // A line ending in a lone `\` continues on the next line, a newline
+        // key that even a terminal which sends Shift+Enter as plain Enter has.
+        if self.pending_question.is_none() && self.continues_on_backslash() {
+            self.input.pop();
+            self.cursor = self.input.chars().count();
+            self.insert_str("\n");
+            return CommandAction::None;
+        }
         let raw = self.input.trim().to_string();
         if raw.is_empty() && self.attachments.is_empty() {
             return CommandAction::None;
@@ -2698,6 +2710,49 @@ mod tests {
     }
 
     #[test]
+    fn alt_enter_and_a_trailing_backslash_start_a_new_line_too() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        for ch in "option".chars() {
+            chat.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter, KeyModifiers::ALT), &cfg),
+            CommandAction::None,
+            "Option/Alt+Enter does not send"
+        );
+        for ch in "one".chars() {
+            chat.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        chat.handle_key(key(KeyCode::Char('\\'), KeyModifiers::NONE), &cfg);
+        assert_eq!(
+            chat.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &cfg),
+            CommandAction::None,
+            "a trailing backslash continues the line"
+        );
+        assert_eq!(chat.input, "option\none\n");
+        for ch in "two".chars() {
+            chat.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        let sent = chat.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &cfg);
+        assert_eq!(
+            sent,
+            CommandAction::SendPlanner("option\none\ntwo".to_string())
+        );
+
+        // Two backslashes are a literal backslash at the end of the message.
+        let mut literal = Chat::new(&cfg);
+        for ch in "path \\\\".chars() {
+            literal.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            literal.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &cfg),
+            CommandAction::SendPlanner("path \\\\".to_string())
+        );
+    }
+
+    #[test]
     fn shift_enter_inside_the_slash_menu_starts_a_line_not_a_command() {
         let cfg = cfg();
         let mut chat = Chat::new(&cfg);
@@ -2710,6 +2765,16 @@ mod tests {
             CommandAction::None
         );
         assert_eq!(chat.input, "/mode\n", "no command was completed or run");
+
+        chat.clear_input();
+        for ch in "/mode".chars() {
+            chat.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &cfg);
+        }
+        assert_eq!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &cfg),
+            CommandAction::None
+        );
+        assert_eq!(chat.input, "/mode\n", "Option+Enter does not run it either");
     }
 
     #[test]

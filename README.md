@@ -403,8 +403,13 @@ Inside interactive chat:
 
 - Type freely: in lead mode the lead answers or hands work to the workers; in
   pipeline mode you talk with the planner until it proposes a plan.
-  `Shift+Enter` (or `Ctrl+Enter`, and `Ctrl+J` on a terminal that cannot tell
-  Shift+Enter from Enter) starts a new line in the message; `Enter` sends it.
+  `Shift+Enter` (or `Ctrl+Enter`, `Option/Alt+Enter`, and `Ctrl+J` on a
+  terminal that cannot tell Shift+Enter from Enter) starts a new line in the
+  message, and so does a line ending in a single `\`; `Enter` sends it. A
+  terminal that speaks the kitty keyboard protocol (iTerm2 3.5+, Ghostty,
+  WezTerm, kitty, VS Code) reports Shift+Enter apart from Enter once onerig
+  asks; one that cannot sends Option+Enter as Esc+Enter, which onerig reads
+  as a new line too.
   The input edits like a shell prompt: Ctrl/Alt (Option on macOS)/Cmd with
   Left/Right jump a word, Shift with the arrows or Home/End selects, typing
   or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
