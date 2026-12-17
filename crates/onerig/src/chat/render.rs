@@ -1035,7 +1035,19 @@ fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
             ("/quit", "exit"),
         ]
     };
-    frame.render_widget(Paragraph::new(Line::from(hint_spans(hints))), area);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some(note) = &chat.update_note {
+        // The banner's note scrolls away with the conversation; the footer
+        // keeps the update line in view for as long as one is available.
+        spans.push(Span::styled(" /update", Style::new().fg(ACCENT)));
+        spans.push(Span::styled(
+            format!(" to install v{note}"),
+            Style::new().fg(MUTED),
+        ));
+        spans.push(Span::styled("  ·  ", Style::new().fg(MUTED)));
+    }
+    spans.extend(hint_spans(hints));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn hint_spans(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
@@ -2089,6 +2101,25 @@ mod tests {
         assert!(!screen_text(&chat, 11, 9).contains("Models"));
         assert!(screen_text(&chat, 30, 5).contains("Models"));
         assert!(!screen_text(&chat, 30, 4).contains("Models"));
+    }
+
+    #[test]
+    fn the_update_note_stays_in_the_footer_after_the_banner_scrolls_away() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        chat.push_lines((0..60).map(|index| format!("line {index}")));
+        chat.update_note = Some("9.9.9".into());
+
+        let text = screen_text(&chat, 100, 24);
+
+        assert!(
+            text.contains("/update to install v9.9.9"),
+            "the footer keeps the update line in view: {text}"
+        );
+        assert!(
+            !text.contains("ONE RIG"),
+            "the banner scrolled away: {text}"
+        );
     }
 
     #[test]
