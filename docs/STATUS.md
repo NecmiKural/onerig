@@ -12,6 +12,15 @@ commit as the work it describes, so any agent can pick up from here.
   `a_tool_line_uses_the_lanes_colour_and_an_icon` and
   `each_tool_word_picks_its_icon` pin the glyph.
 
+- A worker that left a resolved merge staged no longer pauses the run with
+  `git_error` (owner's PMS-Backend session `20261216-211457-2294`, task
+  `chore(release): merge PR 313 ...`): `worktree::commit_task` ran
+  `git reset --soft <base>` which refuses mid-merge ("Cannot do a soft
+  reset in the middle of a merge") and would drop the second parent anyway.
+  When `MERGE_HEAD` exists the staged merge is now committed as a real merge
+  commit with the task title; the plain path still folds worker commits into
+  one commit. Test: `a_merge_left_staged_is_committed_as_a_merge_commit`.
+
 - `order` routing keeps the worker chain order even when a later lane
   reports quota and a reset time (owner, 2026-12-17: on macOS OpenCode
   DeepSeek sat first in the worker chain but Antigravity Gemini, the only

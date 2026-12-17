@@ -469,11 +469,21 @@ impl Git {
         let reference = format!("refs/heads/{branch}");
         self.run(worktree, &["symbolic-ref", "HEAD", &reference])?;
         self.run(worktree, &["add", "-A"])?;
-        self.run(worktree, &["reset", "--soft", base])?;
-        if self.check(worktree, &["diff", "--cached", "--quiet", base])? {
-            return Ok(Committed::Nothing);
+        // A worker that resolved a merge and stopped leaves MERGE_HEAD in
+        // place: `reset --soft` refuses mid-merge, and squashing the merge
+        // into one commit would drop its second parent. Commit the merge.
+        if self.check(
+            worktree,
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        )? {
+            self.run(worktree, &["commit", "-m", title])?;
+        } else {
+            self.run(worktree, &["reset", "--soft", base])?;
+            if self.check(worktree, &["diff", "--cached", "--quiet", base])? {
+                return Ok(Committed::Nothing);
+            }
+            self.run(worktree, &["commit", "-m", title])?;
         }
-        self.run(worktree, &["commit", "-m", title])?;
         let hash = self.run(worktree, &["rev-parse", "--short", "HEAD"])?;
         Ok(Committed::Commit(hash.trim().to_string()))
     }
@@ -849,6 +859,37 @@ mod tests {
         );
         let files = repo.git(&worktree, &["show", "--name-only", "--format=", "HEAD"]);
         assert_eq!(files.lines().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_merge_left_staged_is_committed_as_a_merge_commit() {
+        let repo = repo();
+        let worktree = repo.worktree("r1");
+        let base = repo.git.head(&worktree).unwrap();
+        repo.git(&worktree, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(worktree.join("side.txt"), "side\n").unwrap();
+        repo.git(&worktree, &["add", "side.txt"]);
+        repo.git(&worktree, &["commit", "-q", "-m", "side"]);
+        repo.git(&worktree, &["checkout", "-q", "onerig/r1"]);
+        repo.git(&worktree, &["merge", "--no-commit", "--no-ff", "side"]);
+
+        let committed = repo
+            .git
+            .commit_task(&worktree, "onerig/r1", &base, "Merge side")
+            .unwrap();
+
+        assert!(matches!(committed, Committed::Commit(_)));
+        let parents = repo.git(&worktree, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+        assert_eq!(
+            repo.git(&worktree, &["log", "-1", "--format=%s"]).trim(),
+            "Merge side"
+        );
+        assert_eq!(
+            repo.git(&worktree, &["symbolic-ref", "HEAD"]).trim(),
+            "refs/heads/onerig/r1"
+        );
+        assert_eq!(repo.git(&worktree, &["status", "--porcelain"]).trim(), "");
     }
 
     #[test]
