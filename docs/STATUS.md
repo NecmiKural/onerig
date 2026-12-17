@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- README has no em or en dashes again (owner's rule: none anywhere; the
+  profile repo's CI lints every linked README at HEAD and failed on the 15
+  that 0.2.51 and 0.2.52 added). Colons, commas and parentheses replace them;
+  the Telegram progress message is now described by its parts in order,
+  because the message itself still joins them with em dashes (the format
+  string in `crates/onerig/src/chat/state.rs`).
+
 - A session or picker list with long lines keeps its selected row in view
   (owner, 2026-12-17, `/resume` on darphane: 5 sessions, only 2 shown and
   moving down selected rows that were clipped below the popup): `picker_popup`
