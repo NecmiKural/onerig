@@ -55,6 +55,9 @@ pub struct TabLabel {
     pub spin: u8,
     /// Something ended in this tab since it was last visited.
     pub finished: bool,
+    /// This tab's lead asked a question and waits for the owner; the
+    /// chooser is only drawn on the active tab, so the bar marks it.
+    pub asking: bool,
 }
 
 /// The remote state the status bar shows, if any.
@@ -183,6 +186,12 @@ fn switch_part(index: usize, label: &TabLabel, title_width: usize, active: bool)
     }
     if !active && label.finished {
         spans.push(Span::styled(" ●", Style::new().fg(Color::Green)));
+    }
+    if !active && label.asking {
+        spans.push(Span::styled(
+            " ?",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
     }
     BarPart {
         spans,
@@ -1541,6 +1550,7 @@ mod tests {
             working,
             spin: 0,
             finished: false,
+            asking: false,
         }
     }
 
@@ -1559,6 +1569,23 @@ mod tests {
 
         let seen = bar_text(&tab_bar(&labels, 1, 80));
         assert!(!seen.contains('●'), "{seen}");
+    }
+
+    #[test]
+    fn a_background_tab_waiting_on_a_question_is_marked_in_the_bar() {
+        let labels = vec![
+            label("one", false),
+            TabLabel {
+                asking: true,
+                ..label("two", false)
+            },
+        ];
+
+        let behind = bar_text(&tab_bar(&labels, 0, 80));
+        assert!(behind.contains("2 two ?"), "{behind}");
+
+        let seen = bar_text(&tab_bar(&labels, 1, 80));
+        assert!(!seen.contains('?'), "{seen}");
     }
 
     /// The bar's text, its spans joined.

@@ -1910,6 +1910,7 @@ impl Screen {
                 working: tab.works(),
                 spin: tab.chat.spin,
                 finished: tab.finished && index != self.active,
+                asking: tab.chat.question_modal_open() && index != self.active,
             })
             .collect();
         let bar = tab_bar(&labels, self.active, width);

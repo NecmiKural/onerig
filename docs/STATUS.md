@@ -17,10 +17,13 @@ commit as the work it describes, so any agent can pick up from here.
   to the popup's inner measure (`question_text_width`: 116 class capped
   inside the screen, minus borders and the ` ▸ ` prefix) as real
   `PickerLine` rows, so the height accounts for every wrapped row and
-  list_window scrolls normally when even that is too tall. Test:
-  `a_long_question_wraps_so_its_choices_still_show` at 100x30 and 60x24
-  (fails before the fix: "1. first choice" and "2. second choice" are
-  clipped).
+  list_window scrolls normally when even that is too tall. A question
+  asked on a background tab also stayed invisible until that tab was
+  switched to; the tab bar now marks it with a yellow `?` (`TabLabel.asking`,
+  from `question_modal_open()`, inactive tabs only, like the finished
+  dot). Tests: `a_long_question_wraps_so_its_choices_still_show` at
+  100x30 and 60x24 (fails before the fix: the choices are clipped) and
+  `a_background_tab_waiting_on_a_question_is_marked_in_the_bar`.
 
 - Shift+Enter starts a new line again on terminals that report it as a
   modified Enter other than SHIFT (owner, 2026-12-17: "shift enter yapinca
