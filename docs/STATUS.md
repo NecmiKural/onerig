@@ -5,6 +5,22 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Shift+Enter starts a new line again on terminals that report it as a
+  modified Enter other than SHIFT (owner, 2026-12-17: "shift enter yapinca
+  mesaj gondermemesi, satir atlamasi gerekiyor TUI'da ... ara tekrar
+  bozulmus"): `Chat::handle_key` only turned Enter with SHIFT or CONTROL
+  into `\n`, so Enter with ALT - which is what a terminal that cannot tell
+  Shift+Enter apart sends when it encodes it as Esc+Enter - fell through to
+  `submit` and sent the message; the slash popup activated the command and
+  the lead's question chooser answered its highlighted row on it too. Now
+  any modified Enter inserts a newline in the input (and the popup and
+  chooser ignore it), plus a line ending in a single `\` continues on the
+  next line (an odd run of trailing backslashes; `\\` stays literal), the
+  fallback design 6.1 named. README updated. Tests:
+  `alt_enter_and_a_trailing_backslash_start_a_new_line_too`,
+  `shift_enter_inside_the_slash_menu_starts_a_line_not_a_command` (also
+  Option+Enter) and the existing Shift/Ctrl+Enter, Ctrl+J tests.
+
 - An `opencode-go/` lane now reports its Go plan quota (owner, 2026-12-17:
   "opencode go limitini neden goremiyoruz? OnesoftQwQ/opencode-go-copilot
   ... belki buna bakarak bir cozum bulabiliriz"): that extension's
