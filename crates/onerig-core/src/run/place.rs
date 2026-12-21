@@ -12,7 +12,7 @@ pub(super) struct Place {
     /// `folder` was not made for this run alone.
     pub in_place: bool,
     /// Held for the whole run, so no second run works in the same checkout.
-    pub lock: Option<Lock>,
+    pub lock: Lock,
     /// Why the run was moved out of the checkout it should have had.
     pub moved: Option<String>,
 }
@@ -78,11 +78,13 @@ pub(super) fn choose(
             own
         }
     };
+    // A later run that names this branch is sent to this worktree.
+    let lock = lock_checkout(env.git, &folder)?;
     Ok(Place {
         folder,
         branch,
         in_place: false,
-        lock: None,
+        lock,
         moved,
     })
 }
@@ -135,12 +137,12 @@ fn checkout(
         folder,
         branch,
         in_place: true,
-        lock: Some(lock),
+        lock,
         moved: None,
     }))
 }
 
-fn lock_checkout(git: &Git, folder: &Path) -> Result<Lock, RunError> {
+pub(super) fn lock_checkout(git: &Git, folder: &Path) -> Result<Lock, RunError> {
     match Lock::acquire_file(git.checkout_lock(folder)?) {
         Err(LockError::Held { .. }) => Err(RunError::Busy(folder.to_path_buf())),
         other => Ok(other?),

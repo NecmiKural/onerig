@@ -387,6 +387,41 @@ fn a_busy_checkout_that_holds_the_named_branch_is_an_error() {
     assert!(matches!(result.unwrap_err(), RunError::Busy(folder) if folder == f.main));
 }
 
+/// Waits for the worker's `half.txt` in the run's own worktree, reports
+/// whether another run could take that checkout then, and stops the run.
+fn try_own_worktree(f: &Fixture) -> thread::JoinHandle<bool> {
+    let folder = f
+        .data
+        .join("onerig/worktrees/shop")
+        .join(crate::store::run_id(NOW, 7));
+    let (git, stop) = (f.git.clone(), f.stop.clone());
+    thread::spawn(move || {
+        while !folder.join("half.txt").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let taken = Lock::acquire_file(git.checkout_lock(&folder).unwrap()).is_ok();
+        std::fs::remove_file(folder.join("half.txt")).unwrap();
+        stop.stop();
+        taken
+    })
+}
+
+#[test]
+fn a_run_holds_its_own_worktree_too_and_takes_it_again_at_resume() {
+    let hang = json!({ "lane": "w1", "hang": true, "writes": [["half.txt", "x\n"]] });
+    let mut f = one_task(vec![hang.clone(), hang]);
+    f.config.run.worktree = true;
+
+    let watcher = try_own_worktree(&f);
+    f.start();
+    assert!(!watcher.join().unwrap(), "the new run holds it");
+
+    f.stop.clear_stop();
+    let watcher = try_own_worktree(&f);
+    f.resume();
+    assert!(!watcher.join().unwrap(), "the resumed run holds it");
+}
+
 #[test]
 fn a_run_that_was_moved_goes_on_from_earlier_work_that_holds_the_checkouts() {
     let f = shared(vec![work("w1", "a.txt"), approve()]);

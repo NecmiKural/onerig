@@ -175,12 +175,7 @@ pub fn apply(
             paths: plan.dirty.join(", "),
         });
     }
-    let _lock = match state.in_place {
-        true => Some(store::Lock::acquire_file(
-            git.checkout_lock(&state.worktree)?,
-        )?),
-        false => None,
-    };
+    let _lock = store::Lock::acquire_file(git.checkout_lock(&state.worktree)?)?;
     git.reset_hard(&state.worktree, &plan.target)?;
     if !plan.dirty.is_empty() {
         // `reset --hard` leaves untracked files alone; a forced rewind means
@@ -403,8 +398,7 @@ mod tests {
 
     #[test]
     fn a_rewind_waits_for_the_run_that_holds_the_checkout() {
-        let mut case = case(2);
-        case.state.in_place = true;
+        let case = case(2);
         let plan = plan(&case.git, &case.repo, &case.state, Some(2)).unwrap();
         let _held = store::Lock::acquire_file(case.git.checkout_lock(&case.repo).unwrap()).unwrap();
 

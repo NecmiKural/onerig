@@ -41,9 +41,11 @@ branch shows it before `/go`.
 
 ## 2. One run per checkout
 
-A run holds a lock, `<git dir>/onerig.lock`, on the checkout it works in. When
-the checkout cannot be had, the run gets a worktree and a branch of its own
-instead of waiting, and the log says why (`PolicyEvent::OwnBranch`):
+A run holds a lock, `<git dir>/onerig.lock`, on the checkout it works in. That
+includes a worktree of its own, because a later run that names its branch is
+sent there. When the owner's checkout cannot be had, the run gets a worktree
+and a branch of its own instead of waiting, and the log says why
+(`PolicyEvent::OwnBranch`):
 
 - another run is working in the checkout;
 - the checkout is on no branch (a detached `HEAD`) and none was named.
@@ -84,8 +86,8 @@ touch.
 
 `/rewind` is a `reset --hard`, which is harmless on a run's own branch and not
 on a shared one. For a run in place it is refused when the checkout is on
-another branch, when the branch holds a commit after the target that the run
-did not log, and when another run holds the checkout.
+another branch, and when the branch holds a commit after the target that the
+run did not log. Any rewind is refused while a run holds the checkout.
 
 ## 6. The guard
 

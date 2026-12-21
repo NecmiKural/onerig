@@ -204,7 +204,7 @@ fn create_git_run(
         lock,
         state,
         git: env.git.clone(),
-        folder_lock: place.lock,
+        folder_lock: Some(place.lock),
         moved: place.moved,
     })
 }
@@ -293,15 +293,20 @@ fn restore_worktree(git: &Git, state: &State) -> Result<(), RunError> {
 }
 
 /// A plain run reopens its shadow history and takes the folder lock again; a
-/// git run keeps using the repository's git, and one in the checkout takes
-/// that again.
+/// git run keeps using the repository's git and takes its checkout again.
 fn resume_git(env: &Env<'_>, state: &mut State) -> Result<(Git, Option<Lock>), RunError> {
     if state.in_place {
         let lock = place::reopen(env.git, state)?;
         return Ok((env.git.clone(), Some(lock)));
     }
     if state.shadow_branch.is_empty() {
-        return Ok((env.git.clone(), None));
+        let lock = match place::lock_checkout(env.git, &state.worktree) {
+            // A plain folder from before the shadow history, or a worktree git
+            // no longer knows: the run itself pauses with what git says.
+            Err(RunError::Git(_)) => None,
+            other => Some(other?),
+        };
+        return Ok((env.git.clone(), lock));
     }
     let shadow = Shadow::open(env.data_home, &state.worktree)?;
     let lock = shadow.lock()?;
@@ -599,8 +604,8 @@ struct Machine<'a> {
     log: Log<'a>,
     /// Held for the whole run; records the running harness's process group.
     lock: Lock,
-    /// Held for the whole run of a plain folder or in a shared checkout;
-    /// stops a second run or undo there.
+    /// Held for the whole run of a plain folder or a checkout; stops a second
+    /// run, undo or rewind there.
     folder_lock: Option<Lock>,
     probes: Probes,
     plan: Option<Plan>,
