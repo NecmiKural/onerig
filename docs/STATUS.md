@@ -5,6 +5,16 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `a_harness_that_leaves_stops_the_upstream` (`serve_stream.rs`) no longer
+  depends on timing: its tick thread started before the harness connected, so
+  on a loaded machine several ticks reached the gateway together and the first
+  read got them as one chunk. The fake now sends one event, and the ticks start
+  once the test has read it; the wait for the upstream to end is unchanged.
+  The other `read_event` tests, in that file and in `serve_failover.rs`,
+  `serve_log.rs` and `serve_sticky.rs`, never have a second event on its way
+  when they read one. Under load the old test failed 15 of 157 runs, the new one 0 of
+  166. Not run: `crapper`, `dryer` (not installed in that session).
+
 - A run works in the owner's checkout and makes no branch of its own (owner,
   2026-12-21: 25 leftover branches; "it should work directly in the repository
   and branch I give it, and open a branch only when one is needed, which the
