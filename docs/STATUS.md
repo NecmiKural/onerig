@@ -1,9 +1,35 @@
 # Status: where the work stands
 
-Last updated 2026-12-15 (v0.2.22). Update this file in the same
+Last updated 2026-12-21 (v0.2.55). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
+
+- A run works in the owner's checkout and makes no branch of its own (owner,
+  2026-12-21: 25 leftover branches; "it should work directly in the repository
+  and branch I give it, and open a branch only when one is needed, which the
+  agent decides"). Design: `docs/designs/in-place/design_draft.md`.
+  - `run/place.rs` picks the place: the checkout onerig was started in, on its
+    current branch or the named one. `[run] worktree = true` keeps the old
+    worktree on `onerig/<run id>`; a busy checkout (lock `<git dir>/onerig.lock`)
+    or a detached `HEAD` falls back to that and logs `PolicyEvent::OwnBranch`.
+  - A branch is named with `onerig run --branch`, `delegate`'s `branch`, or the
+    plan's nullable `branch` (`BRANCH_RULE` in the planner's prompts,
+    `LEAD_ROLE` for the lead). `NewRun` gains `branch`.
+  - The owner's uncommitted work stays theirs: the task base is a snapshot no
+    branch points at, and `Git::commit_in_place` commits only the files the
+    task changed and never rewrites a commit. `State` gains `in_place` and
+    `task_head`.
+  - Resume takes the checkout back and returns to the run's branch;
+    `/rewind` refuses to drop a commit the run did not log; the guard blocks
+    `rm -r` of the checkout's `.git` and `.onerig`; a chat started in a linked
+    worktree works there (`TabBase.checkout`).
+  - Tests: `run/tests/in_place.rs` (the older `run/tests.rs` fixture sets
+    `worktree = true`), `rewind.rs`, `guard.rs`, `mcp_cmd.rs`, `e2e.rs`,
+    `lead_mode.rs`. Not run: `crapper`, `dryer` (not installed in that
+    session) and any live harness.
+  - Open: a file that both the owner and the task changed is committed whole,
+    and what the owner edits while a task runs counts as the task's.
 
 - `/diff` shows new files inside the patch and no diff stages anything any
   more: `Git::task_diff` stages into a copy of the index. `Git::diff_against`

@@ -181,6 +181,11 @@ Per harness, yolo on:
 | `codex` | `--sandbox read-only` | `--sandbox danger-full-access` (or `-c sandbox_mode="danger-full-access"` after `exec resume`): `workspace-write` blocks the network a push needs. |
 | `opencode` | `bash`: `*` denied, five git patterns allowed | `bash`: `{"*": "allow"}`; `edit`, `task` and `todowrite` stay denied. The owner's own OpenCode configuration still applies on top (on the owner's Mac it denies `git push*` for every agent). |
 
+Changed 2026-12-21 (`docs/designs/in-place/design_draft.md`): tasks work in
+this checkout, on the branch that is checked out, so there is no task branch
+to merge and the lead's cwd is always the checkout. The `shell:` line says only
+"merge or push only when the owner asks".
+
 Risk: with yolo on, a prompt injected into a file the lead reads can run
 any command as the owner (section 12). That is what the owner chose; `/yolo
 off` brings back the allowlist.
@@ -297,9 +302,9 @@ read-only git (git log, git diff, git status, git show, git grep). You
 cannot change files yourself and you have no other shell.
 
 Every change is made by a worker through onerig's tools:
-- delegate(title, instructions, acceptance, lane?) starts one task and
-  returns its id at once. One task runs at a time; up to 6 tasks per
-  owner message.
+- delegate(title, instructions, acceptance, lane?, branch?) starts one
+  task and returns its id at once. One task runs at a time; up to 6 tasks
+  per owner message.
 - wait(task_ids, seconds) tells you how a task ended, with its summary,
   diffstat, branch, the project's check and the review's verdict and
   issues.
@@ -310,7 +315,13 @@ Every change is made by a worker through onerig's tools:
   (`docs/designs/cross-project/design_draft.md`).
 
 onerig reviews every diff on a model other than the worker's and commits
-it only when the review approves. You cannot skip that, merge or push.
+it only when the review approves. You cannot skip that review.
+
+A task works in this checkout, on the branch that is checked out, and its
+commit lands there; there is nothing to merge afterwards. Leave `branch`
+out for that. Name a branch only when the owner names one or asks for one,
+or when the work must stay off the current branch. (The rest of this
+paragraph is in `LEAD_ROLE`.)
 
 Keep tasks small, say what to change and what to leave alone, and give
 acceptance criteria a reviewer can check. Answer the owner with what you
@@ -365,6 +376,9 @@ the task table alone. `[run] resume_sessions` governs worker sessions
 only; the lead always resumes.
 
 ### 4.4 The lead's working tree
+
+Since 2026-12-21 the cwd is the checkout the chat was started in, where the
+tasks work and commit too, so the lead always sees their files. Before that:
 
 The lead job's cwd is `session_runs(...).planner_cwd` — the same tree the
 planner reads today: the worktree of the session's latest done run, or
@@ -736,14 +750,15 @@ sentence; a task's failure is a **result**, not a tool error.
 ```json
 {
   "name": "delegate",
-  "description": "Give one task to a worker in the session's worktree. Returns a task id at once; the task is queued behind any running one. Every diff is reviewed by another model before onerig commits it.",
+  "description": "Give one task to a worker in this repository. Returns a task id at once; the task is queued behind any running one. Every diff is reviewed by another model before onerig commits it.",
   "inputSchema": {
     "type": "object",
     "properties": {
       "title": {"type": "string", "description": "One line, at most 100 characters."},
       "instructions": {"type": "string", "description": "What to change, the files or paths you found, and what to leave alone."},
       "acceptance": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "How a reviewer can tell it is done."},
-      "lane": {"type": "string", "description": "Optional worker lane from status(); omit to let onerig choose."}
+      "lane": {"type": "string", "description": "Optional worker lane from status(); omit to let onerig choose."},
+      "branch": {"type": "string", "description": "Omit to work on the branch that is checked out, which is the normal case. A name switches the checkout to that branch, creating it when it is new."}
     },
     "required": ["title", "instructions", "acceptance"],
     "additionalProperties": false
@@ -877,10 +892,11 @@ plan: Some(plan), base }, env)` on the tab's executor thread — the same
 call `/go` makes, with the one task the lead wrote instead of the
 planner's plan. There is no second execution path:
 
-- **Worktree and branch**: a new worktree on `onerig/<run id>`, started
-  from the base `begin_message` recorded (the session's latest **done**
-  run branch). When a task commits, the tools take its branch as the next
-  task's base, so tasks build on each other inside one message too.
+- **Checkout and branch**: the checkout the chat was started in, on its
+  current branch or the one `branch` names, so tasks build on each other by
+  themselves (`docs/designs/in-place/design_draft.md`). Only a run with a
+  worktree of its own starts from the base `begin_message` recorded (the
+  session's latest **done** run branch) or the last commit of this message.
 - **Worker guard** (step 17): the worker job gets the guard like any
   other; a blocked command is a `Blocked` record, shown to the owner.
 - **Check** (step 20): `[run] check` runs after the worker attempt and
@@ -1066,7 +1082,7 @@ an approved review.
 | Cost | one resumed session, `[lead] delegations`, `token_cap`, the panel row (3.3) | The cap cannot see the current job mid-job |
 | Runaway delegation | message budget, one task at a time, no task-spawns-task tool (3.3, 9.2) | A lead that loops just runs out of budget |
 | Stale endpoint | pid check, atomic replace, exit 2 when the screen is gone (6.4, 7.1) | A crashed screen leaves a file the next start replaces |
-| A paused task's uncommitted work | None in slice 1 | `delegate` starts from the latest **done** branch, so a paused worktree is abandoned unless the owner resumes it with `onerig resume <run id>`; the pause message names the run |
+| A paused task's uncommitted work | It stays uncommitted in the checkout | The next task leaves files it does not change uncommitted; `onerig resume <run id>` continues the paused one, and the pause message names the run |
 
 ## 13. Open questions 5 to 7 — proposals
 

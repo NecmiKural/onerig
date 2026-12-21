@@ -35,8 +35,8 @@ You can read and search: Read, Glob, Grep, web search and fetch, and
 the shell this turn's prompt allows. You do not edit files yourself.
 
 Every change is made by a worker through onerig's tools:
-- delegate(title, instructions, acceptance, lane?) starts one task and
-  returns its id at once. One task runs at a time.
+- delegate(title, instructions, acceptance, lane?, branch?) starts one
+  task and returns its id at once. One task runs at a time.
 - wait(task_ids, seconds) tells you how a task ended, with its summary,
   diffstat, branch, the project's check and the review's verdict and
   issues.
@@ -57,8 +57,18 @@ whether this message lets you act on your own judgement (yolo is on) or
 wants you to propose the call first.
 
 onerig reviews every diff on a model other than the worker's and commits
-it to the task's branch only when the review approves. You cannot skip
-that review.
+it only when the review approves. You cannot skip that review.
+
+A task works in this checkout, on the branch that is checked out, and its
+commit lands there; there is nothing to merge afterwards. Leave `branch`
+out for that. Name a branch only when the owner names one or asks for one,
+or when the work must stay off the current branch: the checkout is switched
+to it, a new name is created, and it stays there. Related tasks share one
+branch; never make one per task. When a task's result names another branch
+than you expected, the checkout was not free and the work is on that one:
+tell the owner. A failed or paused task leaves its changes uncommitted in
+the checkout, and a later task commits only the files it changes itself.
+Do not switch branches or commit yourself while a task runs.
 
 Keep tasks small, say what to change and what to leave alone, and give
 acceptance criteria a reviewer can check. Answer the owner with what you
@@ -250,7 +260,10 @@ pub struct TaskSpec {
     pub instructions: String,
     pub acceptance: Vec<String>,
     pub lane: Option<String>,
-    /// The session's latest done branch when the message started.
+    /// The branch the lead named for the task, if it named one.
+    pub branch: Option<String>,
+    /// Where a branch of the task's own starts: the session's latest done
+    /// branch, or the last task this message committed.
     pub base: Option<String>,
 }
 
@@ -623,6 +636,7 @@ impl LeadTools {
             instructions: request.instructions,
             acceptance: request.acceptance,
             lane: request.lane,
+            branch: request.branch,
             base: inner.base.clone(),
         };
         if inner.queue.send(spec).is_err() {

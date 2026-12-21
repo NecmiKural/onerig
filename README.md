@@ -28,21 +28,46 @@ onerig run "add retries to the HTTP client"
 
 1. **Plan.** Claude Code reads the repository (read-only tools) and splits the
    goal into small tasks with acceptance criteria.
-2. **Work.** Each task goes to the first available worker lane, in a separate
-   git worktree on its own branch, `onerig/<run id>`. Your checkout is never
-   touched.
+2. **Work.** Each task goes to the first available worker lane, which works
+   directly in your checkout, on the branch you have checked out.
 3. **Review.** Claude Code judges the task's diff against its acceptance
    criteria: approve, or revise with issues.
-4. **Commit.** An approved task becomes one commit on the run branch. onerig
+4. **Commit.** An approved task becomes one commit on that branch. onerig
    never merges, pushes or deletes anything; when the run is done it prints
    the branch name.
+
+### Which branch a run works on
+
+No branch is made for a run or a task unless there is a reason for one:
+
+- By default the work lands on the branch that is checked out where you started
+  onerig, a linked worktree included.
+- `onerig run --branch <name>` works on that branch instead. One that exists is
+  continued, a new name is created, and the checkout stays on it.
+- The planner or the lead may name a branch too, when you ask for one or when
+  the work should stay off the current one. A plan that names a branch shows it
+  before you approve.
+
+Your uncommitted changes are left alone: the reviewer does not see them and the
+task's commit holds only the files the task changed. A file that both you and
+the task changed is committed whole.
+
+One run works in a checkout at a time. When another run is already there, or
+the checkout is on no branch, the new run says so and works on a branch of its
+own, `onerig/<run id>`, in a separate worktree. To have that for every run, so
+that your checkout is never touched:
+
+```toml
+[run]
+worktree = true          # default false
+```
 
 ### Lead mode in the chat screen
 
 In the chat screen, a message goes by default to one lead agent that decides
 for itself: it answers, reads the repository, or hands a task to a worker
 and waits for it, through onerig's own tools. Each handed-over task is still
-worked in a worktree and reviewed before it is committed. The lead is the
+done by a worker and reviewed before it is committed. The lead is the
 first lane of `roles.lead` that can lead (today `claude`, `codex`,
 `opencode` or `copilot`); without `roles.lead` it is the planner chain. With no such lane,
 messages go to the planner as before.
@@ -69,7 +94,7 @@ running after ...".
 (saved in `config.toml`; `/config undo` puts it back).
 
 The lead may run any shell command by default (`yolo`), so when you ask it to
-merge a finished task's branch or push, it does. Code changes still go to the
+merge or push, it does. Code changes still go to the
 workers and through review. `/yolo off` limits the lead to read-only git
 (`log`, `diff`, `status`, `show`, `grep`) and `/yolo on` lifts that limit
 again, on the screen and from Telegram. In pipeline mode the same switch
@@ -91,11 +116,14 @@ hand-over: the task, the diff so far, the previous agent's last output and any
 review issues. When no lane is left, the run pauses and `onerig resume`
 continues it later. Every hand-over is also written to
 `<worktree>/.onerig/handover.md`, so you can give the task to any agent by
-hand. If a run's worktree directory was deleted (a manual cleanup, a moved
-data home), `onerig resume` puts it back before running anything: stale git
-worktree records are pruned, the run's own branch is checked out again when
-it still exists, and otherwise the branch is created at the current task's
-base commit (the run's base commit, or HEAD, when there was none).
+hand. `<worktree>` is your checkout unless the run has a worktree of its own.
+
+`onerig resume` switches the checkout back to the run's branch when you left it
+meanwhile. If a run's own worktree directory was deleted (a manual cleanup, a
+moved data home), it is put back before anything runs: stale git worktree
+records are pruned, the run's branch is checked out again when it still exists,
+and otherwise the branch is created at the current task's base commit (the
+run's base commit, or HEAD, when there was none).
 
 ## Lanes
 
@@ -389,7 +417,8 @@ non-terminals print the example).
 ```text
 onerig                     open the interactive chat screen
 onerig --continue          reopen the latest chat session in this repository
-onerig run "<goal>"        start a run in the current repository
+onerig run "<goal>"        start a run in the current repository, on the branch
+                           that is checked out (--branch <name> for another)
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
 onerig resume --all        resume every paused or interrupted run of this folder in turn
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
@@ -490,12 +519,13 @@ Inside interactive chat:
   change that would be lost) and does nothing until `/rewind <task> yes`.
   Afterwards the run is paused at that task and `/go` continues from there.
   A dirty worktree is refused unless `--force`, which discards it, but never
-  an ignored file.
+  an ignored file. It drops only the run's own commits: when you committed
+  something on top, or the checkout is on another branch, it is refused.
 - `/corrections [<task>]` shows what the reviewer said after each attempt of the
   latest run (the verdict, its summary, and every issue it named with its file),
   which is what you want before a second `/go` or a `/rewind`.
 - `/diff [<task>]` shows what the run changed: the worktree's changes against
-  the current task's base (stat, any new paths, then the patch, cut at 200
+  the current task's base (stat, then the patch with new files, cut at 200
   lines), or one committed task's patch when you name it. It stages nothing.
 - `/export [<path>]` writes this conversation as Markdown, by default to
   `<repo>/.onerig/exports/<session id>.md`, and names the file it wrote.
@@ -548,8 +578,8 @@ any onerig screen, whichever folder you started onerig in:
 /project remove pms_backend       forget the name; its sessions stay in its folder
 ```
 
-A project tab's planner, lead and workers work in the project's folder and its
-worktrees, with this screen's configuration. `/new` from a project tab opens
+A project tab's planner, lead and workers work in the project's folder, with
+this screen's configuration. `/new` from a project tab opens
 another tab in the same project, `/sessions` there lists that project's
 sessions, the tab bar shows `<project>·<title>`, and `/update` reopens project
 tabs in their folders. Names ignore case (`/project PMS` finds `pms`). The list

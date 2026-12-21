@@ -414,6 +414,22 @@ impl Git {
         Ok(())
     }
 
+    /// Deletes a branch that holds nothing of its own.
+    pub(crate) fn delete_branch(&self, main: &Path, branch: &str) -> Result<(), GitError> {
+        self.run(main, &["branch", "-D", branch]).map(|_| ())
+    }
+
+    /// The commits on the checked-out branch that `base` does not hold, newest
+    /// first.
+    pub(crate) fn commits_since(
+        &self,
+        worktree: &Path,
+        base: &str,
+    ) -> Result<Vec<String>, GitError> {
+        let listed = self.run(worktree, &["rev-list", &format!("{base}..HEAD")])?;
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
     /// Whether `commit` is `descendant` or one of the commits before it.
     pub fn is_ancestor(
         &self,

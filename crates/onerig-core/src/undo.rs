@@ -9,7 +9,7 @@ use crate::worktree::{Git, GitError};
 #[derive(Debug, thiserror::Error)]
 pub enum UndoError {
     #[error(
-        "onerig undo is for folders that are not git repositories; a run in a repository left its work on its own branch, so delete that branch instead"
+        "onerig undo is for folders that are not git repositories; a run in a repository left its work in commits, so use /rewind in the chat or git revert instead"
     )]
     GitRun,
     #[error("no onerig run with a snapshot was found in this folder")]
@@ -202,12 +202,14 @@ mod tests {
             repo: folder.to_path_buf(),
             worktree: folder.to_path_buf(),
             branch: String::new(),
+            in_place: false,
             shadow_branch: "onerig/r1".into(),
             shadow_start: start.into(),
             phase: Phase::Done,
             paused: None,
             task_index: None,
             task_base: None,
+            task_head: None,
             attempt: None,
             attempts_used: 0,
             lane: None,

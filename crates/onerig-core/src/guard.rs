@@ -156,12 +156,21 @@ fn strictly_inside(path: &Path, base: &Path) -> bool {
     path.starts_with(base) && path != base
 }
 
+/// Folders of the checkout a worker has no business removing: the repository
+/// itself and the runs onerig keeps, which are the owner's when a run works in
+/// their checkout.
+const KEPT_FOLDERS: [&str; 2] = [".git", ".onerig"];
+
 fn target_is_unsafe(target: &str, cwd: &Path, root: &Path, temp: &Path) -> bool {
     if target.starts_with('~') {
         return true;
     }
     let path = normalize(&cwd.join(target));
-    path == *root || (!strictly_inside(&path, root) && !strictly_inside(&path, temp))
+    path == *root
+        || KEPT_FOLDERS
+            .iter()
+            .any(|kept| path.starts_with(root.join(kept)))
+        || (!strictly_inside(&path, root) && !strictly_inside(&path, temp))
 }
 
 fn rm_is_blocked(args: &[String], cwd: &Path, root: &Path, temp: &Path) -> bool {
@@ -496,6 +505,22 @@ mod tests {
     #[test]
     fn git_without_arguments_is_allowed() {
         assert_eq!(decide_in("git", &[]), Verdict::Allow);
+    }
+
+    #[test]
+    fn rm_of_the_repository_or_the_runs_is_blocked() {
+        for (target, blocked) in [
+            (".git", true),
+            (".git/refs", true),
+            ("./.onerig", true),
+            (".github", false),
+            ("sub/.git", false),
+        ] {
+            let args = ["-rf".to_string(), target.to_string()];
+            let root = Path::new("/work/shop");
+            let verdict = decide("rm", &args, root, root, Path::new("/tmp"), false);
+            assert_eq!(verdict != Verdict::Allow, blocked, "{target}");
+        }
     }
 
     #[test]

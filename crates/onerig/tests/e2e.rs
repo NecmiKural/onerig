@@ -100,12 +100,23 @@ impl World {
             .unwrap()
     }
 
-    /// The single run branch's commit subjects, oldest first.
-    fn run_commits(&self) -> Vec<String> {
-        let branches = self.git(&["branch", "--list", "onerig/*", "--format=%(refname:short)"]);
-        let branch = branches.trim();
-        let log = self.git(&["log", "--format=%s", &format!("main..{branch}")]);
-        log.lines().rev().map(str::to_string).collect()
+    /// The subjects of `branch`'s commits after the repository's first one,
+    /// oldest first.
+    fn commits_on(&self, branch: &str) -> Vec<String> {
+        let log = self.git(&["log", "--reverse", "--format=%s", branch]);
+        log.lines().skip(1).map(str::to_string).collect()
+    }
+
+    fn branches(&self) -> Vec<String> {
+        let listed = self.git(&["branch", "--format=%(refname:short)"]);
+        listed.lines().map(str::to_string).collect()
+    }
+
+    /// Gives every run a worktree and a branch of its own.
+    fn use_own_worktrees(&self) {
+        let path = self.root.join("config.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("[run]\nworktree = true\n\n{config}")).unwrap();
     }
 
     /// Replaces the fake worker lane with a real `command` lane; the planner
@@ -124,21 +135,17 @@ impl World {
         std::fs::write(self.root.join("config.toml"), config).unwrap();
     }
 
-    /// Waits until a file appears in the run's worktree.
+    /// Waits until a worker has written a file in the checkout.
     #[cfg(unix)]
-    fn wait_for_worktree_file(&self, name: &str) {
-        let worktrees = self.root.join("data/onerig/worktrees/shop");
+    fn wait_for_file(&self, name: &str) {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(20) {
-            let found = std::fs::read_dir(&worktrees)
-                .map(|entries| entries.flatten().any(|e| e.path().join(name).exists()))
-                .unwrap_or(false);
-            if found {
+            if self.repo.join(name).exists() {
                 return;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("{name} never appeared in a worktree");
+        panic!("{name} never appeared in the checkout");
     }
 }
 
@@ -196,7 +203,7 @@ fn is_clean(world: &World, path: &Path) -> bool {
 }
 
 #[test]
-fn a_run_commits_one_task_after_another_and_leaves_the_checkout_alone() {
+fn a_run_commits_one_task_after_another_on_the_branch_it_started_on() {
     let world = world(vec![
         plan(2),
         work("a.txt"),
@@ -215,15 +222,59 @@ fn a_run_commits_one_task_after_another_and_leaves_the_checkout_alone() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        last_line(&text).contains(" done      branch onerig/"),
+        last_line(&text).ends_with(" done      branch main"),
         "{text}"
     );
     assert!(text.contains(" plan      2 tasks"));
-    assert_eq!(world.run_commits(), ["Task 1", "Task 2"]);
-    assert_eq!(
-        world.git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
-        "main"
+    assert_eq!(world.commits_on("main"), ["Task 1", "Task 2"]);
+    assert_eq!(world.branches(), ["main"]);
+    assert!(is_clean(&world, &world.repo));
+}
+
+#[test]
+fn a_named_branch_gets_the_commits() {
+    let world = world(vec![plan(1), work("a.txt"), approve()]);
+
+    let output = world.run(&["run", "--branch", "topic", "add a file"]);
+
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        last_line(&text).ends_with(" done      branch topic"),
+        "{text}"
     );
+    assert_eq!(world.commits_on("topic"), ["Task 1"]);
+    assert!(world.commits_on("main").is_empty());
+    assert_eq!(world.branches(), ["main", "topic"]);
+}
+
+#[test]
+fn uncommitted_work_stays_and_the_run_says_so() {
+    let world = world(vec![plan(1), work("a.txt"), approve()]);
+    std::fs::write(world.repo.join("README"), "half an edit\n").unwrap();
+
+    let output = world.run(&["run", "add a file"]);
+
+    let warned = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(warned.contains("stay uncommitted"), "{warned}");
+    assert_eq!(world.commits_on("main"), ["Task 1"]);
+    assert_eq!(world.git(&["status", "--porcelain"]), " M README\n");
+}
+
+#[test]
+fn a_run_with_its_own_worktree_leaves_the_checkout_alone() {
+    let world = world(vec![plan(1), work("a.txt"), approve()]);
+    world.use_own_worktrees();
+
+    let output = world.run(&["run", "add a file"]);
+
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let (_, branch) = last_line(&text).rsplit_once(' ').unwrap();
+    assert!(branch.starts_with("onerig/"), "{text}");
+    assert_eq!(world.commits_on(branch), ["Task 1"]);
+    assert!(world.commits_on("main").is_empty());
+    assert!(!world.repo.join("a.txt").exists());
     assert!(is_clean(&world, &world.repo));
 }
 
@@ -252,10 +303,10 @@ fn a_command_lane_works_a_task_and_the_run_ends_done() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        last_line(&text).contains(" done      branch onerig/"),
+        last_line(&text).ends_with(" done      branch main"),
         "{text}"
     );
-    assert_eq!(world.run_commits(), ["Task 1"]);
+    assert_eq!(world.commits_on("main"), ["Task 1"]);
 }
 
 #[cfg(windows)]
@@ -276,10 +327,10 @@ fn a_command_lane_works_a_task_and_the_run_ends_done() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        last_line(&text).contains(" done      branch onerig/"),
+        last_line(&text).ends_with(" done      branch main"),
         "{text}"
     );
-    assert_eq!(world.run_commits(), ["Task 1"]);
+    assert_eq!(world.commits_on("main"), ["Task 1"]);
 }
 
 #[cfg(unix)]
@@ -287,7 +338,7 @@ fn a_command_lane_works_a_task_and_the_run_ends_done() {
 fn a_run_killed_during_a_worker_is_finished_by_resume() {
     let world = world(vec![plan(1), hang(), work("a.txt"), approve()]);
     let mut child = world.spawn(&["run", "goal"]);
-    world.wait_for_worktree_file("half.txt");
+    world.wait_for_file("half.txt");
 
     signal(&child, "KILL");
     child.wait().unwrap();
@@ -300,7 +351,7 @@ fn a_run_killed_during_a_worker_is_finished_by_resume() {
         "{text}\n{}",
         String::from_utf8_lossy(&resumed.stderr)
     );
-    assert_eq!(world.run_commits(), ["Task 1"]);
+    assert_eq!(world.commits_on("main"), ["Task 1"]);
 }
 
 #[cfg(unix)]
@@ -308,7 +359,7 @@ fn a_run_killed_during_a_worker_is_finished_by_resume() {
 fn sigterm_during_a_worker_pauses_the_run_as_interrupted() {
     let world = world(vec![plan(1), hang(), work("a.txt"), approve()]);
     let child = world.spawn(&["run", "goal"]);
-    world.wait_for_worktree_file("half.txt");
+    world.wait_for_file("half.txt");
 
     signal(&child, "TERM");
     let output = child.wait_with_output().unwrap();

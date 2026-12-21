@@ -60,6 +60,9 @@ pub struct ChatContext {
     /// `projects.toml` beside the global configuration (design projects 2.1).
     pub projects_path: PathBuf,
     pub main_repo: PathBuf,
+    /// Where the screen was started: `main_repo`, or one of its linked
+    /// worktrees.
+    pub checkout: PathBuf,
     pub data_home: PathBuf,
     pub stop: Halt,
     pub exe: PathBuf,
@@ -132,6 +135,8 @@ struct TabBase {
     remote_path: PathBuf,
     projects_path: PathBuf,
     main_repo: PathBuf,
+    /// The checkout of `main_repo` the screen was started in.
+    checkout: PathBuf,
     data_home: PathBuf,
     stop: Halt,
     exe: PathBuf,
@@ -151,6 +156,15 @@ impl TabBase {
             self.plain_folder,
             self.launch_project.as_deref(),
         )
+    }
+
+    /// Where a tab on `repo` works.
+    fn checkout_for(&self, repo: &Path) -> PathBuf {
+        if repo == self.main_repo {
+            self.checkout.clone()
+        } else {
+            repo.to_path_buf()
+        }
     }
 }
 
@@ -177,6 +191,7 @@ fn open_screen(ctx: ChatContext) -> anyhow::Result<Screen> {
         remote_path: ctx.remote_path,
         projects_path: ctx.projects_path,
         main_repo: ctx.main_repo,
+        checkout: ctx.checkout,
         data_home: ctx.data_home,
         stop: ctx.stop,
         exe: ctx.exe,
@@ -317,7 +332,11 @@ pub(super) struct ProjectReply {
 struct Tab {
     config: Config,
     config_path: PathBuf,
+    /// Where the sessions and runs are kept.
     main_repo: PathBuf,
+    /// Where the work happens: the checkout the screen was started in, or
+    /// `main_repo` for a tab on another project.
+    checkout: PathBuf,
     data_home: PathBuf,
     main_halt: Halt,
     session: SessionDir,
@@ -479,6 +498,7 @@ impl Tab {
             chat,
             config: effective_config,
             config_path: base.config_path.clone(),
+            checkout: base.checkout_for(&folder.repo),
             main_repo: folder.repo,
             data_home: base.data_home.clone(),
             main_halt,
@@ -1160,6 +1180,16 @@ impl Tab {
         Ok(cleaned)
     }
 
+    /// Where the planner reads: the checkout the next run works in, or with
+    /// `[run] worktree = true` the tree the session's last run left.
+    fn planner_cwd(&self) -> PathBuf {
+        if self.config.run.worktree {
+            session_runs(&self.main_repo, &self.transcript).planner_cwd
+        } else {
+            self.checkout.clone()
+        }
+    }
+
     fn start_planner_turn(&mut self, text: String, btw: bool, active: Option<ActiveRun>) {
         if !btw && self.runner.is_none() {
             return;
@@ -1171,7 +1201,7 @@ impl Tab {
                 remote: false,
             });
         }
-        let runs = session_runs(&self.main_repo, &self.transcript);
+        let planner_cwd = self.planner_cwd();
         let msgs = messages(&self.transcript);
         let waiting = if btw {
             None
@@ -1213,7 +1243,7 @@ impl Tab {
                         &config,
                         &mut side_runner,
                         &side_halt,
-                        &runs.planner_cwd,
+                        &planner_cwd,
                         &raw_dir,
                         &data_home,
                         &mut seq,
@@ -1250,7 +1280,7 @@ impl Tab {
                     &config,
                     &mut runner,
                     &halt,
-                    &runs.planner_cwd,
+                    &planner_cwd,
                     &raw_dir,
                     &data_home,
                     &mut seq,
@@ -1308,7 +1338,7 @@ impl Tab {
         self.record_next_run = Some(from_owner);
         self.chat.main_busy = Some("run".into());
         let config = self.config.clone();
-        let cwd = self.main_repo.clone();
+        let cwd = self.checkout.clone();
         let data = self.data_home.clone();
         let halt = self.main_halt.clone();
         let tx = self.tx.clone();
@@ -1334,6 +1364,7 @@ impl Tab {
                         goal: &goal,
                         plan: Some(plan),
                         base: runs.latest_done_branch.as_deref(),
+                        branch: None,
                     },
                     env,
                 )
@@ -1801,6 +1832,9 @@ fn proposal_text(answer: &str, proposal: &Proposal, id: &str, auto: Option<&str>
         text.push_str("\n\n");
     }
     text.push_str(&format!("plan: {}", proposal.goal));
+    if let Some(branch) = &proposal.plan.branch {
+        text.push_str(&format!("\nbranch: {branch}"));
+    }
     for (index, task) in proposal.plan.tasks.iter().enumerate() {
         text.push_str(&format!("\nt{}: {}", index + 1, task.title));
     }
@@ -1908,6 +1942,7 @@ pub(super) mod test_support {
             config_path: cfg_path,
             remote_path: root.join("remote.toml"),
             projects_path: root.join("projects.toml"),
+            checkout: repo.clone(),
             main_repo: repo,
             data_home: data,
             stop: Halt::new(),
@@ -1979,6 +2014,7 @@ mod tests {
             remote_path: base.remote_path.clone(),
             projects_path: base.projects_path.clone(),
             main_repo: base.main_repo.clone(),
+            checkout: base.checkout.clone(),
             data_home: base.data_home.clone(),
             stop: base.stop.clone(),
             exe: base.exe.clone(),
@@ -2024,6 +2060,7 @@ mod tests {
         Proposal {
             goal: goal.into(),
             plan: Plan {
+                branch: None,
                 tasks: vec![Task {
                     id: "t1".into(),
                     title: "Do it".into(),
@@ -2084,20 +2121,15 @@ mod tests {
         assert!(!tab.chat.side_busy, "side action never finished");
     }
 
-    fn wait_for_file(dir: &Path, name: &str) {
+    fn wait_for_file(path: &Path) {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
-            let found = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.path().join(name).exists());
-            if found {
+            if path.exists() {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("{name} never appeared");
+        panic!("{} never appeared", path.display());
     }
 
     /// A planner script step proposing one task: Add a.txt.
@@ -2161,6 +2193,44 @@ mod tests {
             "no plan was left waiting"
         );
         assert!(ran_a_run(&h.tab), "the run started on its own: {lines}");
+    }
+
+    #[test]
+    fn a_chat_opened_in_a_linked_worktree_works_there() {
+        let mut case = fixture(vec![one_task_proposal(), one_task_work(), approve_step()]);
+        let linked = case.base.data_home.join("linked");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&case.base.main_repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        let folder = linked.to_string_lossy();
+        git(&["worktree", "add", "-q", "-b", "topic", &folder]);
+        case.base.checkout = linked.clone();
+        let session = SessionDir::create(&case.base.main_repo, "s1").unwrap();
+        let mut tab = Tab::new(&case.base, session, false).unwrap();
+
+        tab.handle_action(CommandAction::SendPlanner("add a.txt".into()))
+            .unwrap();
+        wait_idle(&mut tab);
+
+        let lines = tab.chat.lines.join("\n");
+        assert!(lines.contains("done: branch topic"), "{lines}");
+        assert!(linked.join("a.txt").exists());
+        assert!(!case.base.main_repo.join("a.txt").exists());
+    }
+
+    #[test]
+    fn the_phones_plan_names_its_branch() {
+        let mut proposal = proposal("Add a file");
+        assert!(!proposal_text("", &proposal, "abcd", None).contains("branch"));
+
+        proposal.plan.branch = Some("feat/api".into());
+
+        assert!(proposal_text("", &proposal, "abcd", None).contains("\nbranch: feat/api\n"));
     }
 
     #[test]
@@ -2315,8 +2385,7 @@ mod tests {
 
         // Start /go -> worker hangs after writing a.txt; send /btw mid-run, then /stop + /go resume.
         h.tab.handle_action(CommandAction::Go).unwrap();
-        let wt_parent = h.tab.data_home.join("onerig/worktrees/repo");
-        wait_for_file(&wt_parent, "a.txt");
+        wait_for_file(&h.tab.checkout.join("a.txt"));
         h.tab.drain_bg();
         assert!(h.tab.chat.active_run.is_some());
 
@@ -2353,7 +2422,7 @@ mod tests {
                 .chat
                 .lines
                 .iter()
-                .any(|l| l.contains("done: branch onerig/"))
+                .any(|l| l.contains("done: branch main"))
         );
 
         // Render with TestBackend.
@@ -2402,7 +2471,7 @@ mod tests {
                 .chat
                 .lines
                 .iter()
-                .any(|l| l.contains("done: branch onerig/"))
+                .any(|l| l.contains("done: branch main"))
         );
         drop(_tmp);
     }

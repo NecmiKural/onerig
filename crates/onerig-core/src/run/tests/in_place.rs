@@ -1,0 +1,433 @@
+//! Runs in the checkout they were started from: the default.
+
+use super::*;
+
+/// The fixture without a worktree per run, as a new configuration has it.
+fn shared(steps: Vec<Value>) -> Fixture {
+    let mut f = fixture(r#"["w1"]"#, 1, steps);
+    f.config.run.worktree = false;
+    f
+}
+
+/// A plan of one task that names `branch`.
+fn plan_naming(branch: &str) -> Value {
+    let mut step = plan(1);
+    step["outcome"]["structured"]["branch"] = json!(branch);
+    step
+}
+
+fn one_task(steps: Vec<Value>) -> Fixture {
+    let mut all = vec![plan(1)];
+    all.extend(steps);
+    shared(all)
+}
+
+impl Fixture {
+    fn branches(&self) -> Vec<String> {
+        self.git
+            .must(
+                &self.main,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            )
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn log(&self, rev: &str) -> Vec<String> {
+        self.git
+            .must(&self.main, &["log", "--reverse", "--format=%s", rev])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn head_branch(&self) -> Option<String> {
+        self.git.current_branch(&self.main).unwrap()
+    }
+
+    fn own_worktrees(&self) -> bool {
+        self.data.join("onerig/worktrees").exists()
+    }
+
+    fn start_on(&self, branch: &str) -> Finished {
+        self.start_with(new_run(Some(branch)))
+    }
+
+    fn hold_checkout(&self) -> Lock {
+        Lock::acquire_file(self.git.checkout_lock(&self.main).unwrap()).unwrap()
+    }
+}
+
+fn moved_reason(records: &[LogRecord]) -> Option<String> {
+    records.iter().find_map(|record| match &record.entry {
+        LogEntry::Policy(PolicyEvent::OwnBranch { reason, .. }) => Some(reason.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_run_commits_on_the_checked_out_branch_and_makes_no_other() {
+    let f = shared(vec![
+        plan(2),
+        work("w1", "a.txt"),
+        approve(),
+        work("w1", "b.txt"),
+        approve(),
+    ]);
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.branch, "main");
+    assert_eq!(finished.state.worktree, f.main);
+    assert_eq!(f.log("main"), ["first", "Task 1", "Task 2"]);
+    assert_eq!(f.branches(), ["main"]);
+    assert!(!f.own_worktrees());
+    assert!(f.main.join("a.txt").exists() && f.main.join("b.txt").exists());
+    assert!(!f.git.is_dirty(&f.main).unwrap());
+}
+
+#[test]
+fn the_owners_uncommitted_work_is_neither_committed_nor_reviewed() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    std::fs::write(f.main.join("README"), "half an edit\n").unwrap();
+    std::fs::write(f.main.join("notes.txt"), "mine\n").unwrap();
+    f.git.must(&f.main, &["add", "notes.txt"]);
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let committed = f
+        .git
+        .must(&f.main, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(committed.trim(), "a.txt");
+    assert_eq!(
+        f.git.must(&f.main, &["status", "--porcelain"]),
+        " M README\nA  notes.txt\n"
+    );
+    let review = f
+        .jobs()
+        .into_iter()
+        .find(|job| job["role"] == "reviewer")
+        .unwrap()
+        .to_string();
+    assert!(review.contains("a.txt"), "{review}");
+    assert!(!review.contains("half an edit"), "{review}");
+    assert!(!review.contains("notes.txt"), "{review}");
+}
+
+#[test]
+fn the_worker_is_told_the_checkout_is_the_owners() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+
+    let finished = f.start();
+
+    assert!(f.handover(&finished, 1, 1).contains("owner's own checkout"));
+}
+
+#[test]
+fn a_new_name_makes_the_branch_and_the_checkout_stays_on_it() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+
+    let finished = f.start_on("fix/login");
+
+    assert_eq!(finished.state.branch, "fix/login");
+    assert_eq!(f.head_branch().as_deref(), Some("fix/login"));
+    assert_eq!(f.log("fix/login"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+    assert_eq!(f.branches(), ["fix/login", "main"]);
+}
+
+#[test]
+fn a_named_branch_that_exists_is_continued() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    f.git.must(&f.main, &["switch", "-q", "-c", "topic"]);
+    std::fs::write(f.main.join("t.txt"), "t\n").unwrap();
+    f.git.must(&f.main, &["add", "t.txt"]);
+    f.git.must(&f.main, &["commit", "-q", "-m", "earlier"]);
+    f.git.must(&f.main, &["switch", "-q", "main"]);
+
+    f.start_on("topic");
+
+    assert_eq!(f.log("topic"), ["first", "earlier", "Task 1"]);
+}
+
+#[test]
+fn a_branch_that_is_checked_out_elsewhere_is_worked_on_there() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    let linked = f.data.join("linked");
+    let folder = linked.to_string_lossy().into_owned();
+    f.git
+        .must(&f.main, &["worktree", "add", "-q", "-b", "topic", &folder]);
+
+    let finished = f.start_on("topic");
+
+    assert_eq!(finished.state.branch, "topic");
+    assert!(finished.state.in_place);
+    assert!(linked.join("a.txt").exists());
+    assert!(!f.main.join("a.txt").exists());
+    assert_eq!(f.head_branch().as_deref(), Some("main"));
+}
+
+#[test]
+fn a_run_started_in_a_linked_worktree_works_there() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    let linked = f.data.join("linked");
+    let folder = linked.to_string_lossy().into_owned();
+    f.git
+        .must(&f.main, &["worktree", "add", "-q", "-b", "topic", &folder]);
+
+    let finished = f.go(Call::Start, &linked).0.unwrap();
+
+    assert_eq!(finished.state.branch, "topic");
+    assert_eq!(f.log("topic"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
+#[test]
+fn a_planner_may_name_the_branch() {
+    let f = shared(vec![
+        plan_naming("feat/api"),
+        work("w1", "a.txt"),
+        approve(),
+    ]);
+
+    let finished = f.start();
+
+    assert_eq!(finished.state.branch, "feat/api");
+    assert_eq!(f.log("feat/api"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
+#[test]
+fn an_approved_plan_starts_on_the_branch_it_names() {
+    let f = shared(vec![work("w1", "a.txt"), approve()]);
+    let mut plan = approved(1);
+    plan.branch = Some("feat/api".to_string());
+
+    let finished = f.start_with(NewRun {
+        plan: Some(plan),
+        ..new_run(None)
+    });
+
+    assert_eq!(finished.state.branch, "feat/api");
+    assert_eq!(f.branches(), ["feat/api", "main"]);
+}
+
+#[test]
+fn the_owners_branch_wins_over_the_planners() {
+    let f = shared(vec![
+        plan_naming("feat/api"),
+        work("w1", "a.txt"),
+        approve(),
+    ]);
+
+    let finished = f.start_on("mine");
+
+    assert_eq!(finished.state.branch, "mine");
+    assert_eq!(f.branches(), ["main", "mine"]);
+}
+
+#[test]
+fn a_planned_branch_replaces_the_runs_own_when_every_run_has_a_worktree() {
+    let mut f = shared(vec![
+        plan_naming("feat/api"),
+        work("w1", "a.txt"),
+        approve(),
+    ]);
+    f.config.run.worktree = true;
+
+    let finished = f.start();
+
+    assert_eq!(finished.state.branch, "feat/api");
+    assert_eq!(f.branches(), ["feat/api", "main"]);
+    assert_eq!(f.head_branch().as_deref(), Some("main"));
+}
+
+#[test]
+fn a_branch_name_git_refuses_stops_the_run_before_it_starts() {
+    let f = one_task(vec![]);
+
+    let (result, _) = f.go(Call::StartWith(new_run(Some("two words"))), &f.main);
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("two words"), "{error}");
+    assert_eq!(f.branches(), ["main"]);
+}
+
+#[test]
+fn a_busy_checkout_gives_the_second_run_a_branch_of_its_own() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    let _held = f.hold_checkout();
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(finished.state.branch.starts_with("onerig/"));
+    assert!(!f.main.join("a.txt").exists());
+    let reason = moved_reason(&records).unwrap();
+    assert!(reason.contains("another run"), "{reason}");
+}
+
+#[test]
+fn a_busy_checkout_leaves_a_named_branch_its_name() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    let _held = f.hold_checkout();
+
+    let finished = f.start_on("topic");
+
+    assert_eq!(finished.state.branch, "topic");
+    assert!(!finished.state.in_place);
+    assert_eq!(f.branches(), ["main", "topic"]);
+    assert_eq!(f.head_branch().as_deref(), Some("main"));
+}
+
+#[test]
+fn a_busy_checkout_that_holds_the_named_branch_is_an_error() {
+    let f = one_task(vec![]);
+    let _held = f.hold_checkout();
+
+    let (result, _) = f.go(Call::StartWith(new_run(Some("main"))), &f.main);
+
+    assert!(matches!(result.unwrap_err(), RunError::Busy(folder) if folder == f.main));
+}
+
+#[test]
+fn a_run_that_was_moved_goes_on_from_earlier_work_that_holds_the_checkouts() {
+    let f = shared(vec![work("w1", "a.txt"), approve()]);
+    f.git.must(&f.main, &["branch", "older"]);
+    f.git.must(&f.main, &["switch", "-q", "-c", "ahead"]);
+    f.git
+        .must(&f.main, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let _held = f.hold_checkout();
+    let on = |base| NewRun {
+        plan: Some(approved(1)),
+        base: Some(base),
+        ..new_run(None)
+    };
+
+    let behind = f.start_with(on("older"));
+
+    assert_eq!(f.log(&behind.state.branch), ["first", "more", "Task 1"]);
+}
+
+#[test]
+fn a_checkout_on_no_branch_gives_the_run_one_of_its_own() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    f.git.must(&f.main, &["checkout", "-q", "--detach"]);
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert!(result.unwrap().state.branch.starts_with("onerig/"));
+    assert!(moved_reason(&records).unwrap().contains("no branch"));
+}
+
+#[test]
+fn a_paused_run_gives_the_checkout_back_and_resumes_in_it() {
+    let f = one_task(vec![fail("w1", "timeout"), work("w1", "a.txt"), approve()]);
+    assert_eq!(f.start().exit, Exit::Paused);
+    drop(f.hold_checkout());
+
+    let finished = f.resume();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(f.log("main"), ["first", "Task 1"]);
+}
+
+#[test]
+fn a_resumed_run_returns_to_its_branch() {
+    let f = one_task(vec![fail("w1", "timeout"), work("w1", "a.txt"), approve()]);
+    assert_eq!(f.start_on("topic").exit, Exit::Paused);
+    f.git.must(&f.main, &["switch", "-q", "main"]);
+
+    let finished = f.resume();
+
+    assert_eq!(finished.state.branch, "topic");
+    assert_eq!(f.log("topic"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
+#[test]
+fn a_resumed_run_whose_branch_is_gone_goes_on_where_the_checkout_is() {
+    let f = one_task(vec![fail("w1", "timeout"), work("w1", "a.txt"), approve()]);
+    assert_eq!(f.start_on("topic").exit, Exit::Paused);
+    f.git.must(&f.main, &["switch", "-q", "main"]);
+    f.git.must(&f.main, &["branch", "-D", "topic"]);
+
+    let finished = f.resume();
+
+    assert_eq!(finished.state.branch, "main");
+    assert_eq!(f.log("main"), ["first", "Task 1"]);
+}
+
+#[test]
+fn a_resume_in_a_busy_checkout_is_an_error() {
+    let f = one_task(vec![fail("w1", "timeout")]);
+    assert_eq!(f.start().exit, Exit::Paused);
+    let _held = f.hold_checkout();
+
+    let (result, _) = f.go(Call::Resume(None), &f.main);
+
+    assert!(matches!(result.unwrap_err(), RunError::Busy(_)));
+}
+
+#[test]
+fn a_finished_run_is_rewound_until_the_owner_commits_on_top() {
+    let f = shared(vec![
+        plan(2),
+        work("w1", "a.txt"),
+        approve(),
+        work("w1", "b.txt"),
+        approve(),
+    ]);
+    let state = f.start().state;
+    f.git
+        .must(&f.main, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+
+    let refused = crate::rewind::plan(&f.git, &f.main, &state, Some(2)).unwrap_err();
+
+    assert!(refused.to_string().contains("did not make"), "{refused}");
+    f.git.must(&f.main, &["reset", "-q", "--hard", "HEAD~1"]);
+    let plan = crate::rewind::plan(&f.git, &f.main, &state, Some(2)).unwrap();
+    crate::rewind::apply(&f.git, &f.main, &state, &plan, false, NOW).unwrap();
+    assert_eq!(f.log("main"), ["first", "Task 1"]);
+}
+
+/// Runs one task whose worker leaves the checkout as `script` does.
+#[cfg(unix)]
+fn run_with_worker_moving(script: &str) -> (Fixture, Finished) {
+    let mut f = one_task(vec![work("w1", "a.txt"), approve()]);
+    // The check runs after the worker and before the commit, in the checkout.
+    f.config.run.check = Some(script.to_string());
+    let finished = f.start();
+    (f, finished)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_that_makes_a_branch_is_committed_on_it() {
+    let (f, finished) = run_with_worker_moving("git switch -q -c made");
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.branch, "made");
+    assert_eq!(f.log("made"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_that_moved_to_other_history_pauses_the_run() {
+    let (f, finished) =
+        run_with_worker_moving("git checkout -q --orphan else && git commit -q -m other README");
+
+    let paused = paused(&finished);
+    assert_eq!(paused.reason, PauseReason::GitError);
+    assert!(
+        paused.message.contains("left branch main"),
+        "{}",
+        paused.message
+    );
+    assert_eq!(f.log("main"), ["first"]);
+}

@@ -4,10 +4,11 @@
 //! `--force`, the memory entry left alone, and the run left paused at the task
 //! so `/go` continues).
 //!
-//! A run commits each approved task on its own branch, so a rewind is a
+//! A run makes one commit for each approved task, so a rewind is a
 //! `reset --hard` to the commit before that task plus the state that describes
 //! it. Nothing is deleted: the dropped commits stay in the branch's reflog and
-//! the run's log keeps its records.
+//! the run's log keeps its records. On a branch the run shares with the owner
+//! a rewind that would drop anyone else's commit is refused.
 
 use crate::store::{self, LogEntry, LogRecord, PauseReason, Paused, Phase, PolicyEvent, State};
 use crate::worktree::{Git, GitError};
@@ -30,6 +31,16 @@ pub enum RewindError {
     Dirty { paths: String },
     #[error("the run is not paused (phase {phase:?}); stop it first")]
     Running { phase: Phase },
+    #[error(
+        "the run worked on branch {branch}, and the checkout is on {now} now; switch back first"
+    )]
+    OtherBranch { branch: String, now: String },
+    #[error(
+        "branch {branch} holds commits this run did not make, and a rewind would drop them: {commits}"
+    )]
+    OthersCommits { branch: String, commits: String },
+    #[error(transparent)]
+    Lock(#[from] store::LockError),
     #[error(transparent)]
     Store(#[from] store::StoreError),
     #[error(transparent)]
@@ -98,6 +109,9 @@ pub fn plan(
         .map(|(hash, title)| (hash.clone(), title.clone()))
         .rev()
         .collect();
+    if state.in_place {
+        refuse_others_work(git, state, &target, &done)?;
+    }
     let dirty = git.changed_paths(&state.worktree)?;
     let memory_entry = state.phase == Phase::Done
         && crate::memory::read(&state.repo)
@@ -108,6 +122,37 @@ pub fn plan(
         dropped,
         dirty,
         memory_entry,
+    })
+}
+
+/// A run in the owner's checkout shares its branch, so a rewind there may drop
+/// this run's commits and nothing else.
+fn refuse_others_work(
+    git: &Git,
+    state: &State,
+    target: &str,
+    done: &[(String, String)],
+) -> Result<(), RewindError> {
+    let now = git.current_branch(&state.worktree)?;
+    if now.as_ref() != Some(&state.branch) {
+        return Err(RewindError::OtherBranch {
+            branch: state.branch.clone(),
+            now: now.unwrap_or_else(|| "no branch".to_string()),
+        });
+    }
+    let others: Vec<String> = git
+        .commits_since(&state.worktree, target)?
+        .into_iter()
+        // The log keeps git's short hashes.
+        .filter(|commit| !done.iter().any(|(hash, _)| commit.starts_with(hash)))
+        .map(|commit| commit.chars().take(7).collect())
+        .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(RewindError::OthersCommits {
+        branch: state.branch.clone(),
+        commits: others.join(", "),
     })
 }
 
@@ -130,6 +175,12 @@ pub fn apply(
             paths: plan.dirty.join(", "),
         });
     }
+    let _lock = match state.in_place {
+        true => Some(store::Lock::acquire_file(
+            git.checkout_lock(&state.worktree)?,
+        )?),
+        false => None,
+    };
     git.reset_hard(&state.worktree, &plan.target)?;
     if !plan.dirty.is_empty() {
         // `reset --hard` leaves untracked files alone; a forced rewind means
@@ -141,6 +192,7 @@ pub fn apply(
     next.updated_at = now;
     next.task_index = (plan.task > 1).then_some(plan.task - 1);
     next.task_base = None;
+    next.task_head = None;
     next.attempt = None;
     next.attempts_used = 0;
     next.issues.clear();
@@ -222,6 +274,7 @@ mod tests {
         git(&repo, &["checkout", "-q", "-b", "onerig/r1"]);
         let run = RunDir::create(&repo, "r1").unwrap();
         run.write_plan(&Plan {
+            branch: None,
             tasks: (1..=tasks.max(1))
                 .map(|n| Task {
                     id: format!("t{n}"),
@@ -259,6 +312,7 @@ mod tests {
             repo: repo.clone(),
             worktree: repo.clone(),
             branch: "onerig/r1".into(),
+            in_place: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: Phase::Paused,
@@ -270,6 +324,7 @@ mod tests {
             }),
             task_index: Some(tasks),
             task_base: None,
+            task_head: None,
             attempt: Some(1),
             attempts_used: 2,
             lane: Some("w1".into()),
@@ -299,6 +354,63 @@ mod tests {
             git: Git::new(),
             state,
         }
+    }
+
+    #[test]
+    fn a_rewind_in_the_owners_checkout_drops_the_runs_own_commits() {
+        let mut case = case(2);
+        case.state.in_place = true;
+
+        let plan = plan(&case.git, &case.repo, &case.state, Some(2)).unwrap();
+        apply(&case.git, &case.repo, &case.state, &plan, false, 9).unwrap();
+
+        assert!(case.repo.join("f1.txt").exists());
+        assert!(!case.repo.join("f2.txt").exists());
+    }
+
+    #[test]
+    fn a_rewind_that_would_drop_someone_elses_commit_is_refused() {
+        let mut case = case(2);
+        case.state.in_place = true;
+        std::fs::write(case.repo.join("mine.txt"), "mine\n").unwrap();
+        git(&case.repo, &["add", "-A"]);
+        git(&case.repo, &["commit", "-q", "-m", "the owner's own"]);
+        let mine = git(&case.repo, &["rev-parse", "HEAD"]);
+
+        let error = plan(&case.git, &case.repo, &case.state, Some(2)).unwrap_err();
+
+        assert!(
+            matches!(&error, RewindError::OthersCommits { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&mine[..7]), "{error}");
+    }
+
+    #[test]
+    fn a_rewind_in_a_checkout_that_left_the_branch_is_refused() {
+        let mut case = case(2);
+        case.state.in_place = true;
+        git(&case.repo, &["checkout", "-q", "main"]);
+
+        let error = plan(&case.git, &case.repo, &case.state, Some(2)).unwrap_err();
+
+        assert!(
+            matches!(&error, RewindError::OtherBranch { now, .. } if now == "main"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_rewind_waits_for_the_run_that_holds_the_checkout() {
+        let mut case = case(2);
+        case.state.in_place = true;
+        let plan = plan(&case.git, &case.repo, &case.state, Some(2)).unwrap();
+        let _held = store::Lock::acquire_file(case.git.checkout_lock(&case.repo).unwrap()).unwrap();
+
+        let error = apply(&case.git, &case.repo, &case.state, &plan, false, 9).unwrap_err();
+
+        assert!(matches!(error, RewindError::Lock(_)), "{error}");
+        assert!(case.repo.join("f2.txt").exists());
     }
 
     #[test]

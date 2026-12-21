@@ -1954,6 +1954,7 @@ fn lane_status_from_policy(event: &PolicyEvent) -> Option<(&String, String)> {
         | PolicyEvent::Handover { .. }
         | PolicyEvent::Resumed { .. }
         | PolicyEvent::Memory { .. }
+        | PolicyEvent::OwnBranch { .. }
         | PolicyEvent::Kibitz { .. }
         | PolicyEvent::Rewound { .. } => None,
     }

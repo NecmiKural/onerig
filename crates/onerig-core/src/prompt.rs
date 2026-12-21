@@ -37,6 +37,13 @@ const TRUNCATED: &str = "[truncated: read the files in this directory]";
 
 const FROM_ONERIG: &str = "From onerig, not from a person.";
 
+/// What a planner answers for a plan's `branch`: a run stays on the branch the
+/// owner has checked out unless there is a reason not to.
+pub const BRANCH_RULE: &str = "null to work on the branch that is checked out, which is the \
+     normal case; a name only when the owner names a branch or asks for one, or when the work \
+     must stay off the current branch (a branch that exists is continued, a new name is created)";
+
+/// The planner's prompt: the goal, the project's memory and the plan's rules.
 pub fn planner_prompt(goal: &str, memory: Option<&str>) -> String {
     let memory = match memory {
         Some(text) => format!("\n{text}\n"),
@@ -52,6 +59,7 @@ pub fn planner_prompt(goal: &str, memory: Option<&str>) -> String {
          - title: one line of at most 100 characters\n\
          - instructions: what to change and where, in full sentences\n\
          - acceptance: one or more criteria a reviewer can check against the diff\n\n\
+         Give one branch for the whole plan: {BRANCH_RULE}.\n\n\
          Do not change any files. Answer in the plan format.\n"
     )
 }
@@ -136,6 +144,8 @@ pub struct WorkerPrompt<'a> {
     pub attempt: u32,
     pub worktree: &'a Path,
     pub branch: &'a str,
+    /// The directory is the owner's own checkout, not a copy made for the run.
+    pub in_place: bool,
     /// `None` on a task's first attempt.
     pub previous: Option<Previous<'a>>,
     /// One finished line per earlier task of the run, in task order.
@@ -955,6 +965,13 @@ fn issues_part(issues: &[Issue], check_log: Option<&str>, files: &mut Files) -> 
     Some(text)
 }
 
+/// Told to a worker in the owner's own checkout, where their work in progress
+/// lies beside the task's.
+const IN_PLACE_INSTRUCTION: &str = "This directory is the owner's own checkout, not a copy. \
+     Uncommitted changes that were here before you are theirs: leave them alone, and do not \
+     stash, reset, restore or clean them away. Stay on this branch unless the task tells you to \
+     make or switch to another one.";
+
 fn instruction_part(input: &WorkerPrompt<'_>) -> String {
     let mut text = format!(
         "# Instruction\n\
@@ -962,6 +979,10 @@ fn instruction_part(input: &WorkerPrompt<'_>) -> String {
          Do not run git commit.\n\
          {NOTES_INSTRUCTION}"
     );
+    if input.in_place {
+        text.push('\n');
+        text.push_str(IN_PLACE_INSTRUCTION);
+    }
     if input.tell_user_to_resume {
         text.push_str(&format!(
             "\nWhen you are finished, tell the user to run: onerig resume {}",
@@ -1248,6 +1269,7 @@ mod tests {
 
     fn first_attempt(task: &Task) -> WorkerPrompt<'_> {
         WorkerPrompt {
+            in_place: false,
             run_id: "20261123-201500-a1f3",
             goal: "add retry to the HTTP client",
             task,

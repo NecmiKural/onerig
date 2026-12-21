@@ -148,6 +148,7 @@ impl Screen {
             PolicyEvent::Handover { .. } => return,
             PolicyEvent::Resumed { .. } => return,
             PolicyEvent::Memory { .. } => return,
+            PolicyEvent::OwnBranch { .. } => return,
             PolicyEvent::Kibitz { .. } => return,
             PolicyEvent::Rewound { .. } => return,
         };

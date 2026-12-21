@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::halt::Halt;
-use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks};
+use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks, planned_branch};
+use crate::prompt::BRANCH_RULE;
 use crate::quota;
 use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, QuotaEvent, Role, Runner, Usage};
 use crate::store::format_time;
@@ -37,9 +38,10 @@ pub const TURN_SCHEMA: &str = r#"{
         "required": ["id", "title", "instructions", "acceptance"],
         "additionalProperties": false
       }
-    }
+    },
+    "branch": { "type": ["string", "null"], "description": "null to work on the checked-out branch, or the branch to work on" }
   },
-  "required": ["reply", "goal", "tasks"],
+  "required": ["reply", "goal", "tasks", "branch"],
   "additionalProperties": false
 }"#;
 
@@ -104,6 +106,8 @@ struct RawTurn {
     goal: String,
     #[serde(default)]
     tasks: Vec<Task>,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 /// Validates a planner turn's structured JSON output.
@@ -127,11 +131,15 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
         ));
     }
     check_tasks(&raw.tasks)?;
+    let branch = planned_branch(raw.branch)?;
     Ok(TurnAnswer {
         reply: raw.reply,
         proposal: Some(Proposal {
             goal: goal.to_string(),
-            plan: Plan { tasks: raw.tasks },
+            plan: Plan {
+                tasks: raw.tasks,
+                branch,
+            },
         }),
         usage: Usage::default(),
         jobs: 0,
@@ -218,14 +226,15 @@ fn active_run_section(active: &ActiveRun) -> String {
 fn closing_rules(is_side_turn: bool) -> String {
     if is_side_turn {
         return "Read the repository as needed without editing files. Answer in JSON with \
-                \"reply\", \"goal\" (\"\"), and \"tasks\" ([])."
+                \"reply\", \"goal\" (\"\"), \"tasks\" ([]) and \"branch\" (null)."
             .to_string();
     }
     format!(
         "Read the repository as needed without editing files. Answer in JSON with:\n\
          - \"reply\": message for the owner\n\
          - \"goal\": one-line goal summary when proposing tasks, else \"\"\n\
-         - \"tasks\": [] to answer without proposing, or at most {MAX_TASKS} tasks to propose a plan"
+         - \"tasks\": [] to answer without proposing, or at most {MAX_TASKS} tasks to propose a plan\n\
+         - \"branch\": {BRANCH_RULE}"
     )
 }
 
@@ -426,6 +435,25 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_may_name_a_branch() {
+        let turn = |branch: serde_json::Value| {
+            parse_turn(
+                &json!({ "reply": "Ok", "goal": "Add it", "branch": branch, "tasks": [
+                { "id": "t1", "title": "T", "instructions": "Do.", "acceptance": ["Done"] }
+            ] }),
+            )
+        };
+        let branch_of = |answer: TurnAnswer| answer.proposal.unwrap().plan.branch;
+
+        assert_eq!(
+            branch_of(turn(json!("feat/api")).unwrap()).as_deref(),
+            Some("feat/api")
+        );
+        assert_eq!(branch_of(turn(json!(null)).unwrap()), None);
+        assert!(turn(json!("two words")).is_err());
+    }
+
+    #[test]
     fn parse_turn_validates_proposals_with_plan_rules() {
         let ok = parse_turn(&json!({
             "reply": "Here is a plan.",
@@ -462,6 +490,7 @@ mod tests {
         let proposal = Proposal {
             goal: "Add retries".into(),
             plan: Plan {
+                branch: None,
                 tasks: vec![Task {
                     id: "t1".into(),
                     title: "Retry".into(),

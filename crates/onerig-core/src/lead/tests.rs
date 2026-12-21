@@ -361,12 +361,15 @@ fn delegate_refuses_arguments_it_cannot_use() {
                 "title": "One",
                 "instructions": "x",
                 "acceptance": ["y"],
-                "lane": "work"
+                "lane": "work",
+                "branch": "fix/login"
             }),
         )
         .unwrap();
     assert_eq!(queued["task_id"], "t1");
-    assert_eq!(rx.recv().unwrap().lane.as_deref(), Some("work"));
+    let spec = rx.recv().unwrap();
+    assert_eq!(spec.lane.as_deref(), Some("work"));
+    assert_eq!(spec.branch.as_deref(), Some("fix/login"));
 }
 
 #[test]
@@ -482,9 +485,8 @@ fn the_prompt_says_which_shell_this_turn_allows() {
     let yolo = turn_prompt("Go", &[], limits(), 0, None);
     assert!(
         yolo.contains(
-            "delegations allowed: 2\nshell: any command (yolo is on); merge a task's branch or \
-             push only when the owner asks; the owner's checkout is the first path of git \
-             worktree list\n"
+            "delegations allowed: 2\nshell: any command (yolo is on); merge or push only when \
+             the owner asks\n"
         ),
         "{yolo}"
     );
@@ -547,7 +549,7 @@ fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
         "{LEAD_ROLE}"
     );
     for tool in [
-        "delegate(title, instructions, acceptance, lane?)",
+        "delegate(title, instructions, acceptance, lane?, branch?)",
         "wait(task_ids, seconds)",
         "ask_owner(question, choices?)",
         "ask_project(project, message, seconds?)",

@@ -205,9 +205,12 @@ impl Machine<'_> {
             self.record_commit(&task, number, None);
             return self.next_task();
         };
-        let committed = self
-            .git
-            .commit_task(&self.state.worktree, &branch, &base, &task.title);
+        let committed = if self.state.in_place {
+            self.commit_in_place(&base, &task.title)
+        } else {
+            self.git
+                .commit_task(&self.state.worktree, &branch, &base, &task.title)
+        };
         match committed {
             Err(error) => self.pause(
                 PauseReason::GitError,

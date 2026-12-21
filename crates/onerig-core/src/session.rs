@@ -365,6 +365,7 @@ mod tests {
         Proposal {
             goal: goal.into(),
             plan: Plan {
+                branch: None,
                 tasks: vec![Task {
                     id: "t1".into(),
                     title: "Task 1".into(),
@@ -530,12 +531,14 @@ mod tests {
             repo: repo.path().to_path_buf(),
             worktree,
             branch: format!("onerig/{id}"),
+            in_place: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase,
             paused: None,
             task_index: None,
             task_base: None,
+            task_head: None,
             attempt: None,
             attempts_used: 0,
             lane: None,

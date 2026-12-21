@@ -2,8 +2,9 @@
 
 onerig is a Rust workspace (`crates/onerig-core` library, `crates/onerig`
 binary) that drives coding-agent CLIs as subprocesses: Claude Code plans and
-reviews, cheaper harnesses do the work in a separate git worktree, and when
-one runs out of quota the next one continues.
+reviews, cheaper harnesses do the work in the owner's checkout (or, when asked,
+in a git worktree of their own), and when one runs out of quota the next one
+continues.
 
 Start here:
 
@@ -20,8 +21,8 @@ Where a change lives:
   (`HarnessKind` and the keys each lane may set), `catalog.rs`, `lanes.rs`,
   `raw.rs` and `chat/picker.rs`.
 - `crates/onerig-core/src/run.rs` with `run/`: the machine that walks a plan —
-  `execute.rs` (one attempt), `review.rs` (a verdict), `check.rs` (the gate
-  command).
+  `place.rs` (the checkout and branch a run works on), `execute.rs` (one
+  attempt), `review.rs` (a verdict), `check.rs` (the gate command).
 - `crates/onerig-core/src/`: `prompt.rs` (the text a job receives),
   `store.rs` (the run's log and state), `plan.rs` (the plan format),
   `worktree.rs` (git in the worktree), `config.rs` (the whole configuration),

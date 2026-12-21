@@ -3,12 +3,16 @@
 
 use serde_json::Value;
 
+use crate::plan::named_branch;
+
 /// The `delegate` arguments, checked before any task state is touched.
 pub(super) struct Delegation {
     pub title: String,
     pub instructions: String,
     pub acceptance: Vec<String>,
     pub lane: Option<String>,
+    /// The branch to work on; `None` for the one that is checked out.
+    pub branch: Option<String>,
 }
 
 pub(super) fn delegation(args: &Value) -> Result<Delegation, String> {
@@ -17,6 +21,7 @@ pub(super) fn delegation(args: &Value) -> Result<Delegation, String> {
         instructions: instructions_arg(args)?,
         acceptance: acceptance_arg(args)?,
         lane: lane_arg(args)?,
+        branch: branch_arg(args)?,
     })
 }
 
@@ -103,6 +108,15 @@ fn lane_arg(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Git checks the name itself when the task starts.
+fn branch_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("branch") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(branch)) => Ok(named_branch(Some(branch.clone()))),
+        Some(_) => Err("delegate: branch must be a branch name".to_string()),
+    }
+}
+
 fn choices_arg(args: &Value) -> Result<Vec<String>, String> {
     match args.get("choices") {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -137,6 +151,23 @@ mod tests {
         let too_long =
             json!({ "title": "é".repeat(101), "instructions": "x", "acceptance": ["y"] });
         assert!(delegation_refused(&too_long));
+    }
+
+    #[test]
+    fn a_task_names_a_branch_only_when_the_argument_holds_one() {
+        let branch = |value: Value| {
+            let args =
+                json!({ "title": "t", "instructions": "x", "acceptance": ["y"], "branch": value });
+            delegation(&args).map(|delegation| delegation.branch)
+        };
+
+        assert_eq!(
+            branch(json!("fix/login")).unwrap().as_deref(),
+            Some("fix/login")
+        );
+        assert_eq!(branch(json!(" ")).unwrap(), None);
+        assert_eq!(branch(Value::Null).unwrap(), None);
+        assert!(branch(json!(3)).unwrap_err().contains("branch name"));
     }
 
     fn delegation_refused(args: &Value) -> bool {

@@ -193,6 +193,9 @@ fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
             ..
         } => format!("kibitzer  {lane} skipped: {reason}"),
         PolicyEvent::Kibitz { .. } => String::new(),
+        PolicyEvent::OwnBranch { branch, reason } => {
+            format!("branch    {branch} in a worktree of its own: {reason}")
+        }
         PolicyEvent::Rewound { to_task, dropped } => format!(
             "rewound   back to task {to_task} ({} commit(s) dropped)",
             dropped.len()

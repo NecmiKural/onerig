@@ -70,6 +70,7 @@ pub fn build(input: &Input<'_>) -> Option<Handover> {
         attempt: input.attempt,
         worktree: &state.worktree,
         branch: &state.branch,
+        in_place: state.in_place,
         previous,
         earlier: input.earlier,
         issues: &state.issues,
@@ -348,12 +349,14 @@ mod tests {
             repo: worktree.to_path_buf(),
             worktree: worktree.to_path_buf(),
             branch: "onerig/r1".into(),
+            in_place: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: crate::store::Phase::Paused,
             paused: None,
             task_index: Some(1),
             task_base: None,
+            task_head: None,
             attempt: Some(1),
             attempts_used: 1,
             lane: None,
@@ -791,7 +794,10 @@ mod tests {
     #[test]
     fn build_returns_none_without_a_current_task() {
         let case = case();
-        let plan = Plan { tasks: Vec::new() };
+        let plan = Plan {
+            branch: None,
+            tasks: Vec::new(),
+        };
 
         let built = build(&Input {
             dir: &case.dir,
@@ -854,6 +860,7 @@ mod tests {
 
     fn one_task_plan() -> Plan {
         Plan {
+            branch: None,
             tasks: vec![crate::plan::Task {
                 id: "t1".into(),
                 title: "Task 1".into(),
@@ -952,6 +959,7 @@ mod tests {
             ..one_task_plan().tasks[0].clone()
         };
         let plan = Plan {
+            branch: None,
             tasks: vec![task(1), task(2), task(3)],
         };
         let mut state = case.state.clone();

@@ -838,12 +838,14 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         repo: worktree.to_path_buf(),
         worktree: worktree.to_path_buf(),
         branch: "onerig/r1".into(),
+        in_place: false,
         shadow_branch: String::new(),
         shadow_start: String::new(),
         phase: onerig_core::store::Phase::Paused,
         paused: None,
         task_index: Some(1),
         task_base: None,
+        task_head: None,
         attempt: Some(1),
         attempts_used: 1,
         lane: Some("work".into()),
@@ -1617,6 +1619,7 @@ command = ["/bin/true"]
         let dir = RunDir::create(repo, "r1").unwrap();
         dir.write_state(&state(&worktree)).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1647,6 +1650,7 @@ command = ["/bin/true"]
         let dir = RunDir::create(repo, "r1").unwrap();
         dir.write_state(&state(&worktree)).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1669,6 +1673,7 @@ command = ["/bin/true"]
         let dir = RunDir::create(repo, "r1").unwrap();
         dir.write_state(&state(&worktree)).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1703,6 +1708,7 @@ command = ["/bin/true"]
         let dir = RunDir::create(repo, "r1").unwrap();
         dir.write_state(&state(&worktree)).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1733,6 +1739,7 @@ command = ["/bin/true"]
             ..task()
         };
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task(), second],
         })
         .unwrap();
@@ -1783,6 +1790,7 @@ command = ["/bin/true"]
         }];
         dir.write_state(&state).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1811,6 +1819,7 @@ command = ["/bin/true"]
         let state = state(&worktree);
         dir.write_state(&state).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1841,6 +1850,7 @@ command = ["/bin/true"]
         state.attempt = None;
         dir.write_state(&state).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1863,6 +1873,7 @@ command = ["/bin/true"]
         before.run_id = "r1".into();
         dir.write_state(&before).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();
@@ -1897,6 +1908,7 @@ command = ["/bin/true"]
         before.run_id = "r1".into();
         dir.write_state(&before).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![task()],
         })
         .unwrap();

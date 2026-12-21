@@ -69,6 +69,9 @@ job stays fresh (`--no-session-persistence`).
   that paused stays resumable with `/go` (the session's latest paused run)
   or with `onerig resume` as today. Approving a new plan while an older run
   is paused starts a separate run; the older one is untouched.
+- Since 2026-12-21 a new run works on the branch that is checked out, so it
+  builds on earlier work by itself (`docs/designs/in-place/design_draft.md`).
+  The next bullet holds for a run with a worktree of its own.
 - The base of a new run is the branch of the session's latest run that
   ended `done`, so a follow-up builds on the previous work even before it
   is merged. With no done run, the base is the main checkout's HEAD, as
@@ -472,8 +475,9 @@ At 80 columns with three tabs, the second active and working:
 
 **Work at the same time.**
 
-- Each run has its own worktree and branch, so runs of different tabs do
-  not touch each other's files.
+- One run works in a checkout at a time; a run of another tab gets a worktree
+  and a branch of its own meanwhile, so they do not touch each other's files
+  (`docs/designs/in-place/design_draft.md`).
 - A plain folder (section 11a.4) is locked by the run using it. All tabs
   share one folder, so `/go` in a tab is refused while another tab's run
   works in a plain folder: "the folder is in use by tab <n>'s run". The

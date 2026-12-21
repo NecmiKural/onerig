@@ -63,6 +63,10 @@ enum Command {
         /// Use this profile's chains for this run only; the file is not changed.
         #[arg(long, value_name = "NAME")]
         profile: Option<String>,
+        /// Work on this branch instead of the one that is checked out; a new
+        /// name is created.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
         #[command(flatten)]
         options: Options,
     },
@@ -513,6 +517,11 @@ fn run_chat(
         update_result,
     } = launch;
     let (main_repo, is_git) = chat::ensure_session_repo(cwd)?;
+    let checkout = if is_git {
+        Git::new().checkout(cwd)?
+    } else {
+        main_repo.clone()
+    };
     let global_config = default_config_path()?;
     let projects_path = onerig_core::projects::path(&global_config);
     let opened = open_chat_session(&main_repo, is_git, &projects_path, &reopen)?;
@@ -525,6 +534,7 @@ fn run_chat(
         remote_path,
         projects_path,
         main_repo,
+        checkout,
         data_home: data_home.clone(),
         stop,
         exe: exe.clone(),
@@ -800,7 +810,7 @@ fn run_session(
     plain_wanted: bool,
 ) -> anyhow::Result<ExitCode> {
     if let Command::Run { .. } = session.command {
-        warn_if_dirty(&Git::new(), session.cwd);
+        warn_if_dirty(&Git::new(), session.cwd, session.config.run.worktree);
     }
     if let Some(warning) = lanes::vendor_terms_warning(session.config) {
         eprintln!("{warning}");
@@ -871,10 +881,18 @@ fn dispatch<'a>(
         Command::Resume { run_id, .. } => run::resume(config, cwd, run_id.as_deref(), env),
         Command::Run {
             goal,
-            profile: Some(name),
+            profile,
+            branch,
             ..
-        } => run::start_profile(config, cwd, goal, name, env),
-        Command::Run { goal, .. } => run::start(config, cwd, goal, env),
+        } => {
+            let new = run::NewRun {
+                goal,
+                plan: None,
+                base: None,
+                branch: branch.as_deref(),
+            };
+            run::start_with_profile(config, cwd, new, profile.as_deref(), env)
+        }
         Command::Doctor
         | Command::Login { .. }
         | Command::Undo
@@ -1107,13 +1125,21 @@ fn write_example_config(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn warn_if_dirty(git: &Git, cwd: &Path) {
+fn warn_if_dirty(git: &Git, cwd: &Path, own_worktree: bool) {
     let dirty = git
-        .main_checkout(cwd)
-        .and_then(|main| git.is_dirty(&main))
+        .checkout(cwd)
+        .and_then(|checkout| git.is_dirty(&checkout))
         .unwrap_or(false);
     if dirty {
-        eprintln!("onerig: note: uncommitted changes in your checkout are not part of the run");
+        eprintln!("onerig: note: {}", dirty_note(own_worktree));
+    }
+}
+
+fn dirty_note(own_worktree: bool) -> &'static str {
+    if own_worktree {
+        "uncommitted changes in your checkout are not part of the run"
+    } else {
+        "your uncommitted changes stay uncommitted, except in a file the run changes too"
     }
 }
 
@@ -1684,11 +1710,18 @@ model = "deepseek-flash"
     fn run_takes_a_profile_flag() {
         let cli = Cli::try_parse_from(["onerig", "run", "--profile", "cheap", "the goal"]).unwrap();
 
-        let Some(Command::Run { goal, profile, .. }) = cli.command else {
+        let Some(Command::Run {
+            goal,
+            profile,
+            branch,
+            ..
+        }) = cli.command
+        else {
             panic!("expected a run command");
         };
         assert_eq!(goal, "the goal");
         assert_eq!(profile.as_deref(), Some("cheap"));
+        assert_eq!(branch, None);
     }
 
     #[test]
@@ -1833,6 +1866,7 @@ model = "deepseek-flash"
 
     fn run_command(profile: &str) -> Command {
         Command::Run {
+            branch: None,
             goal: "the goal".into(),
             profile: Some(profile.into()),
             options: Options { plain: false },
@@ -1857,6 +1891,7 @@ model = "deepseek-flash"
             check_run_profile(
                 &config,
                 &Command::Run {
+                    branch: None,
                     goal: "the goal".into(),
                     profile: None,
                     options: Options { plain: false },
