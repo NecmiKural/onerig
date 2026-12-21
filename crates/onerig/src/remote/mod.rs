@@ -688,22 +688,46 @@ pub(crate) enum RemoteModelScope {
     Default,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteModelTarget {
+    Slot(usize),
+    Add,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteModelCmd {
     Roles {
         scope: RemoteModelScope,
     },
     Reset,
+    Chain {
+        scope: RemoteModelScope,
+        role: RoleSlot,
+    },
     Harnesses {
         scope: RemoteModelScope,
         role: RoleSlot,
+        target: RemoteModelTarget,
     },
     Step {
         scope: RemoteModelScope,
         role: RoleSlot,
+        target: RemoteModelTarget,
         harness: HarnessChoice,
         args: Vec<String>,
     },
+}
+
+impl RemoteModelCmd {
+    pub(crate) fn scope(&self) -> Option<RemoteModelScope> {
+        match self {
+            RemoteModelCmd::Reset => None,
+            RemoteModelCmd::Roles { scope }
+            | RemoteModelCmd::Chain { scope, .. }
+            | RemoteModelCmd::Harnesses { scope, .. }
+            | RemoteModelCmd::Step { scope, .. } => Some(*scope),
+        }
+    }
 }
 
 /// What an accepted message asks the screen to do.
@@ -833,7 +857,7 @@ fn parse_profile(rest: &str) -> RemoteCommand {
     RemoteCommand::Profile(Some(rest.to_string()))
 }
 
-/// `/model [default|session] [role [harness [args...]]]` or `/model reset`.
+/// `/model [default|session] [role [n|add] [harness [args...]]]` or `/model reset`.
 fn parse_model(rest: &str) -> RemoteCommand {
     let words: Vec<&str> = rest.split_whitespace().collect();
     if words.as_slice() == ["reset"] {
@@ -844,14 +868,49 @@ fn parse_model(rest: &str) -> RemoteCommand {
         Some("session") => (RemoteModelScope::Session, &words[1..]),
         _ => (RemoteModelScope::Auto, words.as_slice()),
     };
+    parse_model_role(scope, tail)
+}
+
+fn parse_model_role(scope: RemoteModelScope, tail: &[&str]) -> RemoteCommand {
     let Some((role_word, tail)) = tail.split_first() else {
         return RemoteCommand::Model(RemoteModelCmd::Roles { scope });
     };
     let Some(role) = parse_role(role_word) else {
         return refused();
     };
-    let Some((harness_word, tail)) = tail.split_first() else {
-        return RemoteCommand::Model(RemoteModelCmd::Harnesses { scope, role });
+    parse_model_target(scope, role, tail)
+}
+
+fn parse_slot_index(word: &str) -> Option<usize> {
+    let number = word.parse::<usize>().ok()?;
+    number.checked_sub(1)
+}
+
+fn parse_model_target(scope: RemoteModelScope, role: RoleSlot, tail: &[&str]) -> RemoteCommand {
+    let Some((first, rest)) = tail.split_first() else {
+        return RemoteCommand::Model(RemoteModelCmd::Chain { scope, role });
+    };
+    if *first == "add" {
+        return parse_model_step(scope, role, RemoteModelTarget::Add, rest);
+    }
+    if let Some(slot) = parse_slot_index(first) {
+        return parse_model_step(scope, role, RemoteModelTarget::Slot(slot), rest);
+    }
+    parse_model_step(scope, role, RemoteModelTarget::Slot(0), tail)
+}
+
+fn parse_model_step(
+    scope: RemoteModelScope,
+    role: RoleSlot,
+    target: RemoteModelTarget,
+    tail: &[&str],
+) -> RemoteCommand {
+    let Some((harness_word, args)) = tail.split_first() else {
+        return RemoteCommand::Model(RemoteModelCmd::Harnesses {
+            scope,
+            role,
+            target,
+        });
     };
     let Some(harness) = HarnessChoice::from_token(harness_word) else {
         return refused();
@@ -863,14 +922,15 @@ fn parse_model(rest: &str) -> RemoteCommand {
         HarnessChoice::Codex | HarnessChoice::Claude => 3,
         _ => 2,
     };
-    if tail.len() > limit {
+    if args.len() > limit {
         return refused();
     }
     RemoteCommand::Model(RemoteModelCmd::Step {
         scope,
         role,
+        target,
         harness,
-        args: tail.iter().map(|word| (*word).to_string()).collect(),
+        args: args.iter().map(|word| (*word).to_string()).collect(),
     })
 }
 
@@ -2163,9 +2223,33 @@ mod tests {
         );
         assert_eq!(
             parse_command("/model worker", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Chain {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+            })
+        );
+        assert_eq!(
+            parse_command("/model worker 1", &lanes),
             RemoteCommand::Model(RemoteModelCmd::Harnesses {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(0),
+            })
+        );
+        assert_eq!(
+            parse_command("/model session worker 2", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Harnesses {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(1),
+            })
+        );
+        assert_eq!(
+            parse_command("/model default worker add", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Harnesses {
+                scope: RemoteModelScope::Default,
+                role: RoleSlot::Worker,
+                target: RemoteModelTarget::Add,
             })
         );
         assert_eq!(
@@ -2173,8 +2257,32 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Session,
                 role: RoleSlot::Planner,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Claude,
                 args: vec![],
+            })
+        );
+        assert_eq!(
+            parse_command("/model worker 2 claude sonnet high", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(1),
+                harness: HarnessChoice::Claude,
+                args: vec!["sonnet".into(), "high".into()],
+            })
+        );
+        assert_eq!(
+            parse_command(
+                "/model worker add opencode opencode-go kimi-k3.1-pro",
+                &lanes
+            ),
+            RemoteCommand::Model(RemoteModelCmd::Step {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                target: RemoteModelTarget::Add,
+                harness: HarnessChoice::OpenCode,
+                args: vec!["opencode-go".into(), "kimi-k3.1-pro".into()],
             })
         );
         assert_eq!(
@@ -2182,6 +2290,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Planner,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Claude,
                 args: vec!["claude-opus-5-5".into(), "extra".into()],
             })
@@ -2191,6 +2300,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Claude,
                 args: vec!["sonnet".into(), "high".into(), "ultracode".into()],
             })
@@ -2200,6 +2310,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Default,
                 role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Agy,
                 args: vec!["gemini-4-neon-high".into()],
             })
@@ -2209,6 +2320,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Reviewer,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Agy,
                 args: vec![],
             })
@@ -2218,6 +2330,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Codex,
                 args: vec!["deepseek".into(), "deepseek-flash".into()],
             })
@@ -2227,6 +2340,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Worker,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::Codex,
                 args: vec!["openai".into(), "gpt-6.3-astra".into(), "high".into()],
             })
@@ -2236,6 +2350,7 @@ mod tests {
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Auto,
                 role: RoleSlot::Reviewer,
+                target: RemoteModelTarget::Slot(0),
                 harness: HarnessChoice::OpenCode,
                 args: vec![],
             })
@@ -2246,6 +2361,12 @@ mod tests {
             "/model default reset",
             "/model session reset",
             "/model reset now",
+            "/model worker 0",
+            "/model worker 0 claude sonnet high",
+            "/model worker -1",
+            "/model worker add nope",
+            "/model worker add opencode g m extra",
+            "/model worker 2 nope",
             "/model worker nope",
             "/model worker gemini",
             "/model worker deepseek",
@@ -2256,6 +2377,46 @@ mod tests {
         ] {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
+    }
+
+    #[test]
+    fn remote_model_cmd_reports_its_scope() {
+        assert_eq!(RemoteModelCmd::Reset.scope(), None);
+        assert_eq!(
+            RemoteModelCmd::Roles {
+                scope: RemoteModelScope::Default
+            }
+            .scope(),
+            Some(RemoteModelScope::Default)
+        );
+        assert_eq!(
+            RemoteModelCmd::Chain {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Worker
+            }
+            .scope(),
+            Some(RemoteModelScope::Session)
+        );
+        assert_eq!(
+            RemoteModelCmd::Harnesses {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                target: RemoteModelTarget::Add
+            }
+            .scope(),
+            Some(RemoteModelScope::Auto)
+        );
+        assert_eq!(
+            RemoteModelCmd::Step {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Planner,
+                target: RemoteModelTarget::Slot(1),
+                harness: HarnessChoice::Claude,
+                args: vec![],
+            }
+            .scope(),
+            Some(RemoteModelScope::Session)
+        );
     }
 
     #[test]
