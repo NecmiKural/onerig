@@ -884,8 +884,8 @@ pub enum LockError {
     #[error("another onerig process is working on this run (lock {})", path.display())]
     Held { path: PathBuf },
     #[error(
-        "process group {pgid}, started by an earlier onerig process for this run, still exists \
-         and may still be editing the worktree; stop it and try again (lock {})",
+        "process group {pgid}, started by an earlier onerig process, still exists and may still \
+         be editing the files; stop it and try again (lock {})",
         path.display()
     )]
     OrphanGroup { pgid: i32, path: PathBuf },

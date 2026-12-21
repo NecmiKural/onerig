@@ -22,7 +22,11 @@ commit as the work it describes, so any agent can pick up from here.
     `branch_given` and `task_head`.
   - Every git run holds its checkout's lock from start or resume to its end, a
     worktree of its own included (a later run that names its branch is sent
-    there), and `/rewind` takes it too.
+    there), and `/rewind` takes it too. It names the running worker's or
+    check's process group, so a worker that outlives onerig keeps others out.
+  - The chat's planner reads the folder the last run worked in while the
+    checkout does not hold that work, and is told its branch
+    (`turn::LastWork`).
   - A branch or checkout that tracks the hand-over files is refused before the
     run writes there, not only the main checkout as before.
   - Resume takes the checkout back and returns to the run's branch, which is

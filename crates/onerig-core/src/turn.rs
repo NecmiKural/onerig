@@ -1,7 +1,7 @@
 //! Chat planner turn: answer schema, parser, prompt builder and retry loop
 //! (design sections 6.1, 6.6 and 7).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,15 @@ pub struct ActiveRun {
     pub tasks: Vec<(String, TaskMark)>,
 }
 
+/// Where the chat's last run left work that the owner's checkout does not
+/// hold: the planner then reads that folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastWork {
+    pub folder: PathBuf,
+    pub branch: String,
+    pub checkout: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnPrompt<'a> {
     pub messages: &'a [ChatMessage],
@@ -90,6 +99,7 @@ pub struct TurnPrompt<'a> {
     pub retry_error: Option<&'a str>,
     /// The project memory, already wrapped in its markers by `memory`.
     pub memory: Option<String>,
+    pub last_work: Option<&'a LastWork>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +173,9 @@ pub fn turn_prompt(input: &TurnPrompt<'_>) -> String {
     if let Some(memory) = &input.memory {
         sections.push(memory.clone());
     }
+    if let Some(work) = input.last_work {
+        sections.push(last_work_section(work));
+    }
     if let Some(err) = input.retry_error {
         sections.push(format!(
             "Your previous answer failed validation ({err}). Fix the problem and answer again."
@@ -220,6 +233,22 @@ fn active_run_section(active: &ActiveRun) -> String {
          note that new work can be planned once the run stops.",
         active.goal,
         items.join("\n")
+    )
+}
+
+fn last_work_section(work: &LastWork) -> String {
+    let LastWork {
+        folder,
+        branch,
+        checkout,
+    } = work;
+    format!(
+        "# Where you are\n\
+         You are in {}, on branch {branch}, where this chat's last run worked. The owner's \
+         checkout, {}, does not hold that work. A new plan is carried out in the owner's checkout \
+         unless its \"branch\" is \"{branch}\": give that one when the plan goes on from that work.",
+        folder.display(),
+        checkout.display()
     )
 }
 
@@ -514,6 +543,7 @@ mod tests {
             waiting: Some(&proposal),
             active_run: Some(&active),
             memory: None,
+            last_work: None,
             retry_error: Some("missing goal"),
         });
 
@@ -537,6 +567,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: Some(memory.to_string()),
+            last_work: None,
             retry_error: None,
         });
 
@@ -544,6 +575,28 @@ mod tests {
             prompt.contains(&format!("\n\n{memory}\n\nRead the repository")),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_turn_prompt_says_where_the_last_run_left_its_work() {
+        let work = LastWork {
+            folder: "/wt/r1".into(),
+            branch: "onerig/r1".into(),
+            checkout: "/repo".into(),
+        };
+
+        let prompt = turn_prompt(&TurnPrompt {
+            messages: &[],
+            waiting: None,
+            active_run: None,
+            memory: None,
+            last_work: Some(&work),
+            retry_error: None,
+        });
+
+        for part in ["/wt/r1", "\"onerig/r1\"", "/repo"] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
     }
 
     #[test]
@@ -558,6 +611,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         });
 
@@ -641,6 +695,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -673,6 +728,7 @@ mod tests {
                     tasks: vec![],
                 }),
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -714,6 +770,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         };
 
@@ -789,6 +846,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -920,6 +978,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         };
         let mut retried = UsageRunner {
@@ -1020,6 +1079,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},

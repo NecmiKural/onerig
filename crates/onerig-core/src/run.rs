@@ -1081,14 +1081,12 @@ impl<'a> Machine<'a> {
                 .map(|stored| stored.usage)
         });
         let log = &mut self.log;
-        let lock = &mut self.lock;
-        // A lock that cannot be updated only weakens the orphan check of the
-        // next start, so the job goes on.
+        let (lock, folder_lock) = (&mut self.lock, &mut self.folder_lock);
         let outcome = self.runner.run(
             lane,
             &job,
             &mut |pgid| {
-                let _ = lock.set_pgid(Some(pgid));
+                record_group(lock, folder_lock, Some(pgid));
             },
             &mut |event| {
                 let is_usage = matches!(&event, HarnessEvent::Usage(_));
@@ -1099,7 +1097,7 @@ impl<'a> Machine<'a> {
                 }
             },
         );
-        let _ = self.lock.set_pgid(None);
+        record_group(&mut self.lock, &mut self.folder_lock, None);
         self.record_quota(lane, &events.quotas);
         self.record_job_usage(lane, role, events.usage, previous)?;
         let text = events.texts.join("\n");
@@ -1271,6 +1269,17 @@ impl JobEvents {
             name: name.to_string(),
             detail: detail.to_string(),
         });
+    }
+}
+
+/// Names the running child's process group in the run's lock and in its
+/// checkout's or folder's, so that neither this run nor another one starts
+/// beside a child that outlived onerig. A lock that cannot be updated only
+/// weakens that check, so the job goes on.
+fn record_group(run: &mut Lock, place: &mut Option<Lock>, pgid: Option<i32>) {
+    let _ = run.set_pgid(pgid);
+    if let Some(place) = place {
+        let _ = place.set_pgid(pgid);
     }
 }
 

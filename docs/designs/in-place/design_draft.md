@@ -44,6 +44,12 @@ Both agents are told that no branch is the normal case and what the exceptions
 are (`prompt::BRANCH_RULE`, `lead::LEAD_ROLE`). A proposed plan that names a
 branch shows it before `/go`.
 
+A chat's run may have worked elsewhere: another worktree had its branch, or the
+checkout was busy. Until the checkout holds that work, the chat's planner reads
+the folder it is in and is told the branch (`turn::LastWork`). The next run
+still works in the checkout unless the plan names that branch, which is the
+planner's to decide.
+
 ## 2. One run per checkout
 
 A run holds a lock, `<git dir>/onerig.lock`, on the checkout it works in. That
@@ -58,6 +64,10 @@ and a branch of its own instead of waiting, and the log says why
 A named branch keeps its name in that worktree. A run whose named branch is
 checked out in a busy checkout, and a resumed run whose checkout is busy, have
 nowhere else to go: `RunError::Busy`.
+
+The lock also names the process group of the worker or check that is running.
+When onerig is killed and that group lives on, a run or a rewind in the same
+checkout is refused until it is stopped.
 
 ## 3. The owner's uncommitted work
 

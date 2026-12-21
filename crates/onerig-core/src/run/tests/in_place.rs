@@ -620,6 +620,80 @@ fn a_resume_does_not_move_to_a_branch_that_tracks_the_runs_own_files() {
     assert!(f.main.join(PROGRESS).exists());
 }
 
+/// Reports a process group for its first worker job and dies, as onerig does
+/// when it is killed while a worker runs.
+#[cfg(unix)]
+struct Killed(FakeRunner);
+
+#[cfg(unix)]
+impl crate::runner::Runner for Killed {
+    fn preflight(&mut self, lane: &str) -> Result<crate::runner::Probe, ProbeError> {
+        self.0.preflight(lane)
+    }
+
+    fn quota(&mut self, lane: &str) -> Option<crate::runner::QuotaReport> {
+        self.0.quota(lane)
+    }
+
+    fn run(
+        &mut self,
+        lane: &str,
+        job: &Job,
+        on_spawn: &mut dyn FnMut(i32),
+        on_event: &mut dyn FnMut(HarnessEvent),
+    ) -> Outcome {
+        if job.role == Role::Worker {
+            // SAFETY: getpgrp has no preconditions.
+            on_spawn(unsafe { libc::getpgrp() });
+            panic!("killed");
+        }
+        self.0.run(lane, job, on_spawn, on_event)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worker_that_outlives_onerig_keeps_other_runs_out_of_its_checkout() {
+    let f = one_task(vec![]);
+    let mut runner = Killed(FakeRunner::new(&f.script, f.stop.clone()).unwrap());
+    let env = Env {
+        git: &f.git,
+        runner: &mut runner,
+        clock: &|| NOW,
+        pid: 7,
+        stop: &f.stop,
+        sink: &mut |_| {},
+        data_home: &f.data,
+    };
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_with(&f.config, &f.main, new_run(None), env)
+    }));
+    assert!(killed.is_err());
+
+    let held = Lock::acquire_file(f.git.checkout_lock(&f.main).unwrap());
+
+    assert!(
+        matches!(held, Err(LockError::OrphanGroup { .. })),
+        "{:?}",
+        held.err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_checkouts_lock_names_a_running_check_and_forgets_it_afterwards() {
+    let mut f = one_task(vec![work("w1", "a.txt"), approve()]);
+    let wait = "until grep -q '\"pgid\":[0-9]' .git/onerig.lock; do sleep 0.01; done";
+    f.config.run.check = Some(wait.to_string());
+    f.config.run.job_timeout = Duration::from_secs(5);
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    let lock = std::fs::read_to_string(f.git.checkout_lock(&f.main).unwrap()).unwrap();
+    assert!(lock.contains("\"pgid\":null"), "{lock}");
+}
+
 /// A worker step that leaves the checkout on `branch`, which exists already.
 fn work_and_switch(branch: &str, mut step: Value) -> Value {
     let head = format!("ref: refs/heads/{branch}\n");

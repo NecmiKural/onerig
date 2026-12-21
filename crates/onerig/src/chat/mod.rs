@@ -37,7 +37,7 @@ use onerig_core::plan::owner_plan;
 use onerig_core::run::{self, Env, NewRun};
 use onerig_core::session::{SessionDir, TranscriptEntry, TranscriptRecord, messages, session_runs};
 use onerig_core::store::{Lock, LogEntry, LogRecord, RunDir, StateEvent};
-use onerig_core::turn::{ActiveRun, Proposal, TurnPrompt, TurnResult, run_turn};
+use onerig_core::turn::{ActiveRun, LastWork, Proposal, TurnPrompt, TurnResult, run_turn};
 use onerig_core::worktree::Git;
 use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
@@ -1180,14 +1180,34 @@ impl Tab {
         Ok(cleaned)
     }
 
-    /// Where the planner reads: the checkout the next run works in, or with
-    /// `[run] worktree = true` the tree the session's last run left.
-    fn planner_cwd(&self) -> PathBuf {
+    /// Where the planner reads: the checkout the next run works in, unless
+    /// the session's last run left its work elsewhere. With `[run] worktree =
+    /// true` that is always so, and the next run starts from that work.
+    fn planner_cwd(&self, last_work: Option<&LastWork>) -> PathBuf {
         if self.config.run.worktree {
-            session_runs(&self.main_repo, &self.transcript).planner_cwd
-        } else {
-            self.checkout.clone()
+            return session_runs(&self.main_repo, &self.transcript).planner_cwd;
         }
+        last_work.map_or_else(|| self.checkout.clone(), |work| work.folder.clone())
+    }
+
+    /// The last run's work when the checkout does not hold it: another
+    /// worktree had the branch, or the checkout was busy. `None` as soon as it
+    /// is merged, or its branch is checked out nowhere else.
+    fn last_work(&self) -> Option<LastWork> {
+        if self.config.run.worktree {
+            return None;
+        }
+        let branch = session_runs(&self.main_repo, &self.transcript)
+            .latest_done_branch
+            .filter(|branch| !branch.is_empty())?;
+        let git = Git::new();
+        let folder = git.checkout_of(&self.main_repo, &branch).ok()??;
+        let merged = |folder| git.is_ancestor(folder, &branch, "HEAD").unwrap_or(true);
+        (folder != self.checkout && !merged(&self.checkout)).then(|| LastWork {
+            folder,
+            branch: branch.clone(),
+            checkout: self.checkout.clone(),
+        })
     }
 
     fn start_planner_turn(&mut self, text: String, btw: bool, active: Option<ActiveRun>) {
@@ -1201,7 +1221,8 @@ impl Tab {
                 remote: false,
             });
         }
-        let planner_cwd = self.planner_cwd();
+        let last_work = self.last_work();
+        let planner_cwd = self.planner_cwd(last_work.as_ref());
         let msgs = messages(&self.transcript);
         let waiting = if btw {
             None
@@ -1237,6 +1258,7 @@ impl Tab {
                     active_run: active.as_ref(),
                     retry_error: None,
                     memory,
+                    last_work: last_work.as_ref(),
                 };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_turn(
@@ -1274,6 +1296,7 @@ impl Tab {
                 active_run: None,
                 retry_error: None,
                 memory,
+                last_work: last_work.as_ref(),
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_turn(
@@ -2195,20 +2218,77 @@ mod tests {
         assert!(ran_a_run(&h.tab), "the run started on its own: {lines}");
     }
 
+    fn git(folder: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(folder)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+
+    /// A linked worktree of the fixture's repository, on a new branch `topic`.
+    fn link_topic(base: &TabBase) -> PathBuf {
+        let linked = base.data_home.join("linked");
+        let folder = linked.to_string_lossy().into_owned();
+        git(
+            &base.main_repo,
+            &["worktree", "add", "-q", "-b", "topic", &folder],
+        );
+        linked
+    }
+
+    #[test]
+    fn the_planner_reads_where_the_last_run_left_its_work_until_the_checkout_has_it() {
+        let mut on_topic = one_task_proposal();
+        on_topic["outcome"]["structured"]["branch"] = json!("topic");
+        let mut h = make_harness(
+            vec![
+                on_topic,
+                one_task_work(),
+                approve_step(),
+                answer("It writes a."),
+                answer("Merged."),
+            ],
+            false,
+            "s1",
+        );
+        let linked = link_topic(&h.base);
+        let mut ask = |text: &str| {
+            h.tab
+                .handle_action(CommandAction::SendPlanner(text.into()))
+                .unwrap();
+            wait_idle(&mut h.tab);
+        };
+
+        ask("add a.txt on topic");
+        assert!(linked.join("a.txt").exists());
+        ask("what does it do?");
+        git(&h.base.main_repo, &["merge", "-q", "topic"]);
+        ask("and now?");
+
+        let script = h.base.config.lanes["plan"].script.clone().unwrap();
+        let jobs: Vec<serde_json::Value> =
+            std::fs::read_to_string(onerig_core::fake::jobs_file(&script))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .filter(|job: &serde_json::Value| job["role"] == "planner")
+                .collect();
+        let read_in = |job: &serde_json::Value| PathBuf::from(job["cwd"].as_str().unwrap());
+        let told = |job: &serde_json::Value| job["prompt"].as_str().unwrap().contains("last run");
+        assert_eq!(read_in(&jobs[0]), h.base.main_repo);
+        assert!(!told(&jobs[0]));
+        assert_eq!(read_in(&jobs[1]), linked);
+        assert!(told(&jobs[1]));
+        assert_eq!(read_in(&jobs[2]), h.base.main_repo);
+        assert!(!told(&jobs[2]));
+    }
+
     #[test]
     fn a_chat_opened_in_a_linked_worktree_works_there() {
         let mut case = fixture(vec![one_task_proposal(), one_task_work(), approve_step()]);
-        let linked = case.base.data_home.join("linked");
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(&case.base.main_repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}");
-        };
-        let folder = linked.to_string_lossy();
-        git(&["worktree", "add", "-q", "-b", "topic", &folder]);
+        let linked = link_topic(&case.base);
         case.base.checkout = linked.clone();
         let session = SessionDir::create(&case.base.main_repo, "s1").unwrap();
         let mut tab = Tab::new(&case.base, session, false).unwrap();
