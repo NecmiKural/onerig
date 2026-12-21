@@ -5,6 +5,10 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `/diff` shows new files inside the patch and no diff stages anything any
+  more: `Git::task_diff` stages into a copy of the index. `Git::diff_against`
+  and `Git::untracked`, which `/diff` used to avoid the staging, are gone.
+
 - Telegram (and the shared remote command path) `/model` now manages each
   role's ordered fail-over chain (`planner`, `reviewer`, `worker`, `lead`) to
   match the TUI picker: picking a role opens its numbered chain (`1. ...`,
