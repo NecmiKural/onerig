@@ -78,6 +78,11 @@ pub(super) fn choose(
             own
         }
     };
+    if let Err(refused) = env.git.refuse_tracked_handover_paths(&folder) {
+        let _ = env.git.remove_worktree(main, &folder);
+        drop_own_branch(env.git, main, run_id, &branch);
+        return Err(refused.into());
+    }
     // A later run that names this branch is sent to this worktree.
     let lock = lock_checkout(env.git, &folder)?;
     Ok(Place {
@@ -87,6 +92,25 @@ pub(super) fn choose(
         lock,
         moved,
     })
+}
+
+/// Deletes the branch made for this run a moment ago, before any commit.
+fn drop_own_branch(git: &Git, repo: &Path, run_id: &str, left: &str) {
+    if left == own_branch(run_id) {
+        let _ = git.delete_branch(repo, left);
+    }
+}
+
+/// Puts a checkout on `branch` for a run. When that branch tracks files a run
+/// writes and removes, the checkout goes back to where it was.
+fn enter(git: &Git, folder: &Path, branch: &str) -> Result<(), GitError> {
+    let before = git.current_branch(folder)?;
+    git.switch_to(folder, branch)?;
+    let fit = git.refuse_tracked_handover_paths(folder);
+    if let (Err(_), Some(before)) = (&fit, before) {
+        let _ = git.switch_to(folder, &before);
+    }
+    fit
 }
 
 /// Where a branch of the run's own starts. A run that was moved out of the
@@ -126,8 +150,9 @@ fn checkout(
         }
         other => other?,
     };
-    if let Some(branch) = branch {
-        git.switch_to(&folder, branch)?;
+    match branch {
+        Some(branch) => enter(git, &folder, branch)?,
+        None => git.refuse_tracked_handover_paths(&folder)?,
     }
     let Some(branch) = git.current_branch(&folder)? else {
         let reason = "this checkout is on no branch";
@@ -169,6 +194,7 @@ pub(super) fn reopen(git: &Git, state: &mut State) -> Result<Lock, RunError> {
         ))
         .into());
     };
+    git.refuse_tracked_handover_paths(&state.worktree)?;
     state.branch = now;
     Ok(lock)
 }
@@ -217,7 +243,7 @@ impl Machine<'_> {
                 self.move_to_checkout(holder, branch)?;
             }
             _ => {
-                self.git.switch_to(&self.state.worktree, &branch)?;
+                enter(&self.git, &self.state.worktree, &branch)?;
                 let left = std::mem::replace(&mut self.state.branch, branch);
                 self.drop_own_branch(&left);
             }
@@ -228,7 +254,9 @@ impl Machine<'_> {
     /// Moves the run to the checkout that has `branch` already, since git
     /// checks a branch out in one place only.
     fn move_to_checkout(&mut self, holder: PathBuf, branch: String) -> Result<(), RunError> {
-        self.folder_lock = Some(lock_checkout(&self.git, &holder)?);
+        let lock = lock_checkout(&self.git, &holder)?;
+        self.git.refuse_tracked_handover_paths(&holder)?;
+        self.folder_lock = Some(lock);
         handover::clear(&holder)?;
         let left_folder = std::mem::replace(&mut self.state.worktree, holder);
         let left_branch = std::mem::replace(&mut self.state.branch, branch);
@@ -240,10 +268,16 @@ impl Machine<'_> {
         Ok(())
     }
 
-    /// Deletes the branch made for this run a moment ago, before any commit.
     fn drop_own_branch(&self, left: &str) {
-        if left == own_branch(&self.state.run_id) {
-            let _ = self.git.delete_branch(&self.state.repo, left);
+        drop_own_branch(&self.git, &self.state.repo, &self.state.run_id, left);
+    }
+
+    /// Records the branch a worker made as soon as its job is over, so a
+    /// resume returns to that one. A move the run cannot follow is reported
+    /// when the task is committed.
+    pub(super) fn note_worker_branch(&mut self) {
+        if let (true, Some(head)) = (self.state.in_place, self.state.task_head.clone()) {
+            let _ = self.follow_branch(&head);
         }
     }
 

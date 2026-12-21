@@ -23,7 +23,10 @@ commit as the work it describes, so any agent can pick up from here.
   - Every git run holds its checkout's lock from start or resume to its end, a
     worktree of its own included (a later run that names its branch is sent
     there), and `/rewind` takes it too.
-  - Resume takes the checkout back and returns to the run's branch;
+  - A branch or checkout that tracks the hand-over files is refused before the
+    run writes there, not only the main checkout as before.
+  - Resume takes the checkout back and returns to the run's branch, which is
+    the one the worker made when it made one;
     `/rewind` refuses to drop a commit the run did not log; the guard blocks
     `rm -r` of the checkout's `.git` and `.onerig`; a chat started in a linked
     worktree works there (`TabBase.checkout`).

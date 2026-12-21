@@ -476,6 +476,7 @@ impl Machine<'_> {
         let after = self.memory_hash();
         let blocked = self.note_guard_blocks();
         self.note_left_folder();
+        self.note_worker_branch();
         self.note_memory_change(before, after);
         let stopped = result.as_ref().is_ok_and(|outcome| outcome.is_none());
         let result = result?;

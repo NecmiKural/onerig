@@ -523,6 +523,148 @@ fn a_finished_run_is_rewound_until_the_owner_commits_on_top() {
     assert_eq!(f.log("main"), ["first", "Task 1"]);
 }
 
+const PROGRESS: &str = ".onerig/progress.md";
+
+impl Fixture {
+    /// Commits a file at `PROGRESS`, where a run writes and removes its own, on
+    /// the branch checked out in `folder`.
+    fn track_progress(&self, folder: &Path) {
+        std::fs::create_dir_all(folder.join(".onerig")).unwrap();
+        std::fs::write(folder.join(PROGRESS), "tracked\n").unwrap();
+        self.git.must(folder, &["add", "-f", PROGRESS]);
+        self.git.must(folder, &["commit", "-q", "-m", "track"]);
+    }
+
+    fn topic_tracking_progress(&self) {
+        self.git.must(&self.main, &["switch", "-q", "-c", "topic"]);
+        self.track_progress(&self.main);
+        self.git.must(&self.main, &["switch", "-q", "main"]);
+    }
+}
+
+#[test]
+fn a_named_branch_that_tracks_the_runs_own_files_is_refused_and_left_again() {
+    for own_worktree in [false, true] {
+        let mut f = one_task(vec![]);
+        f.config.run.worktree = own_worktree;
+        f.topic_tracking_progress();
+
+        let (result, _) = f.go(Call::StartWith(new_run(Some("topic"))), &f.main);
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("branch topic tracks"), "{error}");
+        assert_eq!(f.head_branch().as_deref(), Some("main"));
+        assert_eq!(f.git.checkout_of(&f.main, "topic").unwrap(), None);
+    }
+}
+
+#[test]
+fn a_linked_checkout_that_tracks_the_runs_own_files_keeps_the_owners_edits() {
+    for named in [Some("topic"), None] {
+        let f = one_task(vec![]);
+        let linked = f.link("topic");
+        f.track_progress(&linked);
+        std::fs::write(linked.join(PROGRESS), "half an edit\n").unwrap();
+        let cwd = if named.is_some() { &f.main } else { &linked };
+
+        let (result, _) = f.go(Call::StartWith(new_run(named)), cwd);
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(PROGRESS), "{error}");
+        let kept = std::fs::read_to_string(linked.join(PROGRESS)).unwrap();
+        assert_eq!(kept, "half an edit\n");
+    }
+}
+
+#[test]
+fn a_planned_branch_that_tracks_the_runs_own_files_pauses_the_run() {
+    let f = shared(vec![plan_naming("topic")]);
+    f.topic_tracking_progress();
+
+    let finished = f.start();
+
+    let message = &paused(&finished).message;
+    assert!(message.contains("branch topic tracks"), "{message}");
+    assert_eq!(finished.state.branch, "main");
+    assert_eq!(f.head_branch().as_deref(), Some("main"));
+}
+
+#[test]
+fn a_planned_branch_in_a_checkout_that_tracks_the_runs_own_files_is_left_alone() {
+    let f = shared(vec![plan_naming("topic")]);
+    let linked = f.link("topic");
+    f.track_progress(&linked);
+    std::fs::write(linked.join(PROGRESS), "half an edit\n").unwrap();
+
+    let finished = f.start();
+
+    let message = &paused(&finished).message;
+    assert!(message.contains("branch topic tracks"), "{message}");
+    assert_eq!(finished.state.worktree, f.main);
+    let kept = std::fs::read_to_string(linked.join(PROGRESS)).unwrap();
+    assert_eq!(kept, "half an edit\n");
+}
+
+#[test]
+fn a_resume_does_not_move_to_a_branch_that_tracks_the_runs_own_files() {
+    let f = one_task(vec![fail("w1", "timeout")]);
+    assert_eq!(f.start_on("topic").exit, Exit::Paused);
+    f.git.must(&f.main, &["switch", "-q", "main"]);
+    f.git.must(&f.main, &["branch", "-D", "topic"]);
+    f.track_progress(&f.main);
+
+    let (result, _) = f.go(Call::Resume(None), &f.main);
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("branch main tracks"), "{error}");
+    assert!(f.main.join(PROGRESS).exists());
+}
+
+/// A worker step that leaves the checkout on `branch`, which exists already.
+fn work_and_switch(branch: &str, mut step: Value) -> Value {
+    let head = format!("ref: refs/heads/{branch}\n");
+    let writes = step["writes"].as_array_mut().unwrap();
+    writes.push(json!([".git/HEAD", head]));
+    step
+}
+
+#[test]
+fn the_branch_a_worker_made_survives_a_pause_before_the_review() {
+    let f = one_task(vec![
+        work_and_switch("made", work("w1", "a.txt")),
+        fail("review", "auth"),
+        approve(),
+    ]);
+    f.git.must(&f.main, &["branch", "made"]);
+    let first = f.start();
+    assert_eq!(paused(&first).resume_phase, Phase::Reviewing);
+    assert_eq!(first.state.branch, "made");
+
+    let finished = f.resume();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.branch, "made");
+    assert_eq!(f.log("made"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
+#[test]
+fn the_branch_a_failed_worker_made_is_the_next_attempts_too() {
+    let failed = writes_then_fail("w1", "a.txt", vec![], "auth");
+    let f = one_task(vec![
+        work_and_switch("made", failed),
+        work("w1", "b.txt"),
+        approve(),
+    ]);
+    f.git.must(&f.main, &["branch", "made"]);
+    assert_eq!(f.start().exit, Exit::Paused);
+
+    f.resume();
+
+    assert_eq!(f.log("made"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+}
+
 /// Runs one task whose worker leaves the checkout as `script` does.
 #[cfg(unix)]
 fn run_with_worker_moving(script: &str) -> (Fixture, Finished) {

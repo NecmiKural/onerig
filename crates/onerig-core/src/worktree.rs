@@ -479,9 +479,11 @@ impl Git {
         self.refuse_tracked_handover_paths(main)
     }
 
-    fn refuse_tracked_handover_paths(&self, main: &Path) -> Result<(), GitError> {
+    /// A run writes and removes these files in the checkout it works in, so
+    /// one that git tracks there would be lost.
+    pub(crate) fn refuse_tracked_handover_paths(&self, checkout: &Path) -> Result<(), GitError> {
         let listed = self.run(
-            main,
+            checkout,
             &[
                 "ls-files",
                 "--",
@@ -491,9 +493,15 @@ impl Git {
             ],
         )?;
         match listed.lines().find(|line| !line.is_empty()) {
-            Some(path) => Err(GitError::Preflight(format!(
-                "the repository tracks {path}, which onerig writes and removes for its hand-over; stop tracking it and try again"
-            ))),
+            Some(path) => {
+                let place = match self.current_branch(checkout)? {
+                    Some(branch) => format!("branch {branch}"),
+                    None => format!("the checkout {}", checkout.display()),
+                };
+                Err(GitError::Preflight(format!(
+                    "{place} tracks {path}, which onerig writes and removes for its hand-over; stop tracking it and try again"
+                )))
+            }
             None => Ok(()),
         }
     }

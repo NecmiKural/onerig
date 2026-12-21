@@ -35,6 +35,11 @@ Who names a branch, first one wins:
 A run that keeps out of the owner's checkout ignores a planner that names the
 branch checked out there: it is the one branch the run cannot have.
 
+A run writes and removes `.onerig/progress.md`, `.onerig/handover.md` and
+`.onerig/handover/` where it works. A checkout or branch that tracks one of
+them is refused before anything is written there, and a checkout that was
+switched for it goes back to the branch it had.
+
 Both agents are told that no branch is the normal case and what the exceptions
 are (`prompt::BRANCH_RULE`, `lead::LEAD_ROLE`). A proposed plan that names a
 branch shows it before `/go`.
@@ -77,8 +82,10 @@ touch.
 ## 4. When the branch changes under a run
 
 - **During a task.** A checkout that is on another branch which continues from
-  the task's start is followed: the task told its worker to make a branch. Any
-  other move pauses the run with `git_error`, and nothing is committed.
+  the task's start is followed: the task told its worker to make a branch. It
+  is recorded when the worker's job ends, so a pause before the review does
+  not lose it. Any other move pauses the run with `git_error`, and nothing is
+  committed.
 - **At resume.** The checkout is switched back to the run's branch. When that
   branch is gone, the run goes on where the checkout is.
 
