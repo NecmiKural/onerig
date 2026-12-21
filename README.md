@@ -174,6 +174,26 @@ reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
 
+### Preparing the worktree
+
+A run that gets a worktree of its own (`[run] worktree = true`, or a second run
+while the checkout is busy) starts with only the files git tracks: no
+`node_modules`, no `.env`. `[worktree]` runs your own commands around it:
+
+```toml
+[worktree]
+on_create = "pnpm install"             # once, before the first worker
+on_finish = "rm -rf node_modules"      # when the run is done or has failed
+```
+
+A failing `on_create` pauses the run before any worker is paid for, and
+`onerig resume` tries it again. `on_finish` never changes a run's result. Both
+run in the worktree and stop at `[run] job_timeout`; `$ONERIG_REPO` is your
+main checkout, for example `cp "$ONERIG_REPO/.env" .`. Files `on_create` makes
+that git does not ignore are committed with the first task, so keep `.env` in
+`.gitignore`. Neither ever runs in your own checkout or in a plain folder. Like
+`check`, set them in the project's own `.onerig/config.toml`.
+
 ### Profiles and undo
 
 Named sets of the three role chains can sit beside `[roles]`:

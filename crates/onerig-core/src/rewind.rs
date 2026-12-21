@@ -193,6 +193,8 @@ pub fn apply(
     next.issues.clear();
     next.session = None;
     next.last_worker_session = None;
+    // The files `on_create` worked from may be older ones now.
+    next.worktree_ready = false;
     next.last_end = None;
     next.last_steps.clear();
     next.last_output_tail.clear();
@@ -334,6 +336,7 @@ mod tests {
             last_steps: vec![],
             session: None,
             last_worker_session: None,
+            worktree_ready: true,
             job_seq: 3,
             lanes: Default::default(),
             usage: Default::default(),
@@ -492,6 +495,7 @@ mod tests {
         // The state forgets what the run was doing at task 3.
         assert_eq!(next.task_index, Some(2));
         assert_eq!(next.attempts_used, 0);
+        assert!(!next.worktree_ready);
         assert_eq!(next.attempt, None);
         assert!(next.issues.is_empty());
         assert!(next.skipped.is_empty());

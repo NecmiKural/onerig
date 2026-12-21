@@ -20,6 +20,7 @@ pub struct Config {
     pub policy: PolicySettings,
     pub ui: UiSettings,
     pub memory: MemorySettings,
+    pub worktree: WorktreeSettings,
     /// How `/raw` hands the work over to an agent (build step 15b).
     pub raw: RawSettings,
     pub roles: Roles,
@@ -100,6 +101,15 @@ pub struct MemorySettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSettings {
     pub mouse: bool,
+}
+
+/// The owner's commands around a worktree made for one run (step 34).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeSettings {
+    /// Prepares a new worktree before the first worker, `pnpm install` for one.
+    pub on_create: Option<String>,
+    /// Cleans up after a run that is done or has failed.
+    pub on_finish: Option<String>,
 }
 
 /// How `/raw` hands the work over: onerig's own hand-over, or copass's
@@ -507,14 +517,20 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
             mouse: raw.ui.mouse.unwrap_or(true),
         },
         memory: memory_settings(&raw.memory),
+        worktree: worktree_settings(&raw.worktree)?,
         raw: raw_settings(&raw.raw)?,
         roles: lanes_roles.roles,
         profiles: lanes_roles.profiles,
         lanes: lanes_roles.lanes,
     };
-    check_profiles(&config)?;
-    check_kibitzer(&config)?;
+    check_lane_names(&config)?;
     Ok(config)
+}
+
+/// The settings that name lanes, checked against the lanes there are.
+fn check_lane_names(config: &Config) -> Result<(), ConfigError> {
+    check_profiles(config)?;
+    check_kibitzer(config)
 }
 
 /// `[run] kibitzer` must name a lane the configuration has, and one that is
@@ -628,6 +644,8 @@ struct RawConfig {
     #[serde(default)]
     memory: RawMemory,
     #[serde(default)]
+    worktree: RawWorktree,
+    #[serde(default)]
     raw: RawRaw,
     roles: RawRoles,
     #[serde(default)]
@@ -672,6 +690,13 @@ struct RawPolicy {
 #[serde(deny_unknown_fields)]
 struct RawUi {
     mouse: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawWorktree {
+    on_create: Option<String>,
+    on_finish: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -750,7 +775,7 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         max_attempts: max_attempts as u32,
         idle_timeout: duration_setting("run.idle_timeout", raw.idle_timeout.as_deref(), 300)?,
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
-        check: check_setting(raw.check.as_deref())?,
+        check: command_setting("run.check", raw.check.as_deref())?,
         resume_sessions: raw.resume_sessions.unwrap_or(true),
         max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
         review_other_model: raw.review_other_model.unwrap_or(false),
@@ -928,12 +953,20 @@ fn max_cost_setting(value: Option<f64>) -> Result<Option<f64>, ConfigError> {
     }
 }
 
-fn check_setting(command: Option<&str>) -> Result<Option<String>, ConfigError> {
+fn worktree_settings(raw: &RawWorktree) -> Result<WorktreeSettings, ConfigError> {
+    Ok(WorktreeSettings {
+        on_create: command_setting("worktree.on_create", raw.on_create.as_deref())?,
+        on_finish: command_setting("worktree.on_finish", raw.on_finish.as_deref())?,
+    })
+}
+
+/// A shell command under `key`, if it is set.
+fn command_setting(key: &str, command: Option<&str>) -> Result<Option<String>, ConfigError> {
     let Some(command) = command else {
         return Ok(None);
     };
     if command.trim().is_empty() {
-        return Err(invalid("run.check", "use a command that is not empty"));
+        return Err(invalid(key, "use a command that is not empty"));
     }
     Ok(Some(command.to_string()))
 }
@@ -1912,6 +1945,10 @@ pub fn to_toml(config: &Config) -> String {
             routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
         },
         ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
+        worktree: (config.worktree != WorktreeSettings::default()).then_some(OutWorktree {
+            on_create: config.worktree.on_create.as_deref(),
+            on_finish: config.worktree.on_finish.as_deref(),
+        }),
         memory: (!config.memory.read
             || !config.memory.record_runs
             || config.memory.worker_read != config.memory.read)
@@ -2017,6 +2054,8 @@ struct OutConfig<'a> {
     ui: Option<OutUi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<OutMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<OutWorktree<'a>>,
     /// Written only when it is not the default (step 15b).
     #[serde(skip_serializing_if = "Option::is_none")]
     raw: Option<OutRaw>,
@@ -2080,6 +2119,14 @@ struct OutPolicy {
 #[derive(Serialize)]
 struct OutUi {
     mouse: bool,
+}
+
+#[derive(Serialize)]
+struct OutWorktree<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_create: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_finish: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -3119,6 +3166,43 @@ script = "s.json"
         );
         assert_eq!(config.lanes["gpt"].provider, Some(CodexProvider::Openai));
         assert_eq!(invalid_key(&bad), "lanes.deepseek.provider");
+    }
+
+    #[test]
+    fn worktree_commands_are_read_and_written_only_when_set() {
+        let none = parse(&with(""), false).unwrap();
+        assert_eq!(none.worktree, WorktreeSettings::default());
+        assert!(!to_toml(&none).contains("[worktree]"));
+
+        for (lines, on_create, on_finish) in [
+            (
+                "on_create = \"pnpm install\"\non_finish = \"cargo clean\"\n",
+                Some("pnpm install"),
+                Some("cargo clean"),
+            ),
+            ("on_finish = \"cargo clean\"\n", None, Some("cargo clean")),
+        ] {
+            let config = parse(&with(&format!("\n[worktree]\n{lines}")), false).unwrap();
+
+            assert_eq!(config.worktree.on_create.as_deref(), on_create);
+            assert_eq!(config.worktree.on_finish.as_deref(), on_finish);
+            let written = to_toml(&config);
+            assert!(
+                written.contains(&format!("[worktree]\n{lines}")),
+                "{written}"
+            );
+            assert_eq!(parse(&written, false).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn an_empty_or_unknown_worktree_command_is_a_configuration_error() {
+        for key in ["on_create", "on_finish"] {
+            let text = with(&format!("\n[worktree]\n{key} = \" \""));
+
+            assert_eq!(invalid_key(&text), format!("worktree.{key}"));
+        }
+        assert!(parse(&with("\n[worktree]\nafter = \"x\""), false).is_err());
     }
 
     #[test]

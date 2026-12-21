@@ -14,6 +14,7 @@ use super::*;
 use crate::config::{self, Config, HarnessKind, Profile};
 use crate::fake::FakeRunner;
 use crate::halt::Halt;
+use crate::store::WorktreeHook;
 
 const NOW: u64 = 1_795_464_900_000;
 
@@ -1969,6 +1970,305 @@ fn checks(records: &[LogRecord]) -> Vec<(&str, bool, Option<i32>)> {
             _ => None,
         })
         .collect()
+}
+
+/// The worktree hook records in the order they were written.
+fn hooks(records: &[LogRecord]) -> Vec<(WorktreeHook, &str, bool, Option<i32>)> {
+    records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            LogEntry::State(StateEvent::Worktree {
+                hook,
+                command,
+                passed,
+                exit_code,
+                ..
+            }) => Some((*hook, command.as_str(), *passed, *exit_code)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `fixture` with `[worktree]` commands.
+fn fixture_with_hooks(
+    on_create: Option<&str>,
+    on_finish: Option<&str>,
+    steps: Vec<Value>,
+) -> Fixture {
+    let mut f = fixture(r#"["w1"]"#, 2, steps);
+    f.config.worktree.on_create = on_create.map(str::to_string);
+    f.config.worktree.on_finish = on_finish.map(str::to_string);
+    f
+}
+
+#[test]
+fn on_create_runs_once_in_the_new_worktree_before_the_first_worker_job() {
+    let command = "echo ready>> setup.txt";
+    let f = fixture_with_hooks(
+        Some(command),
+        None,
+        vec![
+            plan(2),
+            work("w1", "a.txt"),
+            approve(),
+            work("w1", "b.txt"),
+            approve(),
+        ],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(
+        hooks(&records),
+        [(WorktreeHook::OnCreate, command, true, Some(0))]
+    );
+    let made = std::fs::read_to_string(finished.state.worktree.join("setup.txt")).unwrap();
+    assert_eq!(made.trim(), "ready");
+    assert!(!f.main.join("setup.txt").exists());
+    let position = |wanted: fn(&LogEntry) -> bool| {
+        records
+            .iter()
+            .position(|record| wanted(&record.entry))
+            .unwrap()
+    };
+    let hook = position(|entry| matches!(entry, LogEntry::State(StateEvent::Worktree { .. })));
+    assert!(position(|entry| matches!(entry, LogEntry::State(StateEvent::Plan { .. }))) < hook);
+    assert!(
+        hook < position(|entry| matches!(
+            entry,
+            LogEntry::Policy(PolicyEvent::LaneSelected { .. })
+        ))
+    );
+}
+
+#[test]
+fn a_failing_on_create_pauses_before_any_worker_and_a_resume_tries_it_again() {
+    let mut f = fixture_with_hooks(
+        Some("echo no registry&& exit 3"),
+        Some("exit 0"),
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let first = result.unwrap();
+    let pause = paused(&first);
+    assert_eq!(pause.reason, PauseReason::JobFailed);
+    assert_eq!(pause.resume_phase, Phase::Executing);
+    assert!(
+        pause.message.starts_with("[worktree] on_create failed: "),
+        "{}",
+        pause.message
+    );
+    assert!(pause.message.contains("exited 3: "), "{}", pause.message);
+    assert!(pause.message.contains("no registry"), "{}", pause.message);
+    assert!(f.worker_jobs().is_empty());
+    // A paused run goes on later, so its worktree is not cleaned up.
+    assert_eq!(
+        hooks(&records),
+        [(
+            WorktreeHook::OnCreate,
+            "echo no registry&& exit 3",
+            false,
+            Some(3)
+        )]
+    );
+
+    f.config.worktree.on_create = Some("exit 0".to_string());
+    let (result, records) = f.go(Call::Resume(None), &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    assert_eq!(
+        hooks(&records),
+        [
+            (WorktreeHook::OnCreate, "exit 0", true, Some(0)),
+            (WorktreeHook::OnFinish, "exit 0", true, Some(0)),
+        ]
+    );
+}
+
+#[test]
+fn an_on_create_past_the_job_timeout_pauses_the_run() {
+    let command = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 > NUL"
+    } else {
+        "sleep 5"
+    };
+    let mut f = fixture_with_hooks(Some(command), None, vec![plan(1)]);
+    f.config.run.job_timeout = Duration::from_secs(1);
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    let message = &paused(&finished).message;
+    assert!(message.contains("timed out after 1s"), "{message}");
+    assert_eq!(
+        hooks(&records),
+        [(WorktreeHook::OnCreate, command, false, None)]
+    );
+}
+
+#[test]
+fn a_stop_during_on_create_interrupts_the_run_and_leaves_the_setup_to_do() {
+    let command = if cfg!(windows) {
+        "echo x> started.txt & ping -n 9 127.0.0.1 > NUL"
+    } else {
+        "echo x> started.txt; sleep 8"
+    };
+    let f = fixture_with_hooks(Some(command), None, vec![plan(1)]);
+    let stopper = f.stop_once_written("started.txt");
+
+    let (result, records) = f.go(Call::Start, &f.main);
+    stopper.join().unwrap();
+
+    let finished = result.unwrap();
+    assert_eq!(paused(&finished).reason, PauseReason::Interrupted);
+    assert_eq!(hooks(&records), []);
+    assert!(!finished.state.worktree_ready);
+    assert!(!records.iter().any(|record| matches!(
+        &record.entry,
+        LogEntry::Policy(PolicyEvent::LaneSelected { .. })
+    )));
+}
+
+#[test]
+fn a_restored_worktree_is_set_up_again_even_when_the_run_goes_on_with_a_review() {
+    let command = "echo ready>> setup.txt";
+    let f = fixture_with_hooks(
+        Some(command),
+        None,
+        vec![
+            plan(1),
+            work("w1", "a.txt"),
+            fail("review", "unknown"),
+            fail("review", "unknown"),
+            work("w1", "a.txt"),
+            approve(),
+        ],
+    );
+    let first = f.start();
+    assert_eq!(paused(&first).resume_phase, Phase::Reviewing);
+    std::fs::remove_dir_all(&first.state.worktree).unwrap();
+
+    let (result, records) = f.go(Call::Resume(None), &f.main);
+
+    result.unwrap();
+    assert_eq!(
+        hooks(&records),
+        [(WorktreeHook::OnCreate, command, true, Some(0))]
+    );
+    assert!(first.state.worktree.join("setup.txt").exists());
+}
+
+#[test]
+fn on_finish_runs_after_a_done_and_after_a_failed_run_and_never_changes_the_result() {
+    let command = "echo x> cleaned.txt&& exit 4";
+    for (steps, exit) in [
+        (vec![plan(1), work("w1", "a.txt"), approve()], Exit::Done),
+        (
+            vec![fail("plan", "unknown"), fail("plan", "unknown")],
+            Exit::Failed,
+        ),
+    ] {
+        let f = fixture_with_hooks(Some("exit 0"), Some(command), steps);
+
+        let (result, records) = f.go(Call::Start, &f.main);
+
+        let finished = result.unwrap();
+        assert_eq!(finished.exit, exit);
+        assert_eq!(
+            hooks(&records).last(),
+            Some(&(WorktreeHook::OnFinish, command, false, Some(4)))
+        );
+        assert!(finished.state.worktree.join("cleaned.txt").exists());
+        // Whatever the clean-up took away has to come back if the run goes on.
+        assert!(!finished.state.worktree_ready);
+        let dir = RunDir::open(&f.main, &finished.run_id).unwrap();
+        assert!(!dir.read_state().unwrap().worktree_ready);
+    }
+}
+
+#[test]
+fn a_plain_folder_run_never_runs_the_worktree_commands() {
+    let f = fixture_with_hooks(
+        Some("echo x> hook.txt"),
+        Some("echo x> hook.txt"),
+        vec![plan(1), work("w1", "doc.md"), approve()],
+    );
+    let folder = f._tmp.path().join("plain-docs");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let (result, records) = f.go_plain(Call::Start, &folder);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    assert_eq!(hooks(&records), []);
+    assert!(!folder.join("hook.txt").exists());
+}
+
+#[test]
+fn a_worktree_command_finds_the_main_checkout_in_onerig_repo() {
+    let command = if cfg!(windows) {
+        "copy \"%ONERIG_REPO%\\.env\" .env"
+    } else {
+        "cp \"$ONERIG_REPO/.env\" .env"
+    };
+    let f = fixture_with_hooks(
+        Some(command),
+        None,
+        vec![plan(1), work("w1", "a.txt"), approve()],
+    );
+    std::fs::write(f.main.join(".env"), "KEY=1\n").unwrap();
+
+    let finished = f.start();
+
+    let copied = std::fs::read_to_string(finished.state.worktree.join(".env")).unwrap();
+    assert_eq!(copied, "KEY=1\n");
+}
+
+/// A command no system can start: an argument cannot hold a NUL byte.
+const CANNOT_START: &str = "a\0b";
+
+#[test]
+fn an_on_create_that_cannot_start_pauses_the_run_and_leaves_no_record() {
+    let f = fixture_with_hooks(Some(CANNOT_START), None, vec![plan(1)]);
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    let pause = paused(&finished);
+    assert_eq!(pause.reason, PauseReason::JobFailed);
+    assert!(
+        pause
+            .message
+            .starts_with("[worktree] on_create failed: cannot start "),
+        "{}",
+        pause.message
+    );
+    assert_eq!(hooks(&records), []);
+    assert!(!finished.state.worktree_ready);
+}
+
+#[test]
+fn a_check_that_cannot_start_pauses_the_run_before_the_review() {
+    let mut f = fixture(r#"["w1"]"#, 2, vec![plan(1), work("w1", "a.txt")]);
+    f.config.run.check = Some(CANNOT_START.to_string());
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    let pause = paused(&finished);
+    assert_eq!(pause.reason, PauseReason::JobFailed);
+    assert_eq!(pause.resume_phase, Phase::Reviewing);
+    assert!(
+        pause
+            .message
+            .starts_with("cannot run the check: cannot start "),
+        "{}",
+        pause.message
+    );
+    assert_eq!(checks(&records), []);
 }
 
 #[test]

@@ -773,7 +773,10 @@ impl Chat {
                     panel.phase = Some("failed".to_string());
                 }
             }
-            StateEvent::Verdict { .. } | StateEvent::Commit { .. } | StateEvent::Check { .. } => {}
+            StateEvent::Verdict { .. }
+            | StateEvent::Commit { .. }
+            | StateEvent::Check { .. }
+            | StateEvent::Worktree { .. } => {}
             StateEvent::JobUsage {
                 usage, cost_micros, ..
             } => {

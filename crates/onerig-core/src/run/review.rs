@@ -42,6 +42,9 @@ impl Machine<'_> {
     /// `Some(true)` to go on to the reviewer, `Some(false)` when a failed
     /// check sent the task back, `None` when the run paused or stopped.
     fn check_before_review(&mut self) -> Result<Option<bool>, RunError> {
+        if !self.prepare_worktree()? {
+            return Ok(None);
+        }
         let Some(command) = self.config.run.check.clone() else {
             return Ok(Some(true));
         };
