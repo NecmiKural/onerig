@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- A save from `/model` (`config::save`) no longer loses keys of a Freehand or
+  Pi lane. `out_lane` left out a Freehand lane's `effort` and `base_url`, so
+  its next job ran with the default effort and against the default endpoint,
+  and a Pi lane's `accept_vendor_terms_risk`, without which the saved file did
+  not load again. Test: `a_save_keeps_every_key_a_lane_may_set` saves and
+  reloads one lane per harness with every key it accepts.
+
 - A run works in the owner's checkout and makes no branch of its own (owner,
   2026-12-21: 25 leftover branches; "it should work directly in the repository
   and branch I give it, and open a branch only when one is needed, which the

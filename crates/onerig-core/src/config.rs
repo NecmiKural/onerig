@@ -2112,54 +2112,47 @@ struct OutLane<'a> {
 }
 
 fn out_lane(lane: &Lane) -> OutLane<'_> {
-    let is = |kind| lane.harness == kind;
+    use HarnessKind::{Agy, Claude, Codex, Command, Fake, Freehand, OpenCode, Pi};
+    let is = |kinds: &[HarnessKind]| kinds.contains(&lane.harness);
     let custom_bin =
-        (lane.bin != lane.harness.name() && !is(HarnessKind::Command)).then_some(lane.bin.as_str());
+        (lane.bin != lane.harness.name() && !is(&[Command])).then_some(lane.bin.as_str());
     OutLane {
         harness: lane.harness.name(),
         bin: custom_bin,
-        provider: lane.provider.filter(|_| is(HarnessKind::Codex)),
-        model: (!is(HarnessKind::Fake) && !is(HarnessKind::Command))
+        provider: lane.provider.filter(|_| is(&[Codex])),
+        model: (!is(&[Fake, Command]))
             .then_some(lane.model.as_deref())
             .flatten(),
-        base_url: (is(HarnessKind::Pi)
-            || is(HarnessKind::Claude)
-            || is(HarnessKind::Codex)
-            || is(HarnessKind::OpenCode))
-        .then_some(lane.base_url.as_deref())
-        .flatten(),
+        base_url: is(&[Claude, Codex, OpenCode, Pi, Freehand])
+            .then_some(lane.base_url.as_deref())
+            .flatten(),
         account: lane.account.as_deref(),
         effort: out_effort(lane),
-        ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
-        mode: is(HarnessKind::Agy).then_some(lane.mode),
-        quota_group: is(HarnessKind::Agy)
-            .then_some(lane.quota_group.as_deref())
-            .flatten(),
-        accept_vendor_terms_risk: (is(HarnessKind::Agy) && lane.accept_vendor_terms_risk)
-            .then_some(true),
-        script: is(HarnessKind::Fake)
+        ultracode: (is(&[Claude]) && lane.ultracode).then_some(true),
+        mode: is(&[Agy]).then_some(lane.mode),
+        quota_group: is(&[Agy]).then_some(lane.quota_group.as_deref()).flatten(),
+        accept_vendor_terms_risk: (is(&[Agy, Pi]) && lane.accept_vendor_terms_risk).then_some(true),
+        script: is(&[Fake])
             .then(|| lane.script.as_ref().map(|p| p.display().to_string()))
             .flatten(),
-        command: is(HarnessKind::Command).then_some(lane.command.as_slice()),
-        probe: is(HarnessKind::Command)
-            .then_some(lane.probe.as_deref())
-            .flatten(),
-        quota_signs: (is(HarnessKind::Command) && !lane.quota_signs.is_empty())
+        command: is(&[Command]).then_some(lane.command.as_slice()),
+        probe: is(&[Command]).then_some(lane.probe.as_deref()).flatten(),
+        quota_signs: (is(&[Command]) && !lane.quota_signs.is_empty())
             .then_some(lane.quota_signs.as_slice()),
-        auth_signs: (is(HarnessKind::Command) && !lane.auth_signs.is_empty())
+        auth_signs: (is(&[Command]) && !lane.auth_signs.is_empty())
             .then_some(lane.auth_signs.as_slice()),
         idle_timeout: lane.idle_timeout.map(format_duration),
         price: lane.price.as_ref(),
     }
 }
 
-/// The effort `out_lane` writes: a claude lane's, an OpenAI codex lane's when
-/// set, or a copilot lane's when set; never another harness's.
+/// The effort `out_lane` writes: a claude lane's always, and when set an
+/// OpenAI codex, copilot or freehand lane's; never another harness's.
 fn out_effort(lane: &Lane) -> Option<Effort> {
     match lane.harness {
         HarnessKind::Claude => Some(lane.effort.unwrap_or(Effort::Medium)),
         HarnessKind::Codex if lane.provider == Some(CodexProvider::Openai) => lane.effort,
-        HarnessKind::Copilot => lane.effort,
+        HarnessKind::Copilot | HarnessKind::Freehand => lane.effort,
         _ => None,
     }
 }
@@ -3655,6 +3648,51 @@ script = "s.json"
         assert!(invalid_message(&text).contains(
             "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command"
         ));
+    }
+
+    #[test]
+    fn a_save_keeps_every_key_a_lane_may_set() {
+        let gateway = "base_url = \"http://127.0.0.1:1/v1\"\n";
+        for (harness, keys) in [
+            (
+                "claude",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\nultracode = false\naccount = \"a\"\n",
+            ),
+            (
+                "codex",
+                "bin = \"/b\"\nprovider = \"openai\"\nmodel = \"m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
+            (
+                "opencode",
+                "bin = \"/b\"\nmodel = \"p/m\"\naccount = \"a\"\n",
+            ),
+            ("opencode", &format!("model = \"m\"\n{gateway}")),
+            (
+                "pi",
+                &format!("bin = \"/b\"\nmodel = \"m\"\naccept_vendor_terms_risk = true\n{gateway}"),
+            ),
+            ("hermes", "bin = \"/b\"\nmodel = \"m\"\n"),
+            (
+                "copilot",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\n",
+            ),
+            (
+                "freehand",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
+            ("freehand", &format!("model = \"m\"\n{gateway}")),
+        ] {
+            let text = with(&format!(
+                "\n[lanes.x]\nharness = \"{harness}\"\n{keys}idle_timeout = \"20m\"\n"
+            ))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "x"]"#);
+            let config = parse(&text, false).unwrap_or_else(|e| panic!("{harness}: {e}"));
+
+            let saved =
+                parse(&to_toml(&config), false).unwrap_or_else(|e| panic!("{harness}: {e}"));
+
+            assert_eq!(saved.lanes["x"], config.lanes["x"], "{harness}: {keys}");
+        }
     }
 
     const FREEHAND: &str = "\n[lanes.fh]\nharness = \"freehand\"\nmodel = \"gpt-5-codex\"\n";
