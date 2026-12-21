@@ -82,15 +82,67 @@ fn shell_end(command: &str, how: &str, exit_code: Option<i32>, output: &Output) 
 }
 
 fn shell_spawn(command: &str, repo: &Path) -> Spawn {
-    let (program, flag) = if cfg!(windows) {
-        ("cmd", "/C")
+    let shell = if cfg!(windows) {
+        // With `/S`, cmd takes off the outer quotes and keeps the rest as it is.
+        Spawn {
+            program: "cmd".into(),
+            args: vec!["/S".into(), "/C".into()],
+            raw_tail: Some(format!("\"{command}\"")),
+            ..Spawn::default()
+        }
     } else {
-        ("sh", "-c")
+        Spawn {
+            program: "sh".into(),
+            args: vec!["-c".into(), command.to_string()],
+            ..Spawn::default()
+        }
     };
     Spawn {
-        program: program.into(),
-        args: vec![flag.into(), command.to_string()],
         env_set: vec![("ONERIG_REPO".to_string(), repo.display().to_string())],
-        ..Spawn::default()
+        ..shell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cmd.exe` does not read the `\"` that std writes for a quote.
+    #[test]
+    fn a_quoted_path_reaches_the_shell_as_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("my repo");
+        let folder = dir.path().join("worktree");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(repo.join(".env"), "KEY=1\n").unwrap();
+        let command = if cfg!(windows) {
+            "copy \"%ONERIG_REPO%\\.env\" .env && echo \"two  words\""
+        } else {
+            "cp \"$ONERIG_REPO/.env\" .env && echo \"two  words\""
+        };
+        let limit = std::time::Duration::from_secs(20);
+
+        let ended = process::run(
+            &shell_spawn(command, &repo),
+            &folder,
+            Limits {
+                idle: limit,
+                total: limit,
+            },
+            &Default::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        let Ended::Exited(output) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert!(folder.join(".env").exists());
+        assert!(
+            output.stdout.iter().any(|line| line.contains("two  words")),
+            "{output:?}"
+        );
     }
 }

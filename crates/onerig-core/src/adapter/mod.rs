@@ -143,6 +143,10 @@ pub(crate) fn structured_or_done(harness: &str, job: &Job, text: String) -> Outc
 pub struct Spawn {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// The end of the command line, passed on exactly as written after `args`:
+    /// `cmd.exe` does not read the `\"` that std writes for a quote. Only
+    /// Windows has such a line, so this is ignored elsewhere.
+    pub raw_tail: Option<String>,
     pub env_set: Vec<(String, String)>,
     /// Variable names to remove; a trailing `*` removes every variable with that prefix.
     pub env_remove: Vec<String>,

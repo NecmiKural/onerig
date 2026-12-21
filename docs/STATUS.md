@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `[run] check` and the `[worktree]` commands may hold double quotes on
+  Windows. std wrote `\"` for each one, which `cmd.exe` does not read, so
+  `copy "%ONERIG_REPO%\.env" .env` looked for a file with a backslash and a
+  quote in its name. `Spawn::raw_tail` passes the command on as written, with
+  `cmd /S /C`. Test: `a_quoted_path_reaches_the_shell_as_it_was_written`,
+  which failed under Wine before the change.
+
 - Worktree commands (step 34; `docs/designs/worktree/design_draft.md`):
   `[worktree] on_create` prepares a worktree made for a run once, after
   planning and before the first worker, and `on_finish` cleans up when the run
