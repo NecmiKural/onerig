@@ -5,6 +5,47 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Telegram (and the shared remote command path) `/model` now manages each
+  role's ordered fail-over chain (`planner`, `reviewer`, `worker`, `lead`) to
+  match the TUI picker: picking a role opens its numbered chain (`1. ...`,
+  `2. ...`, `+ add fallback`, `← roles`) in either `default` or `session`
+  scope, editing any slot updates only that slot, `+ add fallback` appends a
+  new provider/model via `add_chain_lane` (even after a screen-only lane, and
+  without inheriting slot 1's `ultracode` flag), and slots in a multi-lane
+  chain offer `↑ move up`, `↓ move down` and `remove` (screen-only lanes offer
+  reorder/remove without harness edits; removing the last active lane is
+  refused). Every successful save sends the confirmation and refreshes the
+  chain offer via `send_remote_offer` without appending a duplicate remote
+  command line. Grammar (`crates/onerig/src/remote/mod.rs`):
+  `RemoteModelTarget::{Slot, Add}`, `ChainAction::{Up, Down, Remove}`,
+  `RemoteModelCmd::{Chain, ChainEdit}` and `scope()` (reused by
+  `handle_unmapped_model` in `crates/onerig/src/chat/remote.rs`); typed forms
+  keep `/model [default|session] <role> <harness> ...` as shorthand for slot 1
+  and add `<role> <n|add> <harness> ...` and `<role> <n> up|down|remove`.
+  Refactored `remote_model.rs` helpers (`ModelCtx`, `scope_meta`,
+  `dispatch_model_harness`, `parse_direct_effort`, `direct_model_desc`,
+  `can_remove_slot`, `slot_action_buttons`, `slot_offer_prompt`,
+  `apply_chain_action`, `commit_remote_model_change`). Tests:
+  `model_parses_every_form_and_refuses_unknown_values`,
+  `remote_model_cmd_reports_its_scope`,
+  `slot_editable_skips_fakes_commands_pis_gateways_and_missing_slots`,
+  `chain_offer_content_lists_lanes_add_and_back_for_each_scope`,
+  `adding_a_claude_fallback_does_not_inherit_slot_one_ultracode`,
+  `can_remove_slot_requires_another_active_lane`,
+  `slot_action_buttons_and_prompts_match_position`,
+  `apply_chain_action_reorders_removes_and_refuses_edges`,
+  `a_bare_model_role_shows_its_fail_over_chain`,
+  `adding_a_fallback_by_tapping_saves_slot_two_and_three_and_refreshes_chain`,
+  `adding_a_fallback_in_a_topic_stays_in_session_scope`,
+  `editing_slot_two_leaves_slot_one_and_adding_works_after_a_fake_lane`,
+  `out_of_range_model_slot_is_refused_without_changing_config`,
+  `unmapped_topic_opens_tab_only_for_session_scoped_chain_commands`,
+  `reordering_and_removing_chain_lanes_by_tapping_saves_and_refreshes_chain`,
+  `reordering_and_removing_in_a_topic_stays_in_session_scope`,
+  `chain_edit_refuses_invalid_moves_out_of_range_and_busy_screen`,
+  `screen_only_lane_in_a_multi_lane_chain_can_be_reordered_and_removed`, and
+  `unmapped_topic_opens_tab_only_for_session_chain_edit`.
+
 - Added `.agents/environment.json` and `.agents/install.sh` for remote
   agent environments: ensures `clippy`, `rustfmt`, and `llvm-tools`
   rustup components and `cargo-llvm-cov` are installed, installs

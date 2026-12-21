@@ -629,11 +629,20 @@ While the chat screen runs, you can follow and steer it from Telegram:
    names each tab's project), `/mode` shows or switches lead
    and pipeline mode (`/config undo` on the screen reverts default saves),
    and `/update` asks first, then installs and
-   restarts. Choices come as buttons in the bot's chat; `/model <role> codex
-   openai <model> <effort|default>` sets an OpenAI codex lane's effort, and
-   `/model <role> claude <model>` offers its five efforts plus an `ultracode`
-   on/off button (`<model> <effort> [ultracode|no-ultracode]` saves it; a bare
-   effort word keeps the lane's current toggle).
+   restarts. Choices come as buttons in the bot's chat: picking a role under
+   `/model` opens its ordered fail-over chain, where each slot can be edited,
+   moved up or down, or removed (as long as another active lane stays in the
+   chain; screen-only lanes in a multi-lane chain still offer reorder and
+   remove buttons), and `+ add fallback` appends a secondary provider and
+   model. After saving, the updated chain is shown again. Typed forms accept
+   `/model [default|session] <role> [<n>|add] <harness> ...` (omitting `<n>`
+   edits slot 1) and `/model [default|session] <role> <n> up|down|remove`.
+   `/model <role> [<n>|add] codex openai <model> <effort|default>` sets an
+   OpenAI codex lane's effort, and `/model <role> [<n>|add] claude <model>`
+   offers its five efforts plus an `ultracode` on/off button
+   (`<model> <effort> [ultracode|no-ultracode]` saves it; a bare effort word
+   keeps the targeted lane's current toggle, and adding a fallback starts with
+   `ultracode` off).
    `@<lane> <task>` works only for lanes you list in `remote.toml` under
    `[telegram] lanes`.
 
