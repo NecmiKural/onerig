@@ -616,6 +616,13 @@ mod tests {
                 cost_micros: Some(12_500),
             })]
         );
+        assert_eq!(
+            cline("").parse(r#"{"type":"run_result","usage":{"inputTokens":7}}"#),
+            [HarnessEvent::Usage(Usage {
+                input: 7,
+                ..Usage::default()
+            })]
+        );
         assert!(cline("").parse(r#"{"type":"run_result"}"#).is_empty());
         assert!(cline("").reports_cost());
     }
