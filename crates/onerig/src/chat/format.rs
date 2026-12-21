@@ -195,12 +195,7 @@ impl LogFormatter {
                 verdict, summary, ..
             } => vec![format_verdict(*verdict, summary)],
             StateEvent::Commit { hash, title } => vec![format!("onerig  commit {hash} {title}")],
-            StateEvent::Check {
-                command,
-                passed,
-                exit_code,
-                ..
-            } => vec![format_check(command, *passed, *exit_code)],
+            StateEvent::Check { .. } | StateEvent::Worktree { .. } => format_own_command(event),
             StateEvent::Paused { .. } | StateEvent::Failed { .. } | StateEvent::Done { .. } => {
                 format_end(event)
             }
@@ -302,15 +297,32 @@ fn format_verdict(verdict: VerdictKind, summary: &str) -> String {
     format!("reviewer → owner  {word}: {summary}")
 }
 
-fn format_check(command: &str, passed: bool, exit_code: Option<i32>) -> String {
-    let status = if passed {
-        "passed".to_string()
-    } else if let Some(code) = exit_code {
-        format!("failed (exit {code})")
-    } else {
-        "failed (timed out)".to_string()
-    };
-    format!("onerig  check {status}: {command}")
+/// The line for one of the owner's own commands: a check or a `[worktree]` one.
+fn format_own_command(event: &StateEvent) -> Vec<String> {
+    match event {
+        StateEvent::Check {
+            command,
+            passed,
+            exit_code,
+            ..
+        } => vec![format_command("check", command, *passed, *exit_code)],
+        StateEvent::Worktree {
+            hook,
+            command,
+            passed,
+            exit_code,
+            ..
+        } => {
+            let name = format!("worktree {}", crate::plain::word(hook));
+            vec![format_command(&name, command, *passed, *exit_code)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn format_command(name: &str, command: &str, passed: bool, exit_code: Option<i32>) -> String {
+    let status = crate::plain::ending(passed, exit_code);
+    format!("onerig  {name} {status}: {command}")
 }
 
 fn first_and_rest(prefix: &str, message: &str) -> Vec<String> {
@@ -641,15 +653,15 @@ mod tests {
     #[test]
     fn a_check_line_says_passed_failed_or_timed_out() {
         assert_eq!(
-            format_check("cargo test", true, Some(0)),
+            format_command("check", "cargo test", true, Some(0)),
             "onerig  check passed: cargo test"
         );
         assert_eq!(
-            format_check("cargo test", false, Some(3)),
+            format_command("check", "cargo test", false, Some(3)),
             "onerig  check failed (exit 3): cargo test"
         );
         assert_eq!(
-            format_check("cargo test", false, None),
+            format_command("check", "cargo test", false, None),
             "onerig  check failed (timed out): cargo test"
         );
     }
@@ -671,5 +683,27 @@ mod tests {
         };
 
         assert_eq!(fmt.format(&record), ["onerig  check failed (exit 2): make"]);
+    }
+
+    #[test]
+    fn a_worktree_command_is_formatted_with_its_own_name() {
+        let record = LogRecord {
+            ts: 0,
+            task: Some(1),
+            attempt: None,
+            lane: None,
+            entry: LogEntry::State(StateEvent::Worktree {
+                hook: onerig_core::store::WorktreeHook::OnCreate,
+                command: "pnpm install".into(),
+                passed: true,
+                exit_code: Some(0),
+                tail: String::new(),
+            }),
+        };
+
+        assert_eq!(
+            LogFormatter::default().format(&record),
+            ["onerig  worktree on_create passed: pnpm install"]
+        );
     }
 }

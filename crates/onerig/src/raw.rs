@@ -8,9 +8,9 @@ use std::process::Command;
 
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
+use onerig_core::adapter::cline::Cline;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::copilot::Copilot;
-use onerig_core::adapter::hermes::Hermes;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
@@ -439,6 +439,7 @@ fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Agy => Some("antigravity"),
         HarnessKind::Copilot => Some("copilot-cli"),
+        HarnessKind::Cline => Some("cline"),
         HarnessKind::Freehand | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => {
             None
         }
@@ -566,10 +567,13 @@ fn interactive_spawn(
         HarnessKind::OpenCode => OpenCode::new(lane, data_home).interactive(model, session, prompt),
         HarnessKind::Pi => Pi::new(name, lane, data_home).interactive(model, session, prompt),
         HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
-        HarnessKind::Hermes => Hermes::new(lane).interactive(model, session, prompt),
         HarnessKind::Copilot => Copilot::new(lane).interactive(model, session, prompt),
-        // Freehand's own screen takes no first message on its command line.
-        HarnessKind::Freehand | HarnessKind::Command | HarnessKind::Fake => None,
+        HarnessKind::Cline => Cline::new(lane, data_home).interactive(model, session, prompt),
+        // Freehand's own screen takes no first message on its command line, and
+        // a Hermes lane has no screen onerig opens.
+        HarnessKind::Freehand | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => {
+            None
+        }
     }
 }
 
@@ -868,6 +872,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         run_profile: None,
         kibitz: None,
         base_commit: None,
+        worktree_ready: false,
     }
 }
 
@@ -970,6 +975,7 @@ model = "deepseek-flash"
             "{LANES}\n[lanes.codex]\nharness = \"codex\"\nmodel = \"gpt\"\n\n\
              [lanes.oc]\nharness = \"opencode\"\nmodel = \"m\"\n\n\
              [lanes.pi]\nharness = \"pi\"\nmodel = \"p\"\nbase_url = \"http://127.0.0.1:1/v1\"\naccept_vendor_terms_risk = true\n\n\
+             [lanes.cl]\nharness = \"cline\"\nmodel = \"p/m\"\n\n\
              [lanes.agy]\nharness = \"agy\"\nmodel = \"a\"\n"
         );
         let cfg = config(&text);
@@ -992,6 +998,8 @@ model = "deepseek-flash"
         assert_eq!(pi.args[3], "onerig");
         assert!(pi.args.windows(2).any(|w| w == ["--model", "p"]));
         assert_eq!(pi.args.last().unwrap(), "hello");
+        let cline = plan_for("cl");
+        assert_eq!(cline.args, ["-P", "p", "-m", "m", "-i", "hello"]);
         let agy = plan_for("agy");
         assert!(agy.args.is_empty(), "{:?}", agy.args);
         assert!(agy.note.as_deref().unwrap().contains("handover.md"));
@@ -1196,6 +1204,8 @@ command = ["/bin/true"]
         assert_eq!(copass_agent(HarnessKind::Fake), None);
         assert_eq!(copass_agent(HarnessKind::Hermes), None);
         assert_eq!(copass_agent(HarnessKind::Copilot), Some("copilot-cli"));
+        assert_eq!(copass_agent(HarnessKind::Freehand), None);
+        assert_eq!(copass_agent(HarnessKind::Cline), Some("cline"));
     }
 
     #[test]

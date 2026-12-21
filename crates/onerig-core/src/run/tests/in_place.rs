@@ -441,6 +441,78 @@ fn a_run_that_was_moved_goes_on_from_earlier_work_that_holds_the_checkouts() {
     assert_eq!(f.log(&behind.state.branch), ["first", "more", "Task 1"]);
 }
 
+/// `[worktree]` commands that would show in the folder they ran in.
+fn set_hooks(f: &mut Fixture) {
+    f.config.worktree.on_create = Some("echo x> made.txt".to_string());
+    f.config.worktree.on_finish = Some("echo x> cleaned.txt".to_string());
+}
+
+#[test]
+fn the_worktree_commands_never_run_in_the_owners_checkout() {
+    let mut f = one_task(vec![work("w1", "a.txt"), approve()]);
+    set_hooks(&mut f);
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+    assert_eq!(hooks(&records), []);
+    assert!(!f.main.join("made.txt").exists());
+    assert!(!f.main.join("cleaned.txt").exists());
+}
+
+#[test]
+fn a_run_that_was_moved_out_of_a_busy_checkout_gets_the_worktree_commands() {
+    let mut f = one_task(vec![work("w1", "a.txt"), approve()]);
+    set_hooks(&mut f);
+    let _held = f.hold_checkout();
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(hooks(&records).len(), 2);
+    assert!(finished.state.worktree.join("cleaned.txt").exists());
+    assert!(!f.main.join("made.txt").exists());
+}
+
+#[test]
+fn a_run_that_moves_to_the_planned_branchs_checkout_runs_no_worktree_commands() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        1,
+        vec![plan_naming("feature"), work("w1", "a.txt"), approve()],
+    );
+    set_hooks(&mut f);
+    let linked = f.link("feature");
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.worktree, linked);
+    assert_eq!(hooks(&records), []);
+    assert!(!linked.join("made.txt").exists());
+}
+
+#[test]
+fn on_create_finds_the_planned_branch_in_the_runs_own_worktree() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        1,
+        vec![plan_naming("feature"), work("w1", "a.txt"), approve()],
+    );
+    f.config.worktree.on_create = Some("git rev-parse --abbrev-ref HEAD".to_string());
+
+    let (result, records) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().state.branch, "feature");
+    let tail = records.iter().find_map(|record| match &record.entry {
+        LogEntry::State(StateEvent::Worktree { tail, .. }) => Some(tail.trim()),
+        _ => None,
+    });
+    assert_eq!(tail, Some("feature"));
+}
+
 #[test]
 fn a_checkout_on_no_branch_gives_the_run_one_of_its_own() {
     let f = one_task(vec![work("w1", "a.txt"), approve()]);

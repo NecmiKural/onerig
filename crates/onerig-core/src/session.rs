@@ -561,6 +561,7 @@ mod tests {
             run_profile: None,
             kibitz: None,
             base_commit: None,
+            worktree_ready: false,
         };
         RunDir::create(repo.path(), "r1")
             .unwrap()

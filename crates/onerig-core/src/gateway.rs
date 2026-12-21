@@ -902,6 +902,7 @@ mod tests {
             crate::config::HarnessKind::Pi,
             crate::config::HarnessKind::Hermes,
             crate::config::HarnessKind::Copilot,
+            crate::config::HarnessKind::Cline,
             crate::config::HarnessKind::Agy,
             crate::config::HarnessKind::Command,
             crate::config::HarnessKind::Fake,

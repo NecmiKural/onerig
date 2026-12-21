@@ -11,7 +11,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`, `cline`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -173,6 +173,26 @@ Set `[run] check` to your project's test command, for example
 reviewer; a failing check sends the task back to the worker with its output and
 costs no review. Set it in the project's own `.onerig/config.toml`: a check in
 the global configuration runs in every project.
+
+### Preparing the worktree
+
+A run that gets a worktree of its own (`[run] worktree = true`, or a second run
+while the checkout is busy) starts with only the files git tracks: no
+`node_modules`, no `.env`. `[worktree]` runs your own commands around it:
+
+```toml
+[worktree]
+on_create = "pnpm install"             # once, before the first worker
+on_finish = "rm -rf node_modules"      # when the run is done or has failed
+```
+
+A failing `on_create` pauses the run before any worker is paid for, and
+`onerig resume` tries it again. `on_finish` never changes a run's result. Both
+run in the worktree and stop at `[run] job_timeout`; `$ONERIG_REPO` is your
+main checkout, for example `cp "$ONERIG_REPO/.env" .`. Files `on_create` makes
+that git does not ignore are committed with the first task, so keep `.env` in
+`.gitignore`. Neither ever runs in your own checkout or in a plain folder. Like
+`check`, set them in the project's own `.onerig/config.toml`.
 
 ### Profiles and undo
 
@@ -365,6 +385,25 @@ sessions stay unsaved); runs in a plain folder never do. Set
   Freehand is Python and runs on macOS, Linux and WSL; on Windows use WSL
   (`pip3 install --user freehand-ai`). No `/raw`, no `onerig login`, no quota
   probe, and not on the `/model` screen (`docs/designs/freehand/design_draft.md`).
+- **Cline (`cline`)** drives the [Cline CLI](https://github.com/cline/cline)
+  (3.0 or newer, `npm install -g cline`) with `cline --json --yolo` and the
+  prompt on stdin. It is a **worker only**: it answers in prose, and its plan
+  mode can still run commands that write files. `model` is Cline's provider, a
+  slash and the model:
+
+  ```toml
+  [lanes.cline]
+  harness = "cline"
+  model = "openrouter/google/gemini-3-pro"
+  effort = "high"          # low, medium, high or xhigh
+  account = "work"         # optional: a login folder of its own
+  ```
+
+  Sign in with `cline auth`, or with `onerig login <lane>` for a lane with an
+  `account`. Without an `account`, a job changes the provider and model your
+  own `cline` starts with next, because Cline remembers the last ones it ran.
+  Every job is a new conversation; there is no quota probe, no `base_url`, and
+  it is not on the `/model` screen (`docs/designs/cline/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through
@@ -554,7 +593,7 @@ Inside interactive chat:
   short entry after each finished run, `/memory add <text>` adds a note,
   `/memory edit` opens it in your editor, and the planner reads it.
 - `/raw [<lane>]` opens that lane's own harness screen (Claude Code, Codex,
-  OpenCode, Copilot, pi, Antigravity) in the run's worktree with the hand-over as its
+  OpenCode, Copilot, Cline, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the
   shell.
   With [copass](https://github.com/NecmiKural/copass) installed, `/raw --copass`

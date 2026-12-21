@@ -22,7 +22,9 @@ Where a change lives:
   `raw.rs` and `chat/picker.rs`.
 - `crates/onerig-core/src/run.rs` with `run/`: the machine that walks a plan —
   `place.rs` (the checkout and branch a run works on), `execute.rs` (one
-  attempt), `review.rs` (a verdict), `check.rs` (the gate command).
+  attempt), `review.rs` (a verdict), `check.rs` (the gate command),
+  `worktree.rs` (the owner's `[worktree]` commands), `shell.rs` (how both of
+  those run a command).
 - `crates/onerig-core/src/`: `prompt.rs` (the text a job receives),
   `store.rs` (the run's log and state), `plan.rs` (the plan format),
   `worktree.rs` (git in the worktree), `config.rs` (the whole configuration),

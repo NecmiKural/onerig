@@ -359,6 +359,10 @@ impl Job {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x0000_0200);
+        #[cfg(windows)]
+        if let Some(tail) = &spawn.raw_tail {
+            command.raw_arg(tail);
+        }
         for (name, _) in std::env::vars_os() {
             if is_removed(&name, &spawn.env_remove) {
                 command.env_remove(&name);

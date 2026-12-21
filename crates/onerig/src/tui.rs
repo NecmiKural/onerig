@@ -124,6 +124,7 @@ impl Screen {
             | StateEvent::Verdict { .. }
             | StateEvent::Commit { .. }
             | StateEvent::Check { .. }
+            | StateEvent::Worktree { .. }
             | StateEvent::JobUsage { .. } => {}
         }
     }

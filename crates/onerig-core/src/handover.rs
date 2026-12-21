@@ -379,6 +379,7 @@ mod tests {
             run_profile: None,
             kibitz: None,
             base_commit: None,
+            worktree_ready: false,
         }
     }
 

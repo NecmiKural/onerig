@@ -79,10 +79,19 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
             profile.roles.worker.join(", ")
         ));
     }
-    if let Some(command) = &config.run.check {
-        lines.push(format!("  check: {command}"));
-    }
+    lines.extend(command_lines(config));
     lines
+}
+
+/// The shell commands the file would have onerig run, one line each.
+fn command_lines(config: &Config) -> impl Iterator<Item = String> + '_ {
+    [
+        ("check", &config.run.check),
+        ("worktree on_create", &config.worktree.on_create),
+        ("worktree on_finish", &config.worktree.on_finish),
+    ]
+    .into_iter()
+    .filter_map(|(name, command)| Some(format!("  {name}: {}", command.as_ref()?)))
 }
 
 fn per_mtok(rate: Option<f64>) -> String {
@@ -166,6 +175,25 @@ accept_vendor_terms_risk = true
         assert!(is_approved(&data, &project, content));
         assert!(!is_approved(&data, &project, b"other"));
         assert!(!is_approved(&data, &project, b"[roles]\n\n"));
+    }
+
+    #[test]
+    fn the_summary_shows_every_command_the_file_would_run() {
+        let text = format!(
+            "{BASE}\n[worktree]\non_create = \"pnpm install\"\non_finish = \"cargo clean\"\n"
+        );
+        let config = crate::config::parse(&text, false).unwrap();
+
+        let lines = summary(&config, Path::new("/p"));
+
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "  check: cargo test",
+                "  worktree on_create: pnpm install",
+                "  worktree on_finish: cargo clean",
+            ]
+        );
     }
 
     #[test]
