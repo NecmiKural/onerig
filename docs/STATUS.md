@@ -5,6 +5,16 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Added `.agents/environment.json` and `.agents/install.sh` for remote
+  agent environments: ensures `clippy`, `rustfmt`, and `llvm-tools`
+  rustup components and `cargo-llvm-cov` are installed, installs
+  `crapper`, `dryer`, and `mutator` (`unclebob/{crapper,dryer,mutator}`)
+  in one shared `uv` tool environment with `tree-sitter-language-pack<2`
+  (so `mutator` imports `crapper` directly and avoids the 2.0 API break),
+  pre-fetches the Rust tree-sitter grammar, fetches locked crates
+  (`cargo fetch --locked`), and pre-builds the workspace and test targets
+  (`cargo build --workspace && cargo test --workspace --no-run`).
+
 - README has no em or en dashes again (owner's rule: none anywhere; the
   profile repo's CI lints every linked README at HEAD and failed on the 15
   that 0.2.51 and 0.2.52 added). Colons, commas and parentheses replace them;
