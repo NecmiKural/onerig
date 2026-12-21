@@ -146,6 +146,10 @@ pub struct RunSettings {
     /// three lift that block together, so a task whose criteria end in
     /// "pushed to <branch>" can meet them.
     pub worker_push: bool,
+    /// Whether every git run gets a worktree and a branch `onerig/<run id>` of
+    /// its own. Off by default: a run works in the checkout it was started in,
+    /// on the branch that is checked out there.
+    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -639,6 +643,7 @@ struct RawRun {
     review_other_model: Option<bool>,
     kibitzer: Option<String>,
     worker_push: Option<bool>,
+    worktree: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -747,6 +752,7 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         mode: mode_setting(raw.mode.as_deref())?,
         kibitzer: kibitzer_setting(raw.kibitzer.as_deref())?,
         worker_push: raw.worker_push.unwrap_or(false),
+        worktree: raw.worktree.unwrap_or(false),
     })
 }
 
@@ -1845,6 +1851,7 @@ pub fn to_toml(config: &Config) -> String {
             review_other_model: config.run.review_other_model.then_some(true),
             kibitzer: config.run.kibitzer.clone(),
             worker_push: config.run.worker_push.then_some(true),
+            worktree: config.run.worktree.then_some(true),
         },
         lead: (config.lead
             != LeadSettings {
@@ -2020,6 +2027,8 @@ struct OutRun {
     kibitzer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_push: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -2325,6 +2334,20 @@ model = "deepseek-flash"
         assert!(text.contains("worker_push = true"), "{text}");
         assert_eq!(parse(&text, false).unwrap(), on);
         assert!(!to_toml(&config).contains("worker_push"));
+    }
+
+    #[test]
+    fn a_run_gets_a_worktree_of_its_own_only_when_the_file_asks_for_one() {
+        let config = parse(BASE, false).unwrap();
+        assert!(!config.run.worktree);
+        assert!(!to_toml(&config).contains("worktree"));
+
+        let on = parse(&with("\n[run]\nworktree = true"), false).unwrap();
+
+        assert!(on.run.worktree);
+        let text = to_toml(&on);
+        assert!(text.contains("worktree = true"), "{text}");
+        assert_eq!(parse(&text, false).unwrap(), on);
     }
 
     #[test]

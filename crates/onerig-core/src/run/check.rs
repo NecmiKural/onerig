@@ -25,18 +25,18 @@ impl Machine<'_> {
             idle: self.config.run.job_timeout,
             total: self.config.run.job_timeout,
         };
-        let lock = &mut self.lock;
+        let (lock, folder_lock) = (&mut self.lock, &mut self.folder_lock);
         let ended = process::run(
             &spawn,
             &self.state.worktree,
             limits,
             self.stop,
             &mut |pgid| {
-                let _ = lock.set_pgid(Some(pgid));
+                record_group(lock, folder_lock, Some(pgid));
             },
             &mut |_| {},
         );
-        let _ = self.lock.set_pgid(None);
+        record_group(&mut self.lock, &mut self.folder_lock, None);
         self.finish_check(command, ended)
     }
 

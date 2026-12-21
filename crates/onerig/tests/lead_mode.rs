@@ -259,7 +259,7 @@ fn delegate_then_wait_commits_a_reviewed_task() {
 }
 
 #[test]
-fn two_tasks_chain_on_each_others_branches() {
+fn two_tasks_land_one_after_the_other_on_the_owners_branch() {
     let second_work = json!({ "lane": "w1", "writes": [["after.txt", "after
 "]],
         "outcome": { "type": "done", "text": "Second done.", "structured": null } });
@@ -276,21 +276,32 @@ fn two_tasks_chain_on_each_others_branches() {
         json!({ "title": "Two", "instructions": "Add after.", "acceptance": ["after.txt"] }),
     );
     let second = harness.tool("wait", json!({ "task_ids": ["t2"], "seconds": 30 }));
-    let one = first["tasks"][0]["branch"].as_str().unwrap();
-    let two = second["tasks"][0]["branch"].as_str().unwrap();
-    assert_ne!(one, two);
-    let ancestor = Command::new("git")
-        .current_dir(&case.repo)
-        .args(["merge-base", "--is-ancestor", one, two])
-        .status()
-        .unwrap();
-    assert!(
-        ancestor.success(),
-        "the second task starts on the first's branch"
+    assert_eq!(first["tasks"][0]["branch"], "main", "{first}");
+    assert_eq!(second["tasks"][0]["branch"], "main", "{second}");
+    let log = git(&case.repo, &["log", "--reverse", "--format=%s", "main"]);
+    assert_eq!(log.lines().skip(1).collect::<Vec<_>>(), ["One", "Two"]);
+    let branches = git(&case.repo, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches, "main", "no task made a branch");
+    drop(host);
+}
+
+#[test]
+fn a_task_works_on_the_branch_the_lead_names() {
+    let case = case(vec![work(), approve()], 2, 5);
+    let host = host(&case);
+    let mut harness = Harness::start(&case.repo, "s1");
+
+    harness.tool(
+        "delegate",
+        json!({ "title": "One", "instructions": "Add retry.", "acceptance": ["retry.txt"],
+                "branch": "feat/retry" }),
     );
-    // The second branch carries the first task's file too.
-    let kept = git(&case.repo, &["show", &format!("{two}:retry.txt")]);
-    assert_eq!(kept, "retry");
+
+    let waited = harness.tool("wait", json!({ "task_ids": ["t1"], "seconds": 30 }));
+    assert_eq!(waited["tasks"][0]["branch"], "feat/retry", "{waited}");
+    let file = git(&case.repo, &["show", "feat/retry:retry.txt"]);
+    assert_eq!(file, "retry");
+    assert_eq!(git(&case.repo, &["rev-list", "--count", "main"]), "1");
     drop(host);
 }
 

@@ -1,6 +1,8 @@
 //! State machine tests with the scripted runner against real repositories:
 //! one test per pause reason and per path through a task.
 
+mod in_place;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -105,6 +107,8 @@ fn fixture_with_settings(
         fake("w2"),
     );
     let mut config = config::parse(&text, true).unwrap();
+    // `in_place.rs` covers runs in the checkout itself.
+    config.run.worktree = true;
     // Two worker lanes with their own logins: a quota mark on one must not
     // spill onto the other unless a test asks for that.
     make_claude_account(config.lanes.get_mut("w1").unwrap(), "one");
@@ -173,7 +177,7 @@ impl Fixture {
             Call::Resume(id) => resume(&self.config, cwd, id, env),
             Call::StartWith(new) => start_with(&self.config, cwd, new, env),
             Call::StartProfile(profile) => {
-                start_profile(&self.config, cwd, "the goal", profile, env)
+                start_with_profile(&self.config, cwd, new_run(None), Some(profile), env)
             }
         }
     }
@@ -242,6 +246,15 @@ impl Fixture {
             }
             stop.stop();
         })
+    }
+}
+
+fn new_run(branch: Option<&str>) -> NewRun<'_> {
+    NewRun {
+        goal: "the goal",
+        plan: None,
+        base: None,
+        branch,
     }
 }
 
@@ -1508,6 +1521,7 @@ fn a_pinned_task_ignores_routing() {
         goal: "write a",
         plan: Some(crate::plan::owner_plan("w1", "write a").unwrap()),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2584,6 +2598,7 @@ fn a_delegated_task_is_reviewed_on_another_model() {
         goal: "the goal",
         plan: Some(approved(1)),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2608,6 +2623,7 @@ fn a_delegated_task_with_no_other_reviewer_model_pauses() {
         goal: "the goal",
         plan: Some(approved(1)),
         base: None,
+        branch: None,
     };
 
     let (result, _) = f.go(Call::StartWith(new), &f.main);
@@ -2666,6 +2682,7 @@ fn a_reviewer_on_the_workers_claude_model_is_skipped_and_the_task_pauses() {
         goal: "the goal",
         plan: Some(approved(1)),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2699,6 +2716,7 @@ fn a_reviewer_on_another_model_or_harness_is_kept() {
             goal: "the goal",
             plan: Some(approved(1)),
             base: None,
+            branch: None,
         };
 
         let finished = f.start_with(new);
@@ -2721,6 +2739,7 @@ fn an_approved_plan_skips_planning_and_is_written_like_a_planned_one() {
         goal: "the goal",
         plan: Some(approved(1)),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2743,6 +2762,7 @@ fn a_run_on_a_base_branch_builds_on_that_branch() {
         goal: "the goal",
         plan: Some(approved(1)),
         base: Some("earlier"),
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2760,6 +2780,7 @@ fn an_owner_task_runs_only_on_its_pinned_lane() {
         goal: "write b",
         plan: Some(crate::plan::owner_plan("w2", "write b").unwrap()),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);
@@ -2775,6 +2796,7 @@ fn a_pinned_lane_out_of_quota_pauses_instead_of_falling_back() {
         goal: "write a",
         plan: Some(crate::plan::owner_plan("w1", "write a").unwrap()),
         base: None,
+        branch: None,
     };
 
     let finished = f.start_with(new);

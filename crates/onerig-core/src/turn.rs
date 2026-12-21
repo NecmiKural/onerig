@@ -1,13 +1,14 @@
 //! Chat planner turn: answer schema, parser, prompt builder and retry loop
 //! (design sections 6.1, 6.6 and 7).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::halt::Halt;
-use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks};
+use crate::plan::{FormatError, MAX_TASKS, Plan, Task, check_tasks, planned_branch};
+use crate::prompt::BRANCH_RULE;
 use crate::quota;
 use crate::runner::{FailureKind, HarnessEvent, Job, Outcome, QuotaEvent, Role, Runner, Usage};
 use crate::store::format_time;
@@ -37,9 +38,10 @@ pub const TURN_SCHEMA: &str = r#"{
         "required": ["id", "title", "instructions", "acceptance"],
         "additionalProperties": false
       }
-    }
+    },
+    "branch": { "type": ["string", "null"], "description": "null to work on the checked-out branch, or the branch to work on" }
   },
-  "required": ["reply", "goal", "tasks"],
+  "required": ["reply", "goal", "tasks", "branch"],
   "additionalProperties": false
 }"#;
 
@@ -80,6 +82,15 @@ pub struct ActiveRun {
     pub tasks: Vec<(String, TaskMark)>,
 }
 
+/// Where the chat's last run left work that the owner's checkout does not
+/// hold: the planner then reads that folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastWork {
+    pub folder: PathBuf,
+    pub branch: String,
+    pub checkout: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnPrompt<'a> {
     pub messages: &'a [ChatMessage],
@@ -88,6 +99,7 @@ pub struct TurnPrompt<'a> {
     pub retry_error: Option<&'a str>,
     /// The project memory, already wrapped in its markers by `memory`.
     pub memory: Option<String>,
+    pub last_work: Option<&'a LastWork>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +116,8 @@ struct RawTurn {
     goal: String,
     #[serde(default)]
     tasks: Vec<Task>,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 /// Validates a planner turn's structured JSON output.
@@ -127,11 +141,15 @@ pub fn parse_turn(value: &serde_json::Value) -> Result<TurnAnswer, FormatError> 
         ));
     }
     check_tasks(&raw.tasks)?;
+    let branch = planned_branch(raw.branch)?;
     Ok(TurnAnswer {
         reply: raw.reply,
         proposal: Some(Proposal {
             goal: goal.to_string(),
-            plan: Plan { tasks: raw.tasks },
+            plan: Plan {
+                tasks: raw.tasks,
+                branch,
+            },
         }),
         usage: Usage::default(),
         jobs: 0,
@@ -154,6 +172,9 @@ pub fn turn_prompt(input: &TurnPrompt<'_>) -> String {
     }
     if let Some(memory) = &input.memory {
         sections.push(memory.clone());
+    }
+    if let Some(work) = input.last_work {
+        sections.push(last_work_section(work));
     }
     if let Some(err) = input.retry_error {
         sections.push(format!(
@@ -215,17 +236,34 @@ fn active_run_section(active: &ActiveRun) -> String {
     )
 }
 
+fn last_work_section(work: &LastWork) -> String {
+    let LastWork {
+        folder,
+        branch,
+        checkout,
+    } = work;
+    format!(
+        "# Where you are\n\
+         You are in {}, on branch {branch}, where this chat's last run worked. The owner's \
+         checkout, {}, does not hold that work. A new plan is carried out in the owner's checkout \
+         unless its \"branch\" is \"{branch}\": give that one when the plan goes on from that work.",
+        folder.display(),
+        checkout.display()
+    )
+}
+
 fn closing_rules(is_side_turn: bool) -> String {
     if is_side_turn {
         return "Read the repository as needed without editing files. Answer in JSON with \
-                \"reply\", \"goal\" (\"\"), and \"tasks\" ([])."
+                \"reply\", \"goal\" (\"\"), \"tasks\" ([]) and \"branch\" (null)."
             .to_string();
     }
     format!(
         "Read the repository as needed without editing files. Answer in JSON with:\n\
          - \"reply\": message for the owner\n\
          - \"goal\": one-line goal summary when proposing tasks, else \"\"\n\
-         - \"tasks\": [] to answer without proposing, or at most {MAX_TASKS} tasks to propose a plan"
+         - \"tasks\": [] to answer without proposing, or at most {MAX_TASKS} tasks to propose a plan\n\
+         - \"branch\": {BRANCH_RULE}"
     )
 }
 
@@ -426,6 +464,25 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_may_name_a_branch() {
+        let turn = |branch: serde_json::Value| {
+            parse_turn(
+                &json!({ "reply": "Ok", "goal": "Add it", "branch": branch, "tasks": [
+                { "id": "t1", "title": "T", "instructions": "Do.", "acceptance": ["Done"] }
+            ] }),
+            )
+        };
+        let branch_of = |answer: TurnAnswer| answer.proposal.unwrap().plan.branch;
+
+        assert_eq!(
+            branch_of(turn(json!("feat/api")).unwrap()).as_deref(),
+            Some("feat/api")
+        );
+        assert_eq!(branch_of(turn(json!(null)).unwrap()), None);
+        assert!(turn(json!("two words")).is_err());
+    }
+
+    #[test]
     fn parse_turn_validates_proposals_with_plan_rules() {
         let ok = parse_turn(&json!({
             "reply": "Here is a plan.",
@@ -462,6 +519,7 @@ mod tests {
         let proposal = Proposal {
             goal: "Add retries".into(),
             plan: Plan {
+                branch: None,
                 tasks: vec![Task {
                     id: "t1".into(),
                     title: "Retry".into(),
@@ -485,6 +543,7 @@ mod tests {
             waiting: Some(&proposal),
             active_run: Some(&active),
             memory: None,
+            last_work: None,
             retry_error: Some("missing goal"),
         });
 
@@ -508,6 +567,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: Some(memory.to_string()),
+            last_work: None,
             retry_error: None,
         });
 
@@ -515,6 +575,28 @@ mod tests {
             prompt.contains(&format!("\n\n{memory}\n\nRead the repository")),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_turn_prompt_says_where_the_last_run_left_its_work() {
+        let work = LastWork {
+            folder: "/wt/r1".into(),
+            branch: "onerig/r1".into(),
+            checkout: "/repo".into(),
+        };
+
+        let prompt = turn_prompt(&TurnPrompt {
+            messages: &[],
+            waiting: None,
+            active_run: None,
+            memory: None,
+            last_work: Some(&work),
+            retry_error: None,
+        });
+
+        for part in ["/wt/r1", "\"onerig/r1\"", "/repo"] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
     }
 
     #[test]
@@ -529,6 +611,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         });
 
@@ -612,6 +695,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -644,6 +728,7 @@ mod tests {
                     tasks: vec![],
                 }),
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -685,6 +770,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         };
 
@@ -760,6 +846,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},
@@ -891,6 +978,7 @@ mod tests {
             waiting: None,
             active_run: None,
             memory: None,
+            last_work: None,
             retry_error: None,
         };
         let mut retried = UsageRunner {
@@ -991,6 +1079,7 @@ mod tests {
                 waiting: None,
                 active_run: None,
                 memory: None,
+                last_work: None,
                 retry_error: None,
             },
             &mut |_| {},

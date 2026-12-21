@@ -30,8 +30,20 @@ pub struct State {
     pub updated_at: u64,
     /// The main checkout.
     pub repo: PathBuf,
+    /// Where the run works: the checkout it was started in, or a worktree of
+    /// its own.
     pub worktree: PathBuf,
+    /// The branch the run commits to; empty for a plain folder.
     pub branch: String,
+    /// The run works in a checkout it did not make for itself, so it commits
+    /// only what its tasks changed and never moves the branch back. Absent on
+    /// a run in a worktree of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
+    /// The owner named the run's branch, so a planner's choice is ignored,
+    /// also when the run was paused before it had a plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_given: bool,
     /// The plain-folder history branch `onerig/<run id>`; empty for a git run.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub shadow_branch: String,
@@ -43,8 +55,13 @@ pub struct State {
     pub paused: Option<Paused>,
     /// 1-based position in the plan's tasks; `None` before the first task.
     pub task_index: Option<usize>,
-    /// The worktree's `HEAD` when the current task started.
+    /// What the current task's changes are measured against: the worktree's
+    /// `HEAD` when the task started, or in place a snapshot of the checkout.
     pub task_base: Option<String>,
+    /// In place, the commit that was checked out when the current task
+    /// started; the snapshot in `task_base` also holds uncommitted changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_head: Option<String>,
     /// The task's running attempt number, 1-based; never reset by resume.
     pub attempt: Option<u32>,
     /// What the attempt budget counts; resume and a new task set it to 0.
@@ -378,6 +395,12 @@ pub enum PolicyEvent {
         to_task: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dropped: Vec<String>,
+    },
+    /// The run could not work in the checkout, so it has a worktree and a
+    /// branch of its own; the reason is a clause.
+    OwnBranch {
+        branch: String,
+        reason: String,
     },
     /// The kibitzer's one call: its lane and the lines it kept, or why it gave
     /// none (the run goes on either way).
@@ -861,8 +884,8 @@ pub enum LockError {
     #[error("another onerig process is working on this run (lock {})", path.display())]
     Held { path: PathBuf },
     #[error(
-        "process group {pgid}, started by an earlier onerig process for this run, still exists \
-         and may still be editing the worktree; stop it and try again (lock {})",
+        "process group {pgid}, started by an earlier onerig process, still exists and may still \
+         be editing the files; stop it and try again (lock {})",
         path.display()
     )]
     OrphanGroup { pgid: i32, path: PathBuf },
@@ -1291,12 +1314,15 @@ mod tests {
             repo: "/r".into(),
             worktree: "/w".into(),
             branch: format!("onerig/{run_id}"),
+            in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase,
             paused: None,
             task_index: None,
             task_base: None,
+            task_head: None,
             attempt: None,
             attempts_used: 0,
             lane: None,
@@ -1458,7 +1484,10 @@ mod tests {
             account: Some("work".into()),
             id: "ses_1".into(),
         });
-        let plan = Plan { tasks: vec![] };
+        let plan = Plan {
+            branch: None,
+            tasks: vec![],
+        };
 
         dir.write_state(&state).unwrap();
         dir.write_plan(&plan).unwrap();

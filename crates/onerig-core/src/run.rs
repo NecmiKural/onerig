@@ -74,6 +74,8 @@ pub enum RunError {
     Probe { lane: String, message: String },
     #[error("there is no run to resume in this repository")]
     NothingToResume,
+    #[error("another onerig run is working in {}; wait for it to end and try again", .0.display())]
+    Busy(PathBuf),
     #[error("run {0} has already finished")]
     AlreadyFinished(String),
     #[error("there is no profile named {0}")]
@@ -88,8 +90,13 @@ pub struct NewRun<'g> {
     pub goal: &'g str,
     /// A plan the owner already approved; the run then skips planning.
     pub plan: Option<Plan>,
-    /// The ref the run's branch starts from; the main checkout's HEAD if `None`.
+    /// The ref a branch made for this run starts from; the checkout's HEAD if
+    /// `None`. A run on the checked-out branch does not use it.
     pub base: Option<&'g str>,
+    /// The branch to work on, whatever a planner says: one that exists is
+    /// continued and a new name is created. `None` leaves it to the plan, and
+    /// without one there the run stays on the checked-out branch.
+    pub branch: Option<&'g str>,
 }
 
 /// Starts a new run for `goal` in the repository that contains `cwd`.
@@ -103,24 +110,9 @@ pub fn start<'a>(
         goal,
         plan: None,
         base: None,
+        branch: None,
     };
     start_with(config, cwd, new, env)
-}
-
-/// Starts a new run for `goal` using `profile`'s chains for this run only.
-pub fn start_profile<'a>(
-    config: &'a Config,
-    cwd: &Path,
-    goal: &str,
-    profile: &str,
-    env: Env<'a>,
-) -> Result<Finished, RunError> {
-    let new = NewRun {
-        goal,
-        plan: None,
-        base: None,
-    };
-    start_with_profile(config, cwd, new, Some(profile), env)
 }
 
 /// Starts a new run as `new` describes.
@@ -133,7 +125,9 @@ pub fn start_with<'a>(
     start_with_profile(config, cwd, new, None, env)
 }
 
-fn start_with_profile<'a>(
+/// Starts a new run as `new` describes, with `profile`'s chains for this run
+/// only when one is named.
+pub fn start_with_profile<'a>(
     config: &'a Config,
     cwd: &Path,
     new: NewRun<'_>,
@@ -147,80 +141,93 @@ fn start_with_profile<'a>(
     let run_roles = profile_roles(config, profile)?;
     let roles = chains(config, run_roles.as_ref());
     let probes = probe_lanes(config, roles, env.runner)?;
-    let (dir, lock, mut state, git, folder_lock) =
-        create_run(&env, main, is_git, new.goal, new.base)?;
+    let created = if is_git {
+        create_git_run(&env, config.run.worktree, main, cwd, &new)?
+    } else {
+        create_plain_run(&env, main, new.goal)?
+    };
+    let mut state = created.state;
     state.run_roles = run_roles;
     state.run_profile = profile.map(str::to_string);
     state.cost_allowance_micros = config.run.max_cost_usd.and_then(config::usd_micros);
     let mut machine = Machine::new(
         config,
         env,
-        dir,
-        lock,
+        created.dir,
+        created.lock,
         state,
         probes,
         None,
-        git,
-        folder_lock,
+        created.git,
+        created.folder_lock,
     );
     machine.note_run();
+    if let Some(reason) = created.moved {
+        let branch = machine.state.branch.clone();
+        machine.note(LogEntry::Policy(PolicyEvent::OwnBranch { branch, reason }));
+    }
     machine.begin(new.plan)?;
     machine.finish()
 }
 
-type CreatedRun = (RunDir, Lock, State, Git, Option<Lock>);
-
-/// Creates the run's directory, lock, and (for git repos) branch and worktree.
-fn create_run(
-    env: &Env<'_>,
-    main: PathBuf,
-    is_git: bool,
-    goal: &str,
-    base: Option<&str>,
-) -> Result<CreatedRun, RunError> {
-    let now = (env.clock)();
-    let run_id = crate::store::run_id(now, env.pid);
-    if is_git {
-        return create_git_run(env, main, goal, base, now, &run_id);
-    }
-    create_plain_run(env, main, goal, now, &run_id)
+/// A new run's directory and lock, its state, and the git that serves it.
+struct CreatedRun {
+    dir: RunDir,
+    lock: Lock,
+    state: State,
+    git: Git,
+    /// Keeps a second run out of the folder or checkout this one works in.
+    folder_lock: Option<Lock>,
+    /// Why the run has a branch of its own although it did not ask for one.
+    moved: Option<String>,
 }
 
 fn create_git_run(
     env: &Env<'_>,
+    always_own: bool,
     main: PathBuf,
-    goal: &str,
-    base: Option<&str>,
-    now: u64,
-    run_id: &str,
+    cwd: &Path,
+    new: &NewRun<'_>,
 ) -> Result<CreatedRun, RunError> {
-    let dir = RunDir::create(&main, run_id)?;
-    let lock = Lock::acquire(&dir)?;
+    let now = (env.clock)();
+    let run_id = crate::store::run_id(now, env.pid);
     env.git.ensure_excluded(&main)?;
-    let worktree = worktree_path(env.data_home, &main, run_id);
-    let branch = format!("onerig/{run_id}");
-    env.git
-        .create_run_worktree(&main, &worktree, &branch, base.unwrap_or("HEAD"))?;
-    let state = new_state(run_id, goal, now, main, worktree, branch);
-    Ok((dir, lock, state, env.git.clone(), None))
+    let branch = place::wanted_branch(env.git, always_own, &main, new)?;
+    let place = place::choose(env, always_own, (&main, cwd), &run_id, branch, new.base)?;
+    let dir = RunDir::create(&main, &run_id)?;
+    let lock = Lock::acquire(&dir)?;
+    let mut state = new_state(&run_id, new.goal, now, main, place.folder, place.branch);
+    state.in_place = place.in_place;
+    state.branch_given = new.branch.is_some();
+    Ok(CreatedRun {
+        dir,
+        lock,
+        state,
+        git: env.git.clone(),
+        folder_lock: Some(place.lock),
+        moved: place.moved,
+    })
 }
 
-fn create_plain_run(
-    env: &Env<'_>,
-    main: PathBuf,
-    goal: &str,
-    now: u64,
-    run_id: &str,
-) -> Result<CreatedRun, RunError> {
+fn create_plain_run(env: &Env<'_>, main: PathBuf, goal: &str) -> Result<CreatedRun, RunError> {
+    let now = (env.clock)();
+    let run_id = crate::store::run_id(now, env.pid);
     let (shadow, folder_lock) = prepare_plain(env, &main)?;
     let branch = format!("onerig/{run_id}");
     let start = shadow.commit_on(&branch, &format!("before run {run_id}"))?;
-    let dir = RunDir::create(&main, run_id)?;
+    let dir = RunDir::create(&main, &run_id)?;
     let lock = Lock::acquire(&dir)?;
-    let mut state = new_state(run_id, goal, now, main.clone(), main, String::new());
+    let mut state = new_state(&run_id, goal, now, main.clone(), main, String::new());
     state.shadow_branch = branch;
     state.shadow_start = start;
-    Ok((dir, lock, state, shadow.git, Some(folder_lock)))
+    Ok(CreatedRun {
+        dir,
+        lock,
+        state,
+        git: shadow.git,
+        folder_lock: Some(folder_lock),
+        moved: None,
+    })
 }
 
 /// Refuses the wrong place, opens and locks the history, checks its size, and
@@ -243,7 +250,7 @@ pub fn resume<'a>(
 ) -> Result<Finished, RunError> {
     let (dir, lock, mut state) = open_run(env.git, cwd, run_id)?;
     restore_worktree(env.git, &state)?;
-    let (git, folder_lock) = resume_git(&env, &state)?;
+    let (git, folder_lock) = resume_git(&env, &mut state)?;
     check_run_roles(&state, config)?;
     let roles = chains(config, state.run_roles.as_ref());
     let probes = probe_lanes(config, roles, env.runner)?;
@@ -286,10 +293,23 @@ fn restore_worktree(git: &Git, state: &State) -> Result<(), RunError> {
 }
 
 /// A plain run reopens its shadow history and takes the folder lock again; a
-/// git run keeps using the repository's git.
-fn resume_git(env: &Env<'_>, state: &State) -> Result<(Git, Option<Lock>), RunError> {
+/// git run keeps using the repository's git and takes its checkout again.
+fn resume_git(env: &Env<'_>, state: &mut State) -> Result<(Git, Option<Lock>), RunError> {
+    if state.in_place {
+        let lock = place::reopen(env.git, state)?;
+        return Ok((env.git.clone(), Some(lock)));
+    }
     if state.shadow_branch.is_empty() {
-        return Ok((env.git.clone(), None));
+        let lock = match place::lock_checkout(env.git, &state.worktree) {
+            // A plain folder from before the shadow history, or a worktree git
+            // no longer knows: the run itself pauses with what git says.
+            Err(RunError::Git(_)) => None,
+            other => Some(other?),
+        };
+        if lock.is_some() {
+            env.git.refuse_tracked_handover_paths(&state.worktree)?;
+        }
+        return Ok((env.git.clone(), lock));
     }
     let shadow = Shadow::open(env.data_home, &state.worktree)?;
     let lock = shadow.lock()?;
@@ -336,12 +356,15 @@ fn new_state(
         repo,
         worktree,
         branch,
+        in_place: false,
+        branch_given: false,
         shadow_branch: String::new(),
         shadow_start: String::new(),
         phase: Phase::Planning,
         paused: None,
         task_index: None,
         task_base: None,
+        task_head: None,
         attempt: None,
         attempts_used: 0,
         lane: None,
@@ -584,8 +607,9 @@ struct Machine<'a> {
     log: Log<'a>,
     /// Held for the whole run; records the running harness's process group.
     lock: Lock,
-    /// Held for the whole run of a plain folder; stops a second run or undo.
-    _folder_lock: Option<Lock>,
+    /// Held for the whole run of a plain folder or a checkout; stops a second
+    /// run, undo or rewind there.
+    folder_lock: Option<Lock>,
     probes: Probes,
     plan: Option<Plan>,
     state: State,
@@ -646,7 +670,7 @@ impl<'a> Machine<'a> {
                 error: None,
             },
             lock,
-            _folder_lock: folder_lock,
+            folder_lock,
             probes,
             plan,
             state,
@@ -861,7 +885,10 @@ impl<'a> Machine<'a> {
         self.accept_plan(plan)
     }
 
-    fn accept_plan(&mut self, plan: Plan) -> Result<(), RunError> {
+    fn accept_plan(&mut self, mut plan: Plan) -> Result<(), RunError> {
+        if self.state.branch_given {
+            plan.branch = None;
+        }
         self.log.dir.write_plan(&plan)?;
         self.plan = Some(plan);
         self.note_plan();
@@ -872,6 +899,7 @@ impl<'a> Machine<'a> {
         let state = &mut self.state;
         state.task_index = Some(index);
         state.task_base = None;
+        state.task_head = None;
         state.attempt = None;
         state.attempts_used = 0;
         // Clearing the lane also restarts the Unknown streak at the next attempt.
@@ -1056,14 +1084,12 @@ impl<'a> Machine<'a> {
                 .map(|stored| stored.usage)
         });
         let log = &mut self.log;
-        let lock = &mut self.lock;
-        // A lock that cannot be updated only weakens the orphan check of the
-        // next start, so the job goes on.
+        let (lock, folder_lock) = (&mut self.lock, &mut self.folder_lock);
         let outcome = self.runner.run(
             lane,
             &job,
             &mut |pgid| {
-                let _ = lock.set_pgid(Some(pgid));
+                record_group(lock, folder_lock, Some(pgid));
             },
             &mut |event| {
                 let is_usage = matches!(&event, HarnessEvent::Usage(_));
@@ -1074,7 +1100,7 @@ impl<'a> Machine<'a> {
                 }
             },
         );
-        let _ = self.lock.set_pgid(None);
+        record_group(&mut self.lock, &mut self.folder_lock, None);
         self.record_quota(lane, &events.quotas);
         self.record_job_usage(lane, role, events.usage, previous)?;
         let text = events.texts.join("\n");
@@ -1249,6 +1275,17 @@ impl JobEvents {
     }
 }
 
+/// Names the running child's process group in the run's lock and in its
+/// checkout's or folder's, so that neither this run nor another one starts
+/// beside a child that outlived onerig. A lock that cannot be updated only
+/// weakens that check, so the job goes on.
+fn record_group(run: &mut Lock, place: &mut Option<Lock>, pgid: Option<i32>) {
+    let _ = run.set_pgid(pgid);
+    if let Some(place) = place {
+        let _ = place.set_pgid(pgid);
+    }
+}
+
 fn finish_unanswered<T>(
     last_pause: Option<(PauseReason, String, Option<u64>)>,
     last_failed: Option<String>,
@@ -1297,6 +1334,7 @@ fn exit_of(phase: Phase) -> Option<Exit> {
 
 mod check;
 mod execute;
+mod place;
 mod review;
 #[cfg(test)]
 mod tests;

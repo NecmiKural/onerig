@@ -1342,12 +1342,15 @@ mod tests {
             repo: "/repo".into(),
             worktree: "/work".into(),
             branch: "onerig/r1".into(),
+            in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: store::Phase::Done,
             paused: None,
             task_index: None,
             task_base: None,
+            task_head: None,
             attempt: None,
             attempts_used: 0,
             lane: None,
@@ -1374,6 +1377,7 @@ mod tests {
 
     fn plan_of(titles: &[&str]) -> Plan {
         Plan {
+            branch: None,
             tasks: titles
                 .iter()
                 .map(|title| crate::plan::Task {

@@ -13,7 +13,7 @@ pub enum DiffLineKind {
     Added,
     Removed,
     Context,
-    /// A note the card adds (stat, untracked files, a clip notice).
+    /// A note the card adds (no changes, a clip notice).
     Note,
 }
 

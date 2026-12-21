@@ -1770,6 +1770,7 @@ mod tests {
             plan: Some(Proposal {
                 goal: "Add sub".into(),
                 plan: Plan {
+                    branch: None,
                     tasks: vec![Task {
                         id: "t1".into(),
                         title: "Add subtract".into(),
@@ -2081,6 +2082,7 @@ mod tests {
             plan: Some(Proposal {
                 goal: "Add sub".into(),
                 plan: Plan {
+                    branch: None,
                     tasks: vec![Task {
                         id: "t1".into(),
                         title: "Add subtract".into(),
@@ -3579,7 +3581,10 @@ mod tests {
         chat.main_busy = None;
         chat.waiting_plan = Some(Proposal {
             goal: "g".into(),
-            plan: Plan { tasks: vec![] },
+            plan: Plan {
+                branch: None,
+                tasks: vec![],
+            },
         });
         assert_eq!(border(&chat), Color::Magenta, "a waiting plan is magenta");
     }

@@ -16,30 +16,11 @@ struct AttemptRun {
 
 impl Machine<'_> {
     pub(super) fn execute(&mut self) -> Result<(), RunError> {
-        if self.state.task_base.is_none() {
-            let tracked = self.tracked_branch().is_some();
-            if tracked {
-                match self.git.head(&self.state.worktree) {
-                    Ok(head) => {
-                        // The first task's base is the run's own base: what
-                        // `/rewind 1` goes back to.
-                        if self.state.base_commit.is_none() {
-                            self.state.base_commit = Some(head.clone());
-                        }
-                        self.state.task_base = Some(head);
-                    }
-                    Err(error) => {
-                        return self.pause(
-                            PauseReason::GitError,
-                            Phase::Executing,
-                            error.to_string(),
-                            None,
-                        );
-                    }
-                }
-            } else {
-                self.state.task_base = Some(String::new());
-            }
+        if self.state.task_base.is_none()
+            && let Err(error) = self.mark_task_start()
+        {
+            let message = error.to_string();
+            return self.pause(PauseReason::GitError, Phase::Executing, message, None);
         }
         if policy::budget_exhausted(self.state.attempts_used, self.config.run.max_attempts) {
             let message = format!(
@@ -495,6 +476,7 @@ impl Machine<'_> {
         let after = self.memory_hash();
         let blocked = self.note_guard_blocks();
         self.note_left_folder();
+        self.note_worker_branch();
         self.note_memory_change(before, after);
         let stopped = result.as_ref().is_ok_and(|outcome| outcome.is_none());
         let result = result?;

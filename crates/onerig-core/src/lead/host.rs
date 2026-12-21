@@ -155,6 +155,7 @@ impl Host {
             instructions: String::new(),
             acceptance: Vec::new(),
             lane: None,
+            branch: None,
             base: None,
         });
         if let Some(handle) = self.executor.take() {
@@ -296,6 +297,7 @@ fn run_one(
     tx: &Sender<HostEvent>,
 ) -> TaskOutcome {
     let plan = Plan {
+        branch: None,
         tasks: vec![Task {
             id: "lead-1".to_string(),
             title: spec.title.clone(),
@@ -337,6 +339,7 @@ fn run_one(
                     goal: &spec.title,
                     plan: Some(plan),
                     base: spec.base.as_deref(),
+                    branch: spec.branch.as_deref(),
                 },
                 env,
             )

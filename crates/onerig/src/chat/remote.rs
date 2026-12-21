@@ -2718,7 +2718,10 @@ mod tests {
     fn proposal() -> Proposal {
         Proposal {
             goal: "Add a file".into(),
-            plan: Plan { tasks: Vec::new() },
+            plan: Plan {
+                branch: None,
+                tasks: Vec::new(),
+            },
         }
     }
 

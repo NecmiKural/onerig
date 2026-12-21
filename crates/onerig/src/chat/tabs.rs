@@ -2109,7 +2109,10 @@ mod tests {
     fn proposal() -> Proposal {
         Proposal {
             goal: "Add a file".into(),
-            plan: Plan { tasks: Vec::new() },
+            plan: Plan {
+                branch: None,
+                tasks: Vec::new(),
+            },
         }
     }
 
@@ -2151,6 +2154,7 @@ mod tests {
             remote_path: base.remote_path.clone(),
             projects_path: base.projects_path.clone(),
             main_repo: base.main_repo.clone(),
+            checkout: base.checkout.clone(),
             data_home: base.data_home.clone(),
             stop: base.stop.clone(),
             exe: base.exe.clone(),
@@ -4456,6 +4460,7 @@ mod tests {
         });
         dir.write_state(&state).unwrap();
         dir.write_plan(&onerig_core::plan::Plan {
+            branch: None,
             tasks: vec![onerig_core::plan::Task {
                 id: "t1".into(),
                 title: "Do it".into(),
@@ -4551,6 +4556,7 @@ mod tests {
         });
         dir.write_state(&state).unwrap();
         dir.write_plan(&Plan {
+            branch: None,
             tasks: vec![Task {
                 id: "t1".into(),
                 title: "Do it".into(),

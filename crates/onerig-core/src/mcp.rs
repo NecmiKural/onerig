@@ -25,7 +25,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const DELEGATE_DESCRIPTION: &str = "Give one task to a worker in the session's worktree. \
+const DELEGATE_DESCRIPTION: &str = "Give one task to a worker in this repository. \
 Returns a task id at once; the task is queued behind any running one. \
 Every diff is reviewed by another model before onerig commits it.";
 
@@ -90,6 +90,10 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                     "lane": {
                         "type": "string",
                         "description": "Optional worker lane from status(); omit to let onerig choose."
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Omit to work on the branch that is checked out, which is the normal case. A name switches the checkout to that branch, creating it when it is new."
                     }
                 },
                 "required": ["title", "instructions", "acceptance"],

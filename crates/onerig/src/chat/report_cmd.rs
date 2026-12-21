@@ -44,7 +44,7 @@ pub(super) fn diff(tab: &mut Tab, task: Option<usize>) {
     }
 }
 
-/// The uncommitted changes of the task the run is at.
+/// What the task the run is at changed so far, its new files included.
 fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
     let (Some(base), Some(index)) = (state.task_base.as_deref(), state.task_index) else {
         chat.push_system("the run has not started a task yet");
@@ -59,35 +59,23 @@ fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
             &state.branch
         }
     ))];
-    let changes = match git.diff_against(&state.worktree, base) {
+    let changes = match git.task_diff(&state.worktree, base) {
         Ok(changes) => changes,
         Err(error) => {
             chat.push_system(&format!("cannot diff the worktree: {error}"));
             return;
         }
     };
-    let untracked = git.untracked(&state.worktree).unwrap_or_default();
     let stat = changes.stat.trim_end();
-    if stat.is_empty() && untracked.is_empty() {
+    if stat.is_empty() {
         lines.push(DiffLine::note(format!(
-            "no changes against {}: the worktree is clean",
+            "no changes against {}",
             &base[..base.len().min(12)]
         )));
         chat.open_diff(DiffView::new(title, lines));
         return;
     }
     lines.extend(stat.lines().map(|line| DiffLine::meta(line.to_string())));
-    for path in untracked.iter().take(20) {
-        lines.push(DiffLine::note(format!(
-            "? {path} (new, not in the patch below)"
-        )));
-    }
-    if untracked.len() > 20 {
-        lines.push(DiffLine::note(format!(
-            "? and {} more new files",
-            untracked.len() - 20
-        )));
-    }
     append_patch(&mut lines, &changes.diff);
     chat.open_diff(DiffView::new(title, lines));
 }
@@ -442,12 +430,15 @@ mod tests {
             repo: repo.to_path_buf(),
             worktree: repo.to_path_buf(),
             branch: "onerig/r1".into(),
+            in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: store::Phase::Paused,
             paused: None,
             task_index: Some(2),
             task_base: None,
+            task_head: None,
             attempt: None,
             attempts_used: 1,
             lane: None,

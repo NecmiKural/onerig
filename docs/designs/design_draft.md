@@ -35,8 +35,10 @@ Goals for the first release:
 - Run plan, execute, review and fix as one command, without a server.
 - Keep Claude Code usage to planning and review.
 - Fail over between workers on quota exhaustion without losing the task.
-- Leave the user's checkout untouched: all work happens on a separate branch
-  in a separate worktree.
+- Work where the user is: in the checkout onerig was started in, on the branch
+  that is checked out, without touching the user's uncommitted changes
+  (`docs/designs/in-place/design_draft.md`, 2026-12-21; until then every run
+  had a branch and a worktree of its own, now `[run] worktree = true`).
 - Leave a complete log of every run, and let any run that has not finished be
   resumed.
 
@@ -50,7 +52,7 @@ a check command run by onerig, Windows support, a GUI, a daemon.
 |------|---------|
 | Harness | An external coding-agent CLI: `claude`, `agy` or `codex`. |
 | Adapter | onerig's module for one harness: it builds the command line and reads the output. |
-| Run | One goal, from `onerig run` through any number of `onerig resume` calls. Has an id, a branch and a worktree. |
+| Run | One goal, from `onerig run` through any number of `onerig resume` calls. Has an id and works on one branch in one checkout. |
 | Task | One unit of the plan: a title, instructions and acceptance criteria. |
 | Attempt | One worker job for a task, whether it succeeded or failed. A task has one or more attempts. |
 | Role | `planner`, `worker` or `reviewer`. |
@@ -669,6 +671,11 @@ codex exec --json --skip-git-repo-check --sandbox workspace-write
 
 ## 10. Git and worktrees
 
+> Since 2026-12-21 a run works in the owner's checkout by default. The bullets
+> below on the branch, the worktree, the task base and the commit describe a
+> run with a worktree of its own: `[run] worktree = true`, or a run that could
+> not have the checkout. `docs/designs/in-place/design_draft.md` has the rest.
+
 Before a run starts, onerig checks that the directory is a git repository
 with at least one commit and that `user.name` and `user.email` are set;
 otherwise it exits with code 2. The main checkout is the first `worktree`
@@ -692,9 +699,9 @@ reported on stderr with exit code 2.
   `.gitignore` is untouched. That file is shared by all worktrees, so
   `<worktree>/.onerig/handover.md` is never staged by `git add -A`.
 - **Task base**: the worktree's `HEAD` when the task starts.
-- **Task diff**: `git add -A` in the worktree, then
-  `git diff --cached <task base>`. This includes new files. It is what the
-  reviewer and the hand-over get.
+- **Task diff**: everything in the worktree, new files included, is staged
+  in a copy of the index and diffed against the task base, so the worktree's
+  own index is left as it is. It is what the reviewer and the hand-over get.
 - **Commit on approval**: onerig first records the approval in `state.json`,
   then runs `git symbolic-ref HEAD refs/heads/onerig/<run id>` (which puts
   `HEAD` back on the run branch if a worker moved it, without touching
@@ -755,6 +762,7 @@ quota_group = "Gemini Models"
 |-----|------|---------|------------|
 | `run.max_attempts` | integer 1–20 | 5 | — |
 | `run.idle_timeout`, `run.job_timeout` | integer followed by `s`, `m` or `h` | `5m`, `30m` | — |
+| `run.worktree` | boolean | `false` | — |
 | `policy.min_remaining` | number 0–1 | 0.05 | — |
 | `roles.planner`, `roles.reviewer` | list of exactly one lane name | required | lanes with harness `claude` |
 | `roles.worker` | list of one or more distinct lane names | required | lanes with harness `codex` or `agy` |
@@ -948,10 +956,11 @@ stays on the terminal. A quota bar for lanes that report quota is left for
 - **Blast radius.** Workers run unattended with edits and shell commands
   auto-approved, inside the harness's own sandbox. Text in the repository can
   steer a worker (prompt injection). What limits the damage is the harness
-  sandbox, whose exact limits are **[unobserved]**, and the fact that the
-  work is on a separate branch in a separate worktree. If a worker commits
-  despite being told not to, the soft reset on approval folds that into the
-  task commit. Planner and reviewer jobs get read-only tools.
+  sandbox, whose exact limits are **[unobserved]**, the PATH guard, and the
+  fact that nothing is pushed. With `[run] worktree = true` the work is also on
+  a separate branch in a separate worktree, and a commit a worker made despite
+  being told not to is folded into the task commit by the soft reset on
+  approval. Planner and reviewer jobs get read-only tools.
 - **Untrusted text.** Worker output and diffs are untrusted input to the
   reviewer. The reviewer cannot write, and its answer counts only when it
   passes the verdict checks.

@@ -28,9 +28,10 @@ pub const PLAN_SCHEMA: &str = r#"{
         },
         "required": ["id", "title", "instructions", "acceptance"]
       }
-    }
+    },
+    "branch": { "type": ["string", "null"], "description": "null to work on the checked-out branch, or the branch to work on" }
   },
-  "required": ["tasks"]
+  "required": ["tasks", "branch"]
 }"#;
 
 /// JSON Schema text handed to a harness that supports structured output.
@@ -77,6 +78,39 @@ const OWNER_ACCEPTANCE: &str = "What the owner asked for is done.";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub tasks: Vec<Task>,
+    /// The branch the plan is worked on; the checked-out one when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// The branch an agent named; a blank name means none, as `null` does, also
+/// when a model writes that word in quotes.
+pub(crate) fn named_branch(branch: Option<String>) -> Option<String> {
+    branch
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && name != "null")
+}
+
+/// The branch of a planner's answer. A name git would refuse is an error here,
+/// while the planner can still be asked again, and not when the run starts.
+pub(crate) fn planned_branch(branch: Option<String>) -> Result<Option<String>, FormatError> {
+    match named_branch(branch) {
+        Some(name) if !is_branch_name(&name) => Err(FormatError::BadBranch(name)),
+        named => Ok(named),
+    }
+}
+
+/// Git's rules for a branch name (`git help check-ref-format`).
+fn is_branch_name(name: &str) -> bool {
+    let part_is_valid =
+        |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    let forbidden = |c: char| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c);
+    name.split('/').all(part_is_valid)
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(forbidden)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,14 +148,17 @@ pub enum FormatError {
     DuplicateId(String),
     #[error("task {0:?}: {1}")]
     BadTask(String, &'static str),
+    #[error("branch {0:?} is not a name git accepts, for example fix/login-retry")]
+    BadBranch(String),
     #[error("a revise verdict needs at least one issue")]
     ReviseWithoutIssues,
 }
 
 /// Turn a planner's structured answer into a plan, or say why it is unusable.
 pub fn parse_plan(value: &serde_json::Value) -> Result<Plan, FormatError> {
-    let plan = Plan::deserialize(value).map_err(|e| FormatError::Shape(e.to_string()))?;
+    let mut plan = Plan::deserialize(value).map_err(|e| FormatError::Shape(e.to_string()))?;
     check_tasks(&plan.tasks)?;
+    plan.branch = planned_branch(plan.branch)?;
     Ok(plan)
 }
 
@@ -162,7 +199,10 @@ pub fn owner_plan(lane: &str, text: &str) -> Result<Plan, FormatError> {
         from_owner: true,
     };
     check_task(&task)?;
-    Ok(Plan { tasks: vec![task] })
+    Ok(Plan {
+        branch: None,
+        tasks: vec![task],
+    })
 }
 
 /// Turn a reviewer's structured answer into a verdict, or say why it is unusable.
@@ -225,6 +265,40 @@ mod tests {
     fn with(mut task: Value, key: &str, value: Value) -> Value {
         task[key] = value;
         task
+    }
+
+    #[test]
+    fn a_plan_takes_only_a_branch_name_git_takes() {
+        let named = |branch: &str| planned_branch(Some(branch.to_string()));
+        for good in ["main", "fix/login-retry", "özellik/ödeme", "v1.2", "@"] {
+            assert_eq!(named(good).unwrap().as_deref(), Some(good), "{good}");
+        }
+        for bad in [
+            "two words",
+            "-x",
+            "a..b",
+            "a.lock/b",
+            "a.lock",
+            "/a",
+            "a/",
+            "a//b",
+            ".a",
+            "a/.b",
+            "a.",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a@{1}",
+        ] {
+            assert_eq!(named(bad), Err(FormatError::BadBranch(bad.into())), "{bad}");
+        }
+        for none in ["", "  ", "null"] {
+            assert_eq!(named(none), Ok(None), "{none:?}");
+        }
     }
 
     #[test]

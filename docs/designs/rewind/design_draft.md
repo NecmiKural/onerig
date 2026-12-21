@@ -49,6 +49,9 @@ of these has to be answered before the first line of code:
   filled in by the next run on that branch.
 - **What is reset.** `git reset --hard <target>` in `state.worktree`, which
   also moves the branch, since the worktree has it checked out.
+- **On the owner's branch** (2026-12-21). A run in the owner's checkout is
+  rewound only when nothing but its own commits would go
+  (`docs/designs/in-place/design_draft.md`, section 5).
 - **What is forgotten.** `task_index` back to `N-1`, `attempt = None`,
   `attempts_used = 0`, `task_base = None`, `issues = []`, `session = None`,
   `last_worker_session = None`, `last_end = None`, `last_steps = []`,

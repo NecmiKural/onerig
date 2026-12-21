@@ -130,6 +130,9 @@ pub fn format_transcript_entry(entry: &TranscriptEntry, auto: Option<&str>) -> V
             let mut out = labelled_lines(head, text);
             if let Some(proposal) = plan {
                 out.push(format!("  proposed plan: {}", proposal.goal));
+                if let Some(branch) = &proposal.plan.branch {
+                    out.push(format!("    on branch {branch}"));
+                }
                 for (i, task) in proposal.plan.tasks.iter().enumerate() {
                     out.push(format!("    t{}: {}", i + 1, task.title));
                 }
@@ -246,6 +249,9 @@ impl LogFormatter {
                 vec![format!("onerig  {lane} hand-over → {}", path.display())]
             }
             PolicyEvent::Memory { message } => vec![format!("onerig  {message}")],
+            PolicyEvent::OwnBranch { branch, reason } => vec![format!(
+                "onerig  {reason}, so this run works on branch {branch} in a worktree of its own"
+            )],
             PolicyEvent::Kibitz {
                 lane,
                 lines: Some(count),
@@ -439,6 +445,7 @@ mod tests {
             plan: Some(Proposal {
                 goal: "Add sub".into(),
                 plan: Plan {
+                    branch: None,
                     tasks: vec![Task {
                         id: "t1".into(),
                         title: "Add subtract".into(),
@@ -471,9 +478,28 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_that_names_a_branch_says_so() {
+        let mut plan = onerig_core::plan::owner_plan("w1", "write a").unwrap();
+        plan.branch = Some("feat/api".into());
+        let entry = TranscriptEntry::Planner {
+            text: "Ready.".into(),
+            plan: Some(Proposal {
+                goal: "Add sub".into(),
+                plan,
+            }),
+            btw: false,
+        };
+
+        let lines = format_transcript_entry(&entry, None);
+
+        assert_eq!(lines[2], "    on branch feat/api", "{lines:?}");
+    }
+
+    #[test]
     fn log_formatter_labels_owner_and_planner_tasks_commits_and_done() {
         let mut fmt = LogFormatter::default();
         fmt.load_plan(&Plan {
+            branch: None,
             tasks: vec![Task {
                 id: "owner-1".into(),
                 title: "Fix README".into(),

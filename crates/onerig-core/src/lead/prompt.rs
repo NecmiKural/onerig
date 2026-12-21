@@ -6,7 +6,8 @@ use serde_json::Value;
 use super::LeadLimits;
 
 /// The `shell:` line of the message's prompt with `[lead] yolo` on.
-const SHELL_YOLO: &str = "shell: any command (yolo is on); merge a task's branch or push only when the owner asks; the owner's checkout is the first path of git worktree list\n";
+const SHELL_YOLO: &str =
+    "shell: any command (yolo is on); merge or push only when the owner asks\n";
 
 /// The `shell:` line with `[lead] yolo` off.
 const SHELL_READ_ONLY: &str = "shell: read-only git only (git log, git diff, git status, git show, git grep); you cannot merge or push; the owner can allow it with /yolo on\n";

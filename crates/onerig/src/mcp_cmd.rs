@@ -10,6 +10,7 @@ use std::time::Duration;
 use onerig_core::lead::{Client, MAX_WAIT_SECONDS, Reply};
 use onerig_core::mcp::{self, Tool, ToolBackend};
 use onerig_core::session::sessions_root;
+use onerig_core::worktree::Git;
 use serde_json::Value;
 
 /// The session directory `--session` names: an absolute path, or an id inside
@@ -41,14 +42,19 @@ fn is_session_id(session: &str) -> bool {
     !session.is_empty() && session != "." && session != ".." && !session.contains(['/', '\\'])
 }
 
-/// The session's folder below a repository's sessions root.
+/// The session's folder below a repository's sessions root. A chat started in
+/// a linked worktree keeps its sessions in the main checkout.
 fn session_in(cwd: &Path, session: &str) -> Result<PathBuf, String> {
-    let dir = sessions_root(cwd).join(session);
-    if dir.is_dir() {
-        Ok(dir)
-    } else {
-        Err(format!("there is no session {session} in this repository"))
+    let here = sessions_root(cwd).join(session);
+    if here.is_dir() {
+        return Ok(here);
     }
+    Git::new()
+        .main_checkout(cwd)
+        .map(|main| sessions_root(&main).join(session))
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| format!("there is no session {session} in this repository"))
 }
 
 struct Link {
@@ -225,6 +231,30 @@ mod tests {
 
         let error = session_in(dir.path(), "s2").unwrap_err();
         assert!(error.contains("there is no session s2"), "{error}");
+    }
+
+    #[test]
+    fn a_session_is_found_from_a_linked_worktree() {
+        let dir = short_tempdir();
+        let root = onerig_core::worktree::canonical(dir.path()).unwrap();
+        let main = root.join("shop");
+        std::fs::create_dir(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&main)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["worktree", "add", "-q", "-b", "topic", "../linked"]);
+        let session = sessions_root(&main).join("s1");
+        std::fs::create_dir_all(&session).unwrap();
+
+        assert_eq!(session_in(&root.join("linked"), "s1").unwrap(), session);
     }
 
     #[test]
