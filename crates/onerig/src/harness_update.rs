@@ -142,6 +142,7 @@ fn fallback_package(harness: &str) -> Option<&'static str> {
         "claude" => Some("@anthropic-ai/claude-code"),
         "codex" => Some("@openai/codex"),
         "opencode" => Some("opencode-ai"),
+        "cline" => Some("cline"),
         "pi" => Some("@mariozechner/pi-coding-agent"),
         _ => None,
     }
@@ -599,6 +600,12 @@ mod tests {
             method("pi", "/usr/bin/pi"),
             InstallMethod::Unknown {
                 package: Some("@mariozechner/pi-coding-agent".into()),
+            }
+        );
+        assert_eq!(
+            method("cline", "/usr/bin/cline"),
+            InstallMethod::Unknown {
+                package: Some("cline".into()),
             }
         );
         assert_eq!(

@@ -217,6 +217,9 @@ pub enum HarnessKind {
     /// Freehand's `-p - --json`: one `bash` tool, a context the model manages
     /// itself. A worker only; it has no JSON-schema flag (step 59).
     Freehand,
+    /// The Cline CLI's `--json --yolo`. A worker only: its plan mode still
+    /// runs commands that write files (step 62).
+    Cline,
     /// Any program that reads a prompt on stdin and writes its answer to
     /// stdout, run directly without a shell.
     Command,
@@ -252,6 +255,7 @@ impl HarnessKind {
             HarnessKind::Hermes => "hermes",
             HarnessKind::Copilot => "copilot",
             HarnessKind::Freehand => "freehand",
+            HarnessKind::Cline => "cline",
             HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
@@ -269,6 +273,7 @@ impl HarnessKind {
                 | HarnessKind::Hermes
                 | HarnessKind::Copilot
                 | HarnessKind::Freehand
+                | HarnessKind::Cline
         )
     }
 }
@@ -990,7 +995,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     let harness = harness_kind(name, &raw.harness, allow_fake)?;
     check_keys_apply(name, raw, harness)?;
     check_gateway_lane(name, raw, harness)?;
-    check_pi_lane(name, raw, harness)?;
+    check_own_rules(name, raw, harness)?;
     check_account(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
@@ -1187,7 +1192,7 @@ fn normalise_gateway_v1(url: &str) -> String {
 }
 
 /// The harnesses a config file may name; `fake` is apart, for tests only.
-const NAMED_HARNESSES: [HarnessKind; 9] = [
+const NAMED_HARNESSES: [HarnessKind; 10] = [
     HarnessKind::Claude,
     HarnessKind::Agy,
     HarnessKind::Codex,
@@ -1196,6 +1201,7 @@ const NAMED_HARNESSES: [HarnessKind; 9] = [
     HarnessKind::Hermes,
     HarnessKind::Copilot,
     HarnessKind::Freehand,
+    HarnessKind::Cline,
     HarnessKind::Command,
 ];
 
@@ -1212,26 +1218,30 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         )),
         _ => Err(invalid(
             key,
-            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command",
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand, cline or command",
         )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Command, Copilot, Fake, Freehand, Hermes, OpenCode, Pi};
+    use HarnessKind::{
+        Agy, Claude, Cline, Codex, Command, Copilot, Fake, Freehand, Hermes, OpenCode, Pi,
+    };
     let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
             raw.bin.is_some(),
             &[
-                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Fake,
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Fake,
             ],
         ),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand],
+            &[
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline,
+            ],
         ),
         (
             "base_url",
@@ -1241,12 +1251,12 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
         (
             "account",
             raw.account.is_some(),
-            &[Claude, Codex, OpenCode, Freehand],
+            &[Claude, Codex, OpenCode, Freehand, Cline],
         ),
         (
             "effort",
             raw.effort.is_some(),
-            &[Claude, Codex, Copilot, Freehand],
+            &[Claude, Codex, Copilot, Freehand, Cline],
         ),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -1265,7 +1275,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             "idle_timeout",
             raw.idle_timeout.is_some(),
             &[
-                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Command, Fake,
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Command, Fake,
             ],
         ),
     ];
@@ -1419,12 +1429,18 @@ fn local_gateway(url: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
+/// The rules only one harness has.
+fn check_own_rules(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    match harness {
+        HarnessKind::Pi => check_pi_lane(name, raw),
+        HarnessKind::Cline => check_cline_lane(name, raw),
+        _ => Ok(()),
+    }
+}
+
 /// A `pi` lane points at an OpenAI-compatible proxy; the work leaves the
 /// machine through the owner's work account, so the risk must be accepted.
-fn check_pi_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    if harness != HarnessKind::Pi {
-        return Ok(());
-    }
+fn check_pi_lane(name: &str, raw: &RawLane) -> Result<(), ConfigError> {
     let base_url = raw.base_url.as_deref().unwrap_or_default();
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return Err(invalid(
@@ -1469,6 +1485,27 @@ fn check_account(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), 
         return Err(invalid(
             key,
             "cannot go with base_url; a gateway lane uses the gateway's accounts",
+        ));
+    }
+    Ok(())
+}
+
+/// A `cline` lane names Cline's provider before the model, since Cline would
+/// otherwise use whichever provider it ran last; Cline has no `max` effort.
+fn check_cline_lane(name: &str, raw: &RawLane) -> Result<(), ConfigError> {
+    if let Some(model) = raw.model.as_deref()
+        && crate::adapter::cline::split_model(model).is_none()
+    {
+        return Err(invalid(
+            format!("lanes.{name}.model"),
+            "write Cline's provider, a slash and the model, for example \
+             \"openrouter/google/gemini-3-pro\"",
+        ));
+    }
+    if raw.effort.as_deref() == Some(Effort::Max.as_str()) {
+        return Err(invalid(
+            format!("lanes.{name}.effort"),
+            "a cline lane takes low, medium, high or xhigh",
         ));
     }
     Ok(())
@@ -1710,15 +1747,17 @@ fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<()
             key(),
             "fake lanes are for tests and models.toml may not use one",
         )),
-        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand | HarnessKind::Command => {
-            Err(invalid(
-                key(),
-                format!(
-                    "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
-                    lane.harness.name()
-                ),
-            ))
-        }
+        HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Freehand
+        | HarnessKind::Cline
+        | HarnessKind::Command => Err(invalid(
+            key(),
+            format!(
+                "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
+                lane.harness.name()
+            ),
+        )),
     }
 }
 
@@ -1803,7 +1842,7 @@ fn auto_role_lanes(
         let lane = &lanes[name];
         if matches!(
             lane.harness,
-            HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand
+            HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand | HarnessKind::Cline
         ) {
             let harness = lane.harness.name();
             return Err(invalid(
@@ -2147,12 +2186,12 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
 }
 
 /// The effort `out_lane` writes: a claude lane's always, and when set an
-/// OpenAI codex, copilot or freehand lane's; never another harness's.
+/// OpenAI codex, copilot, freehand or cline lane's; never another harness's.
 fn out_effort(lane: &Lane) -> Option<Effort> {
     match lane.harness {
         HarnessKind::Claude => Some(lane.effort.unwrap_or(Effort::Medium)),
         HarnessKind::Codex if lane.provider == Some(CodexProvider::Openai) => lane.effort,
-        HarnessKind::Copilot | HarnessKind::Freehand => lane.effort,
+        HarnessKind::Copilot | HarnessKind::Freehand | HarnessKind::Cline => lane.effort,
         _ => None,
     }
 }
@@ -3646,7 +3685,7 @@ script = "s.json"
         let text = with("").replace("harness = \"codex\"", "harness = \"hermez\"");
 
         assert!(invalid_message(&text).contains(
-            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command"
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand, cline or command"
         ));
     }
 
@@ -3681,6 +3720,10 @@ script = "s.json"
                 "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\naccount = \"a\"\n",
             ),
             ("freehand", &format!("model = \"m\"\n{gateway}")),
+            (
+                "cline",
+                "bin = \"/b\"\nmodel = \"p/m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
         ] {
             let text = with(&format!(
                 "\n[lanes.x]\nharness = \"{harness}\"\n{keys}idle_timeout = \"20m\"\n"
@@ -3693,6 +3736,109 @@ script = "s.json"
 
             assert_eq!(saved.lanes["x"], config.lanes["x"], "{harness}: {keys}");
         }
+    }
+
+    const CLINE: &str =
+        "\n[lanes.cl]\nharness = \"cline\"\nmodel = \"openrouter/google/gemini-3-pro\"\n";
+
+    /// BASE with a cline worker lane named `cl`; `extra` lands in its table.
+    fn with_cline(extra: &str) -> String {
+        with(&format!("{CLINE}{extra}"))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "cl"]"#)
+    }
+
+    #[test]
+    fn a_cline_lane_parses_as_a_worker_and_survives_a_save() {
+        let config = parse(
+            &with_cline("effort = \"xhigh\"\naccount = \"work\"\nprice = { input = 0.2 }\n"),
+            false,
+        )
+        .unwrap();
+        let lane = &config.lanes["cl"];
+
+        assert_eq!(lane.harness, HarnessKind::Cline);
+        assert_eq!(lane.bin, "cline");
+        assert_eq!(
+            lane.model.as_deref(),
+            Some("openrouter/google/gemini-3-pro")
+        );
+        assert_eq!(lane.effort, Some(Effort::Xhigh));
+        assert_eq!(lane.account.as_deref(), Some("work"));
+        assert!(lane.price.is_some());
+        assert_eq!(config.roles.worker, ["deepseek", "cl"]);
+        assert_eq!(&parse(&to_toml(&config), false).unwrap().lanes["cl"], lane);
+    }
+
+    #[test]
+    fn a_cline_model_names_its_provider_and_effort_stops_at_xhigh() {
+        for model in ["gemini-3-pro", "/gemini-3-pro", "openrouter/"] {
+            let text = with_cline("").replace("openrouter/google/gemini-3-pro", model);
+
+            assert_eq!(invalid_key(&text), "lanes.cl.model", "{model}");
+            assert!(
+                invalid_message(&text).contains("Cline's provider, a slash and the model"),
+                "{model}"
+            );
+        }
+
+        let text = with_cline("effort = \"max\"");
+        assert_eq!(invalid_key(&text), "lanes.cl.effort");
+        assert!(invalid_message(&text).contains("low, medium, high or xhigh"));
+    }
+
+    #[test]
+    fn a_cline_lane_refuses_the_other_harnesses_keys() {
+        for extra in [
+            "provider = \"openai\"",
+            "base_url = \"http://127.0.0.1:1/v1\"",
+            "ultracode = true",
+            "mode = \"direct\"",
+            "quota_group = \"g\"",
+            "accept_vendor_terms_risk = true",
+            "command = [\"cline\"]",
+        ] {
+            let key = extra.split(' ').next().unwrap();
+            let text = with_cline(extra);
+
+            assert_eq!(invalid_key(&text), format!("lanes.cl.{key}"), "{extra}");
+            assert!(
+                invalid_message(&text).contains("does not apply to a cline lane"),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cline_lane_may_only_be_a_worker_and_not_in_models_toml() {
+        for (role, current) in [
+            ("planner", r#"planner = ["plan"]"#),
+            ("reviewer", r#"reviewer = ["review"]"#),
+        ] {
+            let text = with_cline("").replace(current, &format!("{role} = [\"cl\"]"));
+
+            assert_eq!(invalid_key(&text), format!("roles.{role}"));
+            assert!(
+                invalid_message(&text)
+                    .contains("lane cl is a cline lane; cline lanes may only be in roles.worker"),
+                "{role}"
+            );
+        }
+
+        let base = parse(EXAMPLE, false).unwrap();
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"cl\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.cl]\nharness = \"cline\"\nmodel = \"p/m\"\n",
+            false,
+        )
+        .unwrap();
+        let error = validate_session_models(&models, &base).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("models.toml may not use a cline lane"),
+            "{error}"
+        );
     }
 
     const FREEHAND: &str = "\n[lanes.fh]\nharness = \"freehand\"\nmodel = \"gpt-5-codex\"\n";

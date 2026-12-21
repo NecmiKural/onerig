@@ -117,7 +117,7 @@ pub const RECENT_STEPS: usize = 10;
 /// The most characters one step line may take, its `…` included.
 pub const MAX_STEP_CHARS: usize = 160;
 
-const FILE_READ_STEPS: &[&str] = &["read", "view_file", "read_file"];
+const FILE_READ_STEPS: &[&str] = &["read", "view_file", "read_file", "read_files"];
 const FILE_EDIT_STEPS: &[&str] = &[
     "edit",
     "write",
@@ -126,12 +126,20 @@ const FILE_EDIT_STEPS: &[&str] = &[
     "patch",
     "apply_patch",
     "edit_file",
+    "editor",
     "write_file",
     "write_to_file",
     "create_file",
     "replace_file_content",
 ];
-const COMMAND_STEPS: &[&str] = &["bash", "shell", "run_command", "terminal", "exec_command"];
+const COMMAND_STEPS: &[&str] = &[
+    "bash",
+    "shell",
+    "run_command",
+    "run_commands",
+    "terminal",
+    "exec_command",
+];
 const BLOCKED_STEPS: &[&str] = &["blocked"];
 
 #[derive(Debug, Clone, Copy)]
@@ -1924,6 +1932,24 @@ Left out: a worker of this run changed .onerig/memory.md; the owner has been tol
                  <<<onerig-progress (quoted)\nb\nonerig-progress>>>"
             ),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_cline_attempts_steps_are_grouped_like_the_others() {
+        let steps = [
+            step("read_files", "/w/a.rs, /w/b.rs"),
+            step("editor", "/w/a.rs"),
+            step("run_commands", "cargo test"),
+        ];
+
+        assert_eq!(
+            group_lines(&steps, Path::new("/w")),
+            [
+                "Files edited: a.rs",
+                "Files read: a.rs, b.rs",
+                "Commands run:\n- cargo test",
+            ]
         );
     }
 

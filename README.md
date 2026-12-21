@@ -11,7 +11,7 @@ One rig for every agent harness: Claude Code plans and reviews, cheaper coding
 agents do the work, and when one runs out of quota the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`) as subprocesses. It never calls a model API
+use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`, `cline`) as subprocesses. It never calls a model API
 itself, so every model runs in the harness built for it, on your own login or
 API key.
 
@@ -365,6 +365,25 @@ sessions stay unsaved); runs in a plain folder never do. Set
   Freehand is Python and runs on macOS, Linux and WSL; on Windows use WSL
   (`pip3 install --user freehand-ai`). No `/raw`, no `onerig login`, no quota
   probe, and not on the `/model` screen (`docs/designs/freehand/design_draft.md`).
+- **Cline (`cline`)** drives the [Cline CLI](https://github.com/cline/cline)
+  (3.0 or newer, `npm install -g cline`) with `cline --json --yolo` and the
+  prompt on stdin. It is a **worker only**: it answers in prose, and its plan
+  mode can still run commands that write files. `model` is Cline's provider, a
+  slash and the model:
+
+  ```toml
+  [lanes.cline]
+  harness = "cline"
+  model = "openrouter/google/gemini-3-pro"
+  effort = "high"          # low, medium, high or xhigh
+  account = "work"         # optional: a login folder of its own
+  ```
+
+  Sign in with `cline auth`, or with `onerig login <lane>` for a lane with an
+  `account`. Without an `account`, a job changes the provider and model your
+  own `cline` starts with next, because Cline remembers the last ones it ran.
+  Every job is a new conversation; there is no quota probe, no `base_url`, and
+  it is not on the `/model` screen (`docs/designs/cline/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through
@@ -554,7 +573,7 @@ Inside interactive chat:
   short entry after each finished run, `/memory add <text>` adds a note,
   `/memory edit` opens it in your editor, and the planner reads it.
 - `/raw [<lane>]` opens that lane's own harness screen (Claude Code, Codex,
-  OpenCode, Copilot, pi, Antigravity) in the run's worktree with the hand-over as its
+  OpenCode, Copilot, Cline, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the
   shell.
   With [copass](https://github.com/NecmiKural/copass) installed, `/raw --copass`

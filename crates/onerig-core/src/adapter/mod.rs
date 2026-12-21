@@ -39,6 +39,18 @@ pub(crate) fn first_string(input: &Value, keys: &[&str]) -> String {
         .to_string()
 }
 
+/// The first file an `apply_patch` payload names.
+pub(crate) fn patch_target(patch: &str) -> Option<String> {
+    ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+        .iter()
+        .find_map(|marker| {
+            patch
+                .lines()
+                .find_map(|line| line.strip_prefix(marker))
+                .map(|path| path.trim().to_string())
+        })
+}
+
 pub(crate) fn json_lines(stdout: &[String]) -> Vec<Value> {
     stdout
         .iter()
@@ -197,6 +209,7 @@ pub trait Adapter: Send {
 pub mod agy;
 pub mod claude;
 mod claude_context;
+pub mod cline;
 pub mod codex;
 pub mod command;
 pub mod copilot;
@@ -213,6 +226,7 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Codex => Some("CODEX_HOME"),
         HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
         HarnessKind::Freehand => Some("FREEHAND_HOME"),
+        HarnessKind::Cline => Some("CLINE_DATA_DIR"),
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -229,11 +243,19 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
     const CODEX: [&str; 2] = ["CODEX_API_KEY", "OPENAI_API_KEY"];
     const OPENCODE: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
     const FREEHAND: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+    // Cline reads its provider's key from here when the account has none.
+    const CLINE: [&str; 4] = [
+        "ANTHROPIC_API_KEY",
+        "CLINE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ];
     match harness {
         HarnessKind::Claude => &CLAUDE,
         HarnessKind::Codex => &CODEX,
         HarnessKind::OpenCode => &OPENCODE,
         HarnessKind::Freehand => &FREEHAND,
+        HarnessKind::Cline => &CLINE,
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes

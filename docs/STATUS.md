@@ -5,6 +5,26 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Cline as a worker harness (step 62, owner's request, 2026-12-21;
+  `docs/designs/cline/design_draft.md`): `harness = "cline"` drives
+  `cline --json --yolo -P <provider> -m <model>` with the prompt on stdin,
+  parsed from output recorded with the CLI 3.0.77 against a scripted local
+  endpoint (`crates/onerig-core/tests/fixtures/cline/`; no real model was
+  called). `model` is `<provider>/<model>`; `bin`, `account`
+  (`CLINE_DATA_DIR`, `onerig login` runs `cline auth`), `effort` (no `max`),
+  `idle_timeout` and `price` apply. Worker only, because plan mode still ran a
+  command that wrote a file. No resume (`--id` refuses `--json`), no quota
+  probe, no `base_url`, not on the `/model` screen; `/raw` opens Cline's own
+  screen, with copass or without. Checked end to end with the real CLI on the scripted endpoint: a
+  scripted plan, the Cline worker, a scripted review and the commit; and
+  stopping a run while Cline runs a command leaves no process behind (7 of 7).
+  `patch_target` moved from `copilot.rs` to `adapter/mod.rs`. Enter on a
+  Freehand lane in the `/model` screen now also says to edit it in the
+  configuration file. Tests: 19 in `adapter/cline.rs`, four `a_cline_*` in
+  `config.rs`, `a_cline_attempts_steps_are_grouped_like_the_others`,
+  `freehand_and_cline_lanes_are_labelled_and_the_picker_leaves_them_alone`,
+  and Cline rows in the login, `/raw`, updater and gateway tests.
+
 - A save from `/model` (`config::save`) no longer loses keys of a Freehand or
   Pi lane. `out_lane` left out a Freehand lane's `effort` and `base_url`, so
   its next job ran with the default effort and against the default endpoint,
@@ -1583,6 +1603,7 @@ to finish a task, and the owner's first live lane | done |
 | 59 | Freehand as a worker harness (owner's request, 2026-12-14; `docs/designs/freehand/design_draft.md`, inspiration note `docs/designs/inspirations/freehand.md`): `harness = "freehand"` drives `freehand -p - --json` with the prompt on stdin (no argument limit), `--resume <id>` for a kept session, `--effort`, and a `base_url` as `--provider openai-chat --api-base <url> --api-key-env OPENAI_API_KEY`; each `text` line is a delta and is accumulated, each `tool_start` becomes a tool line from its `args.command`, and the closing `result` supplies the outcome (`done`, `error`, `interrupted`, and `stopped_usage_limit` → `FailureKind::Quota` by name; an `error` still goes through the sign tables) and the usage, with `cost_usd` turned into `cost_micros`, so the meter row shows a real price and `reports_cost()` is true; worker only, because there is no JSON-schema flag, so `auto_role_lanes` and `models.toml` refuse a Freehand planner or reviewer; config takes `bin`, `model`, `base_url`, `account` (`FREEHAND_HOME`), `effort` and `price` only; no `/raw` (its screen takes no first message), no `onerig login` (its own `login` is the way in), no quota probe, not on the `/model` picker. Built from a real capture — Freehand 0.1.5 in WSL2 Ubuntu, pointed at a local Ollama through an OpenAI-compatible endpoint, so no credential sits in `crates/onerig-core/tests/fixtures/freehand/` — with the wire contract read from the installed `ui.py` for the parts a run did not show (schema number, the four statuses, exit codes 0/2/1, `-p -`). Gates: fmt, clippy, the workspace tests (16 new: 12 in the adapter, 4 in the config). open: a `stopped_usage_limit` capture, a `--resume` capture, and the owner's first live lane | done |
 | 60 | A desktop UI on Rune (owner's idea, 2026-12-16: "ileride arayüz, UI geliştirebiliriz şunu kullanarak: https://github.com/anomalyco/rune"; note `docs/designs/inspirations/rune.md`): Rune is Anomaly's pre-release native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS, Android and the web, with its own renderer, text, layout and springs and headless PNG/element-tree rendering plus scripted input for agent checks; consumers pin a `dev` git rev and repeat its four `[patch.crates-io]` entries (`winit`, `parley_engine`, `wgpu-hal`, `naga`) at the same rev, and `rune-cli` provides `new`, `dev`, `check`, `doctor` and signed `bundle` packaging. Any UI would be a separate package/binary beside the core binary (which stays GUI-free, see the non-goals line), not a change inside `onerig`; pre-release pinning, per-OS toolchains and signing are the open costs | idea; note written, no brief or design |
 | 61 | Release packages and version notes from CI (owner's request, 2026-12-16: "release'lerde Mac, windows, linux için paket çıkartıp versiyon notlarını falan çıkartmak gerekir CI ile"): today `.github/workflows/release.yml` bumps the patch version, commits `chore: release X.Y.Z` and publishes the three crates only; add a matrix building archives for macOS, Windows and Linux with checksums, a GitHub Release at the version tag with notes generated from the commits/tracker since the previous tag, and keep the crates.io publish as it is. Decide the targets (for example macOS arm64/x86_64, Windows x86_64-msvc, Linux x86_64-gnu) and whether the packages come from the same workflow | idea; no design yet |
+| 62 | Cline as a worker harness (owner's request, 2026-12-21; `docs/designs/cline/design_draft.md`): `harness = "cline"` drives the Cline CLI (`cline --json --yolo`), worker only, `model = "<provider>/<model>"`, accounts through `CLINE_DATA_DIR` | built, on output recorded from the real CLI 3.0.77 against a scripted endpoint. open: the owner's first run with a real model (prices, the words of a real spent allowance), a place on the `/model` screen, macOS and Windows |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
