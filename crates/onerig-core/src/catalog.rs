@@ -124,6 +124,7 @@ pub fn harness_choice_of(lane: &Lane) -> Option<HarnessChoice> {
         HarnessKind::Pi
         | HarnessKind::Hermes
         | HarnessKind::Freehand
+        | HarnessKind::Cline
         | HarnessKind::Command
         | HarnessKind::Fake => None,
     }
@@ -402,6 +403,7 @@ pub fn provider_of(lane: &Lane) -> Option<ProviderId> {
         HarnessKind::Pi
         | HarnessKind::Hermes
         | HarnessKind::Freehand
+        | HarnessKind::Cline
         | HarnessKind::Command
         | HarnessKind::Fake => None,
     }
@@ -545,6 +547,7 @@ fn keep_account(previous: Option<&Lane>, lane: &mut Lane) {
         | HarnessKind::Pi
         | HarnessKind::Hermes
         | HarnessKind::Freehand
+        | HarnessKind::Cline
         | HarnessKind::Copilot
         | HarnessKind::Command
         | HarnessKind::Fake => false,

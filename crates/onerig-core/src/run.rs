@@ -249,7 +249,7 @@ pub fn resume<'a>(
     env: Env<'a>,
 ) -> Result<Finished, RunError> {
     let (dir, lock, mut state) = open_run(env.git, cwd, run_id)?;
-    restore_worktree(env.git, &state)?;
+    restore_worktree(env.git, &mut state)?;
     let (git, folder_lock) = resume_git(&env, &mut state)?;
     check_run_roles(&state, config)?;
     let roles = chains(config, state.run_roles.as_ref());
@@ -279,7 +279,7 @@ pub fn resume<'a>(
 /// A run whose worktree directory was deleted (a manual cleanup, a moved data
 /// home) gets it back before anything runs in it: the run's branch is checked
 /// out again when it still exists, else created at the current task's base.
-fn restore_worktree(git: &Git, state: &State) -> Result<(), RunError> {
+fn restore_worktree(git: &Git, state: &mut State) -> Result<(), RunError> {
     if !state.shadow_branch.is_empty() || state.worktree.is_dir() {
         return Ok(());
     }
@@ -289,6 +289,7 @@ fn restore_worktree(git: &Git, state: &State) -> Result<(), RunError> {
         .or_else(|| state.base_commit.clone())
         .unwrap_or_else(|| "HEAD".to_string());
     git.restore_run_worktree(&state.repo, &state.worktree, &state.branch, &base)?;
+    state.worktree_ready = false;
     Ok(())
 }
 
@@ -386,6 +387,7 @@ fn new_state(
         run_profile: None,
         kibitz: None,
         base_commit: None,
+        worktree_ready: false,
     }
 }
 
@@ -709,6 +711,9 @@ impl<'a> Machine<'a> {
     fn drive(&mut self) -> Result<Exit, RunError> {
         loop {
             if let Some(exit) = exit_of(self.state.phase) {
+                if exit != Exit::Paused {
+                    self.clean_worktree()?;
+                }
                 return Ok(exit);
             }
             if self.stop.is_set() {
@@ -1336,5 +1341,7 @@ mod check;
 mod execute;
 mod place;
 mod review;
+mod shell;
 #[cfg(test)]
 mod tests;
+mod worktree;

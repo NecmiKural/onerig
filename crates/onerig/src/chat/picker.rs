@@ -377,7 +377,13 @@ impl ModelPicker {
                 let kind = self.current_lane(target).map(|lane| lane.harness);
                 if matches!(
                     kind,
-                    Some(HarnessKind::Command | HarnessKind::Pi | HarnessKind::Hermes)
+                    Some(
+                        HarnessKind::Command
+                            | HarnessKind::Pi
+                            | HarnessKind::Hermes
+                            | HarnessKind::Freehand
+                            | HarnessKind::Cline
+                    )
                 ) {
                     let word = kind.map_or("lane", HarnessKind::name);
                     self.step = Step::RoleChain {
@@ -1608,10 +1614,13 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::OpenCode if lane.base_url.is_some() => {
             format!("opencode/gateway · {model}")
         }
-        HarnessKind::Copilot => match lane.effort {
-            Some(effort) => format!("copilot · {model} ({})", effort.as_str()),
-            None => format!("copilot · {model}"),
-        },
+        HarnessKind::Copilot | HarnessKind::Cline => {
+            let harness = lane.harness.name();
+            match lane.effort {
+                Some(effort) => format!("{harness} · {model} ({})", effort.as_str()),
+                None => format!("{harness} · {model}"),
+            }
+        }
         HarnessKind::OpenCode | HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand => {
             format!("{} · {model}", lane.harness.name())
         }
@@ -1762,6 +1771,44 @@ mod tests {
             "{:?}",
             picker.view().lines
         );
+    }
+
+    #[test]
+    fn freehand_and_cline_lanes_are_labelled_and_the_picker_leaves_them_alone() {
+        for (harness, extra, label) in [
+            ("freehand", "", "w [freehand · p/m]"),
+            ("cline", "", "w [cline · p/m]"),
+            ("cline", "effort = \"high\"\n", "w [cline · p/m (high)]"),
+        ] {
+            let cfg = parse(
+                &format!(
+                    "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"w\"]\n\n\
+                     [lanes.plan]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+                     [lanes.w]\nharness = \"{harness}\"\nmodel = \"p/m\"\n{extra}"
+                ),
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(lane_summary(&cfg, "w"), label);
+
+            let mut picker = ModelPicker::new(cfg, Vec::new());
+            picker.handle_key(key(KeyCode::Down));
+            picker.handle_key(key(KeyCode::Down));
+            picker.handle_key(key(KeyCode::Enter)); // worker chain
+
+            assert_eq!(picker.handle_key(key(KeyCode::Enter)), PickerAction::None);
+            let notice = format!("{harness} lane: edit it in the configuration file");
+            assert!(
+                picker
+                    .view()
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains(&notice)),
+                "{:?}",
+                picker.view().lines
+            );
+        }
     }
 
     #[test]

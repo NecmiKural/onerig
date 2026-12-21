@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     Adapter, Output, Spawn, append_schema_instruction, classify_error_text, exit_message,
-    first_string, json_lines, prepend_role, structured_or_done,
+    first_string, json_lines, patch_target, prepend_role, structured_or_done,
 };
 use crate::config::{Effort, Lane};
 use crate::runner::{
@@ -360,17 +360,6 @@ fn tool_detail(arguments: &Value) -> String {
         }
         _ => String::new(),
     }
-}
-
-fn patch_target(patch: &str) -> Option<String> {
-    ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
-        .iter()
-        .find_map(|marker| {
-            patch
-                .lines()
-                .find_map(|line| line.strip_prefix(marker))
-                .map(|path| path.trim().to_string())
-        })
 }
 
 fn first_line(text: &str) -> String {

@@ -22,6 +22,10 @@ impl Machine<'_> {
             let message = error.to_string();
             return self.pause(PauseReason::GitError, Phase::Executing, message, None);
         }
+        // Only now is the run where it stays: a plan may name another branch.
+        if !self.prepare_worktree()? {
+            return Ok(());
+        }
         if policy::budget_exhausted(self.state.attempts_used, self.config.run.max_attempts) {
             let message = format!(
                 "task {} used {} attempts without an approval",

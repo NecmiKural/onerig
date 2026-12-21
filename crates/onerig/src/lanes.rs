@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
+use onerig_core::adapter::cline::Cline;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::command::Command as CommandAdapter;
 use onerig_core::adapter::copilot::Copilot;
@@ -190,6 +191,7 @@ fn adapter_for(
         ),
         HarnessKind::Copilot => Ok(Box::new(Copilot::new(lane))),
         HarnessKind::Freehand => Ok(Box::new(Freehand::new(lane))),
+        HarnessKind::Cline => Ok(Box::new(Cline::new(lane, data_home))),
         HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
@@ -213,6 +215,7 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         HarnessKind::Claude => &["auth", "login"],
         HarnessKind::Codex => &["login"],
         HarnessKind::OpenCode => &["auth", "login"],
+        HarnessKind::Cline => &["auth"],
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -614,6 +617,17 @@ command = ["llm", "-m", "qwen-coder"]
                 vec!["auth", "login"],
                 "XDG_DATA_HOME",
                 vec!["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+            ),
+            (
+                HarnessKind::Cline,
+                vec!["auth"],
+                "CLINE_DATA_DIR",
+                vec![
+                    "ANTHROPIC_API_KEY",
+                    "CLINE_API_KEY",
+                    "OPENAI_API_KEY",
+                    "OPENROUTER_API_KEY",
+                ],
             ),
         ];
         for (harness, args, variable, removed) in cases {

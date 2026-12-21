@@ -86,9 +86,8 @@ fn job_usage(usage: &Usage, cost_micros: Option<u64>) -> String {
 
 fn state_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
     match event {
-        // Printed by `Printer::line`, which keeps the run totals.
-        StateEvent::JobUsage { .. } => None,
-        StateEvent::Phase { .. } => None,
+        // `Printer::line` prints a job's usage, since it keeps the run totals.
+        StateEvent::JobUsage { .. } | StateEvent::Phase { .. } => None,
         StateEvent::Run { run_id, goal, .. } => Some(format!("run       {run_id}: {goal}")),
         StateEvent::Plan { tasks, .. } => Some(plan_text(*tasks)),
         StateEvent::Paused { reason, message } => {
@@ -96,6 +95,17 @@ fn state_line(record: &LogRecord, event: &StateEvent) -> Option<String> {
         }
         StateEvent::Done { branch } => Some(format_done("done", "done      branch", branch)),
         StateEvent::Failed { message } => Some(format!("failed    {message}")),
+        StateEvent::Worktree {
+            hook,
+            command,
+            passed,
+            exit_code,
+            ..
+        } => Some(format!(
+            "worktree  {} {}: {command}",
+            word(hook),
+            ending(*passed, *exit_code)
+        )),
         StateEvent::Verdict { .. } | StateEvent::Check { .. } | StateEvent::Commit { .. } => {
             task_line(record, event)
         }
@@ -139,14 +149,17 @@ fn check_text(task: &str, command: &str, passed: bool, exit_code: Option<i32>) -
     } else {
         format!("{task} ")
     };
-    let status = if passed {
-        "passed".to_string()
-    } else if let Some(code) = exit_code {
-        format!("failed (exit {code})")
-    } else {
-        "failed (timed out)".to_string()
-    };
+    let status = ending(passed, exit_code);
     format!("{head}check        {status}: {command}")
+}
+
+/// How one of the owner's own commands ended.
+pub(crate) fn ending(passed: bool, exit_code: Option<i32>) -> String {
+    match exit_code {
+        _ if passed => "passed".to_string(),
+        Some(code) => format!("failed (exit {code})"),
+        None => "failed (timed out)".to_string(),
+    }
 }
 
 fn policy_line(record: &LogRecord, event: &PolicyEvent) -> String {
@@ -246,7 +259,7 @@ fn who(record: &LogRecord) -> String {
 }
 
 /// The snake_case name serde gives an enum value.
-fn word(value: &impl Serialize) -> String {
+pub(crate) fn word(value: &impl Serialize) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -258,7 +271,7 @@ mod tests {
     use super::*;
     use onerig_core::plan::VerdictKind;
     use onerig_core::runner::FailureKind;
-    use onerig_core::store::{PauseReason, Phase};
+    use onerig_core::store::{PauseReason, Phase, WorktreeHook};
 
     const TS: u64 = 1_795_464_901_000;
 
@@ -518,6 +531,34 @@ mod tests {
         assert_eq!(
             line(&check).unwrap(),
             "20:15:01 t2 check        failed (timed out): make"
+        );
+    }
+
+    #[test]
+    fn a_worktree_command_says_which_one_it_was_and_how_it_ended() {
+        let ended = |hook, passed, exit_code| {
+            line(&record(
+                None,
+                None,
+                None,
+                LogEntry::State(StateEvent::Worktree {
+                    hook,
+                    command: "make".into(),
+                    passed,
+                    exit_code,
+                    tail: String::new(),
+                }),
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            ended(WorktreeHook::OnCreate, true, Some(0)),
+            "20:15:01 worktree  on_create passed: make"
+        );
+        assert_eq!(
+            ended(WorktreeHook::OnFinish, false, Some(2)),
+            "20:15:01 worktree  on_finish failed (exit 2): make"
         );
     }
 

@@ -20,6 +20,7 @@ pub struct Config {
     pub policy: PolicySettings,
     pub ui: UiSettings,
     pub memory: MemorySettings,
+    pub worktree: WorktreeSettings,
     /// How `/raw` hands the work over to an agent (build step 15b).
     pub raw: RawSettings,
     pub roles: Roles,
@@ -100,6 +101,15 @@ pub struct MemorySettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSettings {
     pub mouse: bool,
+}
+
+/// The owner's commands around a worktree made for one run (step 34).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeSettings {
+    /// Prepares a new worktree before the first worker, `pnpm install` for one.
+    pub on_create: Option<String>,
+    /// Cleans up after a run that is done or has failed.
+    pub on_finish: Option<String>,
 }
 
 /// How `/raw` hands the work over: onerig's own hand-over, or copass's
@@ -217,6 +227,9 @@ pub enum HarnessKind {
     /// Freehand's `-p - --json`: one `bash` tool, a context the model manages
     /// itself. A worker only; it has no JSON-schema flag (step 59).
     Freehand,
+    /// The Cline CLI's `--json --yolo`. A worker only: its plan mode still
+    /// runs commands that write files (step 62).
+    Cline,
     /// Any program that reads a prompt on stdin and writes its answer to
     /// stdout, run directly without a shell.
     Command,
@@ -252,6 +265,7 @@ impl HarnessKind {
             HarnessKind::Hermes => "hermes",
             HarnessKind::Copilot => "copilot",
             HarnessKind::Freehand => "freehand",
+            HarnessKind::Cline => "cline",
             HarnessKind::Command => "command",
             HarnessKind::Fake => "fake",
         }
@@ -269,6 +283,7 @@ impl HarnessKind {
                 | HarnessKind::Hermes
                 | HarnessKind::Copilot
                 | HarnessKind::Freehand
+                | HarnessKind::Cline
         )
     }
 }
@@ -502,14 +517,20 @@ pub fn parse(text: &str, allow_fake: bool) -> Result<Config, ConfigError> {
             mouse: raw.ui.mouse.unwrap_or(true),
         },
         memory: memory_settings(&raw.memory),
+        worktree: worktree_settings(&raw.worktree)?,
         raw: raw_settings(&raw.raw)?,
         roles: lanes_roles.roles,
         profiles: lanes_roles.profiles,
         lanes: lanes_roles.lanes,
     };
-    check_profiles(&config)?;
-    check_kibitzer(&config)?;
+    check_lane_names(&config)?;
     Ok(config)
+}
+
+/// The settings that name lanes, checked against the lanes there are.
+fn check_lane_names(config: &Config) -> Result<(), ConfigError> {
+    check_profiles(config)?;
+    check_kibitzer(config)
 }
 
 /// `[run] kibitzer` must name a lane the configuration has, and one that is
@@ -623,6 +644,8 @@ struct RawConfig {
     #[serde(default)]
     memory: RawMemory,
     #[serde(default)]
+    worktree: RawWorktree,
+    #[serde(default)]
     raw: RawRaw,
     roles: RawRoles,
     #[serde(default)]
@@ -667,6 +690,13 @@ struct RawPolicy {
 #[serde(deny_unknown_fields)]
 struct RawUi {
     mouse: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawWorktree {
+    on_create: Option<String>,
+    on_finish: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -745,7 +775,7 @@ fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
         max_attempts: max_attempts as u32,
         idle_timeout: duration_setting("run.idle_timeout", raw.idle_timeout.as_deref(), 300)?,
         job_timeout: duration_setting("run.job_timeout", raw.job_timeout.as_deref(), 1800)?,
-        check: check_setting(raw.check.as_deref())?,
+        check: command_setting("run.check", raw.check.as_deref())?,
         resume_sessions: raw.resume_sessions.unwrap_or(true),
         max_cost_usd: max_cost_setting(raw.max_cost_usd)?,
         review_other_model: raw.review_other_model.unwrap_or(false),
@@ -923,12 +953,20 @@ fn max_cost_setting(value: Option<f64>) -> Result<Option<f64>, ConfigError> {
     }
 }
 
-fn check_setting(command: Option<&str>) -> Result<Option<String>, ConfigError> {
+fn worktree_settings(raw: &RawWorktree) -> Result<WorktreeSettings, ConfigError> {
+    Ok(WorktreeSettings {
+        on_create: command_setting("worktree.on_create", raw.on_create.as_deref())?,
+        on_finish: command_setting("worktree.on_finish", raw.on_finish.as_deref())?,
+    })
+}
+
+/// A shell command under `key`, if it is set.
+fn command_setting(key: &str, command: Option<&str>) -> Result<Option<String>, ConfigError> {
     let Some(command) = command else {
         return Ok(None);
     };
     if command.trim().is_empty() {
-        return Err(invalid("run.check", "use a command that is not empty"));
+        return Err(invalid(key, "use a command that is not empty"));
     }
     Ok(Some(command.to_string()))
 }
@@ -990,7 +1028,7 @@ fn lane_from(name: &str, raw: &RawLane, allow_fake: bool) -> Result<Lane, Config
     let harness = harness_kind(name, &raw.harness, allow_fake)?;
     check_keys_apply(name, raw, harness)?;
     check_gateway_lane(name, raw, harness)?;
-    check_pi_lane(name, raw, harness)?;
+    check_own_rules(name, raw, harness)?;
     check_account(name, raw, harness)?;
     let mode = mode_of(name, raw, harness)?;
     check_direct_agy(name, raw, harness, mode)?;
@@ -1187,7 +1225,7 @@ fn normalise_gateway_v1(url: &str) -> String {
 }
 
 /// The harnesses a config file may name; `fake` is apart, for tests only.
-const NAMED_HARNESSES: [HarnessKind; 9] = [
+const NAMED_HARNESSES: [HarnessKind; 10] = [
     HarnessKind::Claude,
     HarnessKind::Agy,
     HarnessKind::Codex,
@@ -1196,6 +1234,7 @@ const NAMED_HARNESSES: [HarnessKind; 9] = [
     HarnessKind::Hermes,
     HarnessKind::Copilot,
     HarnessKind::Freehand,
+    HarnessKind::Cline,
     HarnessKind::Command,
 ];
 
@@ -1212,26 +1251,30 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
         )),
         _ => Err(invalid(
             key,
-            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command",
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand, cline or command",
         )),
     }
 }
 
 fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    use HarnessKind::{Agy, Claude, Codex, Command, Copilot, Fake, Freehand, Hermes, OpenCode, Pi};
+    use HarnessKind::{
+        Agy, Claude, Cline, Codex, Command, Copilot, Fake, Freehand, Hermes, OpenCode, Pi,
+    };
     let rules: [(&str, bool, &[HarnessKind]); 16] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
             raw.bin.is_some(),
             &[
-                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Fake,
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Fake,
             ],
         ),
         (
             "model",
             raw.model.is_some(),
-            &[Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand],
+            &[
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline,
+            ],
         ),
         (
             "base_url",
@@ -1241,12 +1284,12 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
         (
             "account",
             raw.account.is_some(),
-            &[Claude, Codex, OpenCode, Freehand],
+            &[Claude, Codex, OpenCode, Freehand, Cline],
         ),
         (
             "effort",
             raw.effort.is_some(),
-            &[Claude, Codex, Copilot, Freehand],
+            &[Claude, Codex, Copilot, Freehand, Cline],
         ),
         ("ultracode", raw.ultracode.is_some(), &[Claude]),
         ("mode", raw.mode.is_some(), &[Agy]),
@@ -1265,7 +1308,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             "idle_timeout",
             raw.idle_timeout.is_some(),
             &[
-                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Command, Fake,
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Command, Fake,
             ],
         ),
     ];
@@ -1419,12 +1462,18 @@ fn local_gateway(url: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
+/// The rules only one harness has.
+fn check_own_rules(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    match harness {
+        HarnessKind::Pi => check_pi_lane(name, raw),
+        HarnessKind::Cline => check_cline_lane(name, raw),
+        _ => Ok(()),
+    }
+}
+
 /// A `pi` lane points at an OpenAI-compatible proxy; the work leaves the
 /// machine through the owner's work account, so the risk must be accepted.
-fn check_pi_lane(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
-    if harness != HarnessKind::Pi {
-        return Ok(());
-    }
+fn check_pi_lane(name: &str, raw: &RawLane) -> Result<(), ConfigError> {
     let base_url = raw.base_url.as_deref().unwrap_or_default();
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return Err(invalid(
@@ -1469,6 +1518,27 @@ fn check_account(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), 
         return Err(invalid(
             key,
             "cannot go with base_url; a gateway lane uses the gateway's accounts",
+        ));
+    }
+    Ok(())
+}
+
+/// A `cline` lane names Cline's provider before the model, since Cline would
+/// otherwise use whichever provider it ran last; Cline has no `max` effort.
+fn check_cline_lane(name: &str, raw: &RawLane) -> Result<(), ConfigError> {
+    if let Some(model) = raw.model.as_deref()
+        && crate::adapter::cline::split_model(model).is_none()
+    {
+        return Err(invalid(
+            format!("lanes.{name}.model"),
+            "write Cline's provider, a slash and the model, for example \
+             \"openrouter/google/gemini-3-pro\"",
+        ));
+    }
+    if raw.effort.as_deref() == Some(Effort::Max.as_str()) {
+        return Err(invalid(
+            format!("lanes.{name}.effort"),
+            "a cline lane takes low, medium, high or xhigh",
         ));
     }
     Ok(())
@@ -1710,15 +1780,17 @@ fn check_session_harness(name: &str, lane: &Lane, allow_fake: bool) -> Result<()
             key(),
             "fake lanes are for tests and models.toml may not use one",
         )),
-        HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand | HarnessKind::Command => {
-            Err(invalid(
-                key(),
-                format!(
-                    "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
-                    lane.harness.name()
-                ),
-            ))
-        }
+        HarnessKind::Pi
+        | HarnessKind::Hermes
+        | HarnessKind::Freehand
+        | HarnessKind::Cline
+        | HarnessKind::Command => Err(invalid(
+            key(),
+            format!(
+                "models.toml may not use a {} lane; use claude, codex, agy, opencode or copilot",
+                lane.harness.name()
+            ),
+        )),
     }
 }
 
@@ -1803,7 +1875,7 @@ fn auto_role_lanes(
         let lane = &lanes[name];
         if matches!(
             lane.harness,
-            HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand
+            HarnessKind::Pi | HarnessKind::Hermes | HarnessKind::Freehand | HarnessKind::Cline
         ) {
             let harness = lane.harness.name();
             return Err(invalid(
@@ -1873,6 +1945,10 @@ pub fn to_toml(config: &Config) -> String {
             routing: (config.policy.routing != Routing::Order).then_some(config.policy.routing),
         },
         ui: (!config.ui.mouse).then_some(OutUi { mouse: false }),
+        worktree: (config.worktree != WorktreeSettings::default()).then_some(OutWorktree {
+            on_create: config.worktree.on_create.as_deref(),
+            on_finish: config.worktree.on_finish.as_deref(),
+        }),
         memory: (!config.memory.read
             || !config.memory.record_runs
             || config.memory.worker_read != config.memory.read)
@@ -1978,6 +2054,8 @@ struct OutConfig<'a> {
     ui: Option<OutUi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<OutMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<OutWorktree<'a>>,
     /// Written only when it is not the default (step 15b).
     #[serde(skip_serializing_if = "Option::is_none")]
     raw: Option<OutRaw>,
@@ -2041,6 +2119,14 @@ struct OutPolicy {
 #[derive(Serialize)]
 struct OutUi {
     mouse: bool,
+}
+
+#[derive(Serialize)]
+struct OutWorktree<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_create: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_finish: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -2112,54 +2198,47 @@ struct OutLane<'a> {
 }
 
 fn out_lane(lane: &Lane) -> OutLane<'_> {
-    let is = |kind| lane.harness == kind;
+    use HarnessKind::{Agy, Claude, Codex, Command, Fake, Freehand, OpenCode, Pi};
+    let is = |kinds: &[HarnessKind]| kinds.contains(&lane.harness);
     let custom_bin =
-        (lane.bin != lane.harness.name() && !is(HarnessKind::Command)).then_some(lane.bin.as_str());
+        (lane.bin != lane.harness.name() && !is(&[Command])).then_some(lane.bin.as_str());
     OutLane {
         harness: lane.harness.name(),
         bin: custom_bin,
-        provider: lane.provider.filter(|_| is(HarnessKind::Codex)),
-        model: (!is(HarnessKind::Fake) && !is(HarnessKind::Command))
+        provider: lane.provider.filter(|_| is(&[Codex])),
+        model: (!is(&[Fake, Command]))
             .then_some(lane.model.as_deref())
             .flatten(),
-        base_url: (is(HarnessKind::Pi)
-            || is(HarnessKind::Claude)
-            || is(HarnessKind::Codex)
-            || is(HarnessKind::OpenCode))
-        .then_some(lane.base_url.as_deref())
-        .flatten(),
+        base_url: is(&[Claude, Codex, OpenCode, Pi, Freehand])
+            .then_some(lane.base_url.as_deref())
+            .flatten(),
         account: lane.account.as_deref(),
         effort: out_effort(lane),
-        ultracode: (is(HarnessKind::Claude) && lane.ultracode).then_some(true),
-        mode: is(HarnessKind::Agy).then_some(lane.mode),
-        quota_group: is(HarnessKind::Agy)
-            .then_some(lane.quota_group.as_deref())
-            .flatten(),
-        accept_vendor_terms_risk: (is(HarnessKind::Agy) && lane.accept_vendor_terms_risk)
-            .then_some(true),
-        script: is(HarnessKind::Fake)
+        ultracode: (is(&[Claude]) && lane.ultracode).then_some(true),
+        mode: is(&[Agy]).then_some(lane.mode),
+        quota_group: is(&[Agy]).then_some(lane.quota_group.as_deref()).flatten(),
+        accept_vendor_terms_risk: (is(&[Agy, Pi]) && lane.accept_vendor_terms_risk).then_some(true),
+        script: is(&[Fake])
             .then(|| lane.script.as_ref().map(|p| p.display().to_string()))
             .flatten(),
-        command: is(HarnessKind::Command).then_some(lane.command.as_slice()),
-        probe: is(HarnessKind::Command)
-            .then_some(lane.probe.as_deref())
-            .flatten(),
-        quota_signs: (is(HarnessKind::Command) && !lane.quota_signs.is_empty())
+        command: is(&[Command]).then_some(lane.command.as_slice()),
+        probe: is(&[Command]).then_some(lane.probe.as_deref()).flatten(),
+        quota_signs: (is(&[Command]) && !lane.quota_signs.is_empty())
             .then_some(lane.quota_signs.as_slice()),
-        auth_signs: (is(HarnessKind::Command) && !lane.auth_signs.is_empty())
+        auth_signs: (is(&[Command]) && !lane.auth_signs.is_empty())
             .then_some(lane.auth_signs.as_slice()),
         idle_timeout: lane.idle_timeout.map(format_duration),
         price: lane.price.as_ref(),
     }
 }
 
-/// The effort `out_lane` writes: a claude lane's, an OpenAI codex lane's when
-/// set, or a copilot lane's when set; never another harness's.
+/// The effort `out_lane` writes: a claude lane's always, and when set an
+/// OpenAI codex, copilot, freehand or cline lane's; never another harness's.
 fn out_effort(lane: &Lane) -> Option<Effort> {
     match lane.harness {
         HarnessKind::Claude => Some(lane.effort.unwrap_or(Effort::Medium)),
         HarnessKind::Codex if lane.provider == Some(CodexProvider::Openai) => lane.effort,
-        HarnessKind::Copilot => lane.effort,
+        HarnessKind::Copilot | HarnessKind::Freehand | HarnessKind::Cline => lane.effort,
         _ => None,
     }
 }
@@ -3090,6 +3169,43 @@ script = "s.json"
     }
 
     #[test]
+    fn worktree_commands_are_read_and_written_only_when_set() {
+        let none = parse(&with(""), false).unwrap();
+        assert_eq!(none.worktree, WorktreeSettings::default());
+        assert!(!to_toml(&none).contains("[worktree]"));
+
+        for (lines, on_create, on_finish) in [
+            (
+                "on_create = \"pnpm install\"\non_finish = \"cargo clean\"\n",
+                Some("pnpm install"),
+                Some("cargo clean"),
+            ),
+            ("on_finish = \"cargo clean\"\n", None, Some("cargo clean")),
+        ] {
+            let config = parse(&with(&format!("\n[worktree]\n{lines}")), false).unwrap();
+
+            assert_eq!(config.worktree.on_create.as_deref(), on_create);
+            assert_eq!(config.worktree.on_finish.as_deref(), on_finish);
+            let written = to_toml(&config);
+            assert!(
+                written.contains(&format!("[worktree]\n{lines}")),
+                "{written}"
+            );
+            assert_eq!(parse(&written, false).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn an_empty_or_unknown_worktree_command_is_a_configuration_error() {
+        for key in ["on_create", "on_finish"] {
+            let text = with(&format!("\n[worktree]\n{key} = \" \""));
+
+            assert_eq!(invalid_key(&text), format!("worktree.{key}"));
+        }
+        assert!(parse(&with("\n[worktree]\nafter = \"x\""), false).is_err());
+    }
+
+    #[test]
     fn an_empty_check_is_a_configuration_error() {
         for command in ["", "   ", "\t\n"] {
             let error = parse(&with(&format!("\n[run]\ncheck = {command:?}")), false).unwrap_err();
@@ -3653,8 +3769,160 @@ script = "s.json"
         let text = with("").replace("harness = \"codex\"", "harness = \"hermez\"");
 
         assert!(invalid_message(&text).contains(
-            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand or command"
+            "use claude, agy, codex, opencode, pi, hermes, copilot, freehand, cline or command"
         ));
+    }
+
+    #[test]
+    fn a_save_keeps_every_key_a_lane_may_set() {
+        let gateway = "base_url = \"http://127.0.0.1:1/v1\"\n";
+        for (harness, keys) in [
+            (
+                "claude",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\nultracode = false\naccount = \"a\"\n",
+            ),
+            (
+                "codex",
+                "bin = \"/b\"\nprovider = \"openai\"\nmodel = \"m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
+            (
+                "opencode",
+                "bin = \"/b\"\nmodel = \"p/m\"\naccount = \"a\"\n",
+            ),
+            ("opencode", &format!("model = \"m\"\n{gateway}")),
+            (
+                "pi",
+                &format!("bin = \"/b\"\nmodel = \"m\"\naccept_vendor_terms_risk = true\n{gateway}"),
+            ),
+            ("hermes", "bin = \"/b\"\nmodel = \"m\"\n"),
+            (
+                "copilot",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\n",
+            ),
+            (
+                "freehand",
+                "bin = \"/b\"\nmodel = \"m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
+            ("freehand", &format!("model = \"m\"\n{gateway}")),
+            (
+                "cline",
+                "bin = \"/b\"\nmodel = \"p/m\"\neffort = \"high\"\naccount = \"a\"\n",
+            ),
+        ] {
+            let text = with(&format!(
+                "\n[lanes.x]\nharness = \"{harness}\"\n{keys}idle_timeout = \"20m\"\n"
+            ))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "x"]"#);
+            let config = parse(&text, false).unwrap_or_else(|e| panic!("{harness}: {e}"));
+
+            let saved =
+                parse(&to_toml(&config), false).unwrap_or_else(|e| panic!("{harness}: {e}"));
+
+            assert_eq!(saved.lanes["x"], config.lanes["x"], "{harness}: {keys}");
+        }
+    }
+
+    const CLINE: &str =
+        "\n[lanes.cl]\nharness = \"cline\"\nmodel = \"openrouter/google/gemini-3-pro\"\n";
+
+    /// BASE with a cline worker lane named `cl`; `extra` lands in its table.
+    fn with_cline(extra: &str) -> String {
+        with(&format!("{CLINE}{extra}"))
+            .replace(r#"worker = ["deepseek"]"#, r#"worker = ["deepseek", "cl"]"#)
+    }
+
+    #[test]
+    fn a_cline_lane_parses_as_a_worker_and_survives_a_save() {
+        let config = parse(
+            &with_cline("effort = \"xhigh\"\naccount = \"work\"\nprice = { input = 0.2 }\n"),
+            false,
+        )
+        .unwrap();
+        let lane = &config.lanes["cl"];
+
+        assert_eq!(lane.harness, HarnessKind::Cline);
+        assert_eq!(lane.bin, "cline");
+        assert_eq!(
+            lane.model.as_deref(),
+            Some("openrouter/google/gemini-3-pro")
+        );
+        assert_eq!(lane.effort, Some(Effort::Xhigh));
+        assert_eq!(lane.account.as_deref(), Some("work"));
+        assert!(lane.price.is_some());
+        assert_eq!(config.roles.worker, ["deepseek", "cl"]);
+        assert_eq!(&parse(&to_toml(&config), false).unwrap().lanes["cl"], lane);
+    }
+
+    #[test]
+    fn a_cline_model_names_its_provider_and_effort_stops_at_xhigh() {
+        for model in ["gemini-3-pro", "/gemini-3-pro", "openrouter/"] {
+            let text = with_cline("").replace("openrouter/google/gemini-3-pro", model);
+
+            assert_eq!(invalid_key(&text), "lanes.cl.model", "{model}");
+            assert!(
+                invalid_message(&text).contains("Cline's provider, a slash and the model"),
+                "{model}"
+            );
+        }
+
+        let text = with_cline("effort = \"max\"");
+        assert_eq!(invalid_key(&text), "lanes.cl.effort");
+        assert!(invalid_message(&text).contains("low, medium, high or xhigh"));
+    }
+
+    #[test]
+    fn a_cline_lane_refuses_the_other_harnesses_keys() {
+        for extra in [
+            "provider = \"openai\"",
+            "base_url = \"http://127.0.0.1:1/v1\"",
+            "ultracode = true",
+            "mode = \"direct\"",
+            "quota_group = \"g\"",
+            "accept_vendor_terms_risk = true",
+            "command = [\"cline\"]",
+        ] {
+            let key = extra.split(' ').next().unwrap();
+            let text = with_cline(extra);
+
+            assert_eq!(invalid_key(&text), format!("lanes.cl.{key}"), "{extra}");
+            assert!(
+                invalid_message(&text).contains("does not apply to a cline lane"),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cline_lane_may_only_be_a_worker_and_not_in_models_toml() {
+        for (role, current) in [
+            ("planner", r#"planner = ["plan"]"#),
+            ("reviewer", r#"reviewer = ["review"]"#),
+        ] {
+            let text = with_cline("").replace(current, &format!("{role} = [\"cl\"]"));
+
+            assert_eq!(invalid_key(&text), format!("roles.{role}"));
+            assert!(
+                invalid_message(&text)
+                    .contains("lane cl is a cline lane; cline lanes may only be in roles.worker"),
+                "{role}"
+            );
+        }
+
+        let base = parse(EXAMPLE, false).unwrap();
+        let models = parse_session_models(
+            "[roles]\nplanner = [\"plan\"]\nreviewer = [\"plan\"]\nworker = [\"cl\"]\n\
+             [lanes.plan]\nharness = \"claude\"\nmodel = \"opus\"\n\
+             [lanes.cl]\nharness = \"cline\"\nmodel = \"p/m\"\n",
+            false,
+        )
+        .unwrap();
+        let error = validate_session_models(&models, &base).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("models.toml may not use a cline lane"),
+            "{error}"
+        );
     }
 
     const FREEHAND: &str = "\n[lanes.fh]\nharness = \"freehand\"\nmodel = \"gpt-5-codex\"\n";

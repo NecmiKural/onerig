@@ -111,6 +111,10 @@ pub struct State {
     /// before it was recorded, and on a plain folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// Whether `[worktree] on_create` ran in the worktree as it is now; false
+    /// again once `on_finish` ran or the worktree had to be made anew.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree_ready: bool,
     /// A fingerprint of the task diff the last `revise` verdict judged.
     /// When the reviewer would be shown the very same diff again, the run
     /// pauses as `stuck` instead of paying for another identical review.
@@ -293,6 +297,16 @@ pub enum LogEntry {
     Outcome(Outcome),
 }
 
+/// When a `[worktree]` command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeHook {
+    /// Before the first job that works in a new worktree.
+    OnCreate,
+    /// After the run is done or has failed.
+    OnFinish,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateEvent {
@@ -317,6 +331,14 @@ pub enum StateEvent {
     },
     /// The project's own check, run after a worker attempt and before review.
     Check {
+        command: String,
+        passed: bool,
+        exit_code: Option<i32>,
+        tail: String,
+    },
+    /// A `[worktree]` command that ran (step 34).
+    Worktree {
+        hook: WorktreeHook,
         command: String,
         passed: bool,
         exit_code: Option<i32>,
@@ -1344,6 +1366,7 @@ mod tests {
             run_profile: None,
             kibitz: None,
             base_commit: None,
+            worktree_ready: false,
         }
     }
 
