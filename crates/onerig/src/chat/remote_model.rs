@@ -3,8 +3,8 @@
 use onerig_core::catalog::{
     ALL_HARNESSES, CODEX_PROVIDERS, HarnessChoice, LaneSpec, ProviderId, RoleSlot, add_chain_lane,
     any_agy_risk_accepted, available_harnesses, codex_provider_by_token, effort_choices,
-    harness_choice_of, harness_fits_role, opencode_groups, opencode_models_in_group, parse_effort,
-    role_lanes, set_chain_lane,
+    harness_choice_of, harness_fits_role, move_chain_lane, opencode_groups,
+    opencode_models_in_group, parse_effort, remove_chain_lane, role_lanes, set_chain_lane,
 };
 use onerig_core::config::{CodexProvider, Config, Effort, HarnessKind, Lane};
 
@@ -12,7 +12,7 @@ use super::models::{FETCHED_PROVIDERS, listed_models};
 use super::picker::{ModelScope, initial_effort, lane_summary, role_chain_summary};
 use super::state::CommandAction;
 use super::tabs::Screen;
-use crate::remote::{RemoteModelCmd, RemoteModelScope, RemoteModelTarget};
+use crate::remote::{ChainAction, RemoteModelCmd, RemoteModelScope, RemoteModelTarget};
 
 #[derive(Debug, Clone, Copy)]
 struct ModelCtx {
@@ -161,6 +161,73 @@ fn chain_offer_content(
     choices.push(("← roles".to_string(), prefix.to_string()));
     text.push_str("pick a lane or add a fallback:");
     (text, choices)
+}
+
+fn can_remove_slot(config: &Config, role: RoleSlot, slot: usize) -> bool {
+    let lanes = role_lanes(config, role);
+    if slot >= lanes.len() {
+        return false;
+    }
+    lanes
+        .iter()
+        .enumerate()
+        .any(|(i, name)| i != slot && !config.lanes[name].is_off())
+}
+
+fn slot_action_buttons(
+    config: &Config,
+    scope: ModelScope,
+    role: RoleSlot,
+    slot: usize,
+) -> Vec<(String, String)> {
+    let len = role_lanes(config, role).len();
+    let base = target_cmd(scope, role, RemoteModelTarget::Slot(slot));
+    let mut buttons = Vec::new();
+    if slot > 0 {
+        buttons.push(("↑ move up".to_string(), format!("{base} up")));
+    }
+    if slot + 1 < len {
+        buttons.push(("↓ move down".to_string(), format!("{base} down")));
+    }
+    if can_remove_slot(config, role, slot) {
+        buttons.push(("remove".to_string(), format!("{base} remove")));
+    }
+    buttons
+}
+
+fn slot_offer_prompt(editable: bool, has_actions: bool) -> &'static str {
+    match (editable, has_actions) {
+        (false, _) => "change its model on the screen, or reorder/remove here:",
+        (true, false) => "which harness?",
+        (true, true) => "which harness, or reorder/remove?",
+    }
+}
+
+fn order_summary(config: &Config, role: RoleSlot) -> String {
+    format!(
+        "{} order: {} (from remote control)",
+        role.label(),
+        role_lanes(config, role).join(" → ")
+    )
+}
+
+fn apply_chain_action(
+    config: &mut Config,
+    role: RoleSlot,
+    slot: usize,
+    action: ChainAction,
+) -> Result<String, String> {
+    match action {
+        ChainAction::Up => move_chain_lane(config, role, slot, -1)
+            .map(|_| order_summary(config, role))
+            .ok_or_else(|| format!("{} #{} is already first", role.label(), slot + 1)),
+        ChainAction::Down => move_chain_lane(config, role, slot, 1)
+            .map(|_| order_summary(config, role))
+            .ok_or_else(|| format!("{} #{} is already last", role.label(), slot + 1)),
+        ChainAction::Remove => remove_chain_lane(config, role, slot)
+            .map(|()| order_summary(config, role))
+            .map_err(str::to_string),
+    }
 }
 
 fn phone_lane_spec(
@@ -319,6 +386,15 @@ impl Screen {
             RemoteModelCmd::Chain { scope, role } => {
                 let scope = resolve_scope(scope, in_mapped_topic);
                 self.remote_model_chain(index, raw, scope, role);
+            }
+            RemoteModelCmd::ChainEdit {
+                scope,
+                role,
+                index: slot,
+                action,
+            } => {
+                let scope = resolve_scope(scope, in_mapped_topic);
+                self.remote_model_chain_edit(index, raw, scope, role, slot, action);
             }
             RemoteModelCmd::Harnesses {
                 scope,
@@ -501,7 +577,9 @@ impl Screen {
             return;
         }
         let summary = slot_summary(config, role, slot);
-        if !slot_editable(config, role, slot) {
+        let editable = slot_editable(config, role, slot);
+        let actions = slot_action_buttons(config, scope, role, slot);
+        if !editable && actions.is_empty() {
             self.remote_record_and_answer(
                 index,
                 raw,
@@ -513,15 +591,48 @@ impl Screen {
             );
             return;
         }
-        let choices = harness_buttons(
-            config,
-            &self.base.installed_harnesses,
-            scope,
-            role,
-            RemoteModelTarget::Slot(slot),
-        );
-        let text = format!("{} #{}: {summary}\nwhich harness?", role.label(), slot + 1);
+        let mut choices = if editable {
+            harness_buttons(
+                config,
+                &self.base.installed_harnesses,
+                scope,
+                role,
+                RemoteModelTarget::Slot(slot),
+            )
+        } else {
+            Vec::new()
+        };
+        let prompt = slot_offer_prompt(editable, !actions.is_empty());
+        choices.extend(actions);
+        let text = format!("{} #{}: {summary}\n{prompt}", role.label(), slot + 1);
         self.remote_offer(index, raw, &text, choices);
+    }
+
+    fn remote_model_chain_edit(
+        &mut self,
+        index: usize,
+        raw: &str,
+        scope: ModelScope,
+        role: RoleSlot,
+        slot: usize,
+        action: ChainAction,
+    ) {
+        if let Some(line) = self.scope_refusal(index, scope) {
+            self.remote_record_and_answer(index, raw, &line);
+            return;
+        }
+        let mut copy = self.scope_config(index, scope);
+        if !self.check_slot_in_range(index, raw, &copy, scope, role, slot) {
+            return;
+        }
+        match apply_chain_action(&mut copy, role, slot, action) {
+            Ok(summary) => {
+                if self.commit_remote_model_change(index, raw, scope, copy, &summary) {
+                    self.send_role_chain_offer(index, scope, role);
+                }
+            }
+            Err(msg) => self.remote_record_and_answer(index, raw, &msg),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1787,5 +1898,115 @@ mod tests {
             "{}",
             lines(&screen)
         );
+    }
+
+    #[test]
+    fn can_remove_slot_requires_another_active_lane() {
+        let cfg = config();
+        assert!(!can_remove_slot(&cfg, RoleSlot::Planner, 0));
+        assert!(can_remove_slot(&cfg, RoleSlot::Worker, 0));
+        assert!(can_remove_slot(&cfg, RoleSlot::Worker, 1));
+        assert!(!can_remove_slot(&cfg, RoleSlot::Worker, 2));
+
+        let mut with_off = config();
+        let mut off_lane = with_off.lanes["w1"].clone();
+        off_lane.harness = HarnessKind::Agy;
+        off_lane.mode = onerig_core::config::Mode::Off;
+        with_off.lanes.insert("w2".into(), off_lane);
+        assert!(!can_remove_slot(&with_off, RoleSlot::Worker, 0));
+        assert!(can_remove_slot(&with_off, RoleSlot::Worker, 1));
+    }
+
+    #[test]
+    fn slot_action_buttons_and_prompts_match_position() {
+        let mut cfg = config();
+        assert!(slot_action_buttons(&cfg, ModelScope::Default, RoleSlot::Planner, 0).is_empty());
+        assert_eq!(
+            slot_action_buttons(&cfg, ModelScope::Default, RoleSlot::Worker, 0),
+            [
+                (
+                    "↓ move down".to_string(),
+                    "/model default worker 1 down".to_string()
+                ),
+                (
+                    "remove".to_string(),
+                    "/model default worker 1 remove".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            slot_action_buttons(&cfg, ModelScope::Session, RoleSlot::Worker, 1),
+            [
+                (
+                    "↑ move up".to_string(),
+                    "/model session worker 2 up".to_string()
+                ),
+                (
+                    "remove".to_string(),
+                    "/model session worker 2 remove".to_string()
+                ),
+            ]
+        );
+        let w3 = cfg.lanes["w1"].clone();
+        cfg.lanes.insert("w3".into(), w3);
+        cfg.roles.worker.push("w3".into());
+        assert_eq!(
+            slot_action_buttons(&cfg, ModelScope::Default, RoleSlot::Worker, 1),
+            [
+                (
+                    "↑ move up".to_string(),
+                    "/model default worker 2 up".to_string()
+                ),
+                (
+                    "↓ move down".to_string(),
+                    "/model default worker 2 down".to_string()
+                ),
+                (
+                    "remove".to_string(),
+                    "/model default worker 2 remove".to_string()
+                ),
+            ]
+        );
+        assert_eq!(slot_offer_prompt(true, false), "which harness?");
+        assert_eq!(
+            slot_offer_prompt(true, true),
+            "which harness, or reorder/remove?"
+        );
+        assert_eq!(
+            slot_offer_prompt(false, true),
+            "change its model on the screen, or reorder/remove here:"
+        );
+    }
+
+    #[test]
+    fn apply_chain_action_reorders_removes_and_refuses_edges() {
+        let mut cfg = config();
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Worker, 0, ChainAction::Up),
+            Err("worker #1 is already first".to_string())
+        );
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Worker, 1, ChainAction::Down),
+            Err("worker #2 is already last".to_string())
+        );
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Planner, 0, ChainAction::Remove),
+            Err("at least one active lane must remain".to_string())
+        );
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Worker, 0, ChainAction::Down),
+            Ok("worker order: w2 → w1 (from remote control)".to_string())
+        );
+        assert_eq!(cfg.roles.worker, ["w2", "w1"]);
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Worker, 1, ChainAction::Up),
+            Ok("worker order: w1 → w2 (from remote control)".to_string())
+        );
+        assert_eq!(cfg.roles.worker, ["w1", "w2"]);
+        assert_eq!(
+            apply_chain_action(&mut cfg, RoleSlot::Worker, 1, ChainAction::Remove),
+            Ok("worker order: w1 (from remote control)".to_string())
+        );
+        assert_eq!(cfg.roles.worker, ["w1"]);
     }
 }

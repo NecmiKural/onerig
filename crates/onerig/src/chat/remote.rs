@@ -4230,13 +4230,21 @@ mod tests {
         let (mut screen, out) = model_screen(&case, &["s1"]);
         screen.inject_remote_update(update_text(700, 800, "private", "/model worker 1"));
         screen.drain_all();
-        let sent = outbound_text(&out).join("\n");
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["↓ move down", "remove"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert!(
-            sent.contains(
-                "worker #1: w1 [opencode/gateway · opencode-go/deepseek-v4.1-flash] \
-                 — change it on the screen"
+            text.contains(
+                "worker #1: w1 [opencode/gateway · opencode-go/deepseek-v4.1-flash]\n\
+                 change its model on the screen, or reorder/remove here:"
             ),
-            "{sent}"
+            "{text}"
         );
 
         let mut case = fixture(vec![]);
@@ -4247,7 +4255,7 @@ mod tests {
         lane.bin = "/opt/llm".to_string();
         lane.model = None;
         case.base.config.lanes.insert("shell".to_string(), lane);
-        case.base.config.roles.worker[0] = "shell".to_string();
+        case.base.config.roles.worker = vec!["shell".to_string()];
         let (mut screen, out) = model_screen(&case, &["s1"]);
         screen.inject_remote_update(update_text(700, 800, "private", "/model worker 1"));
         screen.drain_all();
@@ -4268,7 +4276,10 @@ mod tests {
         screen.drain_all();
 
         let queued = outbound_all(&out);
-        assert_eq!(offer_choices(&queued), ["Claude Code", "OpenCode"]);
+        assert_eq!(
+            offer_choices(&queued),
+            ["Claude Code", "OpenCode", "↓ move down", "remove"]
+        );
         let text = queued
             .iter()
             .find_map(|outbound| match outbound {
@@ -4280,7 +4291,7 @@ mod tests {
             text.contains("worker #1: w1 [opencode · opencode-go/deepseek-v4.1-flash]"),
             "{text}"
         );
-        assert!(text.contains("which harness?"), "{text}");
+        assert!(text.contains("which harness, or reorder/remove?"), "{text}");
 
         let (mut installed, out) = model_screen(&case, &["s2"]);
         installed.base.installed_harnesses = vec![
@@ -4291,7 +4302,7 @@ mod tests {
         installed.drain_all();
         assert_eq!(
             offer_choices(&outbound_all(&out)),
-            ["Claude Code", "Codex", "OpenCode"]
+            ["Claude Code", "Codex", "OpenCode", "↓ move down", "remove"]
         );
     }
 
@@ -5209,6 +5220,192 @@ mod tests {
             )),
             "{queued:?}"
         );
+    }
+
+    #[test]
+    fn reordering_and_removing_chain_lanes_by_tapping_saves_and_refreshes_chain() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker"));
+        screen.drain_all();
+        tap_label(&mut screen, &out, None, "1. w1");
+        tap_label(&mut screen, &out, None, "↓ move down");
+
+        assert_eq!(screen.base.config.roles.worker, ["w2", "w1"]);
+        assert_eq!(screen.tabs[0].config.roles.worker, ["w2", "w1"]);
+        let queued = outbound_all(&out);
+        let refreshed = offer_choices(&queued);
+        assert_eq!(refreshed, ["1. w2", "2. w1", "+ add fallback", "← roles"]);
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert_eq!(
+            lines
+                .matches("you (remote): /model default worker 1 down")
+                .count(),
+            1,
+            "{lines}"
+        );
+
+        let second = refreshed.iter().position(|label| label == "2. w1").unwrap() + 1;
+        screen.inject_remote_update(update_tap(
+            700,
+            800,
+            "private",
+            &format!("{} {second}", offer_in(&screen, None).id),
+        ));
+        screen.drain_all();
+        tap_label(&mut screen, &out, None, "↑ move up");
+        assert_eq!(screen.base.config.roles.worker, ["w1", "w2"]);
+
+        tap_label(&mut screen, &out, None, "2. w2");
+        tap_label(&mut screen, &out, None, "remove");
+        assert_eq!(screen.base.config.roles.worker, ["w1"]);
+        assert_eq!(
+            offer_choices(&outbound_all(&out)),
+            ["1. w1", "+ add fallback", "← roles"]
+        );
+    }
+
+    #[test]
+    fn reordering_and_removing_in_a_topic_stays_in_session_scope() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let tabs = open(&case, &["s1"]);
+        let mut screen = Screen::new(case.base.clone(), tabs);
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        screen.remote.as_mut().unwrap().topics = Some(true);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s1");
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_in_topic("/model worker 2 up", 66));
+        screen.drain_all();
+        assert_eq!(screen.base.config.roles.worker, ["w1", "w2"]);
+        assert_eq!(screen.tabs[0].config.roles.worker, ["w2", "w1"]);
+        assert!(screen.tabs[0].session_models.is_some());
+
+        let _ = out.try_iter().count();
+        screen.inject_remote_update(update_in_topic("/model worker 2 remove", 66));
+        screen.drain_all();
+        assert_eq!(screen.base.config.roles.worker, ["w1", "w2"]);
+        assert_eq!(screen.tabs[0].config.roles.worker, ["w2"]);
+    }
+
+    #[test]
+    fn chain_edit_refuses_invalid_moves_out_of_range_and_busy_screen() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+        let before = screen.tabs[0].config.clone();
+
+        for cmd in [
+            "/model worker 1 up",
+            "/model worker 2 down",
+            "/model reviewer 1 remove",
+            "/model worker 9 remove",
+        ] {
+            screen.inject_remote_update(update_text(700, 800, "private", cmd));
+        }
+        screen.drain_all();
+        assert_eq!(screen.tabs[0].config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("worker #1 is already first"), "{sent}");
+        assert!(sent.contains("worker #2 is already last"), "{sent}");
+        assert!(
+            sent.contains("at least one active lane must remain"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("worker has no lane #9 (chain has 2); /model default worker lists them"),
+            "{sent}"
+        );
+        assert!(!sent.contains("worker order:"), "{sent}");
+
+        let _ = out.try_iter().count();
+        screen.tabs[0].chat.main_busy = Some("plan".into());
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker 2 up"));
+        screen.drain_all();
+        assert_eq!(screen.tabs[0].config, before);
+        let queued = outbound_all(&out);
+        let sent = queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sent.contains("busy: plan — wait or /stop it"), "{sent}");
+        assert!(offer_choices(&queued).is_empty(), "{queued:?}");
+
+        let _ = out.try_iter().count();
+        screen.tabs[0].chat.main_busy = None;
+        screen.tabs[0].chat.open_picker(&screen.base.config);
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker 2 up"));
+        screen.drain_all();
+        assert_eq!(screen.tabs[0].config, before);
+        let sent = outbound_text(&out).join("\n");
+        assert!(
+            sent.contains("the model picker is open on the screen"),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn screen_only_lane_in_a_multi_lane_chain_can_be_reordered_and_removed() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        case.base.config.lanes.get_mut("w1").unwrap().base_url =
+            Some("http://127.0.0.1:3425".to_string());
+        let (mut screen, out) = model_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/model worker 1"));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert_eq!(offer_choices(&queued), ["↓ move down", "remove"]);
+        let text = queued
+            .iter()
+            .find_map(|outbound| match outbound {
+                Outbound::Choices { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            text.contains("change its model on the screen, or reorder/remove here:"),
+            "{text}"
+        );
+
+        screen.inject_remote_update(update_tap(
+            700,
+            800,
+            "private",
+            &format!("{} 1", offer_in(&screen, None).id),
+        ));
+        screen.drain_all();
+        assert_eq!(screen.base.config.roles.worker, ["w2", "w1"]);
+
+        tap_label(&mut screen, &out, None, "2. w1");
+        tap_label(&mut screen, &out, None, "remove");
+        assert_eq!(screen.base.config.roles.worker, ["w2"]);
+    }
+
+    #[test]
+    fn unmapped_topic_opens_tab_only_for_session_chain_edit() {
+        let mut case = fixture(vec![]);
+        model_config(&mut case);
+        let (mut screen, _out) = topic_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(topic_created(95, true));
+        screen.inject_remote_update(update_in_topic("/model default worker 2 up", 95));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 1);
+        assert_eq!(screen.base.config.roles.worker, ["w2", "w1"]);
+
+        screen.inject_remote_update(update_in_topic("/model session worker 2 up", 95));
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tabs[1].config.roles.worker, ["w1", "w2"]);
+        assert_eq!(screen.base.config.roles.worker, ["w2", "w1"]);
     }
 
     #[test]

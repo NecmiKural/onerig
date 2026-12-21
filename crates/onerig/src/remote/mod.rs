@@ -694,6 +694,13 @@ pub(crate) enum RemoteModelTarget {
     Add,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainAction {
+    Up,
+    Down,
+    Remove,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteModelCmd {
     Roles {
@@ -703,6 +710,12 @@ pub(crate) enum RemoteModelCmd {
     Chain {
         scope: RemoteModelScope,
         role: RoleSlot,
+    },
+    ChainEdit {
+        scope: RemoteModelScope,
+        role: RoleSlot,
+        index: usize,
+        action: ChainAction,
     },
     Harnesses {
         scope: RemoteModelScope,
@@ -724,6 +737,7 @@ impl RemoteModelCmd {
             RemoteModelCmd::Reset => None,
             RemoteModelCmd::Roles { scope }
             | RemoteModelCmd::Chain { scope, .. }
+            | RemoteModelCmd::ChainEdit { scope, .. }
             | RemoteModelCmd::Harnesses { scope, .. }
             | RemoteModelCmd::Step { scope, .. } => Some(*scope),
         }
@@ -857,7 +871,7 @@ fn parse_profile(rest: &str) -> RemoteCommand {
     RemoteCommand::Profile(Some(rest.to_string()))
 }
 
-/// `/model [default|session] [role [n|add] [harness [args...]]]` or `/model reset`.
+/// `/model [default|session] [role [n|add] [up|down|remove|harness [args...]]]` or `/model reset`.
 fn parse_model(rest: &str) -> RemoteCommand {
     let words: Vec<&str> = rest.split_whitespace().collect();
     if words.as_slice() == ["reset"] {
@@ -886,6 +900,34 @@ fn parse_slot_index(word: &str) -> Option<usize> {
     number.checked_sub(1)
 }
 
+fn parse_chain_action(word: &str) -> Option<ChainAction> {
+    match word {
+        "up" => Some(ChainAction::Up),
+        "down" => Some(ChainAction::Down),
+        "remove" => Some(ChainAction::Remove),
+        _ => None,
+    }
+}
+
+fn parse_model_slot(
+    scope: RemoteModelScope,
+    role: RoleSlot,
+    slot: usize,
+    rest: &[&str],
+) -> RemoteCommand {
+    if let [word] = rest
+        && let Some(action) = parse_chain_action(word)
+    {
+        return RemoteCommand::Model(RemoteModelCmd::ChainEdit {
+            scope,
+            role,
+            index: slot,
+            action,
+        });
+    }
+    parse_model_step(scope, role, RemoteModelTarget::Slot(slot), rest)
+}
+
 fn parse_model_target(scope: RemoteModelScope, role: RoleSlot, tail: &[&str]) -> RemoteCommand {
     let Some((first, rest)) = tail.split_first() else {
         return RemoteCommand::Model(RemoteModelCmd::Chain { scope, role });
@@ -894,7 +936,7 @@ fn parse_model_target(scope: RemoteModelScope, role: RoleSlot, tail: &[&str]) ->
         return parse_model_step(scope, role, RemoteModelTarget::Add, rest);
     }
     if let Some(slot) = parse_slot_index(first) {
-        return parse_model_step(scope, role, RemoteModelTarget::Slot(slot), rest);
+        return parse_model_slot(scope, role, slot, rest);
     }
     parse_model_step(scope, role, RemoteModelTarget::Slot(0), tail)
 }
@@ -2253,6 +2295,33 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command("/model worker 2 up", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::ChainEdit {
+                scope: RemoteModelScope::Auto,
+                role: RoleSlot::Worker,
+                index: 1,
+                action: ChainAction::Up,
+            })
+        );
+        assert_eq!(
+            parse_command("/model default worker 1 down", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::ChainEdit {
+                scope: RemoteModelScope::Default,
+                role: RoleSlot::Worker,
+                index: 0,
+                action: ChainAction::Down,
+            })
+        );
+        assert_eq!(
+            parse_command("/model session worker 3 remove", &lanes),
+            RemoteCommand::Model(RemoteModelCmd::ChainEdit {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Worker,
+                index: 2,
+                action: ChainAction::Remove,
+            })
+        );
+        assert_eq!(
             parse_command("/model session planner claude", &lanes),
             RemoteCommand::Model(RemoteModelCmd::Step {
                 scope: RemoteModelScope::Session,
@@ -2362,10 +2431,16 @@ mod tests {
             "/model session reset",
             "/model reset now",
             "/model worker 0",
+            "/model worker 0 up",
             "/model worker 0 claude sonnet high",
             "/model worker -1",
             "/model worker add nope",
+            "/model worker add up",
+            "/model worker add down",
+            "/model worker add remove",
             "/model worker add opencode g m extra",
+            "/model worker 2 up now",
+            "/model worker 2 remove extra",
             "/model worker 2 nope",
             "/model worker nope",
             "/model worker gemini",
@@ -2393,6 +2468,16 @@ mod tests {
             RemoteModelCmd::Chain {
                 scope: RemoteModelScope::Session,
                 role: RoleSlot::Worker
+            }
+            .scope(),
+            Some(RemoteModelScope::Session)
+        );
+        assert_eq!(
+            RemoteModelCmd::ChainEdit {
+                scope: RemoteModelScope::Session,
+                role: RoleSlot::Worker,
+                index: 1,
+                action: ChainAction::Up,
             }
             .scope(),
             Some(RemoteModelScope::Session)
