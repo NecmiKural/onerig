@@ -180,11 +180,8 @@ pub(super) fn lock_checkout(git: &Git, folder: &Path) -> Result<Lock, RunError> 
 pub(super) fn reopen(git: &Git, state: &mut State) -> Result<Lock, RunError> {
     let lock = lock_checkout(git, &state.worktree)?;
     let now = git.current_branch(&state.worktree)?;
-    if now.as_ref() == Some(&state.branch) {
-        return Ok(lock);
-    }
-    if git.knows_branch(&state.worktree, &state.branch)? {
-        git.switch_to(&state.worktree, &state.branch)?;
+    if now.as_ref() == Some(&state.branch) || git.knows_branch(&state.worktree, &state.branch)? {
+        enter(git, &state.worktree, &state.branch)?;
         return Ok(lock);
     }
     let Some(now) = now else {
@@ -210,6 +207,13 @@ impl Machine<'_> {
         self.move_to_planned_branch()?;
         let head = self.git.head(&self.state.worktree)?;
         let base = if self.state.in_place {
+            // The task's commit would finish the owner's merge along with it.
+            if self.git.is_merging(&self.state.worktree)? {
+                return Err(GitError::Preflight(
+                    "the checkout has an unfinished merge; commit or abort it and resume".into(),
+                )
+                .into());
+            }
             self.state.task_head = Some(head.clone());
             let message = format!(
                 "before task {} of run {}",

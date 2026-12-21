@@ -306,6 +306,9 @@ fn resume_git(env: &Env<'_>, state: &mut State) -> Result<(Git, Option<Lock>), R
             Err(RunError::Git(_)) => None,
             other => Some(other?),
         };
+        if lock.is_some() {
+            env.git.refuse_tracked_handover_paths(&state.worktree)?;
+        }
         return Ok((env.git.clone(), lock));
     }
     let shadow = Shadow::open(env.data_home, &state.worktree)?;

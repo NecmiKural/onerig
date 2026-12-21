@@ -620,6 +620,66 @@ fn a_resume_does_not_move_to_a_branch_that_tracks_the_runs_own_files() {
     assert!(f.main.join(PROGRESS).exists());
 }
 
+#[test]
+fn a_resume_is_refused_when_the_runs_branch_tracks_its_own_files_by_now() {
+    for moved_away in [false, true] {
+        let f = one_task(vec![fail("w1", "timeout")]);
+        assert_eq!(f.start_on("topic").exit, Exit::Paused);
+        f.track_progress(&f.main);
+        if moved_away {
+            f.git.must(&f.main, &["switch", "-q", "main"]);
+        } else {
+            std::fs::write(f.main.join(PROGRESS), "half an edit\n").unwrap();
+        }
+        let before = f.head_branch();
+
+        let (result, _) = f.go(Call::Resume(None), &f.main);
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("branch topic tracks"), "{error}");
+        assert_eq!(f.head_branch(), before);
+        if !moved_away {
+            let kept = std::fs::read_to_string(f.main.join(PROGRESS)).unwrap();
+            assert_eq!(kept, "half an edit\n");
+        }
+    }
+}
+
+#[test]
+fn a_resume_in_the_runs_own_worktree_leaves_tracked_files_alone() {
+    let mut f = one_task(vec![fail("w1", "timeout")]);
+    f.config.run.worktree = true;
+    let own = f.start().state.worktree;
+    f.track_progress(&own);
+
+    let (result, _) = f.go(Call::Resume(None), &f.main);
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(PROGRESS), "{error}");
+    assert!(own.join(PROGRESS).exists());
+}
+
+#[test]
+fn the_owners_unfinished_merge_is_not_committed_for_them() {
+    let f = one_task(vec![work("w1", "a.txt"), approve()]);
+    f.git.must(&f.main, &["switch", "-q", "-c", "side"]);
+    f.git
+        .must(&f.main, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    f.git.must(&f.main, &["switch", "-q", "main"]);
+    f.git
+        .must(&f.main, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+
+    let first = f.start();
+
+    assert_eq!(paused(&first).reason, PauseReason::GitError);
+    let message = &paused(&first).message;
+    assert!(message.contains("unfinished merge"), "{message}");
+    assert_eq!(f.log("main"), ["first"]);
+    f.git.must(&f.main, &["merge", "--abort"]);
+    assert_eq!(f.resume().exit, Exit::Done);
+    assert_eq!(f.log("main"), ["first", "Task 1"]);
+}
+
 /// Reports a process group for its first worker job and dies, as onerig does
 /// when it is killed while a worker runs.
 #[cfg(unix)]

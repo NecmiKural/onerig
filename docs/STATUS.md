@@ -28,7 +28,10 @@ commit as the work it describes, so any agent can pick up from here.
     checkout does not hold that work, and is told its branch
     (`turn::LastWork`).
   - A branch or checkout that tracks the hand-over files is refused before the
-    run writes there, not only the main checkout as before.
+    run writes there, at the start and at a resume, not only the main checkout
+    as before.
+  - A merge the worker resolved is committed even when it changed no file; the
+    owner's own unfinished merge pauses the run before a task starts.
   - Resume takes the checkout back and returns to the run's branch, which is
     the one the worker made when it made one;
     `/rewind` refuses to drop a commit the run did not log; the guard blocks

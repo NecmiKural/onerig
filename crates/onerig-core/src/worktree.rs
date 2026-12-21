@@ -664,11 +664,7 @@ impl Git {
             worktree,
             &["diff", "--name-only", "--no-renames", "-z", from, to],
         )?;
-        Ok(listed
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect())
+        Ok(nul_separated(&listed))
     }
 
     /// Commits what the task changed in a checkout it shares with the owner,
@@ -678,7 +674,8 @@ impl Git {
     /// Only the files that differ from the snapshot are committed, so the
     /// owner's other uncommitted changes stay uncommitted and what they staged
     /// stays staged. Commits already on the branch are never rewritten: when a
-    /// worker committed everything itself, its last commit is the task's.
+    /// worker committed everything itself, its last commit is the task's. A
+    /// merge the worker resolved is finished even when it changed no file.
     pub fn commit_in_place(
         &self,
         worktree: &Path,
@@ -697,7 +694,9 @@ impl Git {
             .filter(|path| open.contains(*path))
             .cloned()
             .collect();
-        if !paths.is_empty() {
+        if self.is_merging(worktree)? {
+            self.commit_merge(worktree, &paths, title)?;
+        } else if !paths.is_empty() {
             self.commit_paths(worktree, &paths, title)?;
         } else if changed.is_empty() || self.head(worktree)? == head {
             return Ok(Committed::Nothing);
@@ -707,9 +706,36 @@ impl Git {
     }
 
     /// Commits exactly `paths` as they are in the worktree, whatever else is
-    /// staged. Git makes no partial commit during a merge, so a merge the
-    /// worker resolved is committed whole.
+    /// staged.
     fn commit_paths(&self, worktree: &Path, paths: &[String], title: &str) -> Result<(), GitError> {
+        self.stage(worktree, paths)?;
+        let all: Vec<&String> = paths.iter().collect();
+        self.with_paths(worktree, &all, &["commit", "--only", "-m", title])
+    }
+
+    /// Git makes no partial commit during a merge, so one the worker resolved
+    /// is committed whole. What the merge staged or left unresolved is taken as
+    /// it is in the worktree now; the owner had nothing staged, or git would
+    /// not have merged.
+    fn commit_merge(&self, worktree: &Path, paths: &[String], title: &str) -> Result<(), GitError> {
+        let merged = self.run(
+            worktree,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "HEAD",
+            ],
+        )?;
+        self.stage(worktree, &nul_separated(&merged))?;
+        self.stage(worktree, paths)?;
+        self.run(worktree, &["commit", "-m", title]).map(|_| ())
+    }
+
+    /// Stages `paths` as they are in the worktree, deleted ones too.
+    fn stage(&self, worktree: &Path, paths: &[String]) -> Result<(), GitError> {
         let (present, gone): (Vec<&String>, Vec<&String>) = paths
             .iter()
             .partition(|path| worktree.join(path).symlink_metadata().is_ok());
@@ -718,13 +744,7 @@ impl Git {
             worktree,
             &gone,
             &["rm", "--cached", "--force", "--quiet", "--ignore-unmatch"],
-        )?;
-        if self.is_merging(worktree)? {
-            self.run(worktree, &["commit", "-m", title])?;
-            return Ok(());
-        }
-        let all: Vec<&String> = paths.iter().collect();
-        self.with_paths(worktree, &all, &["commit", "--only", "-m", title])
+        )
     }
 
     /// Runs a git command on `paths`, taken literally and read from a file so
@@ -749,7 +769,7 @@ impl Git {
     }
 
     /// Whether a merge is waiting to be committed.
-    fn is_merging(&self, worktree: &Path) -> Result<bool, GitError> {
+    pub(crate) fn is_merging(&self, worktree: &Path) -> Result<bool, GitError> {
         self.check(
             worktree,
             &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
@@ -783,6 +803,15 @@ impl Git {
         let hash = self.run(worktree, &["rev-parse", "--short", "HEAD"])?;
         Ok(Committed::Commit(hash.trim().to_string()))
     }
+}
+
+/// The paths git lists with `-z`.
+fn nul_separated(listed: &str) -> Vec<String> {
+    listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1429,8 +1458,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_merge_resolved_in_place_keeps_both_parents() {
+    /// A repository whose main checkout stopped in a merge with a conflict in
+    /// README, and the commit it was on.
+    fn repo_in_a_conflict() -> (Repo, String) {
         let repo = repo();
         repo.git(&repo.main, &["switch", "-q", "-c", "side"]);
         std::fs::write(repo.main.join("README"), "side\n").unwrap();
@@ -1442,6 +1472,35 @@ mod tests {
         repo.git(&repo.main, &["commit", "-q", "-am", "main"]);
         let head = repo.git.head(&repo.main).unwrap();
         assert!(repo.git.run(&repo.main, &["merge", "side"]).is_err());
+        (repo, head)
+    }
+
+    #[test]
+    fn a_merge_resolved_to_the_branchs_own_files_is_still_committed() {
+        for staged in [false, true] {
+            let (repo, head) = repo_in_a_conflict();
+            std::fs::write(repo.main.join("README"), "main\n").unwrap();
+            std::fs::remove_file(repo.main.join("side.txt")).unwrap();
+            if staged {
+                repo.git(&repo.main, &["add", "-A"]);
+            }
+
+            let committed = repo
+                .git
+                .commit_in_place(&repo.main, &head, &head, "Merge side")
+                .unwrap();
+
+            assert!(matches!(committed, Committed::Commit(_)), "{staged}");
+            let parents = repo.git(&repo.main, &["log", "-1", "--format=%P"]);
+            assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
+            assert!(!repo.git.is_merging(&repo.main).unwrap());
+            assert!(!repo.git.is_dirty(&repo.main).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_merge_resolved_in_place_keeps_both_parents() {
+        let (repo, head) = repo_in_a_conflict();
         std::fs::write(repo.main.join("README"), "both\n").unwrap();
 
         repo.git

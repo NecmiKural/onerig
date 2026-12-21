@@ -37,8 +37,8 @@ branch checked out there: it is the one branch the run cannot have.
 
 A run writes and removes `.onerig/progress.md`, `.onerig/handover.md` and
 `.onerig/handover/` where it works. A checkout or branch that tracks one of
-them is refused before anything is written there, and a checkout that was
-switched for it goes back to the branch it had.
+them is refused before anything is written there, at the start and at a
+resume, and a checkout that was switched for it goes back to the branch it had.
 
 Both agents are told that no branch is the normal case and what the exceptions
 are (`prompt::BRANCH_RULE`, `lead::LEAD_ROLE`). A proposed plan that names a
@@ -83,6 +83,9 @@ committed for the owner.
   committed whole: two edits of one file cannot be told apart reliably.
 - **No rewriting.** The commits on the branch may be the owner's, so there is
   no `reset --soft`. When a worker committed by itself, its commits stay.
+- **Merges.** Git commits a merge whole. One the worker resolved is finished
+  with the task, also when it changed no file. One the owner left unfinished
+  pauses the run before the task starts.
 
 Known limits: what the owner changes while a task runs or is paused counts as
 the task's, and changes a paused or failed task left behind count as
