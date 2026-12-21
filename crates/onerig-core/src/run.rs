@@ -99,14 +99,6 @@ pub struct NewRun<'g> {
     pub branch: Option<&'g str>,
 }
 
-impl NewRun<'_> {
-    /// The branch the run is known to want before it starts.
-    fn wanted_branch(&self) -> Option<&str> {
-        let planned = self.plan.as_ref().and_then(|plan| plan.branch.as_deref());
-        self.branch.or(planned)
-    }
-}
-
 /// Starts a new run for `goal` in the repository that contains `cwd`.
 pub fn start<'a>(
     config: &'a Config,
@@ -169,7 +161,6 @@ pub fn start_with_profile<'a>(
         created.git,
         created.folder_lock,
     );
-    machine.branch_given = new.branch.is_some();
     machine.note_run();
     if let Some(reason) = created.moved {
         let branch = machine.state.branch.clone();
@@ -201,18 +192,13 @@ fn create_git_run(
     let now = (env.clock)();
     let run_id = crate::store::run_id(now, env.pid);
     env.git.ensure_excluded(&main)?;
-    let place = place::choose(
-        env,
-        always_own,
-        (&main, cwd),
-        &run_id,
-        new.wanted_branch(),
-        new.base,
-    )?;
+    let branch = place::wanted_branch(env.git, always_own, &main, new)?;
+    let place = place::choose(env, always_own, (&main, cwd), &run_id, branch, new.base)?;
     let dir = RunDir::create(&main, &run_id)?;
     let lock = Lock::acquire(&dir)?;
     let mut state = new_state(&run_id, new.goal, now, main, place.folder, place.branch);
     state.in_place = place.in_place;
+    state.branch_given = new.branch.is_some();
     Ok(CreatedRun {
         dir,
         lock,
@@ -363,6 +349,7 @@ fn new_state(
         worktree,
         branch,
         in_place: false,
+        branch_given: false,
         shadow_branch: String::new(),
         shadow_start: String::new(),
         phase: Phase::Planning,
@@ -614,7 +601,7 @@ struct Machine<'a> {
     lock: Lock,
     /// Held for the whole run of a plain folder or in a shared checkout;
     /// stops a second run or undo there.
-    _folder_lock: Option<Lock>,
+    folder_lock: Option<Lock>,
     probes: Probes,
     plan: Option<Plan>,
     state: State,
@@ -632,8 +619,6 @@ struct Machine<'a> {
     memory: Option<memory::WorkerMemory>,
     /// Where the quota store lives, `<data home>/onerig/quota.json`.
     data_home: PathBuf,
-    /// The owner named the run's branch, so a planner's choice is ignored.
-    branch_given: bool,
 }
 
 /// The run's earlier tasks, read once from the log when the machine starts or
@@ -677,7 +662,7 @@ impl<'a> Machine<'a> {
                 error: None,
             },
             lock,
-            _folder_lock: folder_lock,
+            folder_lock,
             probes,
             plan,
             state,
@@ -688,7 +673,6 @@ impl<'a> Machine<'a> {
             earlier,
             memory,
             data_home: env.data_home.to_path_buf(),
-            branch_given: false,
         };
         machine.log_probes();
         machine
@@ -894,7 +878,7 @@ impl<'a> Machine<'a> {
     }
 
     fn accept_plan(&mut self, mut plan: Plan) -> Result<(), RunError> {
-        if self.branch_given {
+        if self.state.branch_given {
             plan.branch = None;
         }
         self.log.dir.write_plan(&plan)?;

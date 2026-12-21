@@ -54,6 +54,17 @@ impl Fixture {
         self.start_with(new_run(Some(branch)))
     }
 
+    /// A linked worktree of the owner's, on a new `branch`.
+    fn link(&self, branch: &str) -> PathBuf {
+        let linked = self.main.with_file_name("linked");
+        let folder = linked.to_string_lossy().into_owned();
+        self.git.must(
+            &self.main,
+            &["worktree", "add", "-q", "-b", branch, &folder],
+        );
+        linked
+    }
+
     fn hold_checkout(&self) -> Lock {
         Lock::acquire_file(self.git.checkout_lock(&self.main).unwrap()).unwrap()
     }
@@ -156,10 +167,7 @@ fn a_named_branch_that_exists_is_continued() {
 #[test]
 fn a_branch_that_is_checked_out_elsewhere_is_worked_on_there() {
     let f = one_task(vec![work("w1", "a.txt"), approve()]);
-    let linked = f.data.join("linked");
-    let folder = linked.to_string_lossy().into_owned();
-    f.git
-        .must(&f.main, &["worktree", "add", "-q", "-b", "topic", &folder]);
+    let linked = f.link("topic");
 
     let finished = f.start_on("topic");
 
@@ -173,10 +181,7 @@ fn a_branch_that_is_checked_out_elsewhere_is_worked_on_there() {
 #[test]
 fn a_run_started_in_a_linked_worktree_works_there() {
     let f = one_task(vec![work("w1", "a.txt"), approve()]);
-    let linked = f.data.join("linked");
-    let folder = linked.to_string_lossy().into_owned();
-    f.git
-        .must(&f.main, &["worktree", "add", "-q", "-b", "topic", &folder]);
+    let linked = f.link("topic");
 
     let finished = f.go(Call::Start, &linked).0.unwrap();
 
@@ -227,6 +232,94 @@ fn the_owners_branch_wins_over_the_planners() {
 
     assert_eq!(finished.state.branch, "mine");
     assert_eq!(f.branches(), ["main", "mine"]);
+}
+
+#[test]
+fn the_owners_branch_still_wins_after_a_pause_during_planning() {
+    let f = shared(vec![
+        fail("plan", "auth"),
+        plan_naming("feat/api"),
+        work("w1", "a.txt"),
+        approve(),
+    ]);
+    let first = f.start_on("mine");
+    assert_eq!(paused(&first).resume_phase, Phase::Planning);
+
+    let finished = f.resume();
+
+    assert_eq!(finished.state.branch, "mine");
+    assert_eq!(f.branches(), ["main", "mine"]);
+}
+
+#[test]
+fn a_planned_branch_that_is_checked_out_elsewhere_is_worked_on_there() {
+    let f = shared(vec![plan_naming("topic"), work("w1", "a.txt"), approve()]);
+    let linked = f.link("topic");
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.worktree, linked);
+    assert_eq!(f.log("topic"), ["first", "Task 1"]);
+    assert_eq!(f.log("main"), ["first"]);
+    assert!(!f.main.join("a.txt").exists());
+    assert_eq!(f.head_branch().as_deref(), Some("main"));
+}
+
+#[test]
+fn a_planned_branch_in_a_busy_checkout_pauses_the_run_until_it_is_free() {
+    let f = shared(vec![plan_naming("topic"), work("w1", "a.txt"), approve()]);
+    let linked = f.link("topic");
+    let held = Lock::acquire_file(f.git.checkout_lock(&linked).unwrap()).unwrap();
+
+    let first = f.start();
+
+    let message = &paused(&first).message;
+    assert!(message.contains("another onerig run"), "{message}");
+    drop(held);
+    assert_eq!(f.resume().exit, Exit::Done);
+    assert_eq!(f.log("topic"), ["first", "Task 1"]);
+}
+
+#[test]
+fn a_run_in_its_own_worktree_moves_to_the_planned_branchs_checkout() {
+    let mut f = shared(vec![plan_naming("topic"), work("w1", "a.txt"), approve()]);
+    f.config.run.worktree = true;
+    let linked = f.link("topic");
+
+    let finished = f.start();
+
+    assert_eq!(finished.state.worktree, linked);
+    assert_eq!(f.log("topic"), ["first", "Task 1"]);
+    assert_eq!(
+        f.branches(),
+        ["main", "topic"],
+        "its own empty branch is gone"
+    );
+}
+
+#[test]
+fn a_run_with_its_own_worktree_stays_there_when_the_planner_names_the_owners_branch() {
+    for approved_first in [false, true] {
+        let steps = vec![work("w1", "a.txt"), approve()];
+        let mut f = if approved_first {
+            shared(steps)
+        } else {
+            shared([vec![plan_naming("main")], steps].concat())
+        };
+        f.config.run.worktree = true;
+        let mut plan = approved(1);
+        plan.branch = Some("main".to_string());
+
+        let finished = f.start_with(NewRun {
+            plan: approved_first.then_some(plan),
+            ..new_run(None)
+        });
+
+        assert_eq!(finished.exit, Exit::Done);
+        assert!(finished.state.branch.starts_with("onerig/"));
+        assert_eq!(f.log("main"), ["first"]);
+    }
 }
 
 #[test]

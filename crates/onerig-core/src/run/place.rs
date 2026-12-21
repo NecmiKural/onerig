@@ -30,6 +30,26 @@ fn own_branch(run_id: &str) -> String {
     format!("onerig/{run_id}")
 }
 
+/// The branch the run is known to want before it starts: the owner's or the
+/// lead's, else the one an approved plan names.
+pub(super) fn wanted_branch<'n>(
+    git: &Git,
+    always_own: bool,
+    main: &Path,
+    new: &'n NewRun<'_>,
+) -> Result<Option<&'n str>, GitError> {
+    if new.branch.is_some() {
+        return Ok(new.branch);
+    }
+    let Some(planned) = new.plan.as_ref().and_then(|plan| plan.branch.as_deref()) else {
+        return Ok(None);
+    };
+    if always_own && git.checkout_of(main, planned)?.as_deref() == Some(main) {
+        return Ok(None);
+    }
+    Ok(Some(planned))
+}
+
 /// Picks the run's place and prepares it: the checkout is locked and put on
 /// the wanted branch, or the worktree is created.
 pub(super) fn choose(
@@ -154,7 +174,7 @@ pub(super) fn reopen(git: &Git, state: &mut State) -> Result<Lock, RunError> {
 impl Machine<'_> {
     /// Records what the current task starts from. The first task's start is
     /// also the run's own base: what `/rewind 1` goes back to.
-    pub(super) fn mark_task_start(&mut self) -> Result<(), GitError> {
+    pub(super) fn mark_task_start(&mut self) -> Result<(), RunError> {
         if self.tracked_branch().is_none() {
             self.state.task_base = Some(String::new());
             return Ok(());
@@ -179,7 +199,7 @@ impl Machine<'_> {
 
     /// A planner that ran inside the run names the branch only once the run
     /// has a place, so the run moves there before its first task.
-    fn move_to_planned_branch(&mut self) -> Result<(), GitError> {
+    fn move_to_planned_branch(&mut self) -> Result<(), RunError> {
         if self.state.branch.is_empty() || self.state.task_index != Some(1) {
             return Ok(());
         }
@@ -187,13 +207,42 @@ impl Machine<'_> {
         let Some(branch) = planned.filter(|branch| *branch != self.state.branch) else {
             return Ok(());
         };
-        self.git.switch_to(&self.state.worktree, &branch)?;
-        let left = std::mem::replace(&mut self.state.branch, branch);
-        if left == own_branch(&self.state.run_id) {
-            // Made for this run a moment ago; nothing was committed on it.
-            let _ = self.git.delete_branch(&self.state.repo, &left);
+        match self.git.checkout_of(&self.state.repo, &branch)? {
+            // The run keeps out of the owner's checkout, so the branch there
+            // is the one thing the planner cannot give it.
+            Some(holder) if !self.state.in_place && holder == self.state.repo => return Ok(()),
+            Some(holder) if holder != self.state.worktree => {
+                self.move_to_checkout(holder, branch)?;
+            }
+            _ => {
+                self.git.switch_to(&self.state.worktree, &branch)?;
+                let left = std::mem::replace(&mut self.state.branch, branch);
+                self.drop_own_branch(&left);
+            }
         }
         Ok(())
+    }
+
+    /// Moves the run to the checkout that has `branch` already, since git
+    /// checks a branch out in one place only.
+    fn move_to_checkout(&mut self, holder: PathBuf, branch: String) -> Result<(), RunError> {
+        self.folder_lock = Some(lock_checkout(&self.git, &holder)?);
+        handover::clear(&holder)?;
+        let left_folder = std::mem::replace(&mut self.state.worktree, holder);
+        let left_branch = std::mem::replace(&mut self.state.branch, branch);
+        if !std::mem::replace(&mut self.state.in_place, true) {
+            // Git keeps the folder when it holds anything uncommitted.
+            let _ = self.git.remove_worktree(&self.state.repo, &left_folder);
+            self.drop_own_branch(&left_branch);
+        }
+        Ok(())
+    }
+
+    /// Deletes the branch made for this run a moment ago, before any commit.
+    fn drop_own_branch(&self, left: &str) {
+        if left == own_branch(&self.state.run_id) {
+            let _ = self.git.delete_branch(&self.state.repo, left);
+        }
     }
 
     /// Commits the task in the checkout the run shares with the owner.

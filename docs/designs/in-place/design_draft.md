@@ -28,7 +28,12 @@ Who names a branch, first one wins:
 2. the lead, with `delegate`'s `branch`;
 3. the planner, with the plan's `branch` (nullable, one per plan). A plan is
    made after a CLI run has its place, so the run moves there just before its
-   first task.
+   first task, to another checkout when one has the branch. An owner's branch
+   is kept in the state (`branch_given`), so it still wins when the run was
+   paused before it had a plan.
+
+A run that keeps out of the owner's checkout ignores a planner that names the
+branch checked out there: it is the one branch the run cannot have.
 
 Both agents are told that no branch is the normal case and what the exceptions
 are (`prompt::BRANCH_RULE`, `lead::LEAD_ROLE`). A proposed plan that names a

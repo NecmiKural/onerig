@@ -1343,6 +1343,7 @@ mod tests {
             worktree: "/work".into(),
             branch: "onerig/r1".into(),
             in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: store::Phase::Done,

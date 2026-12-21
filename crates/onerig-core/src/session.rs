@@ -532,6 +532,7 @@ mod tests {
             worktree,
             branch: format!("onerig/{id}"),
             in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase,

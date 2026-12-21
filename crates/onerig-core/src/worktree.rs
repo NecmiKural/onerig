@@ -419,6 +419,12 @@ impl Git {
         self.run(main, &["branch", "-D", branch]).map(|_| ())
     }
 
+    /// Removes a linked worktree that holds nothing uncommitted.
+    pub(crate) fn remove_worktree(&self, main: &Path, worktree: &Path) -> Result<(), GitError> {
+        let path = worktree.to_string_lossy();
+        self.run(main, &["worktree", "remove", &path]).map(|_| ())
+    }
+
     /// The commits on the checked-out branch that `base` does not hold, newest
     /// first.
     pub(crate) fn commits_since(
@@ -1326,9 +1332,10 @@ mod tests {
         repo.git(&repo.main, &["add", "staged.txt"]);
         let head = repo.git.head(&repo.main).unwrap();
         let base = repo.git.snapshot(&repo.main, "before").unwrap();
-        // The task edits, adds and deletes; one name reads like a pattern.
+        // The task edits, adds and deletes; read as a pattern, one name would
+        // take the owner's draft along.
         std::fs::write(repo.main.join("README"), "task\n").unwrap();
-        std::fs::write(repo.main.join("[a]*.txt"), "task\n").unwrap();
+        std::fs::write(repo.main.join("[d]raft.txt"), "task\n").unwrap();
         std::fs::remove_file(repo.main.join("gone.txt")).unwrap();
 
         let committed = repo
@@ -1337,7 +1344,10 @@ mod tests {
             .unwrap();
 
         assert!(matches!(committed, Committed::Commit(ref hash) if !hash.is_empty()));
-        assert_eq!(files_of(&repo, "HEAD"), ["README", "[a]*.txt", "gone.txt"]);
+        assert_eq!(
+            files_of(&repo, "HEAD"),
+            ["README", "[d]raft.txt", "gone.txt"]
+        );
         assert_eq!(
             repo.git(&repo.main, &["log", "-2", "--format=%s"]),
             "Task\nmore\n"

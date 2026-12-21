@@ -203,6 +203,7 @@ mod tests {
             worktree: folder.to_path_buf(),
             branch: String::new(),
             in_place: false,
+            branch_given: false,
             shadow_branch: "onerig/r1".into(),
             shadow_start: start.into(),
             phase: Phase::Done,

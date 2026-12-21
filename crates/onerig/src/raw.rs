@@ -839,6 +839,7 @@ pub(crate) fn state_for_tests(worktree: &Path) -> State {
         worktree: worktree.to_path_buf(),
         branch: "onerig/r1".into(),
         in_place: false,
+        branch_given: false,
         shadow_branch: String::new(),
         shadow_start: String::new(),
         phase: onerig_core::store::Phase::Paused,

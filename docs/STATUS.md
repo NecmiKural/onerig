@@ -18,8 +18,8 @@ commit as the work it describes, so any agent can pick up from here.
     `LEAD_ROLE` for the lead). `NewRun` gains `branch`.
   - The owner's uncommitted work stays theirs: the task base is a snapshot no
     branch points at, and `Git::commit_in_place` commits only the files the
-    task changed and never rewrites a commit. `State` gains `in_place` and
-    `task_head`.
+    task changed and never rewrites a commit. `State` gains `in_place`,
+    `branch_given` and `task_head`.
   - Resume takes the checkout back and returns to the run's branch;
     `/rewind` refuses to drop a commit the run did not log; the guard blocks
     `rm -r` of the checkout's `.git` and `.onerig`; a chat started in a linked

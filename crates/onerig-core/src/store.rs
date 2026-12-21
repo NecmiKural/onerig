@@ -40,6 +40,10 @@ pub struct State {
     /// a run in a worktree of its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
+    /// The owner named the run's branch, so a planner's choice is ignored,
+    /// also when the run was paused before it had a plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_given: bool,
     /// The plain-folder history branch `onerig/<run id>`; empty for a git run.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub shadow_branch: String,
@@ -1311,6 +1315,7 @@ mod tests {
             worktree: "/w".into(),
             branch: format!("onerig/{run_id}"),
             in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase,

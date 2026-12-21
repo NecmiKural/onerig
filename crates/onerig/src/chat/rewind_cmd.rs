@@ -162,6 +162,7 @@ mod tests {
             worktree: case.base.main_repo.clone(),
             branch: "onerig/r1".into(),
             in_place: false,
+            branch_given: false,
             shadow_branch: String::new(),
             shadow_start: String::new(),
             phase: Phase::Paused,
