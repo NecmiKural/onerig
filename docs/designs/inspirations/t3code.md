@@ -147,3 +147,52 @@ T3 Code has two separate OpenCode quota readers:
 - **Reading harness credential stores (`auth.json`, `opencode.db`, Keychain) or
   calling vendor cloud quota APIs from `onerig-core`:** violates onerig's
   credential and gateway boundaries.
+
+## 6. Second reading, 2026-12-21
+
+The `docs/user/` guides were read again at commit `5bb6e25`, with
+`apps/server/src/background/KeepAwake.ts`. Nothing was installed or run.
+
+**Built from this note:** the worktree commands of section 4, item 2 (step 34;
+[design draft](../worktree/design_draft.md)). There is no async option: a
+worker's check would run before the setup ended.
+
+**Confirmed for planned steps:**
+
+- Step 33: T3 Code's guides now say that `agy usage` needs Antigravity 1.5.22
+  or newer (`usage.md`, `providers-antigravity.md`), the version section 3
+  assumes. The live check of its output is still open.
+
+**New ideas** (rows 63 to 65 of [STATUS.md](../../STATUS.md); none decided):
+
+1. **Keep the computer awake while a run works.** onerig is made to work while
+   the owner is away, and a laptop that goes to sleep stops the run without a
+   word. T3 Code starts one helper per system that holds the lock and ends by
+   itself when the server dies: `caffeinate -i -w <pid>` on macOS,
+   `systemd-inhibit --what=sleep` around a small loop on Linux, and
+   `SetThreadExecutionState` through PowerShell on Windows, which it also uses
+   from WSL. It holds the lock 60 seconds past the last job, so a gap between
+   two jobs does not let go of it.
+2. **Clean up old worktrees.** A run works in the owner's checkout by default
+   since 0.2.56, but one that got a worktree of its own leaves it on the disk,
+   with whatever `on_create` installed in it, and those of earlier versions are
+   all still there. T3 Code's
+   cleanup is off by default and has rules worth copying: never a worktree in
+   use, never one with uncommitted or untracked files, a list of what was
+   removed and what was kept and why, and unknown folders only listed. In
+   onerig a paused run counts as in use, and the run's branch stays, so its
+   commits do too.
+3. **Take invisible characters out of a goal.** T3 Code removes zero-width and
+   hidden tag characters from a prompt that came from a link and says that it
+   did. A goal pasted on the screen or sent from the phone can carry
+   instructions the owner cannot see. `session.rs` already does this for
+   titles.
+
+**Looked at and left:**
+
+- `t3 usage limits|tokens|cost` as JSON: onerig shows its numbers in the panel
+  and in `onerig doctor`, and nobody has asked for them in a script.
+- "Hide successful" and "Zen" views of the activity log: the chat already
+  prints one line per step, not each tool's output.
+- Guest links, moving a thread to another machine, scheduled tasks and
+  webhooks: these belong to a control room for many people and machines.
