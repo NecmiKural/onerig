@@ -125,6 +125,31 @@ records are pruned, the run's branch is checked out again when it still exists,
 and otherwise the branch is created at the current task's base commit (the
 run's base commit, or HEAD, when there was none).
 
+### The lead in its own screen
+
+`onerig lead` opens the lead in the harness's own terminal screen instead of
+onerig's: you talk to Claude Code or Codex exactly as you know it, and it hands
+changes to onerig's workers with two tools, `delegate` and `wait`. The workers,
+the quota fail-over, the check, the review on another model and the commit are
+the same as in the chat screen.
+
+```bash
+onerig lead          # the first claude or codex lane of roles.lead
+onerig lead opus     # a lane by name
+```
+
+- The harness asks you before it runs a command that is not allowed in advance,
+  as it always does. With `[lead] yolo = false` it also asks before each
+  `delegate`.
+- `[lead] delegations` does not apply here: onerig does not see where one of
+  your messages ends and the next begins.
+- If you quit the harness while a task runs, onerig waits for the task and says
+  so. `Ctrl-C` stops it, and `onerig resume` continues it later.
+- When the lead's own quota runs out, the harness tells you; open another lane
+  with `onerig lead <lane>`. onerig does not switch the lead for you here.
+- Telegram, the web page, `ask_project` and the slash commands of the chat
+  screen are not part of this screen. Run `onerig` for those.
+
 ## Lanes
 
 A lane is one harness plus its model and options. Roles name lanes:
@@ -460,6 +485,7 @@ onerig run "<goal>"        start a run in the current repository, on the branch
                            that is checked out (--branch <name> for another)
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
 onerig resume --all        resume every paused or interrupted run of this folder in turn
+onerig lead [<lane>]       open the lead in Claude Code's or Codex's own screen (needs a terminal)
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)

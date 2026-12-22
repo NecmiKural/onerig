@@ -8,6 +8,7 @@ mod doctor;
 mod gateway_cmd;
 mod harness_update;
 mod lanes;
+mod lead_screen;
 mod mcp_cmd;
 mod plain;
 mod raw;
@@ -101,6 +102,13 @@ enum Command {
         #[arg(long)]
         copass: bool,
     },
+    /// Open the lead in Claude Code's or Codex's own screen, with onerig's
+    /// workers, check and review behind it.
+    Lead {
+        /// The lane to open; the first claude or codex lane of `roles.lead` by
+        /// default.
+        lane: Option<String>,
+    },
     /// Serve onerig's tools to a lead harness over stdio (step 46). Hidden: a
     /// harness starts it, not a person.
     #[command(hide = true)]
@@ -116,6 +124,9 @@ enum Command {
             hide = true
         )]
         wait_max: u64,
+        /// The lead sits in its harness's own screen (`onerig lead`).
+        #[arg(long, hide = true)]
+        native: bool,
     },
     /// Run onerig-gateway with these arguments (serve, check, status).
     #[command(disable_help_flag = true)]
@@ -221,6 +232,17 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Raw { lane, copass } = &command {
         return run_raw(&config, &cwd, &data, lane.as_deref(), *copass);
     }
+    if let Command::Lead { lane } = &command {
+        let context = lead_screen::Context {
+            config: &config,
+            config_path: &cfg_path,
+            cwd: &cwd,
+            data_home: &data,
+            exe: &launch.exe,
+            stop: &stop,
+        };
+        return lead_screen::run(&context, lane.as_deref());
+    }
     check_run_profile(&config, &command)?;
     dispatch_command(&command, &config, &cwd, &data, &stop)
 }
@@ -322,8 +344,13 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     if let Some(Command::Gateway { args }) = &cli.command {
         return Ok(Some(gateway_cmd::command(args)));
     }
-    if let Some(Command::Mcp { session, wait_max }) = &cli.command {
-        return Ok(Some(mcp_cmd::command(session, *wait_max)));
+    if let Some(Command::Mcp {
+        session,
+        wait_max,
+        native,
+    }) = &cli.command
+    {
+        return Ok(Some(mcp_cmd::command(session, *wait_max, *native)));
     }
     Ok(None)
 }
@@ -364,9 +391,10 @@ fn dispatch_command(
         Command::Login { .. }
         | Command::Undo
         | Command::Raw { .. }
+        | Command::Lead { .. }
         | Command::Gateway { .. }
         | Command::Mcp { .. } => {
-            unreachable!("login, undo, raw, gateway and mcp are answered before a run starts")
+            unreachable!("login, undo, raw, lead, gateway and mcp are answered before a run starts")
         }
         Command::Runs { .. } => unreachable!("runs is answered before a run starts"),
     };
@@ -516,12 +544,7 @@ fn run_chat(
         exe,
         update_result,
     } = launch;
-    let (main_repo, is_git) = chat::ensure_session_repo(cwd)?;
-    let checkout = if is_git {
-        Git::new().checkout(cwd)?
-    } else {
-        main_repo.clone()
-    };
+    let (main_repo, checkout, is_git) = chat::session_folders(cwd)?;
     let global_config = default_config_path()?;
     let projects_path = onerig_core::projects::path(&global_config);
     let opened = open_chat_session(&main_repo, is_git, &projects_path, &reopen)?;
@@ -897,11 +920,12 @@ fn dispatch<'a>(
         | Command::Login { .. }
         | Command::Undo
         | Command::Raw { .. }
+        | Command::Lead { .. }
         | Command::Gateway { .. }
         | Command::Mcp { .. }
         | Command::Runs { .. } => {
             unreachable!(
-                "doctor, login, undo, raw, gateway, mcp and runs are answered before a run starts"
+                "doctor, login, undo, raw, lead, gateway, mcp and runs are answered before a run starts"
             )
         }
     }
@@ -1444,14 +1468,19 @@ model = "deepseek-flash"
         assert!(cli.sessions.is_empty());
         assert!(matches!(
             cli.command,
-            Some(Command::Mcp { session, wait_max }) if session == "s1" && wait_max == 120
+            Some(Command::Mcp { session, wait_max: 120, native: false }) if session == "s1"
         ));
 
         let cli =
             Cli::try_parse_from(["onerig", "mcp", "--session", "s1", "--wait-max", "45"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Mcp { session, wait_max }) if session == "s1" && wait_max == 45
+            Some(Command::Mcp { session, wait_max: 45, native: false }) if session == "s1"
+        ));
+        let cli = Cli::try_parse_from(["onerig", "mcp", "--session", "s1", "--native"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp { native: true, .. })
         ));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("mcp"), "{help}");
@@ -1722,6 +1751,20 @@ model = "deepseek-flash"
         assert_eq!(goal, "the goal");
         assert_eq!(profile.as_deref(), Some("cheap"));
         assert_eq!(branch, None);
+    }
+
+    #[test]
+    fn lead_takes_an_optional_lane_and_shows_in_the_help() {
+        let cli = Cli::try_parse_from(["onerig", "lead"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Lead { lane: None })));
+
+        let cli = Cli::try_parse_from(["onerig", "lead", "opus"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Lead { lane: Some(ref lane) }) if lane == "opus"
+        ));
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Open the lead in"), "{help}");
     }
 
     #[test]

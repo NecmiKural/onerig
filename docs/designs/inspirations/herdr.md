@@ -25,7 +25,7 @@ release. That is the price of its approach, and herdr pays it.
 ## 2. Taking the code: no
 
 - About 305,000 lines of Rust in `src/` and `crates/`, tests included. onerig's
-  whole binary crate is 54,000.
+  whole binary crate, counted the same way, is 57,000.
 - Its terminal emulator is a vendored Ghostty library built with Zig, and
   `portable-pty` is patched in place. onerig is published to crates.io and
   installed with `cargo install`; neither survives that.

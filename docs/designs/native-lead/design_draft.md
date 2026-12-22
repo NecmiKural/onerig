@@ -14,9 +14,10 @@ Behind it the same `lead::Host` the chat screen uses runs the delegated tasks:
 worker lanes, quota fail-over, the check, the review on another model, the
 commit.
 
-- Without a lane: the first lane of `roles.lead` that is automatic, not off, and
-  whose harness has a lead screen (section 3).
-- A named lane must exist, not be off, and have a lead screen.
+- Without a lane: the first lane of `roles.lead` whose harness has a lead screen
+  (section 3).
+- A named lane must exist and have a lead screen. `mode` is a key of agy lanes
+  only, so a claude or codex lane is never off or manual.
 - `onerig` without a subcommand still opens the chat screen. Telegram and the
   web page live there, so the default does not change in this step.
 
@@ -85,11 +86,11 @@ while a worker runs.
 
 - The arguments per harness, with and without yolo.
 - `--native` lists `delegate` and `wait` only; without it all five.
-- The lane choice: first usable, named, unknown, off, no lead screen.
+- The lane choice: first usable, named, unknown, no lead screen.
 - No delegation limit, and no `delegations_left` in the answer.
 - End to end: the real `onerig lead` starts a stand-in harness; the test delegates
   one task over the real `onerig mcp --native` and lets the harness end while the
-  task runs. onerig waits, the commit is there, the transcript names the run, and
+  task's check runs. onerig waits, the commit is there, the transcript names the run, and
   the exit code is the harness's.
 
 No test starts a real harness or reaches a network.

@@ -192,6 +192,37 @@ impl Codex {
         }
     }
 
+    /// Codex's own screen as the lead (`onerig lead`): the sandbox only reads and
+    /// Codex asks the owner for more; with `yolo` off it asks before each onerig
+    /// tool too.
+    pub fn lead_screen(&self, run_dir: &Path, yolo: bool) -> Spawn {
+        let mut args = Vec::new();
+        if let Some(effort) = self.effort {
+            args.extend([
+                "-c".to_string(),
+                format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+            ]);
+        }
+        // A JSON string is also a TOML one, and it keeps the role on one line.
+        let role = serde_json::to_string(&crate::lead::native_role()).unwrap_or_default();
+        args.extend(["-c".to_string(), format!("developer_instructions={role}")]);
+        if let Some((command, server_args)) = crate::lead::turn::mcp_server(run_dir) {
+            let approval = if yolo { "approve" } else { "prompt" };
+            args.extend(lead_mcp_overrides(
+                &command,
+                &server_args,
+                &["delegate", "wait"],
+                approval,
+            ));
+        }
+        args.extend(["--sandbox".to_string(), "read-only".to_string()]);
+        args.extend(["--model".to_string(), self.model.clone()]);
+        let mut spawn = self.command(&[]);
+        spawn.args = args;
+        spawn.files = self.config_files();
+        spawn
+    }
+
     /// The `--output-schema` file, which only an OpenAI lane gets: a gateway's
     /// model may not honour it, so the schema goes in the prompt there.
     fn schema_file(&self, job: &Job) -> Option<(PathBuf, String)> {
@@ -236,6 +267,15 @@ fn sandbox_args(job: &Job, sandbox: &str) -> Vec<String> {
     }
 }
 
+/// Every tool onerig serves to a lead job.
+const LEAD_TOOLS: [&str; 5] = [
+    "delegate",
+    "wait",
+    "ask_owner",
+    "ask_project",
+    "list_projects",
+];
+
 /// The lead's MCP overrides, read from the `mcp-client.json` `lead::turn`
 /// wrote before every turn; without it the lead runs without onerig's tools
 /// rather than guessing at a path. Other roles get nothing.
@@ -244,7 +284,9 @@ fn lead_args(job: &Job) -> Vec<String> {
         return Vec::new();
     }
     crate::lead::turn::mcp_server(&job.run_dir)
-        .map(|(command, server_args)| lead_mcp_overrides(&command, &server_args))
+        .map(|(command, server_args)| {
+            lead_mcp_overrides(&command, &server_args, &LEAD_TOOLS, "approve")
+        })
         .unwrap_or_default()
 }
 
@@ -437,23 +479,28 @@ fn turn_usage(usage: &Value) -> Option<HarnessEvent> {
 /// Codex reads MCP servers from config, so the lead gets onerig through `-c`.
 /// `tool_timeout_sec` 960 lets `ask_owner` wait up to its 900 s maximum
 /// (Codex defaults a tool call to 60 s), `default_tools_approval_mode`
-/// approve because `codex exec` cannot ask, `enabled_tools` keeps the four
-/// tools, and `--wait-max` 45 keeps `wait` under the default cut in case the
-/// timeout is not honoured.
-fn lead_mcp_overrides(command: &str, args: &[String]) -> Vec<String> {
+/// `approval` (`approve` in a job, because `codex exec` cannot ask),
+/// `enabled_tools` keeps to `tools`, and `--wait-max` 45 keeps `wait` under the
+/// default cut in case the timeout is not honoured.
+fn lead_mcp_overrides(
+    command: &str,
+    args: &[String],
+    tools: &[&str],
+    approval: &str,
+) -> Vec<String> {
     let mut server_args = args.to_vec();
     server_args.push("--wait-max".to_string());
     server_args.push(crate::lead::CODEX_WAIT_SECONDS.to_string());
     let command = serde_json::to_string(command).unwrap_or_default();
     let server_args = serde_json::to_string(&server_args).unwrap_or_default();
+    let tools = serde_json::to_string(tools).unwrap_or_default();
     let mut overrides = Vec::with_capacity(10);
     for value in [
         format!("mcp_servers.onerig.command={command}"),
         format!("mcp_servers.onerig.args={server_args}"),
         "mcp_servers.onerig.tool_timeout_sec=960".to_string(),
-        "mcp_servers.onerig.default_tools_approval_mode=\"approve\"".to_string(),
-        "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\",\"list_projects\"]"
-            .to_string(),
+        format!("mcp_servers.onerig.default_tools_approval_mode=\"{approval}\""),
+        format!("mcp_servers.onerig.enabled_tools={tools}"),
     ] {
         overrides.extend(["-c".to_string(), value]);
     }
@@ -1565,6 +1612,49 @@ mod tests {
         }
         expected.extend(["--model", "deepseek-flash", "-"]);
         assert_eq!(spawn.args, expected);
+    }
+
+    #[test]
+    fn a_codex_lead_screen_takes_the_role_and_two_tools_and_no_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_native_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1")
+            .unwrap();
+
+        let args = codex().lead_screen(dir.path(), true).args;
+
+        let role = args[1].strip_prefix("developer_instructions=").unwrap();
+        assert!(!role.contains('\n'), "one line for codex.cmd: {role}");
+        assert_eq!(
+            serde_json::from_str::<String>(role).unwrap(),
+            crate::lead::native_role()
+        );
+        let mut expected = vec!["-c", args[1].as_str()];
+        for value in [
+            "mcp_servers.onerig.command=\"/opt/onerig\"",
+            "mcp_servers.onerig.args=[\"mcp\",\"--session\",\"s1\",\"--native\",\"--wait-max\",\"45\"]",
+            "mcp_servers.onerig.tool_timeout_sec=960",
+            "mcp_servers.onerig.default_tools_approval_mode=\"approve\"",
+            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\"]",
+        ] {
+            expected.extend(["-c", value]);
+        }
+        expected.extend(["--sandbox", "read-only", "--model", "deepseek-flash"]);
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn a_codex_lead_screen_without_yolo_asks_before_a_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_native_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1")
+            .unwrap();
+
+        let args = codex().lead_screen(dir.path(), false).args;
+
+        assert!(
+            args.iter()
+                .any(|arg| arg == "mcp_servers.onerig.default_tools_approval_mode=\"prompt\""),
+            "{args:?}"
+        );
     }
 
     #[test]
