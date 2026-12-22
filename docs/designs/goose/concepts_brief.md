@@ -1,5 +1,8 @@
 # goose as a worker: concepts brief
 
+Status: followed by `design_draft.md`, which holds what the capture of
+2026-12-23 showed. Trap 2 is decided the other way there: goose keeps its waits.
+
 2026-12-23. The owner's idea: "Şunu da destekleyebiliriz harness olarak:
 <https://github.com/aaif-goose/goose>". goose is an Apache-2.0 agent in Rust
 with a CLI for macOS, Linux and Windows. Read at `2c15ebd` (version 1.64.0),

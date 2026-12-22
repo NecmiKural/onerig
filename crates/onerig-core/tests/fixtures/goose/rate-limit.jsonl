@@ -1,0 +1,2 @@
+{"type":"message","message":{"id":"msg_5d8a62ad-4dbd-4066-a66c-42fc78e064ab","role":"assistant","created":1797977775,"content":[{"type":"error","kind":"other","message":"Ran into this error: Rate limit exceeded: Rate limit reached for requests.\n\nPlease retry if you think this is a transient or recoverable error."}],"metadata":{"userVisible":true,"agentVisible":false}}}
+{"type":"error","error":"Ran into this error: Rate limit exceeded: Rate limit reached for requests.\n\nPlease retry if you think this is a transient or recoverable error."}

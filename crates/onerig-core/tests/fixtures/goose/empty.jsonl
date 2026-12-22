@@ -1,0 +1,2 @@
+{"type":"message","message":{"id":"msg_485d7f98-d2d7-409d-bdd4-1aede3982089","role":"assistant","created":1797977780,"content":[{"type":"text","text":"The model returned an empty response. Please resend your message to continue."}],"metadata":{"userVisible":true,"agentVisible":true}}}
+{"type":"complete","total_tokens":10200,"input_tokens":10000,"output_tokens":200,"cache_read_input_tokens":4000,"cache_write_input_tokens":0}
