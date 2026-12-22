@@ -4,7 +4,7 @@
 mod config_cmd;
 mod diff_view;
 pub mod format;
-mod lead_mode;
+pub(crate) mod lead_mode;
 mod memory_cmd;
 pub mod models;
 pub(super) mod palette;
@@ -1835,6 +1835,18 @@ pub fn ensure_session_repo(cwd: &Path) -> anyhow::Result<(PathBuf, bool)> {
         git.ensure_excluded(&main)?;
     }
     Ok((main, is_git))
+}
+
+/// The repository a session belongs to, the checkout its work happens in, and
+/// whether they are git's; a plain folder is both.
+pub fn session_folders(cwd: &Path) -> anyhow::Result<(PathBuf, PathBuf, bool)> {
+    let (main, is_git) = ensure_session_repo(cwd)?;
+    let checkout = if is_git {
+        Git::new().checkout(cwd)?
+    } else {
+        main.clone()
+    };
+    Ok((main, checkout, is_git))
 }
 
 /// The last component of a folder's path, for a message naming a folder.

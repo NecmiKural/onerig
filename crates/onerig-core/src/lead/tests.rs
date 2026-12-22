@@ -51,6 +51,29 @@ fn delegate_queues_and_counts_against_the_message_budget() {
 }
 
 #[test]
+fn a_lead_without_a_limit_is_not_told_how_many_are_left() {
+    let (_dir, tools, _rx) = tools(LeadLimits {
+        delegations: usize::MAX,
+        ..limits()
+    });
+
+    let queued = delegate(&tools, "One").unwrap();
+
+    assert_eq!(queued["task_id"], "t1");
+    assert!(queued.get("delegations_left").is_none(), "{queued}");
+}
+
+#[test]
+fn the_native_role_says_what_differs_and_survives_a_command_line() {
+    let role = native_role();
+
+    assert!(role.starts_with(LEAD_ROLE));
+    assert!(role.contains("Ask the owner directly"), "{role}");
+    // cmd.exe, which starts npm's codex.cmd, reads a double quote as its own.
+    assert!(!role.contains('"'), "{role}");
+}
+
+#[test]
 fn a_refused_task_starts_no_run() {
     let (_dir, tools, rx) = tools(LeadLimits {
         delegations: 1,

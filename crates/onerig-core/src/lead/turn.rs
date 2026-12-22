@@ -77,11 +77,29 @@ pub struct LeadTurn<'a> {
 /// a path or a JSON string; the path keeps the argv short and the JSON in a
 /// file an implementer can read.
 pub fn write_mcp_config(session_dir: &Path, exe: &Path, session_id: &str) -> std::io::Result<()> {
+    write_server(session_dir, exe, &["mcp", "--session", session_id])
+}
+
+/// The same for a lead in its harness's own screen, which gets the tools that
+/// need no chat screen.
+pub fn write_native_mcp_config(
+    session_dir: &Path,
+    exe: &Path,
+    session_id: &str,
+) -> std::io::Result<()> {
+    write_server(
+        session_dir,
+        exe,
+        &["mcp", "--session", session_id, "--native"],
+    )
+}
+
+fn write_server(session_dir: &Path, exe: &Path, args: &[&str]) -> std::io::Result<()> {
     let config = json!({
         "mcpServers": {
             "onerig": {
                 "command": exe.to_string_lossy(),
-                "args": ["mcp", "--session", session_id],
+                "args": args,
                 "env": {}
             }
         }
@@ -364,6 +382,17 @@ mod tests {
                 vec!["mcp".to_string(), "--session".to_string(), "s1".to_string()]
             ))
         );
+    }
+
+    #[test]
+    fn a_native_client_config_asks_for_the_native_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        write_native_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1").unwrap();
+
+        let (command, args) = mcp_server(dir.path()).unwrap();
+
+        assert_eq!(command, "/opt/onerig");
+        assert_eq!(args, ["mcp", "--session", "s1", "--native"]);
     }
 
     #[test]

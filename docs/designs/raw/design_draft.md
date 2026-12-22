@@ -48,7 +48,7 @@ to onerig.
 |---|---|
 | `claude` | `claude [--model <model>] "<prompt>"`, or `claude --resume <id> "<prompt>"` when step 18 kept a session for this lane and task |
 | `codex` | `codex [--model <model>] "<prompt>"`, or `codex resume <id>` with the prompt when a session was kept |
-| `opencode` | `opencode --prompt "<prompt>" [-m <model>]`, or `--session <id>` when kept |
+| `opencode` | `opencode --standalone --prompt "<prompt>"`, or `--session <id>` when kept; the model goes in `OPENCODE_CONFIG_CONTENT`, because only `opencode run` takes `-m` (2.6.6) |
 | `pi` | `pi [--model …] "<prompt>"` with the lane's `PI_CODING_AGENT_DIR`, or `--session <id>` |
 | `agy` | `agy` with no prompt; onerig prints the hand-over file's path before starting it |
 

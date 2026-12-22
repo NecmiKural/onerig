@@ -169,7 +169,9 @@ fn gateway_config(
 /// from its configuration, so the lead gets onerig here. `timeout` is in
 /// milliseconds and OpenCode 2.4.1 defaults an MCP request to 5000, which
 /// would cut `wait` and `ask_owner`, so 960000 covers `ask_owner` up to its
-/// 900 s maximum. A lead without yolo reads and runs five read-only git
+/// 900 s maximum. Without `codemode: false` OpenCode 2.6.6 shows the model
+/// only the name `onerig`, and its tools have to be searched for and called
+/// from a script. A lead without yolo reads and runs five read-only git
 /// commands like the claude lead; with yolo it may run any command, a merge
 /// or a push included, and still makes changes only through `delegate`.
 /// `edit`, `task` and `todowrite` stay denied either way. These are 1.x key
@@ -183,14 +185,7 @@ fn lead_config(command: &str, args: &[String], yolo: bool) -> Value {
     let bash = if yolo {
         json!({ "*": "allow" })
     } else {
-        json!({
-            "*": "deny",
-            "git log*": "allow",
-            "git diff*": "allow",
-            "git status*": "allow",
-            "git show*": "allow",
-            "git grep*": "allow"
-        })
+        git_reading_or("deny")
     };
     json!({
         "mcp": {
@@ -198,6 +193,7 @@ fn lead_config(command: &str, args: &[String], yolo: bool) -> Value {
                 "type": "local",
                 "command": command,
                 "enabled": true,
+                "codemode": false,
                 "timeout": 960000
             }
         },
@@ -209,6 +205,19 @@ fn lead_config(command: &str, args: &[String], yolo: bool) -> Value {
             "websearch": "allow",
             "bash": bash
         }
+    })
+}
+
+/// Bash rules that allow five read-only git commands and answer `rest` to every
+/// other command.
+fn git_reading_or(rest: &str) -> Value {
+    json!({
+        "*": rest,
+        "git log*": "allow",
+        "git diff*": "allow",
+        "git status*": "allow",
+        "git show*": "allow",
+        "git grep*": "allow"
     })
 }
 
@@ -261,6 +270,48 @@ impl OpenCode {
         usage_key_from_auth(&text)
     }
 
+    /// OpenCode's own screen as the lead (`onerig lead`). The screen takes no
+    /// `--agent` and no prompt file, so the role is the default agent of the
+    /// inline configuration; it names its model because the owner's
+    /// configuration may name one per agent. OpenCode reads these rules after
+    /// the owner's and the last match wins, so with `yolo` they leave shell to
+    /// the owner's own; without it OpenCode asks before each command and each
+    /// `delegate`.
+    pub fn lead_screen(&self, run_dir: &Path, yolo: bool) -> Spawn {
+        let mut permission = json!({
+            "edit": "deny",
+            "task": "deny",
+            "onerig_wait": "allow",
+            "onerig_delegate": if yolo { "allow" } else { "ask" }
+        });
+        if !yolo {
+            permission["bash"] = git_reading_or("ask");
+        }
+        let mut config = self
+            .config_content(Role::Lead, None, yolo)
+            .unwrap_or_else(|| json!({}));
+        config["model"] = json!(self.model_arg());
+        config["default_agent"] = json!("onerig");
+        config["agent"] = json!({
+            "onerig": {
+                "mode": "primary",
+                "description": "Leads the work and hands every change to onerig's workers",
+                "model": self.model_arg(),
+                "prompt": crate::lead::native_role(),
+                "permission": permission
+            }
+        });
+        if let Some((command, args)) = crate::lead::turn::mcp_server(run_dir) {
+            config["mcp"] = lead_config(&command, &args, yolo)["mcp"].clone();
+        }
+        // Only a private server reads the variable (see `interactive`).
+        let mut spawn = self.command(&["--standalone"]);
+        spawn
+            .env_set
+            .push(("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()));
+        spawn
+    }
+
     fn command(&self, args: &[&str]) -> Spawn {
         let mut spawn = Spawn {
             program: self.bin.as_str().into(),
@@ -296,7 +347,7 @@ impl OpenCode {
         role: Role,
         lead: Option<&(String, Vec<String>)>,
         yolo: bool,
-    ) -> Option<String> {
+    ) -> Option<Value> {
         let base = match &self.base_url {
             Some(url) => Some(gateway_config(
                 url,
@@ -308,11 +359,10 @@ impl OpenCode {
             None if role == Role::Worker => Some(worker_permissions(self.worker_push)),
             None => None,
         };
-        let config = match (role, lead) {
+        match (role, lead) {
             (Role::Lead, Some((command, args))) => Some(with_lead(base, command, args, yolo)),
             _ => base,
-        };
-        config.map(|config| config.to_string())
+        }
     }
 }
 
@@ -432,7 +482,7 @@ impl Adapter for OpenCode {
         if let Some(config) = self.config_content(job.role, lead.as_ref(), job.yolo) {
             spawn
                 .env_set
-                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
+                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()));
         }
         spawn
     }
@@ -446,21 +496,23 @@ impl Adapter for OpenCode {
         // OpenCode 2 reads OPENCODE_CONFIG_CONTENT in its server: without a
         // private server the screen joins the background service, which never
         // sees this process's environment (the worker's denials, the gateway).
-        let mut args = vec!["--standalone".to_string()];
-        if let Some(model) = model {
-            args.extend(["-m".to_string(), self.requested_model(model)]);
-        }
+        let mut args = vec!["--standalone"];
         if let Some(id) = session {
-            args.extend(["--session".to_string(), id.to_string()]);
+            args.extend(["--session", id]);
         }
-        args.extend(["--prompt".to_string(), prompt.to_string()]);
-        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut spawn = self.command(&borrowed);
-        if let Some(config) = self.config_content(Role::Worker, None, false) {
-            spawn
-                .env_set
-                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
+        args.extend(["--prompt", prompt]);
+        let mut spawn = self.command(&args);
+        let mut config = self
+            .config_content(Role::Worker, None, false)
+            .unwrap_or_else(|| json!({}));
+        // Only `opencode run` takes `-m`; the screen (2.6.6) refuses to start
+        // with it.
+        if let Some(model) = model {
+            config["model"] = json!(self.requested_model(model));
         }
+        spawn
+            .env_set
+            .push(("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()));
         Some(spawn)
     }
 
@@ -1134,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_passes_the_model_and_session_before_the_prompt() {
+    fn interactive_names_the_model_in_its_configuration_not_on_the_command_line() {
         let spawn = opencode()
             .interactive(
                 Some("opencode-go/deepseek-v4.1-flash"),
@@ -1145,19 +1197,12 @@ mod tests {
 
         assert_eq!(
             spawn.args,
-            [
-                "--standalone",
-                "-m",
-                "opencode-go/deepseek-v4.1-flash",
-                "--session",
-                "ses_123",
-                "--prompt",
-                "hello",
-            ]
+            ["--standalone", "--session", "ses_123", "--prompt", "hello",]
         );
         assert_eq!(spawn.program, std::path::PathBuf::from("opencode"));
         assert_eq!(spawn.stdin, None);
         let config = config_of(&spawn);
+        assert_eq!(config["model"], "opencode-go/deepseek-v4.1-flash");
         assert_eq!(config["permission"]["bash"]["sudo *"], "deny");
         assert_eq!(config["permission"]["bash"]["git push*"], "deny");
         assert_eq!(config["permission"]["bash"]["*"], "allow");
@@ -1170,17 +1215,9 @@ mod tests {
             .interactive(Some("group/coder-anywhere"), None, "hello")
             .unwrap();
 
-        assert_eq!(
-            spawn.args,
-            [
-                "--standalone",
-                "-m",
-                "onerig-gateway/group/coder-anywhere",
-                "--prompt",
-                "hello",
-            ]
-        );
+        assert_eq!(spawn.args, ["--standalone", "--prompt", "hello"]);
         let config = config_of(&spawn);
+        assert_eq!(config["model"], "onerig-gateway/group/coder-anywhere");
         assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
         assert_eq!(config["permission"]["bash"]["*"], "allow");
     }
@@ -1192,6 +1229,7 @@ mod tests {
         assert_eq!(spawn.args, ["--standalone", "--prompt", "hello"]);
         assert_eq!(spawn.stdin, None);
         let config = config_of(&spawn);
+        assert_eq!(config.get("model"), None);
         assert_eq!(config["permission"]["bash"]["*"], "allow");
     }
 
@@ -1227,6 +1265,7 @@ mod tests {
                 "type": "local",
                 "command": ["/opt/onerig", "mcp", "--session", "s1"],
                 "enabled": true,
+                "codemode": false,
                 "timeout": 960000
             })
         );
@@ -1251,6 +1290,64 @@ mod tests {
         assert_eq!(config["permission"]["edit"], "deny");
         assert_eq!(config["permission"]["task"], "deny");
         assert_eq!(config["permission"]["todowrite"], "deny");
+    }
+
+    fn lead_screen(opencode: &OpenCode, yolo: bool) -> Spawn {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_native_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1")
+            .unwrap();
+        opencode.lead_screen(dir.path(), yolo)
+    }
+
+    #[test]
+    fn a_lead_screen_starts_on_an_agent_with_the_role_and_onerigs_tools() {
+        let spawn = lead_screen(&opencode(), true);
+
+        assert_eq!(spawn.args, ["--standalone"]);
+        let config = config_of(&spawn);
+        assert_eq!(config["default_agent"], "onerig");
+        assert_eq!(config["model"], "opencode-go/deepseek-v4.1-flash");
+        let agent = &config["agent"]["onerig"];
+        assert_eq!(agent["mode"], "primary");
+        assert_eq!(agent["model"], config["model"]);
+        assert_eq!(agent["prompt"], crate::lead::native_role());
+        // No bash rule: ours would win over the owner's own denials.
+        assert_eq!(
+            agent["permission"],
+            json!({
+                "edit": "deny",
+                "task": "deny",
+                "onerig_wait": "allow",
+                "onerig_delegate": "allow"
+            })
+        );
+        assert_eq!(
+            config["mcp"]["onerig"]["command"],
+            json!(["/opt/onerig", "mcp", "--session", "s1", "--native"])
+        );
+        assert_eq!(config["mcp"]["onerig"]["codemode"], false);
+        assert_eq!(config.get("provider"), None);
+        assert_eq!(config.get("permission"), None);
+    }
+
+    #[test]
+    fn a_lead_screen_without_yolo_asks_before_shell_and_delegate() {
+        let config = config_of(&lead_screen(&opencode(), false));
+
+        let permission = &config["agent"]["onerig"]["permission"];
+        assert_eq!(permission["onerig_delegate"], "ask");
+        assert_eq!(permission["onerig_wait"], "allow");
+        assert_eq!(permission["bash"]["*"], "ask");
+        assert_eq!(permission["bash"]["git status*"], "allow");
+    }
+
+    #[test]
+    fn a_gateway_lead_screen_keeps_its_provider() {
+        let config = config_of(&lead_screen(&gateway(), true));
+
+        assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
+        assert_eq!(config["model"], "onerig-gateway/group/coder-anywhere");
+        assert_eq!(config["agent"]["onerig"]["model"], config["model"]);
     }
 
     #[test]

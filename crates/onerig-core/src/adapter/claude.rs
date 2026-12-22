@@ -70,6 +70,15 @@ const WORKER_PUSH_ALLOWED: [&str; 3] = [
     "Bash(git clean -f:*)",
 ];
 
+/// The read-only git commands a lead may run without being asked.
+const LEAD_GIT: [&str; 5] = [
+    "Bash(git log:*)",
+    "Bash(git diff:*)",
+    "Bash(git status:*)",
+    "Bash(git show:*)",
+    "Bash(git grep:*)",
+];
+
 fn tool_args(role: Role) -> Vec<&'static str> {
     match role {
         // dontAsk denies whatever is not pre-approved; some Claude Code versions
@@ -106,33 +115,32 @@ fn tool_args(role: Role) -> Vec<&'static str> {
         ],
         // The lead reads, searches and runs five read-only git commands; its
         // changes go through onerig's MCP tools (step 46).
-        Role::Lead => vec![
-            "--tools",
-            "Read",
-            "Glob",
-            "Grep",
-            "Bash",
-            "WebSearch",
-            "WebFetch",
-            "Skill",
-            "ToolSearch",
-            "--allowedTools",
-            "Read",
-            "Glob",
-            "Grep",
-            "WebSearch",
-            "WebFetch",
-            "mcp__onerig__delegate",
-            "mcp__onerig__wait",
-            "mcp__onerig__ask_owner",
-            "mcp__onerig__ask_project",
-            "mcp__onerig__list_projects",
-            "Bash(git log:*)",
-            "Bash(git diff:*)",
-            "Bash(git status:*)",
-            "Bash(git show:*)",
-            "Bash(git grep:*)",
-        ],
+        Role::Lead => {
+            let mut args = vec![
+                "--tools",
+                "Read",
+                "Glob",
+                "Grep",
+                "Bash",
+                "WebSearch",
+                "WebFetch",
+                "Skill",
+                "ToolSearch",
+                "--allowedTools",
+                "Read",
+                "Glob",
+                "Grep",
+                "WebSearch",
+                "WebFetch",
+                "mcp__onerig__delegate",
+                "mcp__onerig__wait",
+                "mcp__onerig__ask_owner",
+                "mcp__onerig__ask_project",
+                "mcp__onerig__list_projects",
+            ];
+            args.extend(LEAD_GIT);
+            args
+        }
     }
 }
 
@@ -269,6 +277,66 @@ impl Claude {
         spawn
     }
 
+    /// The `--effort` value: the lane's level, or ultracode above them all.
+    fn effort_arg(&self) -> &'static str {
+        if self.ultracode {
+            "ultracode"
+        } else {
+            self.effort.as_str()
+        }
+    }
+
+    /// Claude Code's own screen as the lead (`onerig lead`). The owner is at the
+    /// keyboard, so their own permission mode and hooks apply; with `yolo` off
+    /// Claude asks before each `delegate`. The role goes in a file because npm's
+    /// `claude.cmd` cannot take a text of several lines.
+    pub fn lead_screen(&self, run_dir: &Path, cwd: &Path, yolo: bool) -> Spawn {
+        let mut role = crate::lead::native_role();
+        if let Some(agents) = agents_note(cwd) {
+            role.push_str("\n\n");
+            role.push_str(&agents);
+        }
+        let role_path = run_dir.join("lead-role.md");
+        let role_arg = role_path.to_string_lossy();
+        let mcp_path = run_dir.join("mcp-client.json");
+        let mcp_arg = mcp_path.to_string_lossy();
+        let mut args = vec![
+            "--model",
+            &self.model,
+            "--effort",
+            self.effort_arg(),
+            "--append-system-prompt-file",
+            &role_arg,
+            "--tools",
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "WebSearch",
+            "WebFetch",
+            "Skill",
+            "ToolSearch",
+            "AskUserQuestion",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "mcp__onerig__wait",
+        ];
+        if yolo {
+            args.push("mcp__onerig__delegate");
+        }
+        args.extend(LEAD_GIT);
+        args.extend(["--disallowedTools", "Agent", "Task"]);
+        args.extend(["--mcp-config", &mcp_arg]);
+        let mut spawn = self.command(&args);
+        self.add_gateway_env(&mut spawn);
+        spawn.files.push((role_path, role));
+        spawn
+    }
+
     /// The gateway's three variables, on a lane that sits behind one.
     fn add_gateway_env(&self, spawn: &mut Spawn) {
         if let Some(url) = &self.base_url {
@@ -329,11 +397,6 @@ impl Adapter for Claude {
     }
 
     fn spawn(&self, job: &Job) -> Spawn {
-        let effort = if self.ultracode {
-            "ultracode"
-        } else {
-            self.effort.as_str()
-        };
         // Hooks stay off, but the owner's CLAUDE.md, skills, plugins and MCP
         // servers load as in the owner's own sessions; a worker or a lead also
         // gets one allow rule per server onerig can name.
@@ -347,7 +410,7 @@ impl Adapter for Claude {
             "--model",
             &self.model,
             "--effort",
-            effort,
+            self.effort_arg(),
             "--output-format",
             "stream-json",
             "--verbose",
@@ -1189,6 +1252,73 @@ mod tests {
         assert!(note.starts_with("You are the planner"), "{note}");
         assert!(note.contains("never delegate to subagents"), "{note}");
         assert!(note.contains("Always run the gates."), "{note}");
+    }
+
+    #[test]
+    fn a_lead_screen_is_the_owners_own_session_with_the_role_and_the_tools() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("AGENTS.md"), "Always run the gates.").unwrap();
+        let run_dir = cwd.path().join("s1");
+
+        let spawn = claude().lead_screen(&run_dir, cwd.path(), true);
+
+        let role_path = run_dir.join("lead-role.md");
+        let role_arg = role_path.to_string_lossy().into_owned();
+        let mcp_arg = run_dir
+            .join("mcp-client.json")
+            .to_string_lossy()
+            .into_owned();
+        let expected = [
+            "--model",
+            "sonnet",
+            "--effort",
+            "low",
+            "--append-system-prompt-file",
+            &role_arg,
+            "--tools",
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "WebSearch",
+            "WebFetch",
+            "Skill",
+            "ToolSearch",
+            "AskUserQuestion",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "mcp__onerig__wait",
+            "mcp__onerig__delegate",
+            "Bash(git log:*)",
+            "Bash(git diff:*)",
+            "Bash(git status:*)",
+            "Bash(git show:*)",
+            "Bash(git grep:*)",
+            "--disallowedTools",
+            "Agent",
+            "Task",
+            "--mcp-config",
+            &mcp_arg,
+        ];
+        assert_eq!(spawn.args, expected);
+        let (path, role) = &spawn.files[0];
+        assert_eq!(path, &role_path);
+        assert!(role.starts_with(&crate::lead::native_role()), "{role}");
+        assert!(role.contains("Always run the gates."), "{role}");
+    }
+
+    #[test]
+    fn a_lead_screen_without_yolo_leaves_delegate_to_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let args = claude().lead_screen(dir.path(), dir.path(), false).args;
+
+        assert!(!args.iter().any(|arg| arg == "mcp__onerig__delegate"));
+        assert!(args.iter().any(|arg| arg == "mcp__onerig__wait"));
     }
 
     #[test]

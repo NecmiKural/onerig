@@ -17,14 +17,14 @@ use onerig_core::store::{LogEntry, LogRecord, StateEvent};
 use super::{BgEvent, Tab, join_thread, now_ms, panic_text};
 use crate::lanes::Lanes;
 
-/// One tab's lead machinery. Dropped or stopped with the tab.
-pub(super) struct LeadMode {
+/// One tab's lead machinery, or `onerig lead`'s. Dropped or stopped with it.
+pub(crate) struct LeadMode {
     host: Host,
 }
 
 /// What one tab's lead link is built from: the tab's config, session and
 /// folders, its root halt, and the `projects.toml` `list_projects` reads.
-pub(super) struct LeadStart<'a> {
+pub(crate) struct LeadStart<'a> {
     pub config: &'a Config,
     pub session_dir: &'a Path,
     pub session_id: &'a str,
@@ -440,7 +440,7 @@ impl Tab {
 }
 
 /// The line a finished delegated task shows, and the one the transcript keeps.
-fn task_line(task: &str, outcome: &TaskOutcome) -> String {
+pub(crate) fn task_line(task: &str, outcome: &TaskOutcome) -> String {
     let id = task.to_uppercase();
     match outcome.state {
         TaskState::Committed => format!(

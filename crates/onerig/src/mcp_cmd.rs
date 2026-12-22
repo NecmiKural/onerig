@@ -105,12 +105,22 @@ fn wait_limit(asked: u64) -> u64 {
     asked.clamp(1, MAX_WAIT_SECONDS)
 }
 
+/// The tools one harness is told about. In its own screen (`onerig lead`) the
+/// owner is there to be asked, and no chat screen shows a question.
+fn listed(wait_max: u64, native: bool) -> Vec<Tool> {
+    let mut tools = mcp::tools(wait_max, 900);
+    if native {
+        tools.retain(|tool| matches!(tool.name, "delegate" | "wait"));
+    }
+    tools
+}
+
 /// Runs the stdio server. Nothing but JSON-RPC goes to stdout.
-pub fn command(session: &str, wait_max: u64) -> ExitCode {
+pub fn command(session: &str, wait_max: u64, native: bool) -> ExitCode {
     let wait_max = wait_limit(wait_max);
     match connect(session) {
         Ok(client) => {
-            let tools = mcp::tools(wait_max, 900);
+            let tools = listed(wait_max, native);
             serve(
                 &client,
                 &tools,
@@ -259,12 +269,15 @@ mod tests {
 
     #[test]
     fn command_reports_a_bad_session_and_a_missing_link() {
-        assert_eq!(command("", MAX_WAIT_SECONDS), ExitCode::from(2));
+        assert_eq!(command("", MAX_WAIT_SECONDS, false), ExitCode::from(2));
 
         let dir = short_tempdir();
         let absolute = dir.path().to_str().unwrap();
         // The folder exists, but no screen has written an endpoint into it.
-        assert_eq!(command(absolute, MAX_WAIT_SECONDS), ExitCode::from(2));
+        assert_eq!(
+            command(absolute, MAX_WAIT_SECONDS, false),
+            ExitCode::from(2)
+        );
     }
 
     #[test]
@@ -306,6 +319,17 @@ mod tests {
             Failing,
         );
         assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
+    fn a_native_lead_is_told_of_delegate_and_wait_only() {
+        let names = |native| -> Vec<&str> {
+            let tools = listed(MAX_WAIT_SECONDS, native);
+            tools.iter().map(|tool| tool.name).collect()
+        };
+
+        assert_eq!(names(true), ["delegate", "wait"]);
+        assert_eq!(names(false).len(), 5);
     }
 
     #[test]
