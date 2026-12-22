@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `/raw` opens OpenCode again on a lane with a model. OpenCode's own screen
+  takes no `-m` (only `opencode run` does), so 2.6.6 printed its usage and
+  exited. The model now goes in `OPENCODE_CONFIG_CONTENT`. Checked with 2.6.6 and
+  no model call: `debug config --standalone` lists the inline model last,
+  `#variant` included, and the screen starts without the flag. Test:
+  `interactive_names_the_model_in_its_configuration_not_on_the_command_line`.
+
 - `[run] check` and the `[worktree]` commands may hold double quotes on
   Windows. std wrote `\"` for each one, which `cmd.exe` does not read, so
   `copy "%ONERIG_REPO%\.env" .env` looked for a file with a backslash and a

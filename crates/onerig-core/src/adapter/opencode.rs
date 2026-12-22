@@ -296,7 +296,7 @@ impl OpenCode {
         role: Role,
         lead: Option<&(String, Vec<String>)>,
         yolo: bool,
-    ) -> Option<String> {
+    ) -> Option<Value> {
         let base = match &self.base_url {
             Some(url) => Some(gateway_config(
                 url,
@@ -308,11 +308,10 @@ impl OpenCode {
             None if role == Role::Worker => Some(worker_permissions(self.worker_push)),
             None => None,
         };
-        let config = match (role, lead) {
+        match (role, lead) {
             (Role::Lead, Some((command, args))) => Some(with_lead(base, command, args, yolo)),
             _ => base,
-        };
-        config.map(|config| config.to_string())
+        }
     }
 }
 
@@ -432,7 +431,7 @@ impl Adapter for OpenCode {
         if let Some(config) = self.config_content(job.role, lead.as_ref(), job.yolo) {
             spawn
                 .env_set
-                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
+                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()));
         }
         spawn
     }
@@ -446,21 +445,23 @@ impl Adapter for OpenCode {
         // OpenCode 2 reads OPENCODE_CONFIG_CONTENT in its server: without a
         // private server the screen joins the background service, which never
         // sees this process's environment (the worker's denials, the gateway).
-        let mut args = vec!["--standalone".to_string()];
-        if let Some(model) = model {
-            args.extend(["-m".to_string(), self.requested_model(model)]);
-        }
+        let mut args = vec!["--standalone"];
         if let Some(id) = session {
-            args.extend(["--session".to_string(), id.to_string()]);
+            args.extend(["--session", id]);
         }
-        args.extend(["--prompt".to_string(), prompt.to_string()]);
-        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut spawn = self.command(&borrowed);
-        if let Some(config) = self.config_content(Role::Worker, None, false) {
-            spawn
-                .env_set
-                .push(("OPENCODE_CONFIG_CONTENT".to_string(), config));
+        args.extend(["--prompt", prompt]);
+        let mut spawn = self.command(&args);
+        let mut config = self
+            .config_content(Role::Worker, None, false)
+            .unwrap_or_else(|| json!({}));
+        // Only `opencode run` takes `-m`; the screen (2.6.6) refuses to start
+        // with it.
+        if let Some(model) = model {
+            config["model"] = json!(self.requested_model(model));
         }
+        spawn
+            .env_set
+            .push(("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()));
         Some(spawn)
     }
 
@@ -1134,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_passes_the_model_and_session_before_the_prompt() {
+    fn interactive_names_the_model_in_its_configuration_not_on_the_command_line() {
         let spawn = opencode()
             .interactive(
                 Some("opencode-go/deepseek-v4.1-flash"),
@@ -1145,19 +1146,12 @@ mod tests {
 
         assert_eq!(
             spawn.args,
-            [
-                "--standalone",
-                "-m",
-                "opencode-go/deepseek-v4.1-flash",
-                "--session",
-                "ses_123",
-                "--prompt",
-                "hello",
-            ]
+            ["--standalone", "--session", "ses_123", "--prompt", "hello",]
         );
         assert_eq!(spawn.program, std::path::PathBuf::from("opencode"));
         assert_eq!(spawn.stdin, None);
         let config = config_of(&spawn);
+        assert_eq!(config["model"], "opencode-go/deepseek-v4.1-flash");
         assert_eq!(config["permission"]["bash"]["sudo *"], "deny");
         assert_eq!(config["permission"]["bash"]["git push*"], "deny");
         assert_eq!(config["permission"]["bash"]["*"], "allow");
@@ -1170,17 +1164,9 @@ mod tests {
             .interactive(Some("group/coder-anywhere"), None, "hello")
             .unwrap();
 
-        assert_eq!(
-            spawn.args,
-            [
-                "--standalone",
-                "-m",
-                "onerig-gateway/group/coder-anywhere",
-                "--prompt",
-                "hello",
-            ]
-        );
+        assert_eq!(spawn.args, ["--standalone", "--prompt", "hello"]);
         let config = config_of(&spawn);
+        assert_eq!(config["model"], "onerig-gateway/group/coder-anywhere");
         assert_eq!(config["enabled_providers"], json!(["onerig-gateway"]));
         assert_eq!(config["permission"]["bash"]["*"], "allow");
     }
@@ -1192,6 +1178,7 @@ mod tests {
         assert_eq!(spawn.args, ["--standalone", "--prompt", "hello"]);
         assert_eq!(spawn.stdin, None);
         let config = config_of(&spawn);
+        assert_eq!(config.get("model"), None);
         assert_eq!(config["permission"]["bash"]["*"], "allow");
     }
 
