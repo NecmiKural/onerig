@@ -14,7 +14,7 @@ out of quota, the next one carries on.
 
 onerig is a single Rust binary that drives the coding-agent CLIs you already use
 as subprocesses: Claude Code, Codex, OpenCode, Antigravity, GitHub Copilot, pi,
-Cline, Freehand, or [any command line tool](#any-command-line-tool-as-a-lane). It
+Cline, goose, Freehand, or [any command line tool](#any-command-line-tool-as-a-lane). It
 never calls a model API itself, so every model runs in the harness built for it,
 on your own login or API key.
 
@@ -388,7 +388,7 @@ sessions stay unsaved); runs in a plain folder never do. Set
 | Antigravity (`agy`) | yes, not tried yet | no | in `direct` mode | yes |
 | GitHub Copilot (`copilot`) | no | yes | yes | yes |
 | Any tool (`command`) | no | no | yes | yes |
-| pi, Cline, Freehand | no | no | no | yes |
+| pi, Cline, goose, Freehand | no | no | no | yes |
 | Hermes Agent (`hermes`) | no | no | no | not yet |
 
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
@@ -483,6 +483,28 @@ sessions stay unsaved); runs in a plain folder never do. Set
   own `cline` starts with next, because Cline remembers the last ones it ran.
   Every job is a new conversation; there is no quota probe, no `base_url`, and
   it is not on the `/model` screen (`docs/designs/cline/design_draft.md`).
+- **goose (`goose`)** drives the [goose CLI](https://github.com/aaif-goose/goose)
+  (1.64 or newer; macOS, Linux and Windows) with
+  `goose run -i - -q --output-format stream-json` and the prompt on stdin. It is
+  a **worker only**: it answers in prose, and it has no read-only mode. `model`
+  is goose's provider, a slash and the model:
+
+  ```toml
+  [lanes.goose]
+  harness = "goose"
+  model = "openrouter/google/gemini-3-pro"
+  effort = "high"          # low, medium, high, xhigh or max
+  account = "work"         # optional: a goose folder of its own
+  ```
+
+  Sign in with `goose configure`, or with `onerig login <lane>` for a lane with
+  an `account`; that folder keeps its keys in a file, not in the system keyring.
+  A retry continues the same goose session. A job runs in goose's `auto` mode
+  with the extensions and skills of your own goose. On Windows goose's shell is
+  `cmd.exe`, which takes no command with a line break; set
+  `GOOSE_SHELL=powershell` to change it. There is no quota probe and no
+  `base_url`, and it is not on the `/model` screen
+  (`docs/designs/goose/design_draft.md`).
 - **Hermes Agent (`hermes`)** drives
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) with the
   provider and keys it already has, through
@@ -662,7 +684,7 @@ Inside interactive chat:
   short entry after each finished run, `/memory add <text>` adds a note,
   `/memory edit` opens it in your editor, and the planner reads it.
 - `/raw [<lane>]` opens that lane's own harness screen (Claude Code, Codex,
-  OpenCode, Copilot, Cline, pi, Antigravity) in the run's worktree with the hand-over as its
+  OpenCode, Copilot, Cline, goose, pi, Antigravity) in the run's worktree with the hand-over as its
   first message; quit it to come back. `onerig raw` does the same from the
   shell.
   With [copass](https://github.com/NecmiKural/copass) installed, `/raw --copass`

@@ -1,6 +1,6 @@
 # goose as a worker
 
-Design draft, 2026-12-23. Step 67, the owner's idea. Follows
+Built 2026-12-23. Step 67, the owner's idea. Follows
 `concepts_brief.md`, which was read from the source; everything here was run.
 goose (<https://github.com/aaif-goose/goose>) is an agent in Rust with a native
 CLI for macOS, Linux and Windows. onerig drives that CLI; the desktop app is not
@@ -88,6 +88,9 @@ session on stderr.
 - **Do not run a Claude or ChatGPT subscription through goose.** It starts
   Claude Code or Codex for those, and onerig drives both directly, with their
   quota.
+- **copass finds goose's sessions by goose's own id**, and onerig only knows the
+  name it gave. So `/raw --copass` after a goose worker says `--from goose`, and
+  copass takes the latest goose session of that folder.
 - `/model` shows a goose lane and leaves it alone, as it does for `pi`,
   `hermes`, `freehand` and `cline`.
 
@@ -95,7 +98,6 @@ session on stderr.
 
 - The owner's first run with a real model: its prices, and the words real
   providers use for a spent allowance.
-- `/raw --copass`: refused until copass knows goose.
 - `onerig doctor` knows no update command for goose unless Homebrew installed
   it. `goose update` exists.
 - macOS and Linux: only Windows has been recorded. Versions before 1.64 were

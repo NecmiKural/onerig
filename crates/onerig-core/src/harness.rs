@@ -134,6 +134,7 @@ impl Runner for HarnessRunner {
                 adapter.parse(line).into_iter().for_each(&mut *on_event);
             },
         );
+        adapter.finish(job).into_iter().for_each(&mut *on_event);
         if let Some(usage) = adapter.job_usage(job) {
             on_event(HarnessEvent::Usage(usage));
         }
@@ -304,6 +305,13 @@ mod tests {
 
         fn job_usage(&self, _job: &Job) -> Option<crate::runner::Usage> {
             self.usage
+        }
+
+        fn finish(&self, job: &Job) -> Vec<HarnessEvent> {
+            let id = job.resume.clone();
+            id.map(|id| HarnessEvent::Session { id })
+                .into_iter()
+                .collect()
         }
     }
 
@@ -676,6 +684,30 @@ mod tests {
         }
         fn outcome(&self, _: &Job, _: &Output) -> Outcome {
             Outcome::failed(FailureKind::Unknown, String::new())
+        }
+    }
+
+    #[test]
+    fn what_the_adapter_gives_at_the_end_comes_after_the_stream_however_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = Job {
+            resume: Some("s1".to_string()),
+            ..job(dir.path())
+        };
+        for script in ["echo hi", "echo hi; exit 3"] {
+            let mut events = Vec::new();
+
+            runner(shell(script), ROOMY)
+                .run("lane", &kept, &mut |_| {}, &mut |event| events.push(event));
+
+            assert_eq!(
+                events,
+                [
+                    HarnessEvent::Text { text: "hi".into() },
+                    HarnessEvent::Session { id: "s1".into() },
+                ],
+                "{script}"
+            );
         }
     }
 

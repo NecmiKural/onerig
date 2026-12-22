@@ -12,6 +12,7 @@ use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::command::Command as CommandAdapter;
 use onerig_core::adapter::copilot::Copilot;
 use onerig_core::adapter::freehand::Freehand;
+use onerig_core::adapter::goose::Goose;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
@@ -192,6 +193,7 @@ fn adapter_for(
         HarnessKind::Copilot => Ok(Box::new(Copilot::new(lane))),
         HarnessKind::Freehand => Ok(Box::new(Freehand::new(lane))),
         HarnessKind::Cline => Ok(Box::new(Cline::new(lane, data_home))),
+        HarnessKind::Goose => Ok(Box::new(Goose::new(lane, data_home))),
         HarnessKind::Command => Ok(Box::new(CommandAdapter::new(lane))),
         HarnessKind::Fake => bail!("lane {name}: a scripted lane has no harness adapter"),
     }
@@ -216,6 +218,7 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         HarnessKind::Codex => &["login"],
         HarnessKind::OpenCode => &["auth", "login"],
         HarnessKind::Cline => &["auth"],
+        HarnessKind::Goose => &["configure"],
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -237,12 +240,10 @@ pub fn login_command(name: &str, lane: &Lane, data_home: &Path) -> Result<LoginC
         ));
     };
     let home = config::account_home(data_home, lane.harness, account);
-    let variable =
-        adapter::account_variable(lane.harness).expect("a login harness names its variable");
     Ok(LoginCommand {
         program: lane.bin.clone().into(),
         args: args.iter().map(|arg| (*arg).to_string()).collect(),
-        env_set: vec![(variable.to_string(), home.display().to_string())],
+        env_set: adapter::account_env(lane.harness, &home),
         env_remove: adapter::account_removals(lane.harness)
             .iter()
             .map(|name| (*name).to_string())
@@ -629,6 +630,18 @@ command = ["llm", "-m", "qwen-coder"]
                     "OPENROUTER_API_KEY",
                 ],
             ),
+            (
+                HarnessKind::Goose,
+                vec!["configure"],
+                "GOOSE_PATH_ROOT",
+                vec![
+                    "ANTHROPIC_API_KEY",
+                    "DEEPSEEK_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "OPENAI_API_KEY",
+                    "OPENROUTER_API_KEY",
+                ],
+            ),
         ];
         for (harness, args, variable, removed) in cases {
             let lane = login_lane(harness, Some("work"));
@@ -645,9 +658,15 @@ command = ["llm", "-m", "qwen-coder"]
                     .join("work")
             );
             assert_eq!(
-                command.env_set,
-                [(variable.to_string(), command.home.display().to_string())]
+                command.env_set[0],
+                (variable.to_string(), command.home.display().to_string())
             );
+            // goose's keyring is one for every folder, so an account leaves it.
+            let more: &[(String, String)] = match harness {
+                HarnessKind::Goose => &[("GOOSE_DISABLE_KEYRING".into(), "1".into())],
+                _ => &[],
+            };
+            assert_eq!(&command.env_set[1..], more);
             assert_eq!(command.env_remove, removed, "{}", harness.name());
         }
     }

@@ -200,6 +200,11 @@ pub trait Adapter: Send {
     fn job_usage(&self, _job: &Job) -> Option<crate::runner::Usage> {
         None
     }
+    /// The events a job's stream does not carry by itself, asked for once its
+    /// process has ended, however it ended.
+    fn finish(&self, _job: &Job) -> Vec<HarnessEvent> {
+        Vec::new()
+    }
     /// Whether a job's stream carries what it cost, in the harness's own currency.
     fn reports_cost(&self) -> bool {
         false
@@ -218,6 +223,7 @@ pub mod codex;
 pub mod command;
 pub mod copilot;
 pub mod freehand;
+pub mod goose;
 pub mod hermes;
 pub mod opencode;
 pub(crate) mod overflow;
@@ -231,6 +237,7 @@ pub fn account_variable(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::OpenCode => Some("XDG_DATA_HOME"),
         HarnessKind::Freehand => Some("FREEHAND_HOME"),
         HarnessKind::Cline => Some("CLINE_DATA_DIR"),
+        HarnessKind::Goose => Some("GOOSE_PATH_ROOT"),
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -254,12 +261,21 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
     ];
+    // goose takes a provider's key from here before its own files.
+    const GOOSE: [&str; 5] = [
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ];
     match harness {
         HarnessKind::Claude => &CLAUDE,
         HarnessKind::Codex => &CODEX,
         HarnessKind::OpenCode => &OPENCODE,
         HarnessKind::Freehand => &FREEHAND,
         HarnessKind::Cline => &CLINE,
+        HarnessKind::Goose => &GOOSE,
         HarnessKind::Agy
         | HarnessKind::Pi
         | HarnessKind::Hermes
@@ -269,15 +285,26 @@ pub fn account_removals(harness: HarnessKind) -> &'static [&'static str] {
     }
 }
 
+/// The variables that put `harness` in an account folder. goose keeps its keys
+/// in the system keyring, which every folder shares, unless it is told not to.
+pub fn account_env(harness: HarnessKind, home: &Path) -> Vec<(String, String)> {
+    let folder = account_variable(harness).map(|name| (name, home.display().to_string()));
+    let keyring =
+        (harness == HarnessKind::Goose).then(|| ("GOOSE_DISABLE_KEYRING", "1".to_string()));
+    folder
+        .into_iter()
+        .chain(keyring)
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+}
+
 /// Adds an account lane's folder to a spawn: the harness variable, the
 /// credentials it must not inherit, and the folder created before it starts.
 pub fn add_account_env(spawn: &mut Spawn, harness: HarnessKind, home: Option<&Path>) {
-    let (Some(home), Some(variable)) = (home, account_variable(harness)) else {
+    let (Some(home), Some(_)) = (home, account_variable(harness)) else {
         return;
     };
-    spawn
-        .env_set
-        .push((variable.to_string(), home.display().to_string()));
+    spawn.env_set.extend(account_env(harness, home));
     spawn.env_remove.extend(
         account_removals(harness)
             .iter()

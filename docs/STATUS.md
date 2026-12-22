@@ -1,10 +1,34 @@
 # Status: where the work stands
 
-Last updated 2026-12-21 (v0.2.55). Update this file in the same
+Last updated 2026-12-23 (v0.2.58). Update this file in the same
 commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- goose as a worker harness (step 67; `docs/designs/goose/design_draft.md`):
+  `harness = "goose"` drives `goose run -i - -q --output-format stream-json
+  --provider <p> --model <m>` with the prompt on stdin, parsed from output
+  recorded with 1.64.0 against a scripted local endpoint
+  (`crates/onerig-core/tests/fixtures/goose/`; no real model was called).
+  `model` is `<provider>/<model>`; `bin`, `account` (`GOOSE_PATH_ROOT`, with
+  `GOOSE_DISABLE_KEYRING=1`; `onerig login` runs `goose configure`), `effort`,
+  `idle_timeout` and `price` apply. Worker only. onerig names the session, so a
+  retry resumes it, and since the stream never says the name, the adapter
+  reports it through the new `Adapter::finish`, which the runner asks once the
+  process has ended. A spent balance (`creditsExhausted`) is a quota failure
+  though goose exits 0. `/raw` opens goose's own screen; with copass, onerig
+  names the agent instead of the session, which copass knows by another id.
+  Checked end to end with the real CLI on the scripted endpoint, on Windows: a
+  scripted plan, the goose worker, a scripted "revise", the resumed session, an
+  approval and the commit; spent credits pause the run; and a job stopped by its
+  idle limit during a command leaves no goose or command process behind. Tests:
+  16 in `adapter/goose.rs`, `what_the_adapter_gives_at_the_end_comes_after_the_stream_however_it_ended`,
+  the four `cline_and_goose_*` in `config.rs`, and goose rows in the login,
+  `/raw`, copass, picker and gateway tests. Gates: fmt, clippy, the workspace
+  tests, no dryer pair, no function of `goose.rs` above CRAP 6, and 16 mutants
+  by hand in a copy, all killed. `adapter_for` and `HarnessKind::name`, over 10
+  before, are one arm longer. Not tried: a real model, goose's screen in a real
+  terminal, and goose itself on macOS or Linux.
 - A model's own weekly limit takes out only the lanes on that model (step 68).
   A rejected `seven_day_opus` marked every Claude lane of the account, so a
   Sonnet lane waited for the Opus week too. `seven_day_opus` and
@@ -102,9 +126,10 @@ commit as the work it describes, so any agent can pick up from here.
   stopping a run while Cline runs a command leaves no process behind (7 of 7).
   `patch_target` moved from `copilot.rs` to `adapter/mod.rs`. Enter on a
   Freehand lane in the `/model` screen now also says to edit it in the
-  configuration file. Tests: 19 in `adapter/cline.rs`, four `a_cline_*` in
-  `config.rs`, `a_cline_attempts_steps_are_grouped_like_the_others`,
-  `freehand_and_cline_lanes_are_labelled_and_the_picker_leaves_them_alone`,
+  configuration file. Tests: 19 in `adapter/cline.rs`, `a_cline_effort_*` and
+  the four `cline_and_goose_*` in `config.rs`,
+  `a_cline_attempts_steps_are_grouped_like_the_others`,
+  `freehand_cline_and_goose_lanes_are_labelled_and_the_picker_leaves_them_alone`,
   and Cline rows in the login, `/raw`, updater and gateway tests.
 
 - A save from `/model` (`config::save`) no longer loses keys of a Freehand or
@@ -1690,7 +1715,7 @@ to finish a task, and the owner's first live lane | done |
 | 64 | Clean up old run worktrees (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; a finished run's own worktree stays on the disk today): only finished runs, never one with uncommitted or untracked files, the branch stays, and the owner sees what goes and what stays with the reason before anything is deleted | idea; not decided |
 | 65 | Take invisible characters (zero width, direction and tag characters) out of a goal from the screen or the phone and say so (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; `session.rs` does it for titles) | idea; not decided |
 | 66 | The lead in its harness's own screen (owner's request, 2026-12-22, after herdr shows each provider's own TUI: "Kendi TUI'ımızı geliştirme yükümüz inanılmaz hafifler"; `docs/designs/native-lead/design_draft.md`): `onerig lead [<lane>]` opens Claude Code, Codex, OpenCode or Antigravity in the terminal with onerig's `delegate` and `wait`, the chat screen's host behind it | built for claude, codex, opencode and agy. open: the first real `agy` session, since that command was never run; the owner's first real session; Copilot; whether bare `onerig` should open it one day, which needs an answer for Telegram and the web page first |
-| 67 | goose as a worker harness (owner's idea, 2026-12-23; `docs/designs/goose/concepts_brief.md`): `goose run -i - -q --output-format stream-json`, worker only, resumable by session name | captured with 1.64.0 on Windows against a scripted endpoint (`crates/onerig-core/tests/fixtures/goose/`), designed in `docs/designs/goose/design_draft.md`. next: the adapter |
+| 67 | goose as a worker harness (owner's idea, 2026-12-23; `docs/designs/goose/concepts_brief.md`): `goose run -i - -q --output-format stream-json`, worker only, resumable by session name | captured with 1.64.0 on Windows against a scripted endpoint (`crates/onerig-core/tests/fixtures/goose/`), designed in `docs/designs/goose/design_draft.md`, built 2026-12-23; see Unreleased. open: the first run with a real model, which shows how real providers word a spent allowance |
 | 68 | A model's own weekly limit takes out only the lanes on that model (found 2026-12-23, `docs/designs/inspirations/openharness.md` section 3): a rejected `seven_day_opus` or `seven_day_sonnet` marks every Claude lane of the account today, because `pool_key` is the account alone | built 2026-12-23; see Unreleased. open: the first real one, which shows how Claude Code words the event |
 | 69 | `onerig doctor` says when a harness is newer than the version onerig was checked with (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3): a note, never a refusal | idea; not decided |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |

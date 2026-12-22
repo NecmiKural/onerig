@@ -903,6 +903,7 @@ mod tests {
             crate::config::HarnessKind::Hermes,
             crate::config::HarnessKind::Copilot,
             crate::config::HarnessKind::Cline,
+            crate::config::HarnessKind::Goose,
             crate::config::HarnessKind::Agy,
             crate::config::HarnessKind::Command,
             crate::config::HarnessKind::Fake,

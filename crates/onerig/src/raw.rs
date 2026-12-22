@@ -11,6 +11,7 @@ use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::cline::Cline;
 use onerig_core::adapter::codex::Codex;
 use onerig_core::adapter::copilot::Copilot;
+use onerig_core::adapter::goose::Goose;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{Adapter, Spawn};
@@ -440,6 +441,7 @@ fn copass_agent(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Agy => Some("antigravity"),
         HarnessKind::Copilot => Some("copilot-cli"),
         HarnessKind::Cline => Some("cline"),
+        HarnessKind::Goose => Some("goose"),
         HarnessKind::Freehand | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => {
             None
         }
@@ -476,12 +478,14 @@ enum CopassSource {
 }
 
 /// copass ranks print-mode sessions last and matches every worktree, so
-/// onerig names the session or its agent instead of letting copass choose.
+/// onerig names the session or its agent instead of letting copass choose. A
+/// goose session is kept by a name of onerig's, which copass does not know.
 fn copass_source(ctx: &RawContext<'_>, lane: &Lane) -> Option<CopassSource> {
     let run = ctx.run.as_ref()?;
     let worker = run.state.last_worker_session.as_ref();
     if let Some(worker) = worker
         && worker.account == lane.account
+        && ctx.config.lanes.get(&worker.lane).map(|lane| lane.harness) != Some(HarnessKind::Goose)
     {
         return Some(CopassSource::Session(worker.id.clone()));
     }
@@ -569,6 +573,7 @@ fn interactive_spawn(
         HarnessKind::Agy => Agy::new(lane).interactive(model, session, prompt),
         HarnessKind::Copilot => Copilot::new(lane).interactive(model, session, prompt),
         HarnessKind::Cline => Cline::new(lane, data_home).interactive(model, session, prompt),
+        HarnessKind::Goose => Goose::new(lane, data_home).interactive(model, session, prompt),
         // Freehand's own screen takes no first message on its command line, and
         // a Hermes lane has no screen onerig opens.
         HarnessKind::Freehand | HarnessKind::Hermes | HarnessKind::Command | HarnessKind::Fake => {
@@ -976,6 +981,7 @@ model = "deepseek-flash"
              [lanes.oc]\nharness = \"opencode\"\nmodel = \"m\"\n\n\
              [lanes.pi]\nharness = \"pi\"\nmodel = \"p\"\nbase_url = \"http://127.0.0.1:1/v1\"\naccept_vendor_terms_risk = true\n\n\
              [lanes.cl]\nharness = \"cline\"\nmodel = \"p/m\"\n\n\
+             [lanes.gs]\nharness = \"goose\"\nmodel = \"p/m\"\n\n\
              [lanes.agy]\nharness = \"agy\"\nmodel = \"a\"\n"
         );
         let cfg = config(&text);
@@ -1003,6 +1009,9 @@ model = "deepseek-flash"
         assert_eq!(pi.args.last().unwrap(), "hello");
         let cline = plan_for("cl");
         assert_eq!(cline.args, ["-P", "p", "-m", "m", "-i", "hello"]);
+        let goose = plan_for("gs");
+        assert_eq!(goose.args[..4], ["run", "-s", "-t", "hello"]);
+        assert_eq!(goose.args[4..], ["--provider", "p", "--model", "m"]);
         let agy = plan_for("agy");
         assert!(agy.args.is_empty(), "{:?}", agy.args);
         assert!(agy.note.as_deref().unwrap().contains("handover.md"));
@@ -1200,6 +1209,7 @@ command = ["/bin/true"]
         assert_eq!(copass_agent(HarnessKind::Hermes), None);
         assert_eq!(copass_agent(HarnessKind::Copilot), Some("copilot-cli"));
         assert_eq!(copass_agent(HarnessKind::Freehand), None);
+        assert_eq!(copass_agent(HarnessKind::Goose), Some("goose"));
         assert_eq!(copass_agent(HarnessKind::Cline), Some("cline"));
     }
 
@@ -1284,7 +1294,8 @@ command = ["/bin/true"]
         use onerig_core::store::WorkerSession;
 
         let text = format!(
-            "{LANES}\n[lanes.acct]\nharness = \"claude\"\nmodel = \"sonnet\"\naccount = \"work\"\n"
+            "{LANES}\n[lanes.acct]\nharness = \"claude\"\nmodel = \"sonnet\"\naccount = \"work\"\n\
+             [lanes.gs]\nharness = \"goose\"\nmodel = \"p/m\"\n"
         );
         let cfg = config(&text);
         let data = tempfile::tempdir().unwrap();
@@ -1307,6 +1318,18 @@ command = ["/bin/true"]
         assert_eq!(
             copass_source(&base, &cfg.lanes["work"]),
             Some(CopassSource::Agent("codex"))
+        );
+
+        // goose's session goes by onerig's name for it, which copass cannot find.
+        let run = base.run.as_mut().unwrap();
+        run.state.last_worker_session = Some(WorkerSession {
+            lane: "gs".into(),
+            account: None,
+            id: "onerig-r1-raw-3".into(),
+        });
+        assert_eq!(
+            copass_source(&base, &cfg.lanes["gs"]),
+            Some(CopassSource::Agent("goose"))
         );
 
         // No worker session, but the run's lane names the last worker.

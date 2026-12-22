@@ -383,6 +383,7 @@ impl ModelPicker {
                             | HarnessKind::Hermes
                             | HarnessKind::Freehand
                             | HarnessKind::Cline
+                            | HarnessKind::Goose
                     )
                 ) {
                     let word = kind.map_or("lane", HarnessKind::name);
@@ -1614,7 +1615,7 @@ pub fn lane_summary(config: &Config, name: &str) -> String {
         HarnessKind::OpenCode if lane.base_url.is_some() => {
             format!("opencode/gateway · {model}")
         }
-        HarnessKind::Copilot | HarnessKind::Cline => {
+        HarnessKind::Copilot | HarnessKind::Cline | HarnessKind::Goose => {
             let harness = lane.harness.name();
             match lane.effort {
                 Some(effort) => format!("{harness} · {model} ({})", effort.as_str()),
@@ -1774,11 +1775,13 @@ mod tests {
     }
 
     #[test]
-    fn freehand_and_cline_lanes_are_labelled_and_the_picker_leaves_them_alone() {
+    fn freehand_cline_and_goose_lanes_are_labelled_and_the_picker_leaves_them_alone() {
         for (harness, extra, label) in [
             ("freehand", "", "w [freehand · p/m]"),
             ("cline", "", "w [cline · p/m]"),
             ("cline", "effort = \"high\"\n", "w [cline · p/m (high)]"),
+            ("goose", "", "w [goose · p/m]"),
+            ("goose", "effort = \"high\"\n", "w [goose · p/m (high)]"),
         ] {
             let cfg = parse(
                 &format!(
