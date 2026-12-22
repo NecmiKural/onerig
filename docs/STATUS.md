@@ -5,6 +5,47 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `onerig lead [<lane>]` (step 66; `docs/designs/native-lead/design_draft.md`,
+  after herdr: `docs/designs/inspirations/herdr.md`) opens the lead in the own
+  screen of Claude Code, Codex, OpenCode or Antigravity. `lead_screen.rs` makes a
+  session, starts the chat screen's `LeadMode` host and runs the harness with
+  `raw::run_attached`; each adapter's `lead_screen` builds the command, and
+  `onerig mcp --native` serves `delegate` and `wait` only. Tasks the harness
+  leaves are waited for, then the runs and their usage go to the session. End to
+  end: `onerig_lead_waits_for_the_tasks_its_harness_left_and_keeps_their_record`
+  drives the real binary with a stand-in harness. The codex command was also run
+  through an npm-style `codex.cmd`, and the role arrived whole. Gates:
+  fmt, clippy, the workspace tests, no new function at CRAP 10 or more (`run_cli`,
+  over it before, is at 13.1), no new dryer pair, and the 8 mutants of
+  `lead_screen.rs` tried by hand in a copy, because `mutator` stops with an error
+  on Windows when a mutant times out. One survived (a crashed harness's exit
+  code); `a_crashed_harness_is_no_success` now covers it. The OpenCode and agy
+  part: 14 more by hand, all killed.
+  OpenCode was tried for real with 2.6.6 in a pseudo-terminal, against a scripted
+  model on 127.0.0.1 and fake worker lanes: the role, the tools, the permission
+  questions, the commit and the exit all work (design section 5).
+  Not run: `agy`, whose command is written from Google's documentation (it is not
+  on this machine; design section 3 lists what is open), a real Claude Code or
+  Codex session (needs the owner's go-ahead). CI is green on Linux, macOS and
+  Windows.
+
+- The README starts from where onerig is going (owner's request, 2026-12-22): the
+  agent's own screen with onerig behind it, then the three ways to use it, the
+  installation, and a table of what each harness can do. The reference sections
+  are unchanged.
+
+- The chat screen's OpenCode lead sees `delegate` and `wait` as tools again.
+  OpenCode 2.6.6 puts MCP tools behind its Code Mode by default and tells the
+  model only the server's name; `lead_config` now sets `codemode: false`.
+  Checked with `opencode run` and a stand-in server, with and without the key.
+
+- `/raw` opens OpenCode again on a lane with a model. OpenCode's own screen
+  takes no `-m` (only `opencode run` does), so 2.6.6 printed its usage and
+  exited. The model now goes in `OPENCODE_CONFIG_CONTENT`. Checked with 2.6.6 and
+  no model call: `debug config --standalone` lists the inline model last,
+  `#variant` included, and the screen starts without the flag. Test:
+  `interactive_names_the_model_in_its_configuration_not_on_the_command_line`.
+
 - `[run] check` and the `[worktree]` commands may hold double quotes on
   Windows. std wrote `\"` for each one, which `cmd.exe` does not read, so
   `copy "%ONERIG_REPO%\.env" .env` looked for a file with a backslash and a
@@ -1635,6 +1676,7 @@ to finish a task, and the owner's first live lane | done |
 | 63 | Keep the computer awake while a run works (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6): one helper per system holds the sleep lock while a job runs and ends with onerig (`caffeinate`, `systemd-inhibit`, `SetThreadExecutionState`) | idea; not decided |
 | 64 | Clean up old run worktrees (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; a finished run's own worktree stays on the disk today): only finished runs, never one with uncommitted or untracked files, the branch stays, and the owner sees what goes and what stays with the reason before anything is deleted | idea; not decided |
 | 65 | Take invisible characters (zero width, direction and tag characters) out of a goal from the screen or the phone and say so (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; `session.rs` does it for titles) | idea; not decided |
+| 66 | The lead in its harness's own screen (owner's request, 2026-12-22, after herdr shows each provider's own TUI: "Kendi TUI'ımızı geliştirme yükümüz inanılmaz hafifler"; `docs/designs/native-lead/design_draft.md`): `onerig lead [<lane>]` opens Claude Code, Codex, OpenCode or Antigravity in the terminal with onerig's `delegate` and `wait`, the chat screen's host behind it | built for claude, codex, opencode and agy. open: the first real `agy` session, since that command was never run; the owner's first real session; Copilot; whether bare `onerig` should open it one day, which needs an answer for Telegram and the web page first |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 

@@ -79,6 +79,24 @@ next tool result as `owner_steer`: they are the owner's latest
 instruction, so adjust what you are doing or answer them before you end
 your turn.";
 
+/// What changes in [`LEAD_ROLE`] when the lead sits in its harness's own screen
+/// (`onerig lead`). No double quote: the text passes through `cmd.exe`.
+pub const NATIVE_NOTE: &str = "\
+This session runs in your own interactive screen: the owner reads it and types
+here. That changes four things above.
+- Ask the owner directly in your answer. The tools ask_owner, ask_project and
+  list_projects are not here, and no tool result carries owner_steer.
+- onerig adds nothing to the owner's messages, so there is no tools: or shell:
+  line. A command that is not allowed in advance is put to the owner by your
+  harness; merge or push only when the owner asks.
+- There is no limit on delegations; keep to what the owner asked for.
+- Call wait until a delegated task has ended before you report it as done.";
+
+/// The system prompt of a lead in its harness's own screen.
+pub fn native_role() -> String {
+    format!("{LEAD_ROLE}\n\n{NATIVE_NOTE}")
+}
+
 /// The longest `wait` a tool call may ask for.
 pub const MAX_WAIT_SECONDS: u64 = 120;
 /// The wait maximum a Codex lead publishes and gets: Codex cuts one MCP tool
@@ -650,12 +668,16 @@ impl LeadTools {
         );
         self.save(&inner);
         self.ready.notify_all();
-        Ok(json!({
+        let mut out = json!({
             "task_id": id,
             "state": "queued",
             "message": format!("delegated {}: {title}", id.to_uppercase(), title = request.title),
-            "delegations_left": inner.limits.delegations - inner.used_delegations,
-        }))
+        });
+        // `onerig lead` sets no limit; a count of 2^64 would only puzzle it.
+        if inner.limits.delegations != usize::MAX {
+            out["delegations_left"] = json!(inner.limits.delegations - inner.used_delegations);
+        }
+        Ok(out)
     }
 
     fn wait(&self, args: &Value) -> Result<Value, String> {

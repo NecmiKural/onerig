@@ -1,12 +1,14 @@
 //! Antigravity's `agy` CLI as a worker in `direct` mode (design section 9.2).
-//! A lane in `handover` mode never reaches this adapter: onerig starts no
-//! `agy` process for it.
+//! For a lane in `handover` mode onerig starts `agy` only as a screen the owner
+//! drives (`/raw`, `onerig lead`).
 //!
 //! The quota report and a task stream are observed (`tests/fixtures/agy/`).
 //! A task prints one `init`, `step_update` events and one `result`, each
 //! named by an `event` field.
 
-use serde_json::Value;
+use std::path::Path;
+
+use serde_json::{Value, json};
 
 use super::{
     Adapter, Output, Spawn, TagParser, classify_error_text, exit_message, extract_json_object,
@@ -81,6 +83,44 @@ impl Agy {
         }
     }
 
+    /// agy's own screen as the lead (`onerig lead`), from Google's documentation
+    /// and not tried: the session's folder joins the workspace, and agy reads the
+    /// role (a custom agent) and onerig's MCP server from its `.agents`. That
+    /// leaves the owner's home configuration and the repository's files alone.
+    pub fn lead_screen(&self, run_dir: &Path, yolo: bool) -> Spawn {
+        let folder = run_dir.to_string_lossy();
+        let settings_path = run_dir.join("agy-settings.json");
+        let settings_arg = settings_path.to_string_lossy();
+        let settings = owner_settings().and_then(|owner| lead_settings(&owner, yolo));
+        let mut args = vec!["--agent", "onerig", "--add-dir", &folder];
+        if !self.model.is_empty() {
+            args.extend(["--model", &self.model]);
+        }
+        if settings.is_some() {
+            args.extend(["--settings", &settings_arg]);
+        }
+        let mut spawn = self.command(&args);
+        let agents = run_dir.join(".agents");
+        spawn.files.push((
+            agents.join("agents").join("onerig.md"),
+            format!(
+                "---\nname: onerig\ndescription: Leads the work and hands every change to \
+                 onerig's workers\nsubagent: false\n---\n\n{}\n",
+                crate::lead::native_role()
+            ),
+        ));
+        if let Some((command, args)) = crate::lead::turn::mcp_server(run_dir) {
+            spawn.files.push((
+                agents.join("mcp_config.json"),
+                lead_mcp_config(&command, &args).to_string(),
+            ));
+        }
+        if let Some(settings) = settings {
+            spawn.files.push((settings_path, settings.to_string()));
+        }
+        spawn
+    }
+
     fn command(&self, args: &[&str]) -> Spawn {
         Spawn {
             program: self.bin.clone().into(),
@@ -89,6 +129,64 @@ impl Agy {
             ..Spawn::default()
         }
     }
+}
+
+/// onerig's server as agy's `mcp_config.json` names it. A tool call ends after
+/// 180 s by default; `eager` puts both tools in front of the model, which would
+/// otherwise read their schemas from a file first.
+fn lead_mcp_config(command: &str, args: &[String]) -> Value {
+    json!({
+        "mcpServers": {
+            "onerig": {
+                "command": command,
+                "args": args,
+                "timeoutSeconds": 960,
+                "tools": { "delegate": { "eager": true }, "wait": { "eager": true } }
+            }
+        }
+    })
+}
+
+/// The owner's agy settings: empty when there is no file, `None` when it cannot
+/// be read.
+fn owner_settings() -> Option<String> {
+    let path = std::env::home_dir()?.join(".gemini/antigravity-cli/settings.json");
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// The session's settings: the owner's permission rules plus the lead's. agy
+/// documents `--settings` as overriding a key, so ours alone could drop the
+/// owner's denials. `None` when the owner's file cannot be read as JSON; agy
+/// then asks before each onerig tool.
+fn lead_settings(owner: &str, yolo: bool) -> Option<Value> {
+    let owner: Value = if owner.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(owner).ok()?
+    };
+    let rules = |kind: &str, ours: &[&str]| -> Vec<Value> {
+        let own = owner["permissions"][kind].as_array().cloned();
+        own.unwrap_or_default()
+            .into_iter()
+            .chain(ours.iter().map(|rule| json!(rule)))
+            .collect()
+    };
+    let (allow, ask): (&[&str], &[&str]) = if yolo {
+        (&["mcp(onerig/wait)", "mcp(onerig/delegate)"], &[])
+    } else {
+        (&["mcp(onerig/wait)"], &["mcp(onerig/delegate)"])
+    };
+    Some(json!({
+        "permissions": {
+            "allow": rules("allow", allow),
+            "ask": rules("ask", ask),
+            "deny": rules("deny", &["write_file(*)"])
+        }
+    }))
 }
 
 impl Adapter for Agy {
@@ -438,6 +536,100 @@ mod tests {
             Outcome::Failed { kind, message, .. } => (*kind, message.as_str()),
             other => panic!("expected a failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_lead_screen_keeps_the_role_and_the_server_in_the_sessions_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::lead::turn::write_native_mcp_config(dir.path(), Path::new("/opt/onerig"), "s1")
+            .unwrap();
+
+        let spawn = agy("Gemini Models").lead_screen(dir.path(), true);
+
+        let folder = dir.path().to_string_lossy();
+        assert_eq!(
+            spawn.args[..6],
+            [
+                "--agent",
+                "onerig",
+                "--add-dir",
+                &folder,
+                "--model",
+                "gemini-4-hydrogen-medium"
+            ]
+        );
+        assert_eq!(spawn.env_set, [(NO_UPDATE.0.into(), NO_UPDATE.1.into())]);
+        assert!(
+            spawn
+                .files
+                .iter()
+                .all(|(path, _)| path.starts_with(dir.path())),
+            "{:?}",
+            spawn.files
+        );
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            let found = spawn.files.iter().find(|(file, _)| *file == path);
+            found.map(|(_, text)| text.as_str()).unwrap()
+        };
+        let agent = file(".agents/agents/onerig.md");
+        assert!(
+            agent.starts_with("---\nname: onerig\ndescription: "),
+            "{agent}"
+        );
+        assert!(agent.contains(&crate::lead::native_role()), "{agent}");
+        let mcp: Value = serde_json::from_str(file(".agents/mcp_config.json")).unwrap();
+        let server = &mcp["mcpServers"]["onerig"];
+        assert_eq!(server["command"], "/opt/onerig");
+        assert_eq!(
+            server["args"],
+            json!(["mcp", "--session", "s1", "--native"])
+        );
+        assert_eq!(server["timeoutSeconds"], 960);
+        // Whether there are settings depends on this machine's own agy file.
+        let settings = dir.path().join("agy-settings.json");
+        assert_eq!(
+            spawn.args.contains(&"--settings".to_string()),
+            spawn.files.iter().any(|(path, _)| *path == settings)
+        );
+    }
+
+    #[test]
+    fn a_lead_screen_without_a_model_leaves_the_choice_to_agy() {
+        let mut agy = agy("Gemini Models");
+        agy.model = String::new();
+
+        let args = agy.lead_screen(Path::new("/s"), true).args;
+
+        assert!(!args.iter().any(|arg| arg == "--model"), "{args:?}");
+    }
+
+    #[test]
+    fn lead_settings_add_to_the_owners_rules_and_never_drop_one() {
+        let owner =
+            r#"{"model":"m","permissions":{"allow":["command(git)"],"deny":["command(sudo)"]}}"#;
+
+        let yolo = lead_settings(owner, true).unwrap();
+        let careful = lead_settings(owner, false).unwrap();
+
+        assert_eq!(
+            yolo,
+            json!({ "permissions": {
+                "allow": ["command(git)", "mcp(onerig/wait)", "mcp(onerig/delegate)"],
+                "ask": [],
+                "deny": ["command(sudo)", "write_file(*)"]
+            } })
+        );
+        assert_eq!(
+            careful["permissions"]["allow"],
+            json!(["command(git)", "mcp(onerig/wait)"])
+        );
+        assert_eq!(
+            careful["permissions"]["ask"],
+            json!(["mcp(onerig/delegate)"])
+        );
+        assert!(lead_settings("", true).is_some(), "no settings file yet");
+        assert_eq!(lead_settings("{ // a comment", true), None);
     }
 
     #[test]

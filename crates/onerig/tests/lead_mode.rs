@@ -26,8 +26,13 @@ struct Harness {
 
 impl Harness {
     fn start(repo: &Path, session: &str) -> Harness {
+        Harness::start_with(repo, session, &[])
+    }
+
+    fn start_with(repo: &Path, session: &str, extra: &[&str]) -> Harness {
         let mut child = Command::new(env!("CARGO_BIN_EXE_onerig"))
             .args(["mcp", "--session", session])
+            .args(extra)
             .current_dir(repo)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -366,6 +371,145 @@ fn a_wrong_token_is_refused() {
     assert!(refused.contains("unauthorized"), "{refused}");
     assert!(host.tools.tasks().is_empty(), "no task was started");
     drop(host);
+}
+
+/// Waits until `find` answers; the process under test works on its own time.
+fn until<T>(what: &str, mut find: impl FnMut() -> Option<T>) -> T {
+    let end = std::time::Instant::now() + READ_TIMEOUT;
+    loop {
+        if let Some(found) = find() {
+            return found;
+        }
+        assert!(std::time::Instant::now() < end, "{what} never came");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A program that writes its arguments to `<name>.ran`, waits for the file
+/// `<name>.go`, and exits with `code`. Without the file it gives up after about
+/// a minute, so a failed test leaves nothing running.
+fn stand_in(root: &Path, name: &str, code: u8) -> PathBuf {
+    let ran = root.join(format!("{name}.ran"));
+    let go = root.join(format!("{name}.go"));
+    let (ran, go) = (ran.display(), go.display());
+    #[cfg(windows)]
+    let (file, text) = (
+        format!("{name}.cmd"),
+        format!(
+            "@echo off\r\necho %* > \"{ran}\"\r\nset n=0\r\n:wait\r\n\
+             if exist \"{go}\" exit /b {code}\r\nset /a n+=1\r\n\
+             if %n% geq 2000 exit /b 9\r\nping -n 1 127.0.0.1 > nul\r\ngoto wait\r\n"
+        ),
+    );
+    #[cfg(not(windows))]
+    let (file, text) = (
+        format!("{name}.sh"),
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{ran}'\ni=0\nwhile [ $i -lt 1200 ]; do\n\
+             [ -e '{go}' ] && exit {code}\nsleep 0.05\ni=$((i+1))\ndone\nexit 9\n"
+        ),
+    );
+    let path = root.join(file);
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[test]
+fn onerig_lead_waits_for_the_tasks_its_harness_left_and_keeps_their_record() {
+    let mut worked = work();
+    worked["usage"] = json!({ "input": 7, "output": 8, "cache_read": 0, "cache_write": 0 });
+    let case = case(vec![worked, approve()], 1, 5);
+    let root = case.repo.parent().unwrap().to_path_buf();
+    let config_path = root.join("config.toml");
+    let script = case.config.lanes["w1"].script.clone().unwrap();
+    let fake = |name: &str| {
+        format!(
+            "[lanes.{name}]\nharness = \"fake\"\nscript = '{}'\n\n",
+            script.display()
+        )
+    };
+    std::fs::write(
+        &config_path,
+        format!(
+            "[run]\ncheck = '\"{}\"'\n\n\
+             [roles]\nplanner = [\"plan\"]\nreviewer = [\"review\"]\nworker = [\"w1\"]\n\
+             lead = [\"lead\"]\n\n{}{}{}\
+             [lanes.lead]\nharness = \"claude\"\nmodel = \"m\"\nbin = '{}'\n",
+            // The task cannot end before the test says so.
+            stand_in(&root, "check", 0).display(),
+            fake("plan"),
+            fake("review"),
+            fake("w1"),
+            stand_in(&root, "lead", 3).display()
+        ),
+    )
+    .unwrap();
+    // `case` made an empty session folder for the tests that start the host.
+    std::fs::remove_dir(&case.session_dir).unwrap();
+    let mut onerig = Command::new(env!("CARGO_BIN_EXE_onerig"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("lead")
+        .current_dir(&case.repo)
+        .env("ONERIG_TEST", "1")
+        .env("HOME", &root)
+        .env("XDG_DATA_HOME", &case.data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let passed = until("the harness", || {
+        std::fs::read_to_string(root.join("lead.ran"))
+            .ok()
+            .filter(|text| text.contains("--mcp-config"))
+    });
+    assert!(passed.contains("--model m"), "{passed}");
+    let sessions = case.session_dir.parent().unwrap();
+    let session = std::fs::read_dir(sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap();
+    let id = session.file_name().unwrap().to_str().unwrap().to_string();
+    let mut harness = Harness::start_with(&case.repo, &id, &["--native"]);
+    let tools = harness.call("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, ["delegate", "wait"]);
+    let queued = harness.tool(
+        "delegate",
+        json!({ "title": "Add retry", "instructions": "Add a retry line.",
+                "acceptance": ["retry.txt exists"] }),
+    );
+    assert_eq!(queued["state"], "queued");
+
+    std::fs::write(root.join("lead.go"), "").unwrap();
+    let mut lines = BufReader::new(onerig.stdout.take().unwrap()).lines();
+    let waiting = lines.next().unwrap().unwrap();
+    assert!(waiting.starts_with("waiting for t1;"), "{waiting}");
+    std::fs::write(root.join("check.go"), "").unwrap();
+    let ended = lines.next().unwrap().unwrap();
+    let status = onerig.wait().unwrap();
+
+    assert_eq!(status.code(), Some(3));
+    assert!(ended.contains("task T1 committed"), "{ended}");
+    let log = git(&case.repo, &["log", "--reverse", "--format=%s", "main"]);
+    assert_eq!(log.lines().skip(1).collect::<Vec<_>>(), ["Add retry"]);
+    let transcript = std::fs::read_to_string(session.join("transcript.jsonl")).unwrap();
+    let run = "\"from_owner\":false,\"lead\":true";
+    assert!(transcript.contains(run), "{transcript}");
+    assert!(transcript.contains("task T1 committed"), "{transcript}");
+    let usage = std::fs::read_to_string(session.join("usage.json")).unwrap();
+    assert!(usage.contains("\"output\": 8"), "{usage}");
 }
 
 #[test]

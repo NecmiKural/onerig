@@ -7,18 +7,83 @@
 
 # onerig
 
-One rig for every agent harness: Claude Code plans and reviews, cheaper coding
-agents do the work, and when one runs out of quota the next one carries on.
+Talk to one coding agent in the screen you already know. Behind it, onerig gets
+the work done: cheaper agents write the code, your own check runs, a reviewer
+judges the change, and each approved task becomes a commit. When one agent runs
+out of quota, the next one carries on.
 
-onerig is a single Rust binary that drives the coding-agent CLIs you already
-use (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`, `hermes`, `freehand`, `cline`) as subprocesses. It never calls a model API
-itself, so every model runs in the harness built for it, on your own login or
-API key.
+onerig is a single Rust binary that drives the coding-agent CLIs you already use
+as subprocesses: Claude Code, Codex, OpenCode, Antigravity, GitHub Copilot, pi,
+Cline, Freehand, or [any command line tool](#any-command-line-tool-as-a-lane). It
+never calls a model API itself, so every model runs in the harness built for it,
+on your own login or API key.
 
-> **Status: early.** The whole loop (plan, work, review, commit, pause,
-> resume) runs end to end with real harnesses: Claude Code plans and reviews,
-> DeepSeek works through Codex, and `agy` works as a manual lane or, opt-in,
-> driven directly (see the warning below).
+> **Status: early, and changing direction.** onerig began as a screen of its own
+> in front of these agents. It is becoming the part behind them: each vendor
+> already maintains a good screen, so onerig opens that one and does the
+> delegating, checking, reviewing and committing. The chat screen stays; Telegram
+> and the web page live there.
+
+## Three ways to use it
+
+| Command | What you get |
+|---|---|
+| `onerig lead` | The agent's own screen, with onerig's workers behind it |
+| `onerig` | onerig's chat screen: several sessions in tabs, projects, and [your phone](#remote-control-from-your-phone-telegram) as a second screen |
+| `onerig run "<goal>"` | One goal, planned and worked off task by task |
+
+All three use the same workers, check, review, commits and quota fail-over.
+
+## Install
+
+```bash
+cargo install onerig
+cd my-project
+onerig doctor        # is every agent installed and signed in? makes no model call
+onerig lead
+```
+
+onerig needs git (optional for plain/office directories) and the harness CLIs
+your lanes use, each already signed in. It reads
+`$XDG_CONFIG_HOME/onerig/config.toml` (or `--config <file>`); when the default
+config is missing at a terminal, onerig creates it from the example automatically
+(`--config` offers `[Y/n]`, and non-terminals print the example). In the example
+Claude Code leads, and Antigravity and Codex on DeepSeek work; name the agents
+you have as described under [Lanes](#lanes).
+
+## The lead in its own screen
+
+`onerig lead` opens Claude Code, Codex, OpenCode or Antigravity exactly as you
+know it. The one difference: the agent leads instead of editing, and hands
+changes to onerig's workers with two tools, `delegate` and `wait`. onerig runs
+the worker, moves to the next one when a quota runs out, runs your check, has the
+change reviewed and commits it, as it does for the chat screen.
+
+```bash
+onerig lead          # the first claude, codex, opencode or agy lane of roles.lead,
+                     # or of the planner chain when there is no roles.lead
+onerig lead opus     # a lane by name
+onerig lead gemini   # an agy lane, in handover mode too
+```
+
+- The harness asks you before it runs a command that is not allowed in advance,
+  as it always does. With `[lead] yolo = false` it also asks before each
+  `delegate`. OpenCode runs shell commands without asking unless your own
+  OpenCode configuration says otherwise; with `yolo = false` it asks for those
+  too.
+- This screen is new. OpenCode's was tried from start to commit with a scripted
+  model; Claude Code's and Codex's commands are tested, without a real session so
+  far. Antigravity's follows Google's documentation and has never been run; if
+  `agy` asks whether to trust the folder, onerig's tools load only after you say
+  yes.
+- `[lead] delegations` does not apply here: onerig does not see where one of
+  your messages ends and the next begins.
+- If you quit the harness while a task runs, onerig waits for the task and says
+  so. `Ctrl-C` stops it, and `onerig resume` continues it later.
+- When the lead's own quota runs out, the harness tells you; open another lane
+  with `onerig lead <lane>`. onerig does not switch the lead for you here.
+- Telegram, the web page, `ask_project` and the slash commands of the chat
+  screen are not part of this screen. Run `onerig` for those.
 
 ## How a run works
 
@@ -26,11 +91,12 @@ API key.
 onerig run "add retries to the HTTP client"
 ```
 
-1. **Plan.** Claude Code reads the repository (read-only tools) and splits the
-   goal into small tasks with acceptance criteria.
+1. **Plan.** The planner, Claude Code in the example configuration, reads the
+   repository (read-only tools) and splits the goal into small tasks with
+   acceptance criteria.
 2. **Work.** Each task goes to the first available worker lane, which works
    directly in your checkout, on the branch you have checked out.
-3. **Review.** Claude Code judges the task's diff against its acceptance
+3. **Review.** The reviewer judges the task's diff against its acceptance
    criteria: approve, or revise with issues.
 4. **Commit.** An approved task becomes one commit on that branch. onerig
    never merges, pushes or deletes anything; when the run is done it prints
@@ -312,6 +378,19 @@ and pi now save worker sessions in their own stores (planner and reviewer
 sessions stay unsaved); runs in a plain folder never do. Set
 `[run] resume_sessions = false` to turn it off.
 
+### What each harness can do
+
+| Harness | Leads in its own screen | Leads in the chat screen | Plans and reviews | Works |
+|---|---|---|---|---|
+| Claude Code (`claude`) | yes | yes | yes | yes |
+| Codex (`codex`) | yes | yes | yes | yes |
+| OpenCode (`opencode`) | yes | yes | yes | yes |
+| Antigravity (`agy`) | yes, not tried yet | no | in `direct` mode | yes |
+| GitHub Copilot (`copilot`) | no | yes | yes | yes |
+| Any tool (`command`) | no | no | yes | yes |
+| pi, Cline, Freehand | no | no | no | yes |
+| Hermes Agent (`hermes`) | no | no | no | not yet |
+
 - **Claude Code** plans (`opus` by default), reviews, or works through `claude -p` on your own login.
   Its jobs see what your own sessions see, with your hooks off: your and the
   project's `CLAUDE.md`, the project's `AGENTS.md` (which Claude Code does not
@@ -439,18 +518,6 @@ account suspension. `mode = "direct"` does exactly that, so it is off by
 default and needs `accept_vendor_terms_risk = true` on the lane. Use it only if
 you accept that risk for your own account.
 
-## Install
-
-```text
-cargo install onerig
-```
-
-onerig needs git (optional for plain/office directories) and the harness CLIs
-your lanes use (`claude`, `codex`, `opencode`, `copilot`, `agy`), each already signed in. It reads `$XDG_CONFIG_HOME/onerig/config.toml`
-(or `--config <file>`); when the default config is missing at a terminal, onerig
-creates it from the example automatically (`--config` offers `[Y/n]`, and
-non-terminals print the example).
-
 ## Commands
 
 ```text
@@ -460,6 +527,8 @@ onerig run "<goal>"        start a run in the current repository, on the branch
                            that is checked out (--branch <name> for another)
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
 onerig resume --all        resume every paused or interrupted run of this folder in turn
+onerig lead [<lane>]       open the lead in the own screen of Claude Code, Codex, OpenCode
+                           or Antigravity (needs a terminal)
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)
