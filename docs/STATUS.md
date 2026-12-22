@@ -26,7 +26,13 @@ commit as the work it describes, so any agent can pick up from here.
   questions, the commit and the exit all work (design section 5).
   Not run: `agy`, whose command is written from Google's documentation (it is not
   on this machine; design section 3 lists what is open), a real Claude Code or
-  Codex session (needs the owner's go-ahead), and macOS and Linux (CI).
+  Codex session (needs the owner's go-ahead). CI is green on Linux, macOS and
+  Windows.
+
+- The README starts from where onerig is going (owner's request, 2026-12-22): the
+  agent's own screen with onerig behind it, then the three ways to use it, the
+  installation, and a table of what each harness can do. The reference sections
+  are unchanged.
 
 - The chat screen's OpenCode lead sees `delegate` and `wait` as tools again.
   OpenCode 2.6.6 puts MCP tools behind its Code Mode by default and tells the
