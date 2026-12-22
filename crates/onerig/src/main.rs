@@ -102,11 +102,11 @@ enum Command {
         #[arg(long)]
         copass: bool,
     },
-    /// Open the lead in Claude Code's or Codex's own screen, with onerig's
-    /// workers, check and review behind it.
+    /// Open the lead in the own screen of Claude Code, Codex, OpenCode or
+    /// Antigravity, with onerig's workers, check and review behind it.
     Lead {
-        /// The lane to open; the first claude or codex lane of `roles.lead` by
-        /// default.
+        /// The lane to open; the first lane of `roles.lead` that runs one of
+        /// them by default.
         lane: Option<String>,
     },
     /// Serve onerig's tools to a lead harness over stdio (step 46). Hidden: a

@@ -1,4 +1,4 @@
-//! `onerig lead`: the lead in Claude Code's or Codex's own screen
+//! `onerig lead`: the lead in its harness's own screen
 //! (`docs/designs/native-lead/design_draft.md`). onerig draws nothing; the host
 //! the chat screen also uses runs the delegated tasks behind the harness.
 
@@ -6,8 +6,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
+use onerig_core::adapter::agy::Agy;
 use onerig_core::adapter::claude::Claude;
 use onerig_core::adapter::codex::Codex;
+use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::config::{Config, HarnessKind};
 use onerig_core::halt::Halt;
 use onerig_core::lead::turn::write_native_mcp_config;
@@ -95,12 +97,17 @@ fn finish(session: &SessionDir, lead: &mut LeadMode) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The harnesses whose own screen onerig can open as the lead.
+/// The harnesses whose own screen onerig can open as the lead, as an answer
+/// names them.
+const LEAD_SCREENS: &str = "claude, codex, opencode or agy";
+
 fn has_lead_screen(harness: HarnessKind) -> bool {
-    matches!(harness, HarnessKind::Claude | HarnessKind::Codex)
+    use HarnessKind::{Agy, Claude, Codex, OpenCode};
+    matches!(harness, Claude | Codex | OpenCode | Agy)
 }
 
-/// The named lane, or the first of `roles.lead` that can open here.
+/// The named lane, or the first of `roles.lead` that can open here. A person
+/// drives the screen, so an agy lane in `handover` mode opens too.
 fn choose_lane<'a>(config: &'a Config, given: Option<&'a str>) -> Result<&'a str, String> {
     let Some(name) = given else {
         return config
@@ -113,8 +120,7 @@ fn choose_lane<'a>(config: &'a Config, given: Option<&'a str>) -> Result<&'a str
             })
             .map(String::as_str)
             .ok_or_else(|| {
-                "no lane in roles.lead runs claude or codex; name one: onerig lead <lane>"
-                    .to_string()
+                format!("no lane in roles.lead runs {LEAD_SCREENS}; name one: onerig lead <lane>")
             });
     };
     let lane = config
@@ -123,9 +129,12 @@ fn choose_lane<'a>(config: &'a Config, given: Option<&'a str>) -> Result<&'a str
         .ok_or_else(|| format!("there is no lane named {name}"))?;
     if !has_lead_screen(lane.harness) {
         return Err(format!(
-            "lane {name} runs {}; onerig lead opens claude or codex lanes",
+            "lane {name} runs {}; onerig lead opens {LEAD_SCREENS} lanes",
             lane.harness.name()
         ));
+    }
+    if lane.is_off() {
+        return Err(format!("lane {name} is off"));
     }
     Ok(name)
 }
@@ -141,10 +150,11 @@ fn screen_plan(
 ) -> RawPlan {
     let lane = &config.lanes[name];
     let yolo = config.lead.yolo;
-    let spawn = if lane.harness == HarnessKind::Codex {
-        Codex::new(name, lane, data_home).lead_screen(session_dir, yolo)
-    } else {
-        Claude::new(lane, data_home).lead_screen(session_dir, checkout, yolo)
+    let spawn = match lane.harness {
+        HarnessKind::Codex => Codex::new(name, lane, data_home).lead_screen(session_dir, yolo),
+        HarnessKind::OpenCode => OpenCode::new(lane, data_home).lead_screen(session_dir, yolo),
+        HarnessKind::Agy => Agy::new(lane).lead_screen(session_dir, yolo),
+        _ => Claude::new(lane, data_home).lead_screen(session_dir, checkout, yolo),
     };
     RawPlan {
         lane: name.to_string(),
@@ -208,21 +218,27 @@ mod tests {
              lead = [{lead}]\n\n\
              [lanes.opus]\nharness = \"claude\"\nmodel = \"m\"\n\n\
              [lanes.gpt]\nharness = \"codex\"\nmodel = \"m\"\n\n\
-             [lanes.oc]\nharness = \"opencode\"\nmodel = \"p/m\"\n"
+             [lanes.oc]\nharness = \"opencode\"\nmodel = \"p/m\"\n\n\
+             [lanes.gemini]\nharness = \"agy\"\nmodel = \"m\"\n\n\
+             [lanes.idle]\nharness = \"agy\"\nmodel = \"m\"\nmode = \"off\"\n\n\
+             [lanes.cop]\nharness = \"copilot\"\nmodel = \"m\"\n"
         );
         onerig_core::config::parse(&text, false).unwrap()
     }
 
     #[test]
     fn without_a_name_the_first_lane_with_a_lead_screen_opens() {
-        let config = config("\"oc\", \"gpt\", \"opus\"");
-
-        assert_eq!(choose_lane(&config, None), Ok("gpt"));
+        for (lead, expected) in [
+            ("\"cop\", \"gpt\", \"opus\"", "gpt"),
+            ("\"oc\", \"gpt\"", "oc"),
+        ] {
+            assert_eq!(choose_lane(&config(lead), None), Ok(expected));
+        }
     }
 
     #[test]
     fn without_a_usable_lane_the_answer_asks_for_a_name() {
-        let error = choose_lane(&config("\"oc\""), None).unwrap_err();
+        let error = choose_lane(&config("\"cop\""), None).unwrap_err();
 
         assert!(error.contains("onerig lead <lane>"), "{error}");
     }
@@ -232,12 +248,15 @@ mod tests {
         let config = config("\"opus\"");
 
         assert_eq!(choose_lane(&config, Some("gpt")), Ok("gpt"));
+        // agy lanes are in handover mode by default.
+        assert_eq!(choose_lane(&config, Some("gemini")), Ok("gemini"));
         for (name, expected) in [
             ("nope", "there is no lane named nope"),
             (
-                "oc",
-                "lane oc runs opencode; onerig lead opens claude or codex lanes",
+                "cop",
+                "lane cop runs copilot; onerig lead opens claude, codex, opencode or agy lanes",
             ),
+            ("idle", "lane idle is off"),
         ] {
             assert_eq!(choose_lane(&config, Some(name)), Err(expected.to_string()));
         }
@@ -258,11 +277,17 @@ mod tests {
 
         let claude = plan("opus");
         let codex = plan("gpt");
+        let opencode = plan("oc");
+        let agy = plan("gemini");
 
         assert_eq!(claude.harness, "claude");
         assert!(claude.args.iter().any(|arg| arg == "--mcp-config"));
         assert_eq!(codex.harness, "codex");
         assert!(codex.args.iter().any(|arg| arg == "--sandbox"));
+        assert_eq!(opencode.harness, "opencode");
+        assert_eq!(opencode.args, ["--standalone"]);
+        assert_eq!(agy.harness, "agy");
+        assert!(agy.args.iter().any(|arg| arg == "--add-dir"));
         assert_eq!(claude.folder, dir.path());
     }
 }

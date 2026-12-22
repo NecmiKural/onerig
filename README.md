@@ -128,19 +128,25 @@ run's base commit, or HEAD, when there was none).
 ### The lead in its own screen
 
 `onerig lead` opens the lead in the harness's own terminal screen instead of
-onerig's: you talk to Claude Code or Codex exactly as you know it, and it hands
-changes to onerig's workers with two tools, `delegate` and `wait`. The workers,
-the quota fail-over, the check, the review on another model and the commit are
-the same as in the chat screen.
+onerig's: you talk to Claude Code, Codex, OpenCode or Antigravity exactly as you
+know it, and it hands changes to onerig's workers with two tools, `delegate` and
+`wait`. The workers, the quota fail-over, the check, the review on another model
+and the commit are the same as in the chat screen.
 
 ```bash
-onerig lead          # the first claude or codex lane of roles.lead
+onerig lead          # the first claude, codex, opencode or agy lane of roles.lead
 onerig lead opus     # a lane by name
+onerig lead gemini   # an agy lane, in handover mode too
 ```
 
 - The harness asks you before it runs a command that is not allowed in advance,
   as it always does. With `[lead] yolo = false` it also asks before each
-  `delegate`.
+  `delegate`. OpenCode runs shell commands without asking unless your own
+  OpenCode configuration says otherwise; with `yolo = false` it asks for those
+  too.
+- Antigravity support follows Google's documentation and has not been tried with
+  a real `agy` yet. If `agy` asks whether to trust the folder, onerig's tools
+  load only after you say yes.
 - `[lead] delegations` does not apply here: onerig does not see where one of
   your messages ends and the next begins.
 - If you quit the harness while a task runs, onerig waits for the task and says
@@ -485,7 +491,8 @@ onerig run "<goal>"        start a run in the current repository, on the branch
                            that is checked out (--branch <name> for another)
 onerig resume [<run id>]   continue the latest (or the given) unfinished run
 onerig resume --all        resume every paused or interrupted run of this folder in turn
-onerig lead [<lane>]       open the lead in Claude Code's or Codex's own screen (needs a terminal)
+onerig lead [<lane>]       open the lead in the own screen of Claude Code, Codex, OpenCode
+                           or Antigravity (needs a terminal)
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)
