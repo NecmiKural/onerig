@@ -571,23 +571,23 @@ fn content_events(content: &Value) -> Vec<HarnessEvent> {
         .collect()
 }
 
-/// One `rate_limit_event`: every window in `unifiedWindows`, or the single
-/// `rate_limit_info` window when the event carries none. A window without a
-/// `utilization` is skipped rather than read as full; `rejected` counts as 0.
+/// One `rate_limit_event`: every window in `unifiedWindows`, and the one the
+/// event itself is about when it is not among them. `rejected` counts as 0; any
+/// other window without a `utilization` is skipped rather than read as full.
 fn quota_events(info: &Value) -> Vec<HarnessEvent> {
     let overage = info["isUsingOverage"].as_bool() == Some(true)
         || info["overageStatus"].as_str() != Some("rejected");
-    let windows: Vec<QuotaWindowReport> = match info["unifiedWindows"].as_object() {
-        Some(unified) => unified
-            .iter()
-            .filter_map(|(key, window)| quota_window(window_kind(key), window))
-            .collect(),
-        None => info["rateLimitType"]
-            .as_str()
-            .and_then(|kind| quota_window(window_kind(kind), info))
-            .into_iter()
-            .collect(),
-    };
+    let mut windows: Vec<QuotaWindowReport> = info["unifiedWindows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, window)| quota_window(window_kind(key), window))
+        .collect();
+    let own = info["rateLimitType"]
+        .as_str()
+        .and_then(|kind| quota_window(window_kind(kind), info))
+        .filter(|own| windows.iter().all(|window| window.window != own.window));
+    windows.extend(own);
     if windows.is_empty() {
         return Vec::new();
     }
@@ -595,16 +595,15 @@ fn quota_events(info: &Value) -> Vec<HarnessEvent> {
 }
 
 fn quota_window(kind: QuotaWindow, window: &Value) -> Option<QuotaWindowReport> {
-    let utilization = window["utilization"].as_f64()?;
-    let remaining = if window["status"] == "rejected" {
-        0.0
-    } else {
-        1.0 - utilization
-    };
+    let reset_at = window["resetsAt"].as_u64().map(|seconds| seconds * 1000);
+    let utilization = window["utilization"].as_f64();
+    // Without a reset time a bare refusal would be stored as spent for good.
+    let spent = window["status"] == "rejected" && (utilization.is_some() || reset_at.is_some());
+    let remaining = if spent { 0.0 } else { 1.0 - utilization? };
     Some(QuotaWindowReport {
         window: kind,
         remaining_fraction: remaining.clamp(0.0, 1.0),
-        reset_at: window["resetsAt"].as_u64().map(|seconds| seconds * 1000),
+        reset_at,
     })
 }
 
@@ -612,6 +611,8 @@ fn window_kind(name: &str) -> QuotaWindow {
     match name {
         "five_hour" => QuotaWindow::FiveHour,
         "seven_day" => QuotaWindow::SevenDay,
+        "seven_day_opus" => QuotaWindow::SevenDayOpus,
+        "seven_day_sonnet" => QuotaWindow::SevenDaySonnet,
         _ => QuotaWindow::Other,
     }
 }
@@ -1492,6 +1493,46 @@ mod tests {
                 overage: false,
             })]
         );
+    }
+
+    #[test]
+    fn a_rejected_model_week_is_reported_even_when_only_the_event_names_it() {
+        let text = line(json!({ "type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": 9u64,
+            "unifiedWindows": { "seven_day": { "status": "allowed", "utilization": 0.5 } },
+            "overageStatus": "rejected"
+        } }));
+
+        let events = claude().parse(&text);
+
+        let report = |window, remaining_fraction, reset_at| QuotaWindowReport {
+            window,
+            remaining_fraction,
+            reset_at,
+        };
+        assert_eq!(
+            events,
+            [HarnessEvent::Quota(QuotaEvent {
+                windows: vec![
+                    report(QuotaWindow::SevenDay, 0.5, None),
+                    report(QuotaWindow::SevenDayOpus, 0.0, Some(9_000)),
+                ],
+                overage: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn each_window_name_has_its_own_kind() {
+        for (name, kind) in [
+            ("five_hour", QuotaWindow::FiveHour),
+            ("seven_day", QuotaWindow::SevenDay),
+            ("seven_day_opus", QuotaWindow::SevenDayOpus),
+            ("seven_day_sonnet", QuotaWindow::SevenDaySonnet),
+            ("seven_day_omelette", QuotaWindow::Other),
+        ] {
+            assert_eq!(window_kind(name), kind, "{name}");
+        }
     }
 
     #[test]

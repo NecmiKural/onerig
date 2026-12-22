@@ -1600,6 +1600,76 @@ fn two_claude_accounts_move_the_task_on_quota() {
         LogEntry::Policy(PolicyEvent::LaneExhausted { lane, .. }) if lane == "w2")));
 }
 
+/// A job a Claude limit ended: the event's windows, then the quota failure.
+fn claude_limit(lane: &str, windows: Value, until: u64) -> Value {
+    let mut step = quota_until(lane, until);
+    step["quota"] = json!({ "windows": windows });
+    step
+}
+
+/// Three lanes on one Claude login: two on Opus (alias and full id), one on
+/// Sonnet.
+fn one_claude_login(steps: Vec<Value>) -> Fixture {
+    let mut f = fixture(r#"["w1", "w2"]"#, 5, steps);
+    let spare = f.config.lanes["w2"].clone();
+    f.config.lanes.insert("w3".into(), spare);
+    f.config.roles.worker.push("w3".into());
+    for (lane, model) in [("w1", "opus"), ("w2", "claude-opus-5-5"), ("w3", "sonnet")] {
+        let lane = f.config.lanes.get_mut(lane).unwrap();
+        make_claude_account(lane, "work");
+        lane.model = Some(model.into());
+    }
+    f
+}
+
+#[test]
+fn a_models_own_week_leaves_the_accounts_other_models_working() {
+    let reset = NOW + 3_600_000;
+    let f = one_claude_login(vec![
+        plan(1),
+        claude_limit(
+            "w1",
+            json!([
+                { "window": "seven_day", "remaining_fraction": 0.4, "reset_at": reset },
+                { "window": "seven_day_opus", "remaining_fraction": 0.0, "reset_at": reset },
+            ]),
+            reset,
+        ),
+        work("w3", "a.txt"),
+        approve(),
+    ]);
+
+    let finished = f.start();
+
+    assert_eq!(finished.exit, Exit::Done);
+    assert!(finished.state.lanes["w1"].exhausted);
+    assert!(finished.state.lanes["w2"].exhausted);
+    assert!(!finished.state.lanes.contains_key("w3"));
+}
+
+#[test]
+fn the_accounts_own_week_takes_out_every_model() {
+    let reset = NOW + 3_600_000;
+    let f = one_claude_login(vec![
+        plan(1),
+        claude_limit(
+            "w1",
+            json!([
+                { "window": "seven_day_opus", "remaining_fraction": 0.0, "reset_at": reset },
+                { "window": "seven_day", "remaining_fraction": 0.0, "reset_at": reset },
+            ]),
+            reset,
+        ),
+    ]);
+
+    let finished = f.start();
+
+    assert_eq!(paused(&finished).reason, PauseReason::NoLane);
+    for lane in ["w1", "w2", "w3"] {
+        assert!(finished.state.lanes[lane].exhausted, "{lane}");
+    }
+}
+
 #[test]
 fn a_session_on_another_account_starts_cold_after_a_resume() {
     let mut f = fixture(

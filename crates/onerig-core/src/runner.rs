@@ -80,7 +80,25 @@ pub enum QuotaWindow {
     FiveHour,
     SevenDay,
     ThirtyDay,
+    /// Claude's week for one model family, beside the account's own week.
+    SevenDayOpus,
+    SevenDaySonnet,
     Other,
+}
+
+impl QuotaWindow {
+    /// The model family the window counts alone; `None` for a window that
+    /// counts all work on the account.
+    pub fn model_family(self) -> Option<&'static str> {
+        match self {
+            QuotaWindow::SevenDayOpus => Some("opus"),
+            QuotaWindow::SevenDaySonnet => Some("sonnet"),
+            QuotaWindow::FiveHour
+            | QuotaWindow::SevenDay
+            | QuotaWindow::ThirtyDay
+            | QuotaWindow::Other => None,
+        }
+    }
 }
 
 /// One usage window a harness reported while a job ran (step 14b).

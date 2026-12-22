@@ -131,22 +131,30 @@ impl Machine<'_> {
         )
     }
 
+    /// Marks a lane and the lanes its limit stops too: every lane on the same
+    /// login, or only those on the same model when the tightest window the
+    /// login last reported is that model's own.
     pub(super) fn mark_exhausted(&mut self, lane: &str, until: Option<u64>) {
+        let now = self.now();
         let mark = LaneMark {
             exhausted: true,
             exhausted_until: until,
-            marked_at: Some(self.now()),
+            marked_at: Some(now),
         };
         self.mark_lane(lane, mark, until);
         let Some(current) = self.config.lanes.get(lane) else {
             return;
         };
         let key = crate::quota::pool_key(current);
+        let spent = crate::quota::QuotaStore::read(&self.data_home)
+            .current_seen(current, now)
+            .and_then(|(report, _)| report.window);
         let shared: Vec<String> = self
             .config
             .lanes
             .iter()
             .filter(|(name, other)| name.as_str() != lane && crate::quota::pool_key(other) == key)
+            .filter(|(_, other)| spent.is_none_or(|window| crate::quota::limits(window, other)))
             .map(|(name, _)| name.clone())
             .collect();
         for name in shared {

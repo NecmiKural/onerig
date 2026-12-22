@@ -4,7 +4,7 @@
 //!
 //! A job that reports a `rate_limit_event` records every window it names;
 //! lane selection and the displays read the tightest window that has not
-//! reset yet.
+//! reset yet. A model's own week counts for the lanes on that model only.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,17 +109,34 @@ impl QuotaStore {
     /// The pool's tightest window that has not reset; windows past their
     /// reset are left out.
     pub fn current(&self, pool: &str, now_ms: u64) -> Option<QuotaReport> {
-        self.current_seen(pool, now_ms).map(|(report, _)| report)
+        self.tightest(pool, now_ms, |_| true)
+            .map(|(report, _)| report)
     }
 
-    /// Like `current`, with the `seen_at` of the window it came from.
-    pub fn current_seen(&self, pool: &str, now_ms: u64) -> Option<(QuotaReport, u64)> {
+    /// The tightest live window that limits this lane, with its `seen_at`.
+    pub fn current_seen(&self, lane: &Lane, now_ms: u64) -> Option<(QuotaReport, u64)> {
+        self.tightest(&pool_key(lane), now_ms, |window| limits(window, lane))
+    }
+
+    /// Between two equally tight windows the account's own one is reported:
+    /// it stops more lanes than a model's.
+    fn tightest(
+        &self,
+        pool: &str,
+        now_ms: u64,
+        counts: impl Fn(QuotaWindow) -> bool,
+    ) -> Option<(QuotaReport, u64)> {
         let tightest = self
             .pools
             .get(pool)?
             .iter()
-            .filter(|window| !is_expired(window, now_ms))
-            .min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))?;
+            .filter(|window| counts(window.window) && !is_expired(window, now_ms))
+            .min_by(|a, b| {
+                let model = |window: &StoredWindow| window.window.model_family().is_some();
+                a.remaining_fraction
+                    .total_cmp(&b.remaining_fraction)
+                    .then(model(a).cmp(&model(b)))
+            })?;
         Some((
             QuotaReport {
                 remaining_fraction: tightest.remaining_fraction,
@@ -139,6 +156,15 @@ impl QuotaStore {
         }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::store::write_text_atomically_unique(&path, &text)
+    }
+}
+
+/// Whether a window limits what runs on this lane. A lane with no model runs
+/// the account's default, which onerig does not know, so all of them do.
+pub fn limits(window: QuotaWindow, lane: &Lane) -> bool {
+    match (window.model_family(), lane.model.as_deref()) {
+        (Some(family), Some(model)) => model.to_ascii_lowercase().contains(family),
+        _ => true,
     }
 }
 
@@ -164,7 +190,7 @@ pub fn current_for_lane(
             status.updated_at,
         ));
     }
-    store.current_seen(&pool_key(lane), now_ms)
+    store.current_seen(lane, now_ms)
 }
 
 /// `<data home>/onerig/quota.json`.
@@ -219,6 +245,8 @@ pub fn window_label(window: QuotaWindow) -> &'static str {
         QuotaWindow::FiveHour => "5-hour",
         QuotaWindow::SevenDay => "7-day",
         QuotaWindow::ThirtyDay => "30-day",
+        QuotaWindow::SevenDayOpus => "Opus 7-day",
+        QuotaWindow::SevenDaySonnet => "Sonnet 7-day",
         QuotaWindow::Other => "quota",
     }
 }
@@ -444,9 +472,11 @@ mod tests {
 
     #[test]
     fn one_expired_window_leaves_the_other_as_the_report() {
+        let lane = lane(HarnessKind::Claude);
+        let pool = &pool_key(&lane);
         let mut store = QuotaStore::default();
         store.record(
-            "p",
+            pool,
             &[
                 window(QuotaWindow::FiveHour, 0.1, Some(1_000)),
                 window(QuotaWindow::SevenDay, 0.5, Some(9_000)),
@@ -455,12 +485,12 @@ mod tests {
             1,
         );
 
-        let report = store.current_seen("p", 2_000).unwrap();
+        let report = store.current_seen(&lane, 2_000).unwrap();
 
         assert_eq!(report.0.window, Some(QuotaWindow::SevenDay));
         assert_eq!(report.0.remaining_fraction, 0.5);
         assert_eq!(report.1, 1);
-        assert_eq!(store.current("p", 9_000), None);
+        assert_eq!(store.current(pool, 9_000), None);
     }
 
     #[test]
@@ -713,6 +743,51 @@ mod tests {
         crate::gateway::write_endpoint(empty.path(), "127.0.0.1:4610").unwrap();
         let missing = gateway_view(empty.path(), 5_000);
         assert_eq!(current_for_lane(&lane, &store, &missing, 5_000), None);
+    }
+
+    #[test]
+    fn every_window_has_its_own_label() {
+        for (window, label) in [
+            (QuotaWindow::FiveHour, "5-hour"),
+            (QuotaWindow::SevenDay, "7-day"),
+            (QuotaWindow::ThirtyDay, "30-day"),
+            (QuotaWindow::SevenDayOpus, "Opus 7-day"),
+            (QuotaWindow::SevenDaySonnet, "Sonnet 7-day"),
+            (QuotaWindow::Other, "quota"),
+        ] {
+            assert_eq!(window_label(window), label);
+        }
+    }
+
+    #[test]
+    fn a_models_own_week_counts_only_for_lanes_on_that_model() {
+        let mut opus = lane(HarnessKind::Claude);
+        opus.model = Some("claude-Opus-5-5".into());
+        let mut sonnet = opus.clone();
+        sonnet.model = Some("sonnet".into());
+        let mut unnamed = opus.clone();
+        unnamed.model = None;
+        let mut store = QuotaStore::default();
+        store.record(
+            &pool_key(&opus),
+            &[
+                window(QuotaWindow::SevenDayOpus, 0.0, Some(9_000)),
+                window(QuotaWindow::SevenDaySonnet, 0.2, Some(9_000)),
+                window(QuotaWindow::SevenDay, 0.4, Some(9_000)),
+            ],
+            false,
+            1_000,
+        );
+        let left = |lane: &Lane| {
+            let gateway = crate::gateway::View::default();
+            let (report, _) = current_for_lane(lane, &store, &gateway, 2_000).unwrap();
+            report.remaining_fraction
+        };
+
+        assert_eq!(left(&opus), 0.0);
+        assert_eq!(left(&sonnet), 0.2);
+        // Its model is the account's default, which onerig does not know.
+        assert_eq!(left(&unnamed), 0.0);
     }
 
     #[test]

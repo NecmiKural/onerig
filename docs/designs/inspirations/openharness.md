@@ -46,7 +46,8 @@ In the order they look worth doing. The owner picks.
    spent Opus week also takes a Sonnet lane on that account out until the
    reset. `quota.json` has the same mix: both windows are stored as `Other`,
    one over the other. Found by reading; no such limit was seen in a run. The
-   installed Claude Code (2.1.354) contains both names.
+   installed Claude Code (2.1.354) contains both names. Fixed on 2026-12-23
+   (`docs/STATUS.md`, row 68).
 2. **Say when a harness is newer than what onerig was checked with.**
    openharness raises `NEWEST_VERIFIED_CLAUDE` and `NEWEST_VERIFIED_CODEX`
    only after a check. onerig knows a minimum version for some harnesses and
