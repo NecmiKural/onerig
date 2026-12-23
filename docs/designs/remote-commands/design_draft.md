@@ -358,7 +358,7 @@ through `ChatLaunch` and a new `ChatContext.updated_from` field. A pure
 
 - "updated onerig from 0.2.8 to 0.2.9";
 - "onerig 0.2.8 is already the newest";
-- "onerig was not updated (cargo failed); run /update on the screen to
+- "onerig was not updated; run /update on the screen to
   read the error" (the screen's `/update` keeps waiting for Enter).
 
 After `start_remote()` in `Screen::run` (`tabs.rs:142`), the screen `say`s

@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,10 +11,14 @@ use onerig_core::adapter::Spawn;
 use onerig_core::halt::Halt;
 use onerig_core::process::{self, Ended, Limits};
 
+mod download;
+
 pub const NO_CHECK_ENV: &str = "ONERIG_NO_UPDATE_CHECK";
 const CACHE_FILE: &str = "update-check.json";
 const FRESH_SECS: u64 = 24 * 60 * 60;
 const SEARCH_LIMIT: Duration = Duration::from_secs(10);
+/// Set by `.github/scripts/package.sh`: the target a download was built for.
+const DOWNLOAD_TARGET: Option<&str> = option_env!("ONERIG_DOWNLOAD");
 
 /// The check is off only when the variable holds a non-empty value.
 pub fn check_enabled(value: Option<&OsStr>) -> bool {
@@ -119,7 +124,7 @@ pub fn cargo_search(cargo: &Path, cwd: &Path, stop: &Halt) -> Option<String> {
 }
 
 /// `<root>/bin/onerig` under a root whose `.crates2.json` lists `onerig`.
-pub fn install_root(exe: &Path) -> Result<PathBuf, String> {
+fn install_root(exe: &Path) -> Result<PathBuf, String> {
     let not_installed = || {
         format!(
             "this onerig was not installed with cargo install ({}); \
@@ -138,6 +143,26 @@ pub fn install_root(exe: &Path) -> Result<PathBuf, String> {
         return Err(not_installed());
     }
     Ok(onerig_core::worktree::strip_verbatim(root.to_path_buf()))
+}
+
+/// Where an onerig that can update itself came from.
+#[derive(Debug, PartialEq)]
+pub enum Origin {
+    /// `cargo install`, with its root.
+    Cargo(PathBuf),
+    /// A GitHub Release, with the target in the archive's name.
+    Download(&'static str),
+}
+
+pub fn origin(exe: &Path) -> Result<Origin, String> {
+    origin_of(DOWNLOAD_TARGET, exe)
+}
+
+fn origin_of(download: Option<&'static str>, exe: &Path) -> Result<Origin, String> {
+    match download {
+        Some(target) => Ok(Origin::Download(target)),
+        None => install_root(exe).map(Origin::Cargo),
+    }
 }
 
 pub fn install_command(cargo: &Path, root: &Path, cwd: &Path) -> Command {
@@ -206,8 +231,8 @@ pub fn move_aside(exe: &Path, pid: u32) -> std::io::Result<PathBuf> {
     Ok(old)
 }
 
-/// Deletes the copies `move_aside` left beside the binary. A file still in use
-/// stays; every error is ignored.
+/// Deletes the copies `move_aside` left beside the binary, of onerig and of its
+/// gateway. A file still in use stays; every error is ignored.
 pub fn remove_old_copies(exe: &Path) {
     let Some(parent) = exe.parent() else {
         return;
@@ -215,18 +240,23 @@ pub fn remove_old_copies(exe: &Path) {
     let Some(name) = exe.file_name() else {
         return;
     };
-    let prefix = format!("{}.old-", name.to_string_lossy());
+    let prefixes = [
+        format!("{}.old-", name.to_string_lossy()),
+        format!("onerig-gateway{}.old-", std::env::consts::EXE_SUFFIX),
+    ];
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// Replaces this process with a fresh onerig, after cargo had the terminal.
+/// Replaces this process with a fresh onerig, after the update had the terminal.
 pub fn install_and_restart(
     exe: &Path,
     data: &Path,
@@ -246,15 +276,26 @@ fn install(
     from_remote: bool,
     input: &mut dyn std::io::BufRead,
 ) -> anyhow::Result<bool> {
-    let root = install_root(exe).map_err(anyhow::Error::msg)?;
-    let cwd = data.join("onerig");
-    std::fs::create_dir_all(&cwd)?;
-    println!("{}", install_line(&root));
-    let failure = move_aside_failure(exe).or_else(|| run_install(exe, &root, &cwd));
+    let failure = match origin(exe).map_err(anyhow::Error::msg)? {
+        Origin::Cargo(root) => cargo_failure(exe, &root, &data.join("onerig"))?,
+        Origin::Download(target) => download_failure(exe, target),
+    };
     if let Some(message) = &failure {
         report_install_failure(message, from_remote, input);
     }
     Ok(failure.is_some())
+}
+
+fn cargo_failure(exe: &Path, root: &Path, cwd: &Path) -> std::io::Result<Option<String>> {
+    std::fs::create_dir_all(cwd)?;
+    println!("{}", install_line(root));
+    Ok(move_aside_failure(exe).or_else(|| run_install(exe, root, cwd)))
+}
+
+fn download_failure(exe: &Path, target: &str) -> Option<String> {
+    download::renew(download::RELEASES, target, exe, env!("CARGO_PKG_VERSION"))
+        .err()
+        .map(|why| format!("{why}; onerig was not updated"))
 }
 
 #[cfg(windows)]
@@ -337,8 +378,7 @@ fn restart(
 /// The line the reopened screen shows about the update it came back from.
 pub fn result_line(old: &str, current: &str, failed: bool) -> String {
     if failed {
-        "onerig was not updated (cargo failed); run /update on the screen to read the error"
-            .to_string()
+        "onerig was not updated; run /update on the screen to read the error".to_string()
     } else if old == current {
         format!("onerig {current} is already the newest")
     } else {
@@ -358,12 +398,37 @@ pub fn spawn_check(
         let _ = std::fs::create_dir_all(&cwd);
         let cache = cache_path(&data);
         let latest = available_update(&cache, now_secs(), env!("CARGO_PKG_VERSION"), || {
-            cargo_search(&cargo_path(&exe), &cwd, &stop)
+            newest(&exe, &cwd, &stop)
         });
         if let Some(latest) = latest {
             on_newer(latest);
         }
     })
+}
+
+fn newest(exe: &Path, cwd: &Path, stop: &Halt) -> Option<String> {
+    if DOWNLOAD_TARGET.is_some() {
+        unless_stopped(stop, || download::latest(download::RELEASES)).flatten()
+    } else {
+        cargo_search(&cargo_path(exe), cwd, stop)
+    }
+}
+
+/// Quitting joins the check's thread, so a request nobody answers is left behind.
+fn unless_stopped<T: Send + 'static>(
+    stop: &Halt,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(work()));
+    while !stop.is_set() {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
 }
 
 fn now_secs() -> u64 {
@@ -579,6 +644,52 @@ mod tests {
     }
 
     #[test]
+    fn an_old_gateway_beside_the_binary_is_removed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe_in(dir.path());
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let gateway = exe.with_file_name(format!("onerig-gateway{suffix}"));
+        let old = exe.with_file_name(format!("onerig-gateway{suffix}.old-7"));
+        fs::write(&gateway, "the gateway").unwrap();
+        fs::write(&old, "old").unwrap();
+
+        remove_old_copies(&exe);
+
+        assert!(gateway.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_download_updates_itself_wherever_it_lies() {
+        let exe = Path::new("/home/u/.local/bin/onerig");
+
+        assert_eq!(
+            origin_of(Some("x86_64-unknown-linux-gnu"), exe),
+            Ok(Origin::Download("x86_64-unknown-linux-gnu"))
+        );
+        assert!(origin_of(None, exe).is_err());
+
+        // A download put over a cargo install is still a download.
+        let dir = tempfile::tempdir().unwrap();
+        let installed = install_fixture(dir.path(), r#"{"installs":{"onerig 0.2.4 (r)":{}}}"#);
+        assert_eq!(origin_of(Some("t"), &installed), Ok(Origin::Download("t")));
+        assert_eq!(
+            origin_of(None, &installed),
+            Ok(Origin::Cargo(dir.path().to_path_buf()))
+        );
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_an_answer() {
+        let stop = Halt::new();
+        assert_eq!(unless_stopped(&stop, || 7), Some(7));
+
+        stop.stop();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        assert_eq!(unless_stopped(&stop, move || wait.recv().is_ok()), None);
+    }
+
+    #[test]
     fn removing_old_copies_without_a_binary_or_folder_is_quiet() {
         let dir = tempfile::tempdir().unwrap();
         remove_old_copies(&dir.path().join("missing/onerig"));
@@ -696,11 +807,11 @@ mod tests {
         );
         assert_eq!(
             result_line("0.2.8", "0.2.9", true),
-            "onerig was not updated (cargo failed); run /update on the screen to read the error"
+            "onerig was not updated; run /update on the screen to read the error"
         );
         assert_eq!(
             result_line("0.2.8", "0.2.8", true),
-            "onerig was not updated (cargo failed); run /update on the screen to read the error"
+            "onerig was not updated; run /update on the screen to read the error"
         );
     }
 

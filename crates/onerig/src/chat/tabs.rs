@@ -1855,7 +1855,7 @@ impl Screen {
             tab.chat.push_system("busy: btw — wait for its answer");
             return false;
         }
-        if let Err(message) = update::install_root(&self.base.exe) {
+        if let Err(message) = update::origin(&self.base.exe) {
             self.tabs[index].chat.push_system(&message);
             return false;
         }

@@ -31,6 +31,8 @@ Where a change lives:
   `policy.rs` (quota and lane choice), `memory.rs`, `rewind.rs`, `lead/`.
 - `crates/onerig/src/chat/`: the screen — `state.rs` (commands and keys),
   `render.rs` (drawing), `format.rs` (log lines), `tabs.rs` (dispatch).
+- `crates/onerig/src/update.rs` with `update/download.rs`: `/update`, through
+  cargo or from a GitHub Release.
 - `crates/onerig/src/`: `plain.rs`, `tui.rs`, `raw.rs`, `lead_screen.rs`
   (`onerig lead`), `lanes.rs`, `doctor.rs`, `remote/` (the phone and the web page).
 - `desktop/`: the desktop window on Rune, a workspace of its own, checked by

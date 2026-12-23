@@ -318,6 +318,9 @@ Added at the owner's request on 2026-12-01, after opencode's
 `cargo install onerig`, so cargo both checks and installs; no HTTP library
 is added. Revised the same day after a three-reviewer pass (section 14).
 
+An onerig that came as a download checks and updates itself without cargo; what
+differs is in `../packages/design_draft.md`, section 3.
+
 **The binary's path.** `main` reads `std::env::current_exe()` once, at
 start, and canonicalises it. That path goes to `Lanes::build` (the worker
 guard's scripts) and to the restart below, so a binary replaced while

@@ -16,6 +16,8 @@ if [[ $target == *-windows-msvc ]]; then
   # Otherwise the program needs a Microsoft runtime that not every Windows has.
   export RUSTFLAGS="-C target-feature=+crt-static"
 fi
+# `/update` in a download fetches the archive of this target.
+export ONERIG_DOWNLOAD=$target
 cargo build --release --locked --target "$target" "${from[@]}"
 
 name=$package-$target

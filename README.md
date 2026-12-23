@@ -62,8 +62,9 @@ mkdir -p ~/.local/bin && curl -fL https://github.com/NecmiKural/onerig/releases/
 The programs are not signed yet. Windows may say "Windows protected your PC"
 (**More info → Run anyway**), and macOS blocks a file that came through a browser
 until `xattr -d com.apple.quarantine <file>`; the command above avoids that.
-`SHA256SUMS` in the release holds the checksums. `/update` works only for an
-onerig from `cargo install`: replace a downloaded one by downloading it again.
+`SHA256SUMS` in the release holds the checksums. `/update` renews a downloaded
+onerig (not 0.2.62, which has to be downloaded again once); the desktop window is
+downloaded again by hand.
 
 onerig needs git (optional for plain/office directories) and the harness CLIs
 your lanes use, each already signed in. It reads
@@ -705,9 +706,10 @@ Inside interactive chat:
   wheel or PgUp/PgDn scrolls the view, and a drag held past the top or
   bottom edge scrolls the conversation a row at a time and grows the
   selection with it, so a whole long answer can be picked in one drag.
-- `/update` installs a newer onerig with `cargo install` and reopens your tabs;
-  the banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the
-  daily check off).
+- `/update` installs a newer onerig and reopens your tabs, with `cargo install`
+  or, for a [downloaded](#install) one, from the newest GitHub Release; the
+  banner says when one is out (set `ONERIG_NO_UPDATE_CHECK=1` to turn the daily
+  check off).
 - Typing `/` opens an interactive command menu (`Tab` fills, `Enter` runs).
 - `/memory` shows the project memory (`.onerig/memory.md`): onerig adds a
   short entry after each finished run, `/memory add <text>` adds a note,
