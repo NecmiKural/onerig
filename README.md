@@ -43,6 +43,28 @@ onerig doctor        # is every agent installed and signed in? makes no model ca
 onerig lead
 ```
 
+Without Rust, take the [newest release](https://github.com/NecmiKural/onerig/releases/latest):
+
+| System | onerig | Desktop window |
+|---|---|---|
+| macOS, Apple Silicon | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-aarch64-apple-darwin.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-apple-darwin.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-apple-darwin.tar.gz) |
+| Windows, x64 | [zip](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-pc-windows-msvc.zip) | [zip](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-pc-windows-msvc.zip) |
+| Linux, x64 (glibc 2.35 or newer) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-unknown-linux-gnu.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-unknown-linux-gnu.tar.gz) |
+
+Unpack it into a folder on your `PATH`. On macOS and Linux one command does both
+(put your system's file name in it):
+
+```bash
+mkdir -p ~/.local/bin && curl -fL https://github.com/NecmiKural/onerig/releases/latest/download/onerig-aarch64-apple-darwin.tar.gz | tar xz -C ~/.local/bin onerig onerig-gateway
+```
+
+The programs are not signed yet. Windows may say "Windows protected your PC"
+(**More info → Run anyway**), and macOS blocks a file that came through a browser
+until `xattr -d com.apple.quarantine <file>`; the command above avoids that.
+`SHA256SUMS` in the release holds the checksums. `/update` works only for an
+onerig from `cargo install`: replace a downloaded one by downloading it again.
+
 onerig needs git (optional for plain/office directories) and the harness CLIs
 your lanes use, each already signed in. It reads
 `$XDG_CONFIG_HOME/onerig/config.toml` (or `--config <file>`); when the default
@@ -941,12 +963,12 @@ Telegram bot.
 ### Or a window on your desktop
 
 `desktop/` holds a native window for the same sessions, drawn on the GPU with
-[Rune](https://github.com/anomalyco/rune). It is new, has been tried on Windows
-only, and is built from a checkout of this repository (Rust 1.99.1 or later; the
-first build downloads about 350 MB):
+[Rune](https://github.com/anomalyco/rune). It is new and has been tried on
+Windows only. [Download it](#install), or build it from a checkout of this
+repository (Rust 1.99.1 or later; the first build downloads about 350 MB) with
+`cargo install --path desktop --locked`:
 
 ```text
-cargo install --path desktop --locked
 onerig-desktop 127.0.0.1:8765
 ```
 
@@ -980,7 +1002,7 @@ progress and the next step are tracked in [`docs/STATUS.md`](docs/STATUS.md).
 
 ### CI, auto-merge and releases
 
-Four workflows in `.github/workflows/`:
+Five workflows in `.github/workflows/`:
 
 - `test.yml` runs `cargo fmt --check`, `cargo clippy -- -D warnings` and
   `cargo test --workspace` on Linux, macOS and Windows for every push to `main`
@@ -997,6 +1019,12 @@ Four workflows in `.github/workflows/`:
   `chore: release X.Y.Z`, pushes, and runs `cargo publish --workspace`. A
   release commit is skipped, so the bump does not release again; it can also be
   run by hand with **Actions → release → Run workflow**.
+- `packages.yml` is called by `release` after that. It builds onerig and the
+  desktop window for macOS, Windows and Linux and puts them in a GitHub Release
+  with checksums and notes. The notes are the messages of the `feat` and `fix`
+  commits, so write those for the people who read them. If it fails, run it by
+  hand with the `chore: release` commit. A pull request that changes the
+  packaging only builds the packages.
 
 One repository secret is needed: **`CARGO_REGISTRY_TOKEN`**, a crates.io API
 token with publish scope for this workspace (Settings → Secrets and variables →

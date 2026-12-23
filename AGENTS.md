@@ -38,6 +38,8 @@ Where a change lives:
   sides are tested with is in `crates/onerig/tests/fixtures/window/`; a change
   there also touches `desktop/src/link.rs` and `state.rs`. The commands are in
   `docs/designs/desktop/design_draft.md`.
+- `.github/scripts/`: what a release's downloads and notes are made with
+  (`docs/designs/packages/design_draft.md`).
 - `docs/designs/<area>/design_draft.md`: the design a step was built from;
   `docs/designs/inspirations/`: what other projects do.
 

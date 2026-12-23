@@ -1,0 +1,73 @@
+name: packages
+# Builds onerig and the desktop window for macOS, Windows and Linux and puts
+# them in a GitHub Release with its notes. `release` calls this once the crates
+# are on crates.io. Run by hand it does the same for a release commit whose
+# packages failed. A pull request that changes the packaging only builds them.
+on:
+  workflow_call:
+    inputs:
+      ref: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      ref: { type: string, required: true, description: "a `chore: release` commit" }
+  pull_request:
+    paths:
+      - .github/workflows/packages.yml
+      - .github/scripts/**
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ${{ matrix.system.os }}
+    timeout-minutes: 60
+    # The window stands on a pre-release framework: onerig goes out without it
+    # rather than wait.
+    continue-on-error: ${{ matrix.package == 'onerig-desktop' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [onerig, onerig-desktop]
+        system:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          # The oldest image: a program runs on the C library it was built
+          # with or a newer one.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup target add ${{ matrix.system.target }}
+      - run: .github/scripts/package.sh ${{ matrix.package }} ${{ matrix.system.target }}
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.package }}-${{ matrix.system.target }}
+          path: |
+            target/packages/*.tar.gz
+            target/packages/*.zip
+          if-no-files-found: error
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: packages, merge-multiple: true }
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release_notes.py > notes.md
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          (cd packages && sha256sum -- * > ../SHA256SUMS)
+          gh release create "v$version" packages/* SHA256SUMS \
+            --target "$(git rev-parse HEAD)" --title "onerig $version" --notes-file notes.md

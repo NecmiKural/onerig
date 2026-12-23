@@ -116,11 +116,12 @@ cargo run -- --snap window.png --scene live --size 1240x760 --scale 1.5
 
 Not built, in the order they seem worth it:
 
-1. Packages (`rune bundle`), an icon and signing; with step 61.
+1. An app bundle or installer (`rune bundle`), an icon and signing. The plain
+   program is a download since step 61 (`../packages/design_draft.md`).
 2. System notifications and a tray icon, for a window that is closed.
 3. Images dropped on the prompt, and the settings as a form. `/settings` works
    from the prompt today.
 4. The village map. The sessions list says the same in less room.
 
-Not tried: a visible window on macOS or Linux (the checks pass on Ubuntu, without
-a screen), a real harness, an address on Tailscale, a screen reader.
+Not tried: a visible window on macOS (on Linux it was only opened, under WSL,
+without an onerig to talk to), a real harness, an address on Tailscale, a screen reader.
