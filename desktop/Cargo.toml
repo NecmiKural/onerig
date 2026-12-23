@@ -1,0 +1,21 @@
+# The desktop window of onerig, on Rune (docs/designs/desktop/design_draft.md).
+# A workspace of its own: a git dependency cannot be published to crates.io,
+# and the main workspace should not build a GPU stack on every check.
+[workspace]
+
+[package]
+name = "onerig-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "A desktop window for onerig, on Rune."
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"

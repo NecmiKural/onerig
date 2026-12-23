@@ -62,8 +62,8 @@ The feed retains the existing remote output across target changes.
 ## The look
 
 Owner's words, 2026-12-23: "tasarımlarımız çok cool, pratik, hacker vari
-olsun". The page looks like the terminal it belongs to, and the Rune desktop
-(step 60) should start from the same rules:
+olsun". The page looks like the terminal it belongs to, and the desktop
+window (`desktop/`, step 60) follows the same rules:
 
 - One dark theme from the logo: ink `#0d1117`, text `#e6edf3`, sail `#3ccfc4`.
   The sail marks what can be used or is selected. States have the robots' lamp

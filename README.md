@@ -938,6 +938,27 @@ ends (`tailcat browse` picks a random port, which fails the `Host` check).
 Because `tailcat` has no mobile VPN app, phones still need Tailscale or the
 Telegram bot.
 
+### Or a window on your desktop
+
+`desktop/` holds a native window for the same sessions, drawn on the GPU with
+[Rune](https://github.com/anomalyco/rune). It is new, has been tried on Windows
+only, and is built from a checkout of this repository (Rust 1.99.1 or later; the
+first build downloads about 350 MB):
+
+```text
+cargo install --path desktop --locked
+onerig-desktop 127.0.0.1:8765
+```
+
+![The desktop window: sessions on the left, the feed and the prompt, the agents on the right](docs/assets/desktop-1240.png)
+
+Give it the `listen` address of the `[web]` table above; without one it tries
+`127.0.0.1:8765`. Type `/remote pair web` in onerig, then the code in the window.
+The system's credential store keeps the session, and `/remote unpair web` ends
+it. The keys are the page's, with `j` and `k` for the session after and before,
+and `[` and `]` for the tasks of a diff. The village map, images and the settings
+form are on the page only. Closing the window leaves the work running.
+
 ## Working with copass
 
 [copass](https://github.com/NecmiKural/copass) hands a coding session from one

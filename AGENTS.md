@@ -33,6 +33,10 @@ Where a change lives:
   `render.rs` (drawing), `format.rs` (log lines), `tabs.rs` (dispatch).
 - `crates/onerig/src/`: `plain.rs`, `tui.rs`, `raw.rs`, `lead_screen.rs`
   (`onerig lead`), `lanes.rs`, `doctor.rs`, `remote/` (the phone and the web page).
+- `desktop/`: the desktop window on Rune, a workspace of its own that CI does not
+  build. It reads the web page's routes, so a change to `remote/web.rs` or its
+  JSON also touches `desktop/src/link.rs` and `state.rs`; its checks are in
+  `docs/designs/desktop/design_draft.md`.
 - `docs/designs/<area>/design_draft.md`: the design a step was built from;
   `docs/designs/inspirations/`: what other projects do.
 

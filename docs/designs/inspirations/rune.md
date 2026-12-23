@@ -1,12 +1,13 @@
-# Rune: a possible desktop UI framework
+# Rune: the desktop window's UI framework
 
 Read on 2026-12-16 from <https://github.com/anomalyco/rune> (repository home
 and README, default branch `dev`); nothing was installed or run.
 
 Owner's ask: "ileride arayüz, UI geliştirebiliriz şunu kullanarak:
 https://github.com/anomalyco/rune". This note records what Rune is and what
-adopting it for an onerig UI would cost; nothing is designed or built from it
-yet.
+adopting it for an onerig UI would cost. The window built on it is in
+`../desktop/design_draft.md`; the sections below are the notes as they were
+taken, corrected at the end.
 
 ## What it is
 
@@ -59,6 +60,20 @@ At `dev` `080b6271e3f0` (2026-12-22):
 
 Owner's order, 2026-12-23: the web page grows first, then Rune.
 
-## Refused for now
+## Built on it, 2026-12-23
 
-Nothing is implemented from this note yet; a design comes next (step 60).
+What the first window (step 60) showed, at the same revision, on Windows:
+
+- `rune-ui` is not on crates.io: its index answers 404. The git revision is the
+  only way in.
+- It needs Rust 1.99.1 or later and brings 95 packages. The first fetch
+  (347 MB) and the first build took about three minutes each. Behind a slow line
+  cargo's own fetch may stall; `CARGO_NET_GIT_FETCH_WITH_CLI=true` got through.
+- `App::headless_runtime` drives the real view with keys and clicks in a unit
+  test, and `--snap` draws a named scene to a PNG. `--window-script` replays
+  input in a real window; it found nothing the tests had missed, but its log
+  named elements that lost their identity between frames.
+- `rune::credentials` reaches the system's credential store, so the window needs
+  no secret file.
+- Rows of `virtual_rows` need a `GrowthSpec` on the same element, or the first
+  frame panics.
