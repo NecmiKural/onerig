@@ -980,11 +980,14 @@ progress and the next step are tracked in [`docs/STATUS.md`](docs/STATUS.md).
 
 ### CI, auto-merge and releases
 
-Three workflows in `.github/workflows/`:
+Four workflows in `.github/workflows/`:
 
 - `test.yml` runs `cargo fmt --check`, `cargo clippy -- -D warnings` and
   `cargo test --workspace` on Linux, macOS and Windows for every push to `main`
   and every pull request.
+- `desktop.yml` runs the same three checks in `desktop/`, on the same systems,
+  when the window or the examples it shares with onerig change. Neither a merge
+  nor a release waits for it.
 - `automerge.yml` merges a pull request from this repository (squash, branch
   deleted) as soon as `test` finishes green on it, then dispatches the release:
   a merge made with the workflow token starts no workflows of its own. A pull

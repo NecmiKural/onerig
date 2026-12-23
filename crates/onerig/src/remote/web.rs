@@ -2173,6 +2173,112 @@ mod tests {
         assert_eq!(body["settings"][0]["value"], "make test");
     }
 
+    /// `desktop/` is no part of this workspace, but its tests read these files
+    /// too: a change here means the window may have to change.
+    #[test]
+    fn the_desktop_window_is_answered_as_its_fixtures_say() {
+        use crate::chat::diff_view::DiffLineKind::*;
+        use crate::chat::diff_view::{DiffLine, DiffView};
+
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let asks = read(include_str!("../../tests/fixtures/window/requests.json"));
+        let events = read(include_str!("../../tests/fixtures/window/events.json"));
+        let diff = read(include_str!("../../tests/fixtures/window/diff.json"));
+        let (_dir, state) = state();
+
+        state.lock().unwrap().offer = Some(WebOffer {
+            code: "123456".into(),
+            shown_at: NOW,
+            tries: 0,
+        });
+        let sent = |path, cookie, body: &Value| {
+            post(path, host(), Some(origin()), cookie, &body.to_string())
+        };
+        let pair = answered(&state, &sent("/pair", None, &asks["pair"]), NOW);
+        assert_eq!(pair.status, 200);
+        let session = pair
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+
+        let tab = VillageTab {
+            id: "s1".into(),
+            title: "retry webhooks".into(),
+            project: "shop-api".into(),
+            target: true,
+            mode: "lead",
+            leads: vec!["opus".into()],
+            planners: vec!["opus".into()],
+            workers: vec!["flash".into(), "codex".into()],
+            reviewers: vec!["sonnet".into()],
+            busy: Some("run".into()),
+            busy_secs: Some(41),
+            side: true,
+            question: Some("which queue?".into()),
+            plan: Some("tyio".into()),
+            proposal: Some("plan: retry webhooks".into()),
+            phase: Some("executing".into()),
+            lane: Some("flash".into()),
+            task: Some("back off between tries".into()),
+            done: 2,
+            total: 5,
+            run_usage: Some("in 10 out 2".into()),
+            session_usage: Some("in 30 out 6".into()),
+            folder: PathBuf::from("/shop"),
+            run: Some("r7".into()),
+            agents: vec![VillageAgent {
+                role: "worker",
+                lane: "flash".into(),
+                harness: "opencode",
+                state: "working",
+                task: Some("back off between tries".into()),
+                quota: Some("5h 62% left".into()),
+            }],
+        };
+        {
+            let mut state = state.lock().unwrap();
+            state.set_status("running".into(), vec![tab]);
+            (state.boot, state.view, state.next_n) = ("b1".into(), 7, 4);
+            state.push_outbound("hello");
+        }
+        let ask = |path: &Value| get(path.as_str().unwrap(), host()).with_cookie(session);
+        let answer = answered(&state, &ask(&asks["events"]), NOW);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&answer.body).unwrap(),
+            events
+        );
+
+        let Routed::Diff(wanted) = call(&state, &ask(&asks["diff"]), NOW) else {
+            panic!("expected a diff");
+        };
+        assert_eq!((wanted.run.as_deref(), wanted.task), (Some("r7"), Some(2)));
+        let line = |kind, number, text: &str| DiffLine {
+            kind,
+            number,
+            text: text.into(),
+        };
+        let lines = vec![
+            line(File, None, "diff --git a/a b/a"),
+            line(Meta, None, "index 1..2"),
+            line(Hunk, None, "@@ -1,2 +1,2 @@"),
+            line(Removed, Some(1), "-old"),
+            line(Added, Some(1), "+new"),
+            line(Context, Some(2), " same"),
+            line(Note, None, "clipped"),
+        ];
+        assert_eq!(json!(DiffView::new(" Diff — task 2 ", lines)), diff);
+
+        let send = answered(&state, &sent("/send", Some(session), &asks["send"]), NOW);
+        assert_eq!(send.status, 200);
+        let line = state.lock().unwrap().take_inbound().remove(0);
+        assert_eq!(
+            (line.raw.as_str(), line.expected.as_deref()),
+            ("hi", Some("s1"))
+        );
+    }
+
     #[test]
     fn a_real_server_answers_a_diff_with_the_reason_there_is_none() {
         let server = TestServer::start();

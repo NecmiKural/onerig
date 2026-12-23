@@ -1,0 +1,42 @@
+{
+  "boot": "b1",
+  "status": "running",
+  "view": "7",
+  "messages": [{ "n": 4, "text": "hello" }],
+  "village": [
+    {
+      "id": "s1",
+      "title": "retry webhooks",
+      "project": "shop-api",
+      "target": true,
+      "mode": "lead",
+      "leads": ["opus"],
+      "planners": ["opus"],
+      "workers": ["flash", "codex"],
+      "reviewers": ["sonnet"],
+      "busy": "run",
+      "busy_secs": 41,
+      "side": true,
+      "question": "which queue?",
+      "plan": "tyio",
+      "proposal": "plan: retry webhooks",
+      "phase": "executing",
+      "lane": "flash",
+      "task": "back off between tries",
+      "done": 2,
+      "total": 5,
+      "run_usage": "in 10 out 2",
+      "session_usage": "in 30 out 6",
+      "agents": [
+        {
+          "role": "worker",
+          "lane": "flash",
+          "harness": "opencode",
+          "state": "working",
+          "task": "back off between tries",
+          "quota": "5h 62% left"
+        }
+      ]
+    }
+  ]
+}

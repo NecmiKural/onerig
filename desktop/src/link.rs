@@ -286,7 +286,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
-    use crate::state::Message;
+    use crate::state::{Agent, Message, Tab};
 
     /// A path, and the status and body it is answered with once.
     type Route = (&'static str, &'static str, &'static str);
@@ -428,6 +428,91 @@ mod tests {
         };
         opened_again.load();
         assert_eq!(opened_again.cookie(), "onerig_session=abc");
+    }
+
+    /// onerig's own tests check that it takes and gives what these files say.
+    #[test]
+    fn the_window_asks_and_reads_what_onerig_is_tested_with() {
+        let (link, asked) = serving(vec![
+            (
+                "/pair",
+                "200 OK\r\nSet-Cookie: onerig_session=abc; Path=/",
+                "{}",
+            ),
+            ("/send", "200 OK", "{}"),
+            (
+                "/events",
+                "200 OK",
+                include_str!("../../crates/onerig/tests/fixtures/window/events.json"),
+            ),
+            (
+                "/diff",
+                "200 OK",
+                include_str!("../../crates/onerig/tests/fixtures/window/diff.json"),
+            ),
+        ]);
+        link.pair("123456").unwrap();
+        link.send("hi", "s1").unwrap();
+        let place = Place {
+            boot: "b1".into(),
+            after: 3,
+            view: "6".into(),
+        };
+        let events = link.events(&place).unwrap();
+        let (title, lines) = link.diff("s1", Some(2)).unwrap();
+
+        let asked = asked.join().unwrap();
+        let body = |at: usize| {
+            let body = asked[at].lines().last().unwrap();
+            serde_json::from_str::<Value>(body).unwrap()
+        };
+        let path = |at: usize| asked[at].split(' ').nth(1).unwrap();
+        let sent = json!({"pair": body(0), "send": body(1), "events": path(2), "diff": path(3)});
+        let requests = include_str!("../../crates/onerig/tests/fixtures/window/requests.json");
+        assert_eq!(sent, serde_json::from_str::<Value>(requests).unwrap());
+
+        assert_eq!((events.boot.as_str(), events.view.as_str()), ("b1", "7"));
+        let message = &events.messages[0];
+        assert_eq!((message.n, message.text.as_str()), (4, "hello"));
+        // Every field, since a missing one is read as its default.
+        let tab = Tab {
+            id: "s1".into(),
+            title: "retry webhooks".into(),
+            project: "shop-api".into(),
+            target: true,
+            mode: "lead".into(),
+            busy: Some("run".into()),
+            busy_secs: Some(41),
+            side: true,
+            question: Some("which queue?".into()),
+            plan: Some("tyio".into()),
+            proposal: Some("plan: retry webhooks".into()),
+            phase: Some("executing".into()),
+            lane: Some("flash".into()),
+            task: Some("back off between tries".into()),
+            done: 2,
+            total: 5,
+            run_usage: Some("in 10 out 2".into()),
+            session_usage: Some("in 30 out 6".into()),
+            agents: vec![Agent {
+                role: "worker".into(),
+                lane: "flash".into(),
+                harness: "opencode".into(),
+                state: "working".into(),
+                task: Some("back off between tries".into()),
+                quota: Some("5h 62% left".into()),
+            }],
+        };
+        assert_eq!(events.village, [tab]);
+        assert_eq!(title, "Diff — task 2");
+        let kinds: Vec<_> = lines.iter().map(|line| line.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "file", "meta", "hunk", "removed", "added", "context", "note"
+            ]
+        );
+        assert_eq!((lines[4].number, lines[4].text.as_str()), (Some(1), "+new"));
     }
 
     #[test]

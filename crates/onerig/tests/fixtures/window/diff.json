@@ -1,0 +1,12 @@
+{
+  "title": " Diff — task 2 ",
+  "lines": [
+    { "kind": "file", "number": null, "text": "diff --git a/a b/a" },
+    { "kind": "meta", "number": null, "text": "index 1..2" },
+    { "kind": "hunk", "number": null, "text": "@@ -1,2 +1,2 @@" },
+    { "kind": "removed", "number": 1, "text": "-old" },
+    { "kind": "added", "number": 1, "text": "+new" },
+    { "kind": "context", "number": 2, "text": " same" },
+    { "kind": "note", "number": null, "text": "clipped" }
+  ]
+}

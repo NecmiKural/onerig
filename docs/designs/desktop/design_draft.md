@@ -15,13 +15,13 @@ the terminal: closing the window stops nothing.
 - **A package of its own, in `desktop/`, outside the workspace.** Rune is a git
   dependency, and crates.io refuses a crate that has one. The `onerig` binary
   stays free of a GUI, as the non-goals say, and `cargo test --workspace` does
-  not build a GPU stack. The price is a second `Cargo.lock` and gates that are
-  run by hand (section 5).
+  not build a GPU stack. The price is a second `Cargo.lock` and a CI job of its
+  own (section 5).
 - **No new route.** The window is a second client of the web page's server
   (`crates/onerig/src/remote/web.rs`): `/events` as a long poll, `/diff`,
   `POST /send` and `POST /pair`. It sends the `Host` and `Origin` the server
   checks. So it needs `[web] listen` in `remote.toml`, and a change to those
-  routes has two readers from now on.
+  routes has two readers from now on (section 5 says what notices it).
 - **The page's own pairing.** The window asks for the six digits of
   `/remote pair web`. The session cookie goes to the system's credential store
   (Windows Credential Manager, macOS Keychain, the Secret Service on Linux) as
@@ -90,6 +90,18 @@ cargo test
 cargo run -- --snap window.png --scene live --size 1240x760 --scale 1.5
 ```
 
+- **One set of examples for both sides**, in
+  `crates/onerig/tests/fixtures/window/`: what the window asks, and a session
+  and a diff with every field filled. onerig's test
+  (`the_desktop_window_is_answered_as_its_fixtures_say`) checks that it takes
+  and gives exactly that; the window's
+  (`the_window_asks_and_reads_what_onerig_is_tested_with`) that it asks exactly
+  that and reads every field. The window reads a missing field as its default,
+  so without this a renamed field would only show as an empty place.
+- `.github/workflows/desktop.yml` runs the first three commands on Linux, macOS
+  and Windows when `desktop/` or the examples change. It is not part of `test`,
+  which releases wait for: Rune is pre-release and the window is not published.
+  So automerge does not wait for it either.
 - `link.rs` with its two threads is tested against a small socket server and
   Rune's in-memory credential store, `state.rs` on its own, and the window
   through Rune's headless runtime: real key presses and clicks, no screen.
@@ -104,13 +116,11 @@ cargo run -- --snap window.png --scene live --size 1240x760 --scale 1.5
 
 Not built, in the order they seem worth it:
 
-1. A CI job for `desktop/`. Until then nothing but a person notices a change of
-   the routes that breaks the window.
-2. Packages (`rune bundle`), an icon and signing; with step 61.
-3. System notifications and a tray icon, for a window that is closed.
-4. Images dropped on the prompt, and the settings as a form. `/settings` works
+1. Packages (`rune bundle`), an icon and signing; with step 61.
+2. System notifications and a tray icon, for a window that is closed.
+3. Images dropped on the prompt, and the settings as a form. `/settings` works
    from the prompt today.
-5. The village map. The sessions list says the same in less room.
+4. The village map. The sessions list says the same in less room.
 
-Not tried: macOS and Linux, a real harness, an address on Tailscale, a screen
-reader.
+Not tried: a visible window on macOS or Linux (the checks pass on Ubuntu, without
+a screen), a real harness, an address on Tailscale, a screen reader.

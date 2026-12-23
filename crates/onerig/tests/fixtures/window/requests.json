@@ -1,0 +1,6 @@
+{
+  "pair": { "code": "123456" },
+  "send": { "text": "hi", "expected": "s1" },
+  "events": "/events?after=3&view=6",
+  "diff": "/diff?tab=s1&task=2"
+}

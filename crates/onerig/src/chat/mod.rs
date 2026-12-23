@@ -2,7 +2,7 @@
 //! `/model` config persistence (design sections 5, 6, 8 and 9).
 
 mod config_cmd;
-mod diff_view;
+pub(crate) mod diff_view;
 pub mod format;
 pub(crate) mod lead_mode;
 mod memory_cmd;

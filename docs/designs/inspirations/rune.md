@@ -67,8 +67,9 @@ What the first window (step 60) showed, at the same revision, on Windows:
 - `rune-ui` is not on crates.io: its index answers 404. The git revision is the
   only way in.
 - It needs Rust 1.99.1 or later and brings 95 packages. The first fetch
-  (347 MB) and the first build took about three minutes each. Behind a slow line
-  cargo's own fetch may stall; `CARGO_NET_GIT_FETCH_WITH_CLI=true` got through.
+  (347 MB) and the first build took about three minutes each. On a slow or
+  unsteady line the fetch can break off and starts over; on Windows
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true` got through where cargo's own had stalled.
 - `App::headless_runtime` drives the real view with keys and clicks in a unit
   test, and `--snap` draws a named scene to a PNG. `--window-script` replays
   input in a real window; it found nothing the tests had missed, but its log
