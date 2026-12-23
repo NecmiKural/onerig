@@ -10,9 +10,11 @@ commit as the work it describes, so any agent can pick up from here.
   fetches `onerig-desktop-<target>` when the window lies beside it; a release
   without the window renews onerig alone. Tried on 2026-12-23 with builds that
   called themselves 0.2.61 against the real 0.2.63: on Windows with the window
-  open, and on Ubuntu 22.04; both windows were then the released file. Not tried:
-  the ARM packages, which only the workflow can build. An onerig of 0.2.63 renews
-  itself alone once more, since the older code does the first update.
+  open, and on Ubuntu 22.04; both windows were then the released file. 0.2.64
+  was the first release with it: all ten packages built, onerig started on the ARM
+  runner, and the published 0.2.63 on Windows found 0.2.64 and updated itself. Not
+  tried: the window on ARM. An onerig of 0.2.63 renews itself alone once more,
+  since the older code does the first update.
 - `/update` for a downloaded onerig (step 61; `docs/designs/packages/design_draft.md`,
   section 3). `package.sh` builds with `ONERIG_DOWNLOAD=<target>`, so a download
   knows what it is; it looks for a newer version where `releases/latest` leads,
