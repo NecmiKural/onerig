@@ -14,7 +14,7 @@ A release now also makes a GitHub Release, `vX.Y.Z`: ready-made programs,
 |---|---|---|
 | `aarch64-apple-darwin`, `x86_64-apple-darwin` | macOS | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | Windows | `.zip` |
-| `x86_64-unknown-linux-gnu` | Ubuntu 22.04 | `.tar.gz` |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Ubuntu 22.04, x64 and ARM | `.tar.gz` |
 
 Two archives for each: `onerig-<target>` with `onerig` and `onerig-gateway`, and
 `onerig-desktop-<target>` with the window. README and licence are in both, and
@@ -75,14 +75,18 @@ have no cargo, so a downloaded one does both itself.
      replaced, so there the old one is moved aside first, as for cargo.
 - **The gateway comes along** when `onerig-gateway` lies beside onerig. A gateway
   that is running keeps running as the old version until it is started again.
+- **So does the window**, `onerig-desktop`, from its own archive; an open one stays
+  open as the old version. It cannot be asked for its version, so its checksum has
+  to do. A release may have no window (section 2), and then only onerig is
+  renewed and the terminal says so.
 - **When it fails**, the line says why, the old onerig is still in its place, and
   it opens again as after a failed cargo.
 
 The checksum finds a broken download, not a forged release: both files come from
 the same place. That needs signing (section 4).
 
-Ctrl-C does not end a download; it ends by itself after five minutes at most. The
-window does not update itself.
+Ctrl-C does not end a download; it ends by itself after five minutes at most. A
+window in another folder, or on another computer, is downloaded again by hand.
 
 ## 4. Left for later
 
@@ -93,8 +97,7 @@ window does not update itself.
    onerig's freshly built test programs on Windows, though none of the packaged
    ones.
 2. An app bundle, an installer and an icon for the window (`rune bundle`).
-3. Linux on ARM.
-4. The licence texts of the libraries inside the programs.
+3. The licence texts of the libraries inside the programs.
 
 0.2.62 was the first release made this way; the packages took 11 minutes. Not
 tried: the window on a Mac, anything on an Intel Mac, and running `packages` by

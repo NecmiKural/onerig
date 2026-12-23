@@ -65,8 +65,7 @@ fn renew_in(
     exe: &Path,
     version: &str,
 ) -> Result<(), String> {
-    let kind = if cfg!(windows) { "zip" } else { "tar.gz" };
-    let archive = format!("onerig-{target}.{kind}");
+    let archive = archive_of("onerig", target);
     let onerig = format!("onerig{EXE_SUFFIX}");
     let gateway = format!("onerig-gateway{EXE_SUFFIX}");
     download(work, release, &archive)?;
@@ -77,11 +76,32 @@ fn renew_in(
             "the downloaded onerig does not start here: {answer}"
         ));
     }
+    let window_place = exe.with_file_name(format!("onerig-desktop{EXE_SUFFIX}"));
+    if window_place.exists() {
+        renew_window(work, release, target, &window_place);
+    }
     let gateway_place = exe.with_file_name(&gateway);
     if gateway_place.exists() {
         put(&work.join(&gateway), &gateway_place)?;
     }
     put(&work.join(&onerig), exe)
+}
+
+fn archive_of(package: &str, target: &str) -> String {
+    let kind = if cfg!(windows) { "zip" } else { "tar.gz" };
+    format!("{package}-{target}.{kind}")
+}
+
+/// Not every release has the window: without it onerig is renewed alone.
+fn renew_window(work: &Path, release: &str, target: &str, place: &Path) {
+    let archive = archive_of("onerig-desktop", target);
+    let window = format!("onerig-desktop{EXE_SUFFIX}");
+    let done = download(work, release, &archive)
+        .and_then(|()| unpack(work, &archive, &[&window]))
+        .and_then(|()| put(&work.join(&window), place));
+    if let Err(why) = done {
+        println!("{why}; the desktop window was not updated");
+    }
 }
 
 /// Saves the archive in `work`, once it is the one its release names.
@@ -218,41 +238,50 @@ mod tests {
             Page { releases, asked }
         }
 
-        /// The release as `package.sh` makes it, from a program's text.
-        fn releasing(program: &str) -> Page {
-            let dir = tempfile::tempdir().unwrap();
-            let names = [
-                format!("onerig{EXE_SUFFIX}"),
-                format!("onerig-gateway{EXE_SUFFIX}"),
-            ];
-            for name in &names {
-                let path = dir.path().join(name);
-                fs::write(&path, program).unwrap();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-                }
+        /// A release with these packages, made from one program's text.
+        fn releasing(program: &str, packages: &[&str]) -> Page {
+            let mut files = HashMap::new();
+            let mut sums = String::new();
+            for package in packages {
+                let name = archive_of(package, TARGET);
+                let archive = packed(package, &name, program);
+                sums += &format!("{:x}  {name}\n", Sha256::digest(&archive));
+                files.insert(name, archive);
             }
-            let packed = Command::new(tar())
-                .arg(if cfg!(windows) { "-acf" } else { "-czf" })
-                .arg(ARCHIVE)
-                .args(&names)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(packed.success());
-            let archive = fs::read(dir.path().join(ARCHIVE)).unwrap();
-            let sums = format!("{:x}  {ARCHIVE}\n", Sha256::digest(&archive));
-            Page::with(HashMap::from([
-                (ARCHIVE.to_string(), archive),
-                ("SHA256SUMS".to_string(), sums.into_bytes()),
-            ]))
+            files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+            Page::with(files)
         }
 
         fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
         }
+    }
+
+    /// A package as `package.sh` packs it, every program with the same text.
+    fn packed(package: &str, archive: &str, program: &str) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = vec![format!("{package}{EXE_SUFFIX}")];
+        if package == "onerig" {
+            names.push(format!("onerig-gateway{EXE_SUFFIX}"));
+        }
+        for name in &names {
+            let path = dir.path().join(name);
+            fs::write(&path, program).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let status = Command::new(tar())
+            .arg(if cfg!(windows) { "-acf" } else { "-czf" })
+            .arg(archive)
+            .args(&names)
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::read(dir.path().join(archive)).unwrap()
     }
 
     fn installed(dir: &Path, names: &[&str]) -> PathBuf {
@@ -322,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_start_replaces_nothing() {
-        let page = Page::releasing("not a program");
+        let page = Page::releasing("not a program", &["onerig"]);
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path(), &["onerig"]);
 
@@ -384,17 +413,37 @@ mod tests {
         assert_eq!(page.asked(), ["/releases/latest"]);
     }
 
+    #[test]
+    fn the_window_is_renewed_when_its_release_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        installed(dir.path(), &["onerig-desktop"]);
+        let place = dir.path().join(format!("onerig-desktop{EXE_SUFFIX}"));
+        let renew = |page: &Page| {
+            let release = format!("{}/download/v9.9.9", page.releases);
+            renew_window(&work, &release, TARGET, &place);
+            fs::read_to_string(&place).unwrap()
+        };
+
+        let without = Page::releasing("new window", &["onerig"]);
+        assert_eq!(renew(&without), "old onerig-desktop");
+        let with = Page::releasing("new window", &["onerig", "onerig-desktop"]);
+        assert_eq!(renew(&with), "new window");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_newer_release_replaces_onerig_and_only_the_gateway_that_is_there() {
-        let page = Page::releasing("#!/bin/sh\necho onerig 9.9.9\n");
-        for gateway in [true, false] {
+    fn a_newer_release_replaces_onerig_and_only_what_lies_beside_it() {
+        let program = "#!/bin/sh\necho onerig 9.9.9\n";
+        let page = Page::releasing(program, &["onerig", "onerig-desktop"]);
+        let beside: [&[&str]; 3] = [
+            &["onerig"],
+            &["onerig", "onerig-gateway"],
+            &["onerig", "onerig-desktop"],
+        ];
+        for names in beside {
             let dir = tempfile::tempdir().unwrap();
-            let names: &[&str] = if gateway {
-                &["onerig", "onerig-gateway"]
-            } else {
-                &["onerig"]
-            };
             let exe = installed(dir.path(), names);
             // What an update that was cut off left behind is no obstacle.
             fs::create_dir(dir.path().join(".onerig-update")).unwrap();
@@ -402,7 +451,9 @@ mod tests {
 
             renew(&page.releases, TARGET, &exe, "0.2.62").unwrap();
 
-            assert_eq!(names_in(dir.path()), names);
+            let mut sorted = names.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(names_in(dir.path()), sorted);
             for name in names {
                 let output = Command::new(dir.path().join(name)).output().unwrap();
                 assert_eq!(output.stdout, b"onerig 9.9.9\n");
@@ -412,8 +463,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_release_without_the_window_still_renews_onerig() {
+        let page = Page::releasing("#!/bin/sh\necho onerig 9.9.9\n", &["onerig"]);
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path(), &["onerig", "onerig-desktop"]);
+
+        assert_eq!(renew(&page.releases, TARGET, &exe, "0.2.62"), Ok(()));
+
+        assert_eq!(version_of(&exe), "onerig 9.9.9");
+        let window = fs::read_to_string(dir.path().join("onerig-desktop")).unwrap();
+        assert_eq!(window, "old onerig-desktop");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_program_of_another_version_replaces_nothing() {
-        let page = Page::releasing("#!/bin/sh\necho onerig 9.9.8\n");
+        let page = Page::releasing("#!/bin/sh\necho onerig 9.9.8\n", &["onerig"]);
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path(), &["onerig"]);
 

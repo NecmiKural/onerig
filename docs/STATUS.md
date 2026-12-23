@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `/update` renews the desktop window too, and there are packages for Linux on
+  ARM (step 61; `docs/designs/packages/design_draft.md`). A downloaded onerig
+  fetches `onerig-desktop-<target>` when the window lies beside it; a release
+  without the window renews onerig alone. Tried on 2026-12-23 with builds that
+  called themselves 0.2.61 against the real 0.2.63: on Windows with the window
+  open, and on Ubuntu 22.04; both windows were then the released file. Not tried:
+  the ARM packages, which only the workflow can build. An onerig of 0.2.63 renews
+  itself alone once more, since the older code does the first update.
 - `/update` for a downloaded onerig (step 61; `docs/designs/packages/design_draft.md`,
   section 3). `package.sh` builds with `ONERIG_DOWNLOAD=<target>`, so a download
   knows what it is; it looks for a newer version where `releases/latest` leads,

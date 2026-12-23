@@ -231,8 +231,8 @@ pub fn move_aside(exe: &Path, pid: u32) -> std::io::Result<PathBuf> {
     Ok(old)
 }
 
-/// Deletes the copies `move_aside` left beside the binary, of onerig and of its
-/// gateway. A file still in use stays; every error is ignored.
+/// Deletes the copies `move_aside` left beside the binary, of onerig, its
+/// gateway and its window. A file still in use stays; every error is ignored.
 pub fn remove_old_copies(exe: &Path) {
     let Some(parent) = exe.parent() else {
         return;
@@ -240,9 +240,11 @@ pub fn remove_old_copies(exe: &Path) {
     let Some(name) = exe.file_name() else {
         return;
     };
+    let suffix = std::env::consts::EXE_SUFFIX;
     let prefixes = [
         format!("{}.old-", name.to_string_lossy()),
-        format!("onerig-gateway{}.old-", std::env::consts::EXE_SUFFIX),
+        format!("onerig-gateway{suffix}.old-"),
+        format!("onerig-desktop{suffix}.old-"),
     ];
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
@@ -644,19 +646,21 @@ mod tests {
     }
 
     #[test]
-    fn an_old_gateway_beside_the_binary_is_removed_too() {
+    fn an_old_gateway_or_window_beside_the_binary_is_removed_too() {
         let dir = tempfile::tempdir().unwrap();
         let exe = exe_in(dir.path());
         let suffix = std::env::consts::EXE_SUFFIX;
-        let gateway = exe.with_file_name(format!("onerig-gateway{suffix}"));
-        let old = exe.with_file_name(format!("onerig-gateway{suffix}.old-7"));
-        fs::write(&gateway, "the gateway").unwrap();
-        fs::write(&old, "old").unwrap();
+        for name in ["onerig-gateway", "onerig-desktop"] {
+            let program = exe.with_file_name(format!("{name}{suffix}"));
+            let old = exe.with_file_name(format!("{name}{suffix}.old-7"));
+            fs::write(&program, "the program").unwrap();
+            fs::write(&old, "old").unwrap();
 
-        remove_old_copies(&exe);
+            remove_old_copies(&exe);
 
-        assert!(gateway.exists());
-        assert!(!old.exists());
+            assert!(program.exists());
+            assert!(!old.exists(), "{name}");
+        }
     }
 
     #[test]

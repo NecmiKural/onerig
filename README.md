@@ -51,6 +51,7 @@ Without Rust, take the [newest release](https://github.com/NecmiKural/onerig/rel
 | macOS, Intel | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-apple-darwin.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-apple-darwin.tar.gz) |
 | Windows, x64 | [zip](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-pc-windows-msvc.zip) | [zip](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-pc-windows-msvc.zip) |
 | Linux, x64 (glibc 2.35 or newer) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-x86_64-unknown-linux-gnu.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux, ARM64 (glibc 2.35 or newer) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-aarch64-unknown-linux-gnu.tar.gz) | [tar.gz](https://github.com/NecmiKural/onerig/releases/latest/download/onerig-desktop-aarch64-unknown-linux-gnu.tar.gz) |
 
 Unpack it into a folder on your `PATH`. On macOS and Linux one command does both
 (put your system's file name in it):
@@ -63,8 +64,8 @@ The programs are not signed yet. Windows may say "Windows protected your PC"
 (**More info → Run anyway**), and macOS blocks a file that came through a browser
 until `xattr -d com.apple.quarantine <file>`; the command above avoids that.
 `SHA256SUMS` in the release holds the checksums. `/update` renews a downloaded
-onerig (not 0.2.62, which has to be downloaded again once); the desktop window is
-downloaded again by hand.
+onerig, and the desktop window with it when both lie in the same folder. (0.2.62
+cannot do that yet: download it again once.)
 
 onerig needs git (optional for plain/office directories) and the harness CLIs
 your lanes use, each already signed in. It reads
