@@ -61,5 +61,6 @@ x86_64-pc-windows-msvc` leaves the archive in `target/packages/`.
 4. Linux on ARM.
 5. The licence texts of the libraries inside the programs.
 
-Not tried before the first real release: creating the GitHub Release itself, and
-the macOS packages, which only the workflow can build.
+0.2.62 was the first release made this way; the packages took 11 minutes. Not
+tried: the window on a Mac, anything on an Intel Mac, and running `packages` by
+hand for a release that failed.
