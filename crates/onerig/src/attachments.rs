@@ -13,6 +13,28 @@ use std::path::{Path, PathBuf};
 /// The largest image onerig takes from the clipboard or a pasted path.
 pub const LIMIT: usize = 10 * 1024 * 1024;
 
+/// Where a session keeps the images its messages attach: in the repository's
+/// `.onerig/` (never committed).
+pub fn dir(repo: &Path, session: &str) -> PathBuf {
+    repo.join(".onerig").join("attachments").join(session)
+}
+
+/// The message with its attached files named after it, so the agent opens
+/// them as a reference (an image-only message still says something).
+pub fn message(text: &str, images: &[(String, PathBuf)]) -> String {
+    let text = text.trim();
+    let mut body = if text.is_empty() {
+        "See the attached image(s) for reference.".to_string()
+    } else {
+        text.to_string()
+    };
+    body.push_str("\n\nAttached image(s) for reference (open them with your file reader):");
+    for (label, path) in images {
+        body.push_str(&format!("\n- {label}: {}", path.display()));
+    }
+    body
+}
+
 /// The file extension of an image's own bytes, or `None` for anything else.
 pub fn extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

@@ -117,6 +117,7 @@ impl Screen {
             .collect();
         if let Ok(mut state) = state.lock() {
             state.set_status(text, village);
+            state.set_settings(onerig_core::settings::all(&self.base.config));
         }
     }
 
@@ -270,6 +271,10 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
             .filter(|(_, mark)| *mark == TaskMark::Done)
             .count(),
         total: tasks.len(),
+        run_usage: run.and_then(|run| usage_text(&run.usage)),
+        session_usage: usage_text(&chat.session_usage),
+        folder: tab.folder().repo,
+        run: tab.run_id(),
         agents: {
             let lead_mode = tab.config.run.mode == onerig_core::config::WorkMode::Lead;
             let roles = &tab.config.roles;
@@ -287,6 +292,11 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
             })
         },
     }
+}
+
+/// The tokens and cost the terminal's panel shows, or nothing before a job.
+fn usage_text(usage: &onerig_core::store::UsageTotals) -> Option<String> {
+    (!usage.is_empty()).then(|| usage.summary())
 }
 
 fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
@@ -426,7 +436,7 @@ mod tests {
         let mut state = state.lock().unwrap();
         match route(&web_request, &mut state, now_ms()) {
             crate::remote::web::Routed::Respond(response) => response,
-            crate::remote::web::Routed::Wait { .. } => panic!("expected a response"),
+            _ => panic!("expected a response"),
         }
     }
 
@@ -599,6 +609,49 @@ mod tests {
             "{target}"
         );
         assert!(!active.contains("@pi is not open"), "{active}");
+    }
+
+    #[test]
+    fn the_page_changes_a_setting_and_reads_it_back() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
+        let session = state.lock().unwrap().test_session(now_ms());
+        let check = |state: &Arc<Mutex<WebState>>| {
+            let cookie = format!("onerig_session={session}");
+            let response = request(state, "GET", "/settings", Some(&cookie), "");
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            let settings = body["settings"].as_array().unwrap().clone();
+            let found = settings.into_iter().find(|s| s["key"] == "run.check");
+            found.unwrap()["value"].clone()
+        };
+        assert_eq!(check(&state), "");
+
+        send_line(&state, &session, "/settings run.check cargo test");
+        assert!(screen.drain_web());
+        screen.sync_web_status();
+
+        assert_eq!(screen.base.config.run.check.as_deref(), Some("cargo test"));
+        assert_eq!(check(&state), "cargo test");
+    }
+
+    #[test]
+    fn the_page_shows_what_the_session_used_once_a_job_ran() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        assert_eq!(village_tab(&screen.tabs[0], true).session_usage, None);
+        let usage = onerig_core::runner::Usage {
+            input: 1200,
+            output: 30,
+            ..Default::default()
+        };
+        screen.tabs[0].chat.add_session_usage(&usage, Some(420_000));
+        let tab = village_tab(&screen.tabs[0], true);
+        assert_eq!(
+            tab.session_usage.as_deref(),
+            Some("in 1200 out 30 (cache 0 read) $0.42")
+        );
+        assert_eq!(tab.run_usage, None);
     }
 
     #[test]

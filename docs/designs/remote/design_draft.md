@@ -314,7 +314,10 @@ lanes = []                               # as [telegram] lanes
 | `GET /app.js`, `GET /app.css` | no | its script and style, from the binary, so the CSP needs no inline exception |
 | `POST /pair` `{"code"}` | no | 3.3 |
 | `GET /events?after=<n>` | yes | the outbound messages after number `n`, waiting up to 20 s for one (long poll); `{"messages":[{"n","text"}], "status"}` |
-| `POST /send` `{"text"}` | yes | one line, parsed with `parse_command(text, web.lanes)` and handled as a Telegram line is (2.4), with `you (remote)` in the tab |
+| `POST /send` `{"text", "images"}` | yes | one line, parsed with `parse_command(text, web.lanes)` and handled as a Telegram line is (2.4), with `you (remote)` in the tab; `images` are names `POST /image` gave |
+| `GET /diff?tab=<id>[&task=<n>]` | yes | the tab's run as `/diff` shows it, `{"title","lines":[{"kind","text",…}]}`, cut at 5,000 lines; 409 with the reason when there is nothing to show |
+| `GET /settings` | yes | every plain setting with its kind, choices, help and value; a change goes through `/send` as `/settings <key> <value>` |
+| `POST /image?tab=<id>` | yes | the body is one image, kept in the session's attachments folder; the answer is its `{"name"}` |
 | anything else | | 404 |
 
 Without a valid session, `/events` and `/send` get 401 and the page shows
@@ -323,6 +326,14 @@ so a phone that wakes up gets what it missed. Each `/events` reply carries a
 `boot` id, random per server start; a page that sees a new `boot`, or an
 `after` larger than the last number, starts again from the oldest kept
 message.
+
+The last three came with the larger web page (2026-12-23). Git runs outside
+the server's thread, so a slow diff holds up no other request. An image body
+may be 10 MiB instead of 16 KiB, so its session is checked before any of it is
+read; its type is decided by its first bytes, and the page gets back a name,
+never a path. `/send` accepts only names that exist in that tab's own folder.
+Section 2.5's "never diffs" is still the rule for what is *sent*: Telegram gets
+none, and the page gets one only when it asks.
 
 The page puts every message and status into the document with
 `textContent`, never `innerHTML`, since outbound text comes from model

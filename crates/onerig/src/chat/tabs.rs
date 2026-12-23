@@ -495,11 +495,7 @@ impl Screen {
     /// repo's `.onerig/attachments/<session>` (never committed).
     fn attachments_dir(&self) -> (usize, std::path::PathBuf) {
         let tab = &self.tabs[self.active];
-        let dir = tab
-            .main_repo
-            .join(".onerig")
-            .join("attachments")
-            .join(tab.session_id());
+        let dir = crate::attachments::dir(&tab.main_repo, &tab.session_id());
         (self.active, dir)
     }
 
@@ -911,6 +907,16 @@ impl Screen {
                 self.apply_config_outcome(index, outcome);
                 Ok(false)
             }
+            CommandAction::Settings(key, value) => {
+                let outcome = config_cmd::settings(
+                    &mut self.tabs[index],
+                    &self.base.config,
+                    key.as_deref(),
+                    value.as_deref(),
+                );
+                self.apply_config_outcome(index, outcome);
+                Ok(false)
+            }
             other => self.memory_action_on(index, other),
         }
     }
@@ -1106,7 +1112,9 @@ impl Screen {
             | CommandAction::ProfileApply(_)
             | CommandAction::ProfileSave(_) => self.refuse_other_tab_work(index),
             CommandAction::Mode(Some(_)) => self.refuse_other_tab_work(index),
-            CommandAction::Yolo(Some(_)) => self.refuse_other_tab_work(index),
+            CommandAction::Yolo(Some(_)) | CommandAction::Settings(_, Some(_)) => {
+                self.refuse_other_tab_work(index)
+            }
             CommandAction::Memory | CommandAction::MemoryAdd { .. } | CommandAction::MemoryEdit => {
                 self.refuse_memory_work(index)
             }

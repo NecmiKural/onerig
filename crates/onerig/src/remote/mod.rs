@@ -675,6 +675,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "show or switch whether the lead may merge and push",
     },
     PhoneCommand {
+        name: "settings",
+        usage: "/settings [<key> [<value>|default]]",
+        description: "list, show or change the other settings",
+    },
+    PhoneCommand {
         name: "update",
         usage: "/update",
         description: "check for a newer onerig and install it",
@@ -761,6 +766,7 @@ pub(crate) enum RemoteCommand {
     Project(crate::chat::project_cmd::ProjectCmd),
     Mode(Option<onerig_core::config::WorkMode>),
     Yolo(Option<bool>),
+    Settings(Option<String>, Option<String>),
     Update { now: bool },
     Lane { lane: String, task: String },
     Planner(String),
@@ -816,6 +822,10 @@ fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
         "/project" => Some(parse_project_remote(rest)),
         "/mode" => Some(parse_mode(rest)),
         "/yolo" => Some(parse_yolo(rest)),
+        "/settings" => {
+            let (key, value) = parse_settings(rest);
+            Some(RemoteCommand::Settings(key, value))
+        }
         "/model" => Some(parse_model(rest)),
         "/update" => Some(parse_update(rest)),
         _ => None,
@@ -849,6 +859,14 @@ fn parse_yolo(rest: &str) -> RemoteCommand {
         "off" => RemoteCommand::Yolo(Some(false)),
         _ => refused(),
     }
+}
+
+/// `/settings [<key> [<value>]]`: the value is the rest of the line, so a check
+/// command keeps its spaces. The screen reads its own line with it too.
+pub(crate) fn parse_settings(rest: &str) -> (Option<String>, Option<String>) {
+    let (key, value) = split_head(rest.trim());
+    let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
+    (given(key), given(value))
 }
 
 /// `/update` asks; `/update now` is the typed form of its one button.
@@ -2181,6 +2199,21 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_keeps_the_spaces_of_its_value() {
+        let parsed = |text| parse_command(text, &[]);
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(parsed("/settings"), RemoteCommand::Settings(None, None));
+        assert_eq!(
+            parsed("/settings run.check"),
+            RemoteCommand::Settings(some("run.check"), None)
+        );
+        assert_eq!(
+            parsed("/settings run.check  cargo test  --workspace "),
+            RemoteCommand::Settings(some("run.check"), some("cargo test  --workspace"))
+        );
+    }
+
+    #[test]
     fn yolo_lists_bare_on_and_off_and_refuses_the_rest() {
         let lanes = vec!["work".to_string()];
         let plain_refusal = RemoteCommand::Refused("not from remote control".to_string());
@@ -2226,11 +2259,11 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 15);
-        assert_eq!(PHONE_COMMANDS[14].name, "update");
-        assert_eq!(PHONE_COMMANDS[14].usage, "/update");
+        assert_eq!(PHONE_COMMANDS.len(), 16);
+        assert_eq!(PHONE_COMMANDS[15].name, "update");
+        assert_eq!(PHONE_COMMANDS[15].usage, "/update");
         assert_eq!(
-            PHONE_COMMANDS[14].description,
+            PHONE_COMMANDS[15].description,
             "check for a newer onerig and install it"
         );
         assert!(help_text().contains("/update  check for a newer onerig and install it"));

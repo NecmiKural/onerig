@@ -235,6 +235,7 @@ fn is_unmapped_global(command: &RemoteCommand) -> bool {
             | RemoteCommand::Profile(_)
             | RemoteCommand::Mode(_)
             | RemoteCommand::Yolo(_)
+            | RemoteCommand::Settings(..)
             | RemoteCommand::Update { .. }
             | RemoteCommand::Pair(_)
             | RemoteCommand::Tab(_)
@@ -1525,6 +1526,7 @@ impl Screen {
             command @ (RemoteCommand::Profile(_)
             | RemoteCommand::Mode(_)
             | RemoteCommand::Yolo(_)
+            | RemoteCommand::Settings(..)
             | RemoteCommand::Model(_)
             | RemoteCommand::Update { .. }) => {
                 self.dispatch_change_command(index, raw, in_mapped_topic, command)
@@ -1569,6 +1571,11 @@ impl Screen {
             RemoteCommand::Profile(name) => self.handle_remote_profile_command(index, raw, name),
             RemoteCommand::Mode(mode) => self.handle_remote_mode_command(index, raw, mode),
             RemoteCommand::Yolo(wanted) => self.handle_remote_yolo_command(index, raw, wanted),
+            RemoteCommand::Settings(key, value) => {
+                let words = [Some("/settings".to_string()), key, value];
+                let line = words.into_iter().flatten().collect::<Vec<_>>().join(" ");
+                self.remote_change(index, raw, line)
+            }
             RemoteCommand::Model(cmd) => self.handle_remote_model(index, raw, in_mapped_topic, cmd),
             RemoteCommand::Update { now } => self.handle_remote_update_command(index, raw, now),
             _ => {}
@@ -2569,6 +2576,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Project(_)
         | RemoteCommand::Mode(_)
         | RemoteCommand::Yolo(_)
+        | RemoteCommand::Settings(..)
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,

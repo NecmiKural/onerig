@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use super::{RemoteCommand, WebConfig, code_matches, parse_command};
+use onerig_core::settings::Setting;
+
+use crate::attachments;
+use crate::chat::report_cmd::run_diff;
 
 /// Request bodies, `Content-Length` and chunked alike, are capped here.
 pub(crate) const MAX_BODY: usize = 16 * 1024;
@@ -35,6 +39,8 @@ const MAX_SESSIONS: usize = 10;
 /// A pairing code is valid for five minutes and allows three tries.
 const CODE_VALID_MS: u64 = 5 * 60 * 1000;
 const CODE_TRIES: u8 = 3;
+/// The most patch lines the page's diff shows.
+const DIFF_LINES: usize = 5000;
 /// How often the server wakes to check the quit flag and parked polls.
 const TICK_MS: u64 = 250;
 
@@ -117,6 +123,17 @@ impl WebRequest {
     fn query(&self) -> Option<&str> {
         self.path.split_once('?').map(|(_, query)| query)
     }
+
+    fn is_image(&self) -> bool {
+        self.method == "POST" && self.path_only() == "/image"
+    }
+
+    /// The value after `name` (written `tab=`) in the query, as it was sent.
+    fn param(&self, name: &str) -> Option<&str> {
+        self.query()?
+            .split('&')
+            .find_map(|part| part.strip_prefix(name))
+    }
 }
 
 /// A response before it is handed to `tiny_http`.
@@ -181,6 +198,10 @@ fn unauthorized() -> WebResponse {
     WebResponse::json(401, &json!({"error": "pair the page first"}))
 }
 
+fn no_such_tab() -> WebResponse {
+    WebResponse::json(404, &json!({"error": "no such tab"}))
+}
+
 fn too_many() -> WebResponse {
     WebResponse::json(429, &json!({"error": "too many waiting polls"}))
 }
@@ -195,6 +216,28 @@ pub(crate) enum Routed {
         after: u64,
         view: u64,
     },
+    /// A tab's diff; git runs outside the state's lock and the server loop.
+    Diff(DiffRequest),
+    /// An image for a tab: its body is read and saved outside the server loop.
+    Image(PathBuf),
+}
+
+/// The run whose changes the page asked for, and the committed task, if any.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DiffRequest {
+    folder: PathBuf,
+    run: Option<String>,
+    task: Option<usize>,
+}
+
+impl DiffRequest {
+    fn answer(&self) -> WebResponse {
+        let diff = run_diff(&self.folder, self.run.as_deref(), self.task, DIFF_LINES);
+        match diff {
+            Ok(view) => WebResponse::json(200, &json!(view)),
+            Err(message) => WebResponse::json(409, &json!({"error": message})),
+        }
+    }
 }
 
 /// Routes one request; never blocks (design sections 3.2 and 3.4). `now` is
@@ -232,20 +275,29 @@ pub(crate) fn route(request: &WebRequest, state: &mut WebState, now: u64) -> Rou
             PAGE_CSS.as_bytes().to_vec(),
         )),
         ("GET", "/events") => events(request, state, now),
+        ("GET", "/diff") => diff(request, state, now),
+        ("GET", "/settings") => settings(request, state, now),
         ("POST", "/pair") => pair(request, state, now),
         ("POST", "/send") => send(request, state, now),
+        ("POST", "/image") => image(request, state, now),
         _ => Routed::Respond(not_found()),
     }
 }
 
 fn body_too_large(request: &WebRequest) -> bool {
-    if request.body.len() > MAX_BODY {
+    // An image's body is not read yet; only its announced length is known.
+    let limit = if request.is_image() {
+        attachments::LIMIT
+    } else {
+        MAX_BODY
+    };
+    if request.body.len() > limit {
         return true;
     }
     request
         .header("Content-Length")
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .is_some_and(|length| length > MAX_BODY)
+        .is_some_and(|length| length > limit)
 }
 
 fn events(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
@@ -275,6 +327,39 @@ fn events(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
 
 fn after_value(part: &str) -> Option<u64> {
     part.strip_prefix("after=")?.parse().ok()
+}
+
+/// The settings with their values; `POST /send` changes one with `/settings`.
+fn settings(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
+    Routed::Respond(match state.session(request.header("Cookie"), now) {
+        Some(_) => WebResponse::json(200, &json!({"settings": state.settings})),
+        None => unauthorized(),
+    })
+}
+
+/// `/diff?tab=<session id>[&task=<n>]`: any open tab's, not only the target's.
+fn diff(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
+    if state.session(request.header("Cookie"), now).is_none() {
+        return Routed::Respond(unauthorized());
+    }
+    let task = match request.param("task=").map(str::parse) {
+        None => None,
+        Some(Ok(task)) => Some(task),
+        Some(Err(_)) => {
+            return Routed::Respond(WebResponse::json(
+                400,
+                &json!({"error": "task is a number"}),
+            ));
+        }
+    };
+    match state.tab(request.param("tab=")) {
+        None => Routed::Respond(no_such_tab()),
+        Some(tab) => Routed::Diff(DiffRequest {
+            folder: tab.folder.clone(),
+            run: tab.run.clone(),
+            task,
+        }),
+    }
 }
 
 fn pair(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
@@ -319,20 +404,85 @@ fn send(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
             &json!({"error": "text is required"}),
         ));
     };
-    if text.trim().is_empty() {
+    let expected = json_string(&request.body, "expected");
+    let Ok(images) = sent_images(&request.body, state.tab(expected.as_deref())) else {
+        return Routed::Respond(WebResponse::json(400, &json!({"error": "no such image"})));
+    };
+    if text.trim().is_empty() && images.is_empty() {
         return Routed::Respond(WebResponse::json(
             400,
             &json!({"error": "text is required"}),
         ));
     }
+    let text = if images.is_empty() {
+        text
+    } else {
+        attachments::message(&text, &images)
+    };
     let command = parse_command(&text, &state.config.lanes);
-    let expected = json_string(&request.body, "expected");
     state.inbound.push_back(WebLine {
         raw: text,
         command,
         expected,
     });
     Routed::Respond(WebResponse::json(200, &json!({"accepted": true})))
+}
+
+/// `POST /image?tab=<session id>`: the session is checked before a byte of the
+/// image is read.
+fn image(request: &WebRequest, state: &mut WebState, now: u64) -> Routed {
+    if state.session(request.header("Cookie"), now).is_none() {
+        return Routed::Respond(unauthorized());
+    }
+    match state.tab(request.param("tab=")) {
+        None => Routed::Respond(no_such_tab()),
+        Some(tab) => Routed::Image(attachments::dir(&tab.folder, &tab.id)),
+    }
+}
+
+/// Reads and saves an image; the page gets its name back, never its path.
+fn save_image(dir: &Path, body: &mut dyn Read) -> WebResponse {
+    let mut bytes = Vec::new();
+    let limit = attachments::LIMIT as u64 + 1;
+    if body.take(limit).read_to_end(&mut bytes).is_err() {
+        return WebResponse::text(400, "cannot read the request body");
+    }
+    if bytes.len() > attachments::LIMIT {
+        return WebResponse::text(413, "request body too large");
+    }
+    match attachments::save(dir, &bytes) {
+        Ok(path) => {
+            let name = path.file_name().map(|name| name.to_string_lossy());
+            WebResponse::json(200, &json!({"name": name}))
+        }
+        Err(error) => WebResponse::json(400, &json!({"error": error})),
+    }
+}
+
+/// The files `POST /send` names, out of the tab's own images only.
+fn sent_images(body: &[u8], tab: Option<&VillageTab>) -> Result<Vec<(String, PathBuf)>, ()> {
+    let body: Value = serde_json::from_slice(body).map_err(|_| ())?;
+    let Some(names) = body.get("images").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let known: Vec<PathBuf> = tab
+        .and_then(|tab| fs::read_dir(attachments::dir(&tab.folder, &tab.id)).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let name = name.as_str().ok_or(())?;
+            let path = known
+                .iter()
+                .find(|path| path.file_name().is_some_and(|file| file == name))
+                .ok_or(())?;
+            Ok((format!("[image {}]", index + 1), path.clone()))
+        })
+        .collect()
 }
 
 fn json_string(body: &[u8], field: &str) -> Option<String> {
@@ -348,7 +498,7 @@ pub(crate) struct WebLine {
 }
 
 /// A paired page can inspect work across tabs without fetching transcripts.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct VillageTab {
     pub id: String,
     pub title: String,
@@ -372,6 +522,14 @@ pub(crate) struct VillageTab {
     pub task: Option<String>,
     pub done: usize,
     pub total: usize,
+    /// Tokens and cost of the run and of the whole session.
+    pub run_usage: Option<String>,
+    pub session_usage: Option<String>,
+    /// Where `/diff` looks and `/image` saves; paths stay on this computer.
+    #[serde(skip)]
+    pub folder: PathBuf,
+    #[serde(skip)]
+    pub run: Option<String>,
     /// Who is doing what, lead first, then planner, workers, reviewer.
     pub agents: Vec<VillageAgent>,
 }
@@ -459,6 +617,7 @@ pub(crate) struct WebState {
     status: String,
     view: u64,
     village: Vec<VillageTab>,
+    settings: Vec<Setting>,
     offer: Option<WebOffer>,
     inbound: VecDeque<WebLine>,
     parked: HashMap<String, usize>,
@@ -480,6 +639,7 @@ impl WebState {
             status: String::new(),
             view: super::random_u64(),
             village: Vec::new(),
+            settings: Vec::new(),
             offer: None,
             inbound: VecDeque::new(),
             parked: HashMap::new(),
@@ -516,6 +676,14 @@ impl WebState {
         if self.village != village || self.status != status {
             self.village = village;
             self.status = status;
+            self.view = self.view.wrapping_add(1);
+        }
+    }
+
+    /// The settings the page's form shows; a change wakes the page.
+    pub(crate) fn set_settings(&mut self, settings: Vec<Setting>) {
+        if self.settings != settings {
+            self.settings = settings;
             self.view = self.view.wrapping_add(1);
         }
     }
@@ -614,6 +782,10 @@ impl WebState {
     fn session(&mut self, cookie_header: Option<&str>, now: u64) -> Option<String> {
         let cookie = cookie_value(cookie_header)?;
         self.sessions.check(cookie, now)
+    }
+
+    fn tab(&self, id: Option<&str>) -> Option<&VillageTab> {
+        self.village.iter().find(|tab| Some(tab.id.as_str()) == id)
     }
 
     fn last_n(&self) -> u64 {
@@ -905,13 +1077,6 @@ fn handle_request(
     parked: &mut Vec<Parked>,
 ) {
     let mut request = request;
-    if request
-        .body_length()
-        .is_some_and(|length| length > MAX_BODY)
-    {
-        respond(request, WebResponse::text(413, "request body too large"));
-        return;
-    }
     let method = request.method().as_str().to_string();
     let path = request.url().to_string();
     let headers = request
@@ -924,12 +1089,23 @@ fn handle_request(
             )
         })
         .collect();
-    let mut body = Vec::new();
-    if request
-        .as_reader()
-        .take((MAX_BODY + 1) as u64)
-        .read_to_end(&mut body)
-        .is_err()
+    let mut web_request = WebRequest {
+        method,
+        path,
+        headers,
+        body: Vec::new(),
+    };
+    if body_too_large(&web_request) {
+        respond(request, WebResponse::text(413, "request body too large"));
+        return;
+    }
+    // An image's body waits for `route` to check who sends it.
+    if !web_request.is_image()
+        && request
+            .as_reader()
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut web_request.body)
+            .is_err()
     {
         respond(
             request,
@@ -937,16 +1113,10 @@ fn handle_request(
         );
         return;
     }
-    if body.len() > MAX_BODY {
+    if body_too_large(&web_request) {
         respond(request, WebResponse::text(413, "request body too large"));
         return;
     }
-    let web_request = WebRequest {
-        method,
-        path,
-        headers,
-        body,
-    };
     let now = now_ms();
     let routed = {
         let mut state = state.lock().unwrap();
@@ -954,6 +1124,15 @@ fn handle_request(
     };
     match routed {
         Routed::Respond(response) => respond(request, response),
+        Routed::Diff(diff) => {
+            std::thread::spawn(move || respond(request, diff.answer()));
+        }
+        Routed::Image(dir) => {
+            std::thread::spawn(move || {
+                let response = save_image(&dir, request.as_reader());
+                respond(request, response);
+            });
+        }
         Routed::Wait {
             session,
             after,
@@ -1102,7 +1281,7 @@ mod tests {
     fn answered(state: &Arc<Mutex<WebState>>, request: &WebRequest, now: u64) -> WebResponse {
         match call(state, request, now) {
             Routed::Respond(response) => response,
-            Routed::Wait { .. } => panic!("expected a response, not a parked poll"),
+            _ => panic!("expected a response, not a parked poll"),
         }
     }
 
@@ -1138,7 +1317,7 @@ mod tests {
     fn events_body(state: &Arc<Mutex<WebState>>, cookie: &str, after: u64) -> Value {
         let response = match events_after(state, cookie, after) {
             Routed::Respond(response) => response,
-            Routed::Wait { .. } => panic!("expected messages"),
+            _ => panic!("expected messages"),
         };
         serde_json::from_slice(&response.body).unwrap()
     }
@@ -1378,7 +1557,7 @@ mod tests {
         state.lock().unwrap().push_outbound("an answer");
         let response = match events_after(&state, &cookie(&value), 0) {
             Routed::Respond(response) => response,
-            Routed::Wait { .. } => panic!("expected an answer"),
+            _ => panic!("expected an answer"),
         };
         assert_eq!(response.status, 200);
         assert_eq!(response.header("Content-Type"), Some(CONTENT_JSON));
@@ -1569,7 +1748,7 @@ mod tests {
             assert_eq!(
                 match events_after(&state, &cookie(&session), 0) {
                     Routed::Respond(response) => response.status,
-                    Routed::Wait { .. } => panic!("expected 429"),
+                    _ => panic!("expected 429"),
                 },
                 429
             );
@@ -1591,7 +1770,7 @@ mod tests {
         assert_eq!(
             match events_after(&state, &cookie(&sessions[4]), 0) {
                 Routed::Respond(response) => response.status,
-                Routed::Wait { .. } => panic!("expected 429"),
+                _ => panic!("expected 429"),
             },
             429
         );
@@ -1645,7 +1824,7 @@ mod tests {
 
         let response = match events_after(&state, &cookie(&session), 0) {
             Routed::Respond(response) => response,
-            Routed::Wait { .. } => panic!("expected messages"),
+            _ => panic!("expected messages"),
         };
         assert_eq!(response.header("Content-Type"), Some(CONTENT_JSON));
         assert!(!response.body.starts_with(b"<"));
@@ -1909,6 +2088,165 @@ mod tests {
         );
         assert_eq!(status(&response), 200, "{response}");
         assert!(response.contains("\"boot\":"), "{response}");
+    }
+
+    /// Puts one tab, `s1`, on the page and returns its folder.
+    fn show_tab(state: &Arc<Mutex<WebState>>) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        let tab = VillageTab {
+            id: "s1".into(),
+            folder: folder.path().to_path_buf(),
+            ..VillageTab::default()
+        };
+        state.lock().unwrap().set_status(String::new(), vec![tab]);
+        folder
+    }
+
+    #[test]
+    fn a_diff_needs_a_session_an_open_tab_and_a_task_number() {
+        let (_dir, state) = state();
+        let folder = show_tab(&state);
+        let session = cookie(&paired(&state));
+        let ask = |path: &str| get(path, host()).with_cookie(&session);
+
+        let stranger = answered(&state, &get("/diff?tab=s1", host()), NOW);
+        assert_eq!(stranger.status, 401);
+        assert_eq!(answered(&state, &ask("/diff"), NOW).status, 404);
+        assert_eq!(answered(&state, &ask("/diff?tab=s2"), NOW).status, 404);
+        let word = answered(&state, &ask("/diff?tab=s1&task=x"), NOW);
+        assert_eq!(word.status, 400);
+        let Routed::Diff(wanted) = call(&state, &ask("/diff?tab=s1&task=2"), NOW) else {
+            panic!("expected a diff");
+        };
+        assert_eq!(
+            wanted,
+            DiffRequest {
+                folder: folder.path().to_path_buf(),
+                run: None,
+                task: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn the_page_never_learns_a_tabs_folder() {
+        let (_dir, state) = state();
+        let _folder = show_tab(&state);
+        let session = paired(&state);
+        let ask = get("/events?after=0&view=0", host()).with_cookie(&cookie(&session));
+        let body: Value = serde_json::from_slice(&answered(&state, &ask, NOW).body).unwrap();
+        assert_eq!(body["village"][0]["id"], "s1");
+        assert!(body["village"][0].get("folder").is_none(), "{body}");
+    }
+
+    #[test]
+    fn settings_need_a_session_and_a_change_wakes_the_page() {
+        let (_dir, state) = state();
+        let session = cookie(&paired(&state));
+        assert_eq!(answered(&state, &get("/settings", host()), NOW).status, 401);
+        let setting = Setting {
+            key: "run.check",
+            kind: onerig_core::settings::Kind::Text,
+            choices: &[],
+            help: "a command",
+            value: "make test".into(),
+        };
+        let view = state.lock().unwrap().view;
+        state.lock().unwrap().set_settings(vec![setting.clone()]);
+        let changed = state.lock().unwrap().view;
+        assert_ne!(changed, view);
+        state.lock().unwrap().set_settings(vec![setting]);
+        assert_eq!(state.lock().unwrap().view, changed, "nothing new");
+
+        let ask = get("/settings", host()).with_cookie(&session);
+        let body: Value = serde_json::from_slice(&answered(&state, &ask, NOW).body).unwrap();
+        assert_eq!(body["settings"][0]["key"], "run.check");
+        assert_eq!(body["settings"][0]["kind"], "text");
+        assert_eq!(body["settings"][0]["value"], "make test");
+    }
+
+    #[test]
+    fn a_real_server_answers_a_diff_with_the_reason_there_is_none() {
+        let server = TestServer::start();
+        let _folder = show_tab(&server.state);
+        let session = cookie(&server.pair());
+        let ask = |path| {
+            let host = server.host();
+            http(server.addr, "GET", path, &host, None, Some(&session), None)
+        };
+        let response = ask("/diff?tab=s1");
+        assert_eq!(status(&response), 409, "{response}");
+        assert!(response.contains("no run in this folder yet"), "{response}");
+    }
+
+    #[test]
+    fn a_real_server_saves_an_image_and_the_message_names_it() {
+        let server = TestServer::start();
+        let folder = show_tab(&server.state);
+        let images = attachments::dir(folder.path(), "s1");
+        let session = cookie(&server.pair());
+        let post = |path: &str, cookie: Option<&str>, body: &str| {
+            let (host, origin) = (server.host(), server.origin());
+            http(
+                server.addr,
+                "POST",
+                path,
+                &host,
+                Some(&origin),
+                cookie,
+                Some(body),
+            )
+        };
+        // Over the other requests' limit, and under an image's.
+        let gif = format!("GIF89a{}", "x".repeat(MAX_BODY));
+
+        assert_eq!(status(&post("/image?tab=s1", None, &gif)), 401);
+        assert_eq!(status(&post("/image?tab=s2", Some(&session), &gif)), 404);
+        assert_eq!(status(&post("/image?tab=s1", Some(&session), "text")), 400);
+        assert!(!images.exists(), "nothing was saved");
+
+        let response = post("/image?tab=s1", Some(&session), &gif);
+        assert_eq!(status(&response), 200, "{response}");
+        let answer = response.split("\r\n\r\n").nth(1).unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        let name = answer["name"].as_str().unwrap();
+        let path = images.join(name);
+        assert_eq!(std::fs::read(&path).unwrap(), gif.as_bytes());
+
+        let send = |image: &str| {
+            let body = json!({"text": "", "expected": "s1", "images": [image]});
+            status(&post("/send", Some(&session), &body.to_string()))
+        };
+        assert_eq!(send("../s1"), 400);
+        assert_eq!(send(&path.to_string_lossy()), 400);
+        assert_eq!(send(name), 200);
+        let line = server.state.lock().unwrap().take_inbound().remove(0);
+        assert!(line.raw.starts_with("See the attached image(s)"));
+        assert!(
+            line.raw
+                .ends_with(&format!("- [image 1]: {}", path.display())),
+            "{}",
+            line.raw
+        );
+    }
+
+    #[test]
+    fn a_real_server_refuses_an_image_over_the_limit_before_reading_it() {
+        let server = TestServer::start();
+        let request = format!(
+            "POST /image?tab=s1 HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n",
+            server.host(),
+            attachments::LIMIT + 1
+        );
+        assert_eq!(status(&raw(server.addr, &request)), 413);
+    }
+
+    #[test]
+    fn an_image_that_never_said_its_length_is_still_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = b"GIF89a".as_slice().chain(std::io::repeat(0));
+        assert_eq!(save_image(dir.path(), &mut body).status, 413);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

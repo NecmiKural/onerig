@@ -6,6 +6,7 @@ use onerig_core::config::{self, Config, HarnessKind, Profile, WorkMode};
 use onerig_core::config_history;
 use onerig_core::project_config;
 use onerig_core::session::TranscriptEntry;
+use onerig_core::settings;
 use onerig_core::store::{local_time_text, write_text_atomically};
 
 use super::Tab;
@@ -208,6 +209,50 @@ pub(super) fn yolo(tab: &mut Tab, base_config: &Config, wanted: Option<bool>) ->
     )
 }
 
+/// `/settings [<key> [<value>|default]]`: list the settings, show one, or save
+/// `base_config` with it changed.
+pub(super) fn settings(
+    tab: &mut Tab,
+    base_config: &Config,
+    key: Option<&str>,
+    value: Option<&str>,
+) -> ConfigOutcome {
+    if let (Some(key), Some(value)) = (key, value) {
+        return match settings::change(base_config, key, value, allow_fake(tab)) {
+            Ok(config) if config == *base_config => {
+                tab.chat
+                    .push_system(&format!("{key} already has that value"));
+                ConfigOutcome::Handled
+            }
+            Ok(config) => ConfigOutcome::Save(config, format!("{key} = {value}")),
+            Err(error) => {
+                tab.chat.push_system(&error);
+                ConfigOutcome::Handled
+            }
+        };
+    }
+    let lines: Vec<String> = settings::all(base_config)
+        .iter()
+        .filter(|setting| key.is_none_or(|key| setting.key == key))
+        .map(|setting| {
+            let value = match setting.value.as_str() {
+                "" => "(not set)",
+                value => value,
+            };
+            format!("  {} = {value}  ({})", setting.key, setting.help)
+        })
+        .collect();
+    if lines.is_empty() {
+        tab.chat
+            .push_system("no such setting; /settings lists them");
+        return ConfigOutcome::Handled;
+    }
+    tab.chat.push_lines(lines);
+    tab.chat
+        .push_system("change one with /settings <key> <value>, or <key> default");
+    ConfigOutcome::Handled
+}
+
 /// `/profile <name>`: copy the profile's chains over `[roles]` in `base_config` and save.
 pub(super) fn apply(tab: &mut Tab, base_config: &Config, name: &str) -> ConfigOutcome {
     match config::apply_profile(base_config, name) {
@@ -248,14 +293,17 @@ fn newest(tab: &mut Tab) -> Option<config_history::Revision> {
 
 fn parse_revision(tab: &Tab, bytes: &[u8]) -> Result<Config, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    // A test configuration may use scripted lanes; a real one never can.
-    let allow_fake = std::env::var_os("ONERIG_TEST").is_some()
+    config::parse(text, allow_fake(tab)).map_err(|error| error.to_string())
+}
+
+/// A test configuration may use scripted lanes; a real one never can.
+fn allow_fake(tab: &Tab) -> bool {
+    std::env::var_os("ONERIG_TEST").is_some()
         || tab
             .config
             .lanes
             .values()
-            .any(|lane| lane.harness == config::HarnessKind::Fake);
-    config::parse(text, allow_fake).map_err(|error| error.to_string())
+            .any(|lane| lane.harness == config::HarnessKind::Fake)
 }
 
 /// Keeps the current file, writes the revision's bytes back verbatim, and
@@ -478,6 +526,45 @@ mod tests {
             yolo_text(&off.tab),
             "yolo: off (the lead runs read-only git only)"
         );
+    }
+
+    #[test]
+    fn settings_lists_all_shows_one_and_names_a_missing_one() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+        settings(&mut c.tab, &base, None, None);
+        let all = lines(&c.tab);
+        assert!(all.contains("run.check = (not set)"), "{all}");
+        assert!(all.contains("policy.routing = order"), "{all}");
+        c.tab.chat.lines.clear();
+        settings(&mut c.tab, &base, Some("run.max_attempts"), None);
+        let one = lines(&c.tab);
+        assert!(one.contains("run.max_attempts = "), "{one}");
+        assert!(!one.contains("policy.routing"), "{one}");
+        settings(&mut c.tab, &base, Some("run.nope"), None);
+        assert!(lines(&c.tab).contains("no such setting"));
+    }
+
+    #[test]
+    fn a_changed_setting_is_saved_and_a_bad_or_equal_one_is_not() {
+        let mut c = case();
+        let base = c.tab.config.clone();
+        let outcome = settings(&mut c.tab, &base, Some("run.check"), Some("make test"));
+        let ConfigOutcome::Save(saved, summary) = outcome else {
+            panic!("expected a save");
+        };
+        assert_eq!(summary, "run.check = make test");
+        assert_eq!(saved.run.check.as_deref(), Some("make test"));
+        assert!(matches!(
+            settings(&mut c.tab, &saved, Some("run.check"), Some("make test")),
+            ConfigOutcome::Handled
+        ));
+        assert!(lines(&c.tab).contains("run.check already has that value"));
+        assert!(matches!(
+            settings(&mut c.tab, &base, Some("run.max_attempts"), Some("99")),
+            ConfigOutcome::Handled
+        ));
+        assert!(lines(&c.tab).contains("from 1 to 20"));
     }
 
     #[test]

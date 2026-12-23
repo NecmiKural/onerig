@@ -2,8 +2,11 @@
 //! gutter and tinted add/remove rows (inspiration note
 //! `docs/designs/inspirations/opentui-opencode-pi.md` section 4 item 4).
 
+use serde::Serialize;
+
 /// What a row of the card is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     /// `diff --git …`: the start of one file's patch.
     File,
@@ -17,7 +20,7 @@ pub enum DiffLineKind {
     Note,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     /// The old (removed) or new (added/context) line number in the file.
@@ -44,10 +47,11 @@ impl DiffLine {
 }
 
 /// The patch rows of the card, scrolled from the top.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffView {
     pub title: String,
     pub lines: Vec<DiffLine>,
+    #[serde(skip)]
     pub scroll: usize,
 }
 

@@ -66,6 +66,15 @@ N and is left out of every other tab's agents. Unnumbered lines come from
 the remote target (or from a tab's own topic), so a lane used in two
 sessions can still show an unnumbered line from the other one.
 
+Under the progress bar the panel gives the run's and the session's tokens
+and cost, in the terminal panel's own words. **Diff** opens the run's changes
+in a dialog, with the task to show as a choice; the page asks for it when it
+opens and does not follow later changes. **Settings** in the header is one form
+for the whole configuration, not for a session, so it is not in the panel. It
+reads its rows from the server and has no list of its own: a setting added to
+`onerig-core/src/settings.rs` appears on the page, in `/settings` and on the
+phone.
+
 ## Agents in the snapshot
 
 Each tab also lists its agents, so the page can tell who is working now

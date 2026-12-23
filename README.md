@@ -595,6 +595,13 @@ Inside interactive chat:
 - `/mode [lead|pipeline]` shows or switches the mode.
 - `/yolo [on|off]` shows or switches whether the lead may run any command
   (merge and push included) or only read-only git.
+- `/settings` lists the plain settings with their values: attempts, time-outs,
+  the check command, the cost limit, the lead's limits, memory, routing, the
+  worktree commands and the mouse. `/settings <key>` shows one and
+  `/settings <key> <value>` saves it; `default` as the value takes the key out
+  of the file. A value the file could not hold is refused with the reason, and
+  so is a change while another tab works; `/config undo` takes back a saved
+  one. Chains, lanes and profiles keep their own commands.
 - `/go` approves a waiting plan (or resumes a paused run). A plan needs no
   `/go` when `[lead] yolo` is on, or in a tab answering another project's
   `ask_project`: it starts by itself and the transcript says why.
@@ -788,6 +795,7 @@ While the chat screen runs, you can follow and steer it from Telegram:
    and `/resume` sent to a project tab stay in its project, and `/status`
    names each tab's project), `/mode` shows or switches lead
    and pipeline mode (`/config undo` on the screen reverts default saves),
+   `/settings` lists and changes the other settings,
    and `/update` asks first, then installs and
    restarts. Choices come as buttons in the bot's chat: picking a role under
    `/model` opens its ordered fail-over chain, where each slot can be edited,
@@ -892,10 +900,20 @@ The map shows four houses per area, with gardens on unused plots.
 - Choose **Make remote target** to send commands to the selected tab. This
   also changes the destination for Telegram outside topics. Inspecting a
   house alone leaves the target unchanged.
+- **Diff** shows what the selected session's run changed, as `/diff` does: the
+  task in progress or one committed task, up to 5,000 lines. Under the
+  progress bar are the tokens and cost of the run and of the session.
+- **+** beside the message (or a paste) attaches PNG, JPEG, GIF or WebP
+  images up to 10 MB each. They are saved with the session, as an image pasted
+  in the terminal is.
+- **Settings** has the `/settings` list as a form. A change is saved at once,
+  and what onerig answered is shown above the form.
 - **Remote feed** is shared across target changes. It shows the server's
   recent remote output. A paired device can also read session titles,
-  task summaries, questions, plans and role names across all open tabs.
-  Pair only devices you trust.
+  task summaries, questions, plans, role names, diffs and settings across all
+  open tabs, and it can change the settings, among them the commands that run
+  on your computer (`run.check`, `worktree.on_create`). Pair only devices you
+  trust.
 
 In lead mode the lead in each house coordinates that session's workers.
 The village has no separate model, and closing the page leaves the terminal

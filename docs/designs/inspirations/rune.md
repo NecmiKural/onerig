@@ -43,7 +43,22 @@ yet.
   signing and packaging; and a large visual rewrite. No brief or design has
   been written and no decision to build one has been made.
 
+## Read again on 2026-12-23
+
+At `dev` `080b6271e3f0` (2026-12-22):
+
+- The four `[patch.crates-io]` entries are no longer needed. A consumer only
+  pins the git revision (the supported way) or a `rune-ui` `0.0.0-dev.N`
+  snapshot from crates.io.
+- The MSVC toolchain is enough on Windows. `examples/hello` is the smallest
+  start.
+- A crate with a git dependency cannot be published to crates.io, and inside
+  the workspace CI would build `wgpu` on three systems. So the UI would be a
+  package outside the workspace, reading the same JSON the web page reads
+  (`/events`, `/diff`, `/settings`, `/image`, `/send`).
+
+Owner's order, 2026-12-23: the web page grows first, then Rune.
+
 ## Refused for now
 
-Nothing is implemented from this note; the owner picks whether and when a
-Rune-based UI is worth a design.
+Nothing is implemented from this note yet; a design comes next (step 60).

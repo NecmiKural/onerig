@@ -10,6 +10,7 @@
 <header>
   <div class="brand"><svg viewBox="0 0 24 24" width="33" height="33" aria-hidden="true"><path fill="#234b3c" d="M2 7h4V4h4V1h4v3h4v3h4v5h-2v10H4V12H2Z"/><path fill="#ffd983" d="M7 12h10v5H7z"/><path fill="#234b3c" d="M11 12h2v5h-2z"/></svg>onerig</div>
   <span id="status" role="status">Connecting…</span>
+  <button id="settings" class="quiet" hidden>Settings</button>
   <button id="new" hidden>＋ New session</button>
 </header>
 <main>
@@ -49,6 +50,7 @@
         <h2 id="name"></h2>
         <p id="detail"></p>
         <progress id="progress" aria-label="Tasks completed" hidden></progress>
+        <dl id="usage" hidden></dl>
         <section id="crew" aria-labelledby="crewTitle">
           <h3 id="crewTitle">Agents</h3>
           <ul id="tree"></ul>
@@ -63,7 +65,8 @@
         <button id="target" hidden>Make remote target</button>
         <small id="notice" hidden>Also changes the target for Telegram outside topics.</small>
         <div class="actions">
-          <button id="report">Status</button>
+          <button id="report" class="quiet">Status</button>
+          <button id="showDiff" class="quiet">Diff</button>
           <button id="go" hidden>Approve plan</button>
           <button id="stop" hidden>Stop</button>
         </div>
@@ -74,7 +77,11 @@
       </section>
       <form id="send">
         <label for="text" id="destination"></label>
+        <ul id="pictures" aria-label="Attached images" hidden></ul>
+        <p id="sendNote" role="alert" hidden></p>
         <div class="row">
+          <button type="button" id="attach" class="quiet" aria-label="Attach images">＋</button>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
           <input id="text" autocomplete="off" placeholder="Message or /command" required>
           <button type="submit" aria-label="Send message">↑</button>
         </div>
@@ -86,8 +93,19 @@
       <h2>New session</h2>
       <label for="title">Hamlet name (optional)</label>
       <input id="title" autocomplete="off" maxlength="60" autofocus>
-      <div class="actions"><button type="button" id="cancel">Cancel</button><button>Create hamlet</button></div>
+      <div class="actions"><button type="button" id="cancel" class="quiet">Cancel</button><button>Create hamlet</button></div>
     </form>
+  </dialog>
+  <dialog id="diff" class="wide" aria-labelledby="diffTitle">
+    <div class="row"><h2 id="diffTitle">Diff</h2><button id="diffClose" class="quiet">Close</button></div>
+    <label for="diffTask">Show</label>
+    <select id="diffTask"></select>
+    <div id="diffLines" tabindex="0" role="region" aria-labelledby="diffTitle"></div>
+  </dialog>
+  <dialog id="config" class="wide" aria-labelledby="configTitle">
+    <div class="row"><h2 id="configTitle">Settings</h2><button id="configClose" class="quiet">Close</button></div>
+    <p id="configNote" role="status"></p>
+    <div id="configRows"></div>
   </dialog>
 </main>
 <script src="/app.js"></script>

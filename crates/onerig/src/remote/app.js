@@ -9,6 +9,9 @@
   const robotButtons = new Map();
   const halls = new Map();
   const feedLines = [];
+  // The images attached to a session's next message: id to [{name, label}].
+  const pictures = new Map();
+  let diffTab = null;
   const WORDS = {working:"Working", waiting_for_owner:"Needs you", idle:"Idle",
     out_of_quota:"Out of quota", failed:"Failed"};
   const DOTS = {working:"work", waiting_for_owner:"wait", idle:"idle",
@@ -41,8 +44,14 @@
     status("Pair device");
     hidden("workspace", true);
     hidden("new", true);
+    hidden("settings", true);
     hidden("pair", false);
-    el("create").close();
+    for (const id of ["create", "diff", "config"]) el(id).close();
+    diffTab = null;
+    for (const id of ["diffLines", "configRows", "usage"]) el(id).replaceChildren();
+    text("configNote", "");
+    pictures.clear();
+    showPictures();
     el("messages").replaceChildren();
     el("tree").replaceChildren();
     el("agentFeed").replaceChildren();
@@ -402,6 +411,9 @@
     hidden("progress", !t.total);
     el("progress").max = t.total || 1;
     el("progress").value = t.done || 0;
+    const usage = [["Run", t.run_usage], ["Session", t.session_usage]].filter(row => row[1]);
+    hidden("usage", !usage.length);
+    el("usage").replaceChildren(...usage.flatMap(row => pair(...row)));
     hidden("question", !t.question && !t.plan);
     text("question", t.question || t.proposal || "");
     hidden("target", t.target);
@@ -411,7 +423,8 @@
     hidden("go", !t.target || !t.proposal || !!t.question);
     text("destination", t.target ? "Send to tab " + t.n + " · " + tabName(t) : "Select this house as target to send");
     el("text").disabled = !t.target;
-    el("send").querySelector("button").disabled = !t.target;
+    for (const button of el("send").querySelectorAll("button")) button.disabled = !t.target;
+    showPictures();
     showAgent(t, agent);
   }
 
@@ -419,6 +432,7 @@
     const t = tabs.find(t => t.id === selected);
     hidden("workspace", !t);
     hidden("new", !t);
+    hidden("settings", !t);
     if (!t) return;
     const waiting = tabs.filter(t => t.waiting);
     const working = tabs.filter(t => t.working);
@@ -458,9 +472,16 @@
       after = message.n;
     }
     refreshFeed();
+    if (el("config").open && (data.messages.length || view !== data.view)) {
+      if (data.messages.length) text("configNote", data.messages.at(-1).text);
+      showSettings();
+    }
     if (view === data.view) return;
     for (const id of drafts.keys()) {
       if (!data.village.some(t => t.id === id)) drafts.delete(id);
+    }
+    for (const id of pictures.keys()) {
+      if (!data.village.some(t => t.id === id)) pictures.delete(id);
     }
     view = data.view;
     const oldTarget = tabs.find(t => t.target);
@@ -482,7 +503,145 @@
       headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   }
 
-  async function send(line) {
+  // The answer of a read-only address, or an error to show in its place.
+  async function get(url) {
+    try {
+      const response = await fetch(url, {credentials:"same-origin"});
+      if (response.status === 401) showPairing();
+      return await response.json();
+    } catch {
+      return {error:"Could not reach onerig. Try again."};
+    }
+  }
+
+  function diffLine(line) {
+    const row = document.createElement("div");
+    const number = document.createElement("span");
+    const code = document.createElement("code");
+    row.className = "line " + line.kind;
+    number.textContent = line.number ?? "";
+    code.textContent = line.text;
+    row.append(number, code);
+    return row;
+  }
+
+  async function showDiff() {
+    const id = diffTab, task = el("diffTask").value;
+    text("diffTitle", "Loading…");
+    el("diffLines").replaceChildren();
+    const data = await get("/diff?tab=" + encodeURIComponent(id) + (task && "&task=" + task));
+    if (id !== diffTab || task !== el("diffTask").value) return;
+    text("diffTitle", data.title?.trim() || "Diff");
+    const lines = data.lines || [{kind:"note", text:data.error}];
+    el("diffLines").replaceChildren(...lines.map(diffLine));
+  }
+
+  function openDiff(t) {
+    diffTab = t.id;
+    const names = ["Task in progress"];
+    for (let n = 1; n <= t.done; n++) names.push("Task " + n);
+    el("diffTask").replaceChildren(...names.map((name, n) => new Option(name, n || "")));
+    el("diff").showModal();
+    showDiff();
+  }
+
+  // One row of the settings form; a change is sent as the command it stands for.
+  function settingRow(setting) {
+    const row = document.createElement("div");
+    const label = document.createElement("label");
+    const help = document.createElement("small");
+    const reset = document.createElement("button");
+    const control = document.createElement(setting.choices.length ? "select" : "input");
+    row.className = "setting";
+    control.id = "set-" + setting.key;
+    control.dataset.key = setting.key;
+    help.id = control.id + "-help";
+    control.setAttribute("aria-describedby", help.id);
+    label.htmlFor = control.id;
+    label.textContent = setting.key;
+    help.textContent = setting.help;
+    reset.textContent = "Default";
+    reset.className = "quiet";
+    reset.setAttribute("aria-label", "Set " + setting.key + " to its default");
+    if (setting.choices.length) {
+      control.replaceChildren(...setting.choices.map(choice => new Option(choice)));
+    } else {
+      control.placeholder = "not set";
+      control.autocomplete = "off";
+      if (setting.kind !== "text") control.inputMode = "decimal";
+    }
+    const change = value => saveSetting(setting.key, value);
+    control.addEventListener("change", () => change(control.value.trim() || "default"));
+    reset.addEventListener("click", () => change("default"));
+    row.append(label, control, reset, help);
+    return row;
+  }
+
+  async function saveSetting(key, value) {
+    text("configNote", "Saving " + key + "…");
+    if (!await send("/settings " + key + " " + value)) {
+      text("configNote", "Not sent. Check the connection and try again.");
+    }
+  }
+
+  async function showSettings() {
+    const data = await get("/settings");
+    if (!data.settings) return text("configNote", data.error || "");
+    const rows = el("configRows");
+    if (!rows.children.length) rows.replaceChildren(...data.settings.map(settingRow));
+    for (const setting of data.settings) {
+      const control = el("set-" + setting.key);
+      // What is being typed stays until it is sent.
+      if (control !== document.activeElement || setting.choices.length) control.value = setting.value;
+    }
+  }
+
+  function showPictures() {
+    const id = tabs.find(t => t.target)?.id;
+    const attached = pictures.get(id) || [];
+    hidden("pictures", !attached.length);
+    el("text").required = !attached.length;
+    el("pictures").replaceChildren(...attached.map(picture => {
+      const item = document.createElement("li");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "quiet";
+      remove.textContent = picture.label + " ×";
+      remove.setAttribute("aria-label", "Remove " + picture.label);
+      remove.addEventListener("click", () => {
+        pictures.set(id, pictures.get(id).filter(other => other !== picture));
+        showPictures();
+      });
+      item.append(remove);
+      return item;
+    }));
+  }
+
+  async function attach(files) {
+    const id = tabs.find(t => t.target)?.id;
+    if (!id) return;
+    hidden("sendNote", true);
+    for (const file of files) {
+      let answer;
+      try {
+        const response = await fetch("/image?tab=" + encodeURIComponent(id),
+          {method:"POST", credentials:"same-origin", body:file});
+        if (response.status === 401) return showPairing();
+        answer = response.status === 413 ? {error:"it is over 10 MB"} : await response.json();
+      } catch {
+        answer = {error:"the upload failed"};
+      }
+      if (answer.name) {
+        pictures.set(id, [...pictures.get(id) || [], {name:answer.name, label:file.name || "image"}]);
+      } else {
+        text("sendNote", (file.name || "Image") + " was not attached: " + answer.error);
+        hidden("sendNote", false);
+      }
+      showPictures();
+    }
+  }
+
+  async function send(line, images = []) {
     if (!online) return false;
     const change = line.trim().match(/^\/tab\s+(\d+)$/);
     const expected = change ? tabs[Number(change[1])-1] : tabs.find(t => t.target);
@@ -491,7 +650,7 @@
       return false;
     }
     try {
-      const response = await post("/send", {text:line, expected:expected.id});
+      const response = await post("/send", {text:line, expected:expected.id, images});
       if (response.ok) return true;
       if (response.status === 401) showPairing();
       else text("status", "Send failed (" + response.status + ")");
@@ -539,7 +698,12 @@
   el("send").addEventListener("submit", async event => {
     event.preventDefault();
     const input = el("text"), line = input.value, id = selected;
-    if (!line.trim() || !await send(line)) return;
+    const attached = pictures.get(id) || [];
+    if (!line.trim() && !attached.length) return;
+    if (!await send(line, attached.map(picture => picture.name))) return;
+    hidden("sendNote", true);
+    pictures.set(id, (pictures.get(id) || []).filter(picture => !attached.includes(picture)));
+    showPictures();
     if (id === selected && input.value === line) input.value = "";
     if (drafts.get(id) === line) drafts.delete(id);
   });
@@ -555,6 +719,27 @@
   const current = () => tabs.find(t => t.id === selected);
   el("target").addEventListener("click", () => send("/tab " + current().n));
   el("report").addEventListener("click", () => send("/status"));
+  el("showDiff").addEventListener("click", () => openDiff(current()));
+  el("diffTask").addEventListener("change", showDiff);
+  el("diffClose").addEventListener("click", () => el("diff").close());
+  el("settings").addEventListener("click", () => {
+    text("configNote", "");
+    el("config").showModal();
+    showSettings();
+  });
+  el("configClose").addEventListener("click", () => el("config").close());
+  el("attach").addEventListener("click", () => el("file").click());
+  el("file").addEventListener("change", async () => {
+    const files = [...el("file").files];
+    el("file").value = "";
+    await attach(files);
+  });
+  el("text").addEventListener("paste", event => {
+    const files = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
+    if (!files.length) return;
+    event.preventDefault();
+    attach(files);
+  });
   el("stop").addEventListener("click", () => {
     if (confirm("Stop work in " + tabName(current()) + "?")) send("/stop");
   });

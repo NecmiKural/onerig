@@ -60,7 +60,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 29] = [
+const SLASH_COMMANDS: [SlashCommand; 30] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -101,6 +101,12 @@ const SLASH_COMMANDS: [SlashCommand; 29] = [
         name: "/yolo",
         usage: "/yolo [on|off]",
         description: "show or switch whether the lead may run any command (merge, push)",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/settings",
+        usage: "/settings [<key> [<value>|default]]",
+        description: "list, show or change the other settings",
         takes_arg: false,
     },
     SlashCommand {
@@ -298,6 +304,8 @@ pub enum CommandAction {
     Mode(Option<WorkMode>),
     /// `/yolo`: show whether the lead may run any command, or switch it.
     Yolo(Option<bool>),
+    /// `/settings`: list the settings, show one, or change it.
+    Settings(Option<String>, Option<String>),
     Project(crate::chat::project_cmd::ProjectCmd),
     StopMain,
     Update,
@@ -1382,17 +1390,7 @@ impl Chat {
         for (label, _) in &self.attachments {
             text = text.replace(label.as_str(), "");
         }
-        let text = text.trim();
-        let mut body = if text.is_empty() {
-            "See the attached image(s) for reference.".to_string()
-        } else {
-            text.to_string()
-        };
-        body.push_str("\n\nAttached image(s) for reference (open them with your file reader):");
-        for (label, path) in &self.attachments {
-            body.push_str(&format!("\n- {label}: {}", path.display()));
-        }
-        body
+        crate::attachments::message(&text, &self.attachments)
     }
 
     /// Types `text` at the caret, replacing a selection.
@@ -1563,6 +1561,11 @@ impl Chat {
             "/profile" => self.profile_line(raw),
             "/mode" => self.mode_line(raw),
             "/yolo" => self.yolo_line(raw),
+            "/settings" => {
+                let rest = raw.strip_prefix("/settings").unwrap_or_default();
+                let (key, value) = crate::remote::parse_settings(rest);
+                CommandAction::Settings(key, value)
+            }
             _ => {
                 self.push_system(&format!("unknown command: {raw}"));
                 CommandAction::None

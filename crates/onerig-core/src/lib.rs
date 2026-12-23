@@ -29,6 +29,7 @@ pub mod rewind;
 pub mod run;
 pub mod runner;
 pub mod session;
+pub mod settings;
 pub mod shadow;
 pub mod store;
 pub mod turn;

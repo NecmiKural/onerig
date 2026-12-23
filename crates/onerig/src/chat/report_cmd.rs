@@ -24,31 +24,41 @@ const DIFF_LINES: usize = 200;
 /// scrolling card.
 pub(super) fn diff(tab: &mut Tab, task: Option<usize>) {
     let repo = tab.folder().repo;
-    let state = match store::latest_run(&repo) {
-        Ok(Some(state)) => state,
-        Ok(None) => {
-            tab.chat
-                .push_system("no run in this folder yet, so nothing to diff");
-            return;
-        }
-        Err(error) => {
-            tab.chat
-                .push_system(&format!("cannot read the latest run: {error}"));
-            return;
-        }
+    let run = tab.run_id();
+    match run_diff(&repo, run.as_deref(), task, DIFF_LINES) {
+        Ok(view) => tab.chat.open_diff(view),
+        Err(message) => tab.chat.push_system(&message),
+    }
+}
+
+/// The diff card of run `run`, or of the folder's latest run, with at most
+/// `cap` patch lines; the error is a line to show. The web page asks for it
+/// too, outside the chat screen's thread.
+pub(crate) fn run_diff(
+    repo: &Path,
+    run: Option<&str>,
+    task: Option<usize>,
+    cap: usize,
+) -> Result<DiffView, String> {
+    let state = match run {
+        Some(id) => store::RunDir::open(repo, id)
+            .and_then(|dir| dir.read_state())
+            .map_err(|error| format!("cannot read run {id}: {error}"))?,
+        None => store::latest_run(repo)
+            .map_err(|error| format!("cannot read the latest run: {error}"))?
+            .ok_or("no run in this folder yet, so nothing to diff")?,
     };
     let git = Git::new();
     match task {
-        Some(number) => committed(&mut tab.chat, &git, &repo, &state, number),
-        None => working(&mut tab.chat, &git, &state),
+        Some(number) => committed(&git, repo, &state, number, cap),
+        None => working(&git, &state, cap),
     }
 }
 
 /// What the task the run is at changed so far, its new files included.
-fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
+fn working(git: &Git, state: &store::State, cap: usize) -> Result<DiffView, String> {
     let (Some(base), Some(index)) = (state.task_base.as_deref(), state.task_index) else {
-        chat.push_system("the run has not started a task yet");
-        return;
+        return Err("the run has not started a task yet".to_string());
     };
     let title = format!(" Diff — run {} · task {index} ", state.run_id);
     let mut lines = vec![DiffLine::meta(format!(
@@ -59,102 +69,77 @@ fn working(chat: &mut super::state::Chat, git: &Git, state: &store::State) {
             &state.branch
         }
     ))];
-    let changes = match git.task_diff(&state.worktree, base) {
-        Ok(changes) => changes,
-        Err(error) => {
-            chat.push_system(&format!("cannot diff the worktree: {error}"));
-            return;
-        }
-    };
+    let changes = git
+        .task_diff(&state.worktree, base)
+        .map_err(|error| format!("cannot diff the worktree: {error}"))?;
     let stat = changes.stat.trim_end();
     if stat.is_empty() {
         lines.push(DiffLine::note(format!(
             "no changes against {}",
             &base[..base.len().min(12)]
         )));
-        chat.open_diff(DiffView::new(title, lines));
-        return;
+        return Ok(DiffView::new(title, lines));
     }
-    lines.extend(stat.lines().map(|line| DiffLine::meta(line.to_string())));
-    append_patch(&mut lines, &changes.diff);
-    chat.open_diff(DiffView::new(title, lines));
+    lines.extend(stat.lines().map(DiffLine::meta));
+    append_patch(&mut lines, &changes.diff, cap);
+    Ok(DiffView::new(title, lines))
 }
 
 /// The patch of task `<number>`, found by its commit in the run's log.
 fn committed(
-    chat: &mut super::state::Chat,
     git: &Git,
     repo: &Path,
     state: &store::State,
     number: usize,
-) {
-    let run = match store::RunDir::open(repo, &state.run_id) {
-        Ok(run) => run,
-        Err(error) => {
-            chat.push_system(&format!("cannot open run {}: {error}", state.run_id));
-            return;
-        }
-    };
-    let log = match run.read_log() {
-        Ok(records) => records,
-        Err(error) => {
-            chat.push_system(&format!("cannot read the run's log: {error}"));
-            return;
-        }
-    };
-    let commits: Vec<(String, String)> = log
+    cap: usize,
+) -> Result<DiffView, String> {
+    let run = store::RunDir::open(repo, &state.run_id)
+        .map_err(|error| format!("cannot open run {}: {error}", state.run_id))?;
+    let log = run
+        .read_log()
+        .map_err(|error| format!("cannot read the run's log: {error}"))?;
+    let commits: Vec<(&String, &String)> = log
         .iter()
         .filter_map(|record| match &record.entry {
-            LogEntry::State(StateEvent::Commit { hash, title }) => {
-                Some((hash.clone(), title.clone()))
-            }
+            LogEntry::State(StateEvent::Commit { hash, title }) => Some((hash, title)),
             _ => None,
         })
         .collect();
-    let Some((hash, title)) = commits.get(number - 1) else {
-        chat.push_system(&format!(
+    let Some((hash, title)) = number.checked_sub(1).and_then(|index| commits.get(index)) else {
+        return Err(format!(
             "this run has {} committed task(s); /diff without a number shows the one in the worktree",
             commits.len()
         ));
-        return;
     };
     let title = format!(" Diff — task {number}: {title} ");
     let mut lines = vec![DiffLine::meta(format!(
         "commit {}",
         &hash[..hash.len().min(12)]
     ))];
-    match git.show_commit(&state.worktree, hash) {
-        Ok(shown) => {
-            lines.extend(
-                shown
-                    .stat
-                    .trim_end()
-                    .lines()
-                    .map(|line| DiffLine::meta(line.to_string())),
-            );
-            append_patch(&mut lines, &shown.diff);
-            chat.open_diff(DiffView::new(title, lines));
-        }
-        Err(error) => chat.push_system(&format!("cannot show {hash}: {error}")),
-    }
+    let shown = git
+        .show_commit(&state.worktree, hash)
+        .map_err(|error| format!("cannot show {hash}: {error}"))?;
+    lines.extend(shown.stat.trim_end().lines().map(DiffLine::meta));
+    append_patch(&mut lines, &shown.diff, cap);
+    Ok(DiffView::new(title, lines))
 }
 
-/// The patch rows, stopping after [`DIFF_LINES`] with one note that says how
-/// many lines are left and where the whole patch is.
-fn append_patch(lines: &mut Vec<DiffLine>, patch: &str) {
+/// The patch rows, stopping after `cap` lines with one note that says how
+/// many are left and where the whole patch is.
+fn append_patch(lines: &mut Vec<DiffLine>, patch: &str, cap: usize) {
     let count = patch.lines().count();
     if count == 0 {
         return;
     }
-    if count <= DIFF_LINES {
+    if count <= cap {
         lines.extend(DiffView::parse_patch(patch.trim_end()));
         return;
     }
-    let kept: Vec<&str> = patch.lines().take(DIFF_LINES).collect();
+    let kept: Vec<&str> = patch.lines().take(cap).collect();
     lines.extend(DiffView::parse_patch(&kept.join("\n")));
     lines.push(DiffLine::note(format!(
         "… {} more lines; the whole patch is in the run's worktree",
-        count - DIFF_LINES
+        count - cap
     )));
 }
 
@@ -390,7 +375,7 @@ mod tests {
         let patch: String = (0..250).map(|i| format!("+line {i}\n")).collect();
         let mut lines = Vec::new();
 
-        append_patch(&mut lines, &patch);
+        append_patch(&mut lines, &patch, DIFF_LINES);
 
         assert_eq!(lines.len(), DIFF_LINES + 1);
         assert_eq!(lines[DIFF_LINES].kind, DiffLineKind::Note);
@@ -404,7 +389,7 @@ mod tests {
     fn a_short_patch_is_kept_whole_with_its_numbered_rows() {
         let mut lines = Vec::new();
 
-        append_patch(&mut lines, "@@ -1,0 +1,2 @@\n+one\n+two\n");
+        append_patch(&mut lines, "@@ -1,0 +1,2 @@\n+one\n+two\n", DIFF_LINES);
 
         assert_eq!(
             lines
@@ -644,6 +629,77 @@ mod tests {
         assert_eq!(printed.len(), 3, "{printed:?}");
         assert!(printed[0].contains("\"n\":2"), "{}", printed[0]);
         assert!(printed[2].contains("\"n\":4"), "{}", printed[2]);
+    }
+
+    /// The fixture's run `id`, at a task that added `file` to the checkout.
+    fn run_at_a_new_file(repo: &std::path::Path, id: &str, file: &str) {
+        if store::RunDir::open(repo, "r1").is_err() {
+            run_with_verdicts(repo);
+        }
+        let mut state = store::RunDir::open(repo, "r1")
+            .unwrap()
+            .read_state()
+            .unwrap();
+        state.run_id = id.into();
+        state.worktree = repo.to_path_buf();
+        state.task_base = Some(Git::new().head(repo).unwrap());
+        let dir = store::RunDir::open(repo, id)
+            .or_else(|_| store::RunDir::create(repo, id))
+            .unwrap();
+        dir.write_state(&state).unwrap();
+        std::fs::write(repo.join(file), "one\ntwo\n").unwrap();
+    }
+
+    #[test]
+    fn a_diff_shows_the_named_run_and_otherwise_the_folders_latest() {
+        let case = fixture(vec![]);
+        let repo = &case.base.main_repo;
+        run_at_a_new_file(repo, "r1", "new.txt");
+        run_at_a_new_file(repo, "r2", "new.txt");
+
+        let latest = run_diff(repo, None, None, 100).unwrap();
+        assert!(latest.title.contains("run r2"), "{}", latest.title);
+        let named = run_diff(repo, Some("r1"), None, 100).unwrap();
+        assert!(named.title.contains("run r1"), "{}", named.title);
+        assert!(
+            named
+                .lines
+                .iter()
+                .any(|line| line.kind == DiffLineKind::Added && line.text == "+one"),
+            "{:?}",
+            named.lines
+        );
+        let gone = run_diff(repo, Some("r9"), None, 100).unwrap_err();
+        assert!(gone.contains("cannot read run r9"), "{gone}");
+    }
+
+    #[test]
+    fn a_diff_of_a_task_that_is_not_committed_says_how_many_are() {
+        let case = fixture(vec![]);
+        let repo = &case.base.main_repo;
+        run_at_a_new_file(repo, "r1", "new.txt");
+        for number in [0, 1] {
+            let error = run_diff(repo, None, Some(number), 100).unwrap_err();
+            assert!(error.contains("0 committed task(s)"), "{error}");
+        }
+        let hash = Git::new().head(repo).unwrap();
+        store::RunDir::open(repo, "r1")
+            .unwrap()
+            .append_log(&store::LogRecord {
+                ts: 0,
+                task: Some(1),
+                attempt: Some(1),
+                lane: None,
+                entry: LogEntry::State(StateEvent::Commit {
+                    hash,
+                    title: "say hi".into(),
+                }),
+            })
+            .unwrap();
+        let view = run_diff(repo, None, Some(1), 100).unwrap();
+        assert_eq!(view.title.trim(), "Diff — task 1: say hi");
+        assert!(view.lines.iter().any(|line| line.text == "+hi"));
+        assert!(run_diff(repo, None, Some(2), 100).is_err());
     }
 
     #[test]

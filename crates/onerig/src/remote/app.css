@@ -95,7 +95,7 @@ progress { width:100%; height:10px; accent-color:var(--green) }
 #notice, label { display:block; margin-top:8px; font-size:13px }
 .actions { margin-top:15px; flex-wrap:wrap }
 .actions button { font-size:13px; padding:8px 14px }
-#report, #cancel { color:var(--green); background:#e5eee3 }
+.quiet { color:var(--green); background:#e5eee3 }
 #stop { color:#983f27; background:#fae6d9 }
 .feed { flex:1; display:flex; flex-direction:column; border-block:1px solid var(--line); background:#fbfbf5 }
 #messages { flex:1 0 175px; height:175px; max-height:40vh; overflow:auto; margin-top:12px; list-style:none; padding:0; font-size:14px }
@@ -108,6 +108,31 @@ progress { width:100%; height:10px; accent-color:var(--green) }
 #pair p, #pair input, dialog input { margin:12px 0 }
 #pair button { width:100% }
 dialog::backdrop { background:#11281873 }
+select { color:inherit; font:inherit; padding:9px; background:white; border:1px solid #cbd1c5; border-radius:10px; max-width:100% }
+dialog.wide { width:min(1100px, 94vw); max-width:none; max-height:90vh }
+dialog.wide[open] { display:flex; flex-direction:column; gap:10px }
+dialog.wide h2 { margin:0; min-width:0; overflow-wrap:anywhere }
+#diffLines { overflow:auto; border:1px solid var(--line); border-radius:10px; background:white;
+  font:13px/1.5 ui-monospace, Consolas, monospace; min-height:120px }
+.line { display:flex; width:max-content; min-width:100% }
+.line span { flex:none; width:5ch; padding-right:1ch; text-align:right; color:var(--muted); user-select:none }
+.line code { font:inherit; white-space:pre; padding-right:12px }
+.line.added { background:#e3f4e3 }
+.line.removed { background:#fbe6e1 }
+.line.hunk, .line.meta, .line.note { color:var(--muted) }
+.line.file { font-weight:700; background:#e9ebdf; margin-top:10px }
+#configRows { overflow:auto }
+.setting { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 300px) auto; gap:4px 12px;
+  align-items:center; padding:10px 2px; border-top:1px solid var(--line) }
+.setting label { margin:0; color:inherit; font-weight:600; overflow-wrap:anywhere }
+.setting small { grid-column:1; grid-row:2 }
+.setting input, .setting select { grid-column:2; grid-row:1 / 3; width:100%; margin:0 }
+.setting button { grid-column:3; grid-row:1 / 3; font-size:13px; padding:8px 12px }
+#configNote, #sendNote { white-space:pre-wrap; font-size:14px; color:#86511c }
+#sendNote { margin-bottom:8px }
+#configNote { flex:none; max-height:90px; overflow:auto }
+#pictures { list-style:none; margin:0 0 8px; padding:0; display:flex; flex-wrap:wrap; gap:6px; font-size:13px }
+#pictures button { padding:5px 10px; font-size:13px }
 @media(max-width:950px) {
   #workspace { grid-template-columns:1fr; padding:18px 0; gap:12px }
   aside { min-height:0 }
@@ -120,6 +145,12 @@ dialog::backdrop { background:#11281873 }
   #inbox { margin-bottom:14px }
 }
 @media(max-width:560px) {
+  dialog.wide { padding:16px }
+  .setting { grid-template-columns:minmax(0, 1fr) auto }
+  .setting small { grid-column:1 / 3; grid-row:auto }
+  .setting input, .setting select { grid-column:1; grid-row:auto }
+  .setting button { grid-column:2; grid-row:auto }
+  #settings { padding:10px; font-size:13px }
   header { flex-wrap:wrap; height:auto; padding-block:12px; gap:8px }
   .brand { font-size:22px; gap:5px }
   #status, .totals, #waiting { font-size:12px }

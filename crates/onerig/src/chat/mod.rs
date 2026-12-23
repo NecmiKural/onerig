@@ -14,7 +14,7 @@ mod remote;
 mod remote_model;
 mod remote_web;
 pub(super) mod render;
-pub(super) mod report_cmd;
+pub(crate) mod report_cmd;
 pub(super) mod rewind_cmd;
 pub mod sessions;
 pub mod state;
@@ -908,6 +908,7 @@ impl Tab {
             | CommandAction::ProfileSave(_)
             | CommandAction::Mode(_)
             | CommandAction::Yolo(_)
+            | CommandAction::Settings(..)
             | CommandAction::Project(_)
             | CommandAction::StopMain
             | CommandAction::Update
@@ -1671,6 +1672,11 @@ impl Tab {
             .path()
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    }
+
+    /// The run this tab shows, if it has one.
+    fn run_id(&self) -> Option<String> {
+        self.chat.active_run.as_ref()?.run_id.clone()
     }
 
     /// Where this tab works, and the project it was opened under.
