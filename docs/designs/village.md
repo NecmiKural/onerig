@@ -27,6 +27,11 @@ the working agent of each session in consecutive snapshots, so the server
 sends no extra events. A handoff that starts and ends between two
 snapshots is not shown.
 
+It is always night in the village. `tileRect` paints the ground, and only the
+ground, with a fifth to two fifths of each colour's light, so what is lit is
+what is alive: a working agent's windows, the antenna lamps and the bubbles.
+The roads are drawn as a circuit's traces, because the handoffs run on them.
+
 The village has no page limit. Hamlets fill a grid of one to four columns,
 by the map's width, and the map scrolls inside its frame. Spare cells of
 the last row are vegetable gardens. A hamlet's place depends only on its
@@ -53,6 +58,26 @@ breathing. Added 2026-12-14.
 The paired client reads snapshots from the existing event stream. A change
 to the session list, progress or a pending decision wakes the long poll.
 The feed retains the existing remote output across target changes.
+
+## The look
+
+Owner's words, 2026-12-23: "tasarımlarımız çok cool, pratik, hacker vari
+olsun". The page looks like the terminal it belongs to, and the Rune desktop
+(step 60) should start from the same rules:
+
+- One dark theme from the logo: ink `#0d1117`, text `#e6edf3`, sail `#3ccfc4`.
+  The sail marks what can be used or is selected. States have the robots' lamp
+  colours (green, amber, red, a dim blue) and always their word beside them.
+- One monospace face from the system, one size with a smaller one for notes.
+- Panes carry their title on the border, and the pane in use has a sail
+  border, as in terminal tools. On a wide screen the panes scroll and the page
+  does not, so the prompt is always in reach; on a phone it sticks to the
+  bottom edge.
+- Every frequent action has a one-letter key, named once in the markup's
+  `aria-keyshortcuts`. The style sheet draws the key on the button from there
+  and one listener presses it, so the two cannot disagree. Approve and Stop
+  have none. A touch screen hides the keys and gets taller buttons.
+- No glow, scan lines or animation beyond the lamp of a working agent.
 
 ## The side panel
 

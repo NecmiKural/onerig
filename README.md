@@ -892,7 +892,16 @@ the bot. Both can run at once.
 The paired page opens **Village**. Each open chat tab has a house, signed
 with its project (or its folder's name) and its title. Choose
 **New session** to open another one. Use **List** to see every tab at once.
-The map shows four houses per area, with gardens on unused plots.
+The map shows four houses per area, with gardens on unused plots. It is
+always night there: a lit window means an agent is working inside.
+
+![The web page: the village at night, the selected session, its feed and the prompt](docs/assets/village-1280.png)
+
+The page is made for the keyboard, and each button shows its key: `1` to `9`
+select a session, `m` goes to the message, `/` starts a command, `t` makes the
+session the target, `d` opens the diff, `s` the settings, `n` a new session and
+`v` switches map and list; `Esc` leaves a field or closes a dialog. **Approve
+plan** and **Stop** have no key, so a stray one cannot start or end work.
 
 - Select a house to inspect its mode, assigned roles, last selected lane,
   task progress and any question or plan. **Needs you** gathers questions,
@@ -903,7 +912,7 @@ The map shows four houses per area, with gardens on unused plots.
 - **Diff** shows what the selected session's run changed, as `/diff` does: the
   task in progress or one committed task, up to 5,000 lines. Under the
   progress bar are the tokens and cost of the run and of the session.
-- **+** beside the message (or a paste) attaches PNG, JPEG, GIF or WebP
+- **Image** beside the message (or a paste) attaches PNG, JPEG, GIF or WebP
   images up to 10 MB each. They are saved with the session, as an image pasted
   in the terminal is.
 - **Settings** has the `/settings` list as a form. A change is saved at once,

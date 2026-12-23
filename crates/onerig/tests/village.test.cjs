@@ -272,6 +272,17 @@ test("a new hamlet leaves the other tiles' pixels unchanged", () => {
   assert.notDeepEqual(tileSlice(second, TILE_W, 0), new Uint32Array(TILE_W * TILE_H));
 });
 
+test("the ground is dark, so only a working agent's window shines", () => {
+  const layout = scene.villageLayout([sampleSession()], 1);
+  const frame = makeContext(TILE_W, TILE_H);
+  const brightest = () => frame.pixels.reduce((most, pixel) =>
+    Math.max(most, (pixel >> 16) + ((pixel >> 8) & 255) + (pixel & 255)), 0);
+  scene.paintGround(frame.context, layout);
+  assert.ok(brightest() < 400, "night ground: " + brightest());
+  scene.paintLitWindows(frame.context, "hall", layout.hamlets[0].buildings.hall);
+  assert.ok(brightest() > 500, "lit window: " + brightest());
+});
+
 test("each state has its own signal", () => {
   const WIDTH = 120;
   const HEIGHT = 160;

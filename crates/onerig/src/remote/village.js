@@ -13,6 +13,12 @@ const ROAD_EDGE = "#c99a5a";
 const ROAD_FILL = "#f0d08c";
 const WINDOW_DARK = "#5d8fa3";
 const WINDOW_LIT = "#ffd25a";
+const WINDOW_GLOW = "#7d5c22";
+// It is always night here: the ground keeps this share of its red, green and
+// blue, so a lit window or a lamp says at a glance who is working.
+const NIGHT = [0.2, 0.29, 0.38];
+// The roads carry the handoffs, so they are drawn as a circuit's traces.
+const TRACE = "#23817c";
 
 const BODY = {
   lead: "#f2b134",
@@ -257,13 +263,35 @@ function putRound(ctx, cx, cy, r, color) {
   }
 }
 
+const nightColors = new Map();
+function night(color) {
+  if (!nightColors.has(color)) {
+    const dim = NIGHT.map(function (share, i) {
+      const value = Math.round(parseInt(color.slice(1 + 2 * i, 3 + 2 * i), 16) * share);
+      return value.toString(16).padStart(2, "0");
+    });
+    nightColors.set(color, "#" + dim.join(""));
+  }
+  return nightColors.get(color);
+}
+
+function paintTrace(ctx, tx, ty) {
+  for (const [x, y, w, h] of [[38, 76, 144, 1], [22, 140, 176, 1], [62, 76, 1, 64],
+    [158, 76, 1, 64], [110, 55, 1, 21]]) {
+    put(ctx, tx + x, ty + y, w, h, TRACE);
+  }
+  for (const [x, y] of [[62, 76], [110, 76], [158, 76], [62, 140], [158, 140]]) {
+    put(ctx, tx + x - 1, ty + y - 1, 3, 3, TRACE);
+  }
+}
+
 function tileRect(ctx, tx, ty, x, y, w, h, color) {
   const left = Math.max(tx, Math.round(tx + x));
   const top = Math.max(ty, Math.round(ty + y));
   const right = Math.min(tx + TILE_W, Math.round(tx + x + w));
   const bottom = Math.min(ty + TILE_H, Math.round(ty + y + h));
   if (right <= left || bottom <= top) return;
-  ctx.fillStyle = color;
+  ctx.fillStyle = night(color);
   ctx.fillRect(left, top, right - left, bottom - top);
 }
 
@@ -506,6 +534,7 @@ function paintTile(ctx, tx, ty, index, spare) {
   for (let i = 0; i < 12; i++) {
     tileRect(ctx, tx, ty, 38 + Math.floor(random() * 144), 73 + Math.floor(random() * 7), 2, 1, "#dcb478");
   }
+  paintTrace(ctx, tx, ty);
   const boxes = buildingBoxes(tx, ty);
   paintHall(ctx, tx, ty, boxes.hall);
   paintStudy(ctx, tx, ty, boxes.study);
@@ -554,10 +583,12 @@ function windowRects(kind, b) {
 function paintLitWindows(ctx, kind, b) {
   if (!b) return;
   if (kind === "study") {
+    putRound(ctx, b.x + 26, b.y + 20, 7, WINDOW_GLOW);
     putRound(ctx, b.x + 26, b.y + 20, 5, WINDOW_LIT);
     return;
   }
   for (const rect of windowRects(kind, b)) {
+    put(ctx, rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, WINDOW_GLOW);
     put(ctx, rect.x, rect.y, rect.w, rect.h, WINDOW_LIT);
   }
 }
@@ -570,7 +601,7 @@ function paintSmoke(ctx, b, time) {
     const y = top - 4 - phase * 22;
     const drift = Math.round(Math.sin(phase * 6.283 + k) * 2);
     const size = 3 + Math.round(phase * 3);
-    put(ctx, x + drift - Math.floor(size / 2), y - size, size, size, k % 2 ? "#e7e3da" : "#d5d0c6");
+    put(ctx, x + drift - Math.floor(size / 2), y - size, size, size, k % 2 ? "#5b6672" : "#485360");
   }
 }
 

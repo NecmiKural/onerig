@@ -46,6 +46,7 @@
     hidden("new", true);
     hidden("settings", true);
     hidden("pair", false);
+    el("code").focus();
     for (const id of ["create", "diff", "config"]) el(id).close();
     diffTab = null;
     for (const id of ["diffLines", "configRows", "usage"]) el(id).replaceChildren();
@@ -134,20 +135,14 @@
     }
   }
 
+  // Brings a session's whole hamlet into the map, its sign above the hall too.
   function scrollHamlet(id) {
     const button = halls.get(id);
     if (!button) return;
     const land = el("land");
-    const top = button.offsetTop;
-    if (!land.clientHeight) {
-      land.scrollTop = Math.max(0, top - 8);
-      return;
-    }
-    const bottom = top + button.offsetHeight;
-    if (top < land.scrollTop) land.scrollTop = Math.max(0, top - 8);
-    else if (bottom > land.scrollTop + land.clientHeight) {
-      land.scrollTop = bottom - land.clientHeight + 8;
-    }
+    const top = Math.max(0, button.offsetTop - 32);
+    const bottom = top + el("stage").clientHeight * TILE_H / layout.height;
+    if (top < land.scrollTop || bottom > land.scrollTop + land.clientHeight) land.scrollTop = top;
   }
 
   function pick(id, focus = false) {
@@ -166,7 +161,7 @@
   function house(t) {
     const button = document.createElement("button");
     const title = document.createElement("span");
-    title.textContent = tabName(t);
+    title.textContent = t.n + " " + tabName(t);
     title.className = "dot " + t.state;
     button.append(title);
     button.className = "entry";
@@ -185,7 +180,7 @@
     const button = document.createElement("button");
     const sign = document.createElement("span");
     sign.className = "sign dot " + t.state;
-    sign.textContent = tabName(t);
+    sign.textContent = t.n + " " + tabName(t);
     button.className = "plot";
     button.dataset.key = t.id + "|hall";
     button.setAttribute("aria-pressed", t.id === selected);
@@ -267,6 +262,8 @@
     hidden("directory", !list);
     el("map").setAttribute("aria-pressed", !list);
     el("list").setAttribute("aria-pressed", list);
+    el(list ? "list" : "map").removeAttribute("aria-keyshortcuts");
+    el(list ? "map" : "list").setAttribute("aria-keyshortcuts", "v");
     if (list) {
       el("directory").replaceChildren(...tabs.map(t => house(t)));
       return;
@@ -364,7 +361,7 @@
     const head = document.createElement("button");
     head.className = "node";
     head.dataset.key = "session";
-    head.textContent = "Tab " + t.n + " · " + tabName(t);
+    head.textContent = "Session";
     if (!chosen.get(t.id)) head.setAttribute("aria-current", "true");
     head.addEventListener("click", () => {
       chosen.delete(t.id);
@@ -421,7 +418,7 @@
     hidden("report", !t.target);
     hidden("stop", !t.target || !t.busy);
     hidden("go", !t.target || !t.proposal || !!t.question);
-    text("destination", t.target ? "Send to tab " + t.n + " · " + tabName(t) : "Select this house as target to send");
+    text("destination", t.target ? "Send to tab " + t.n + " · " + tabName(t) : "Make this session the target to write to it");
     el("text").disabled = !t.target;
     for (const button of el("send").querySelectorAll("button")) button.disabled = !t.target;
     showPictures();
@@ -439,6 +436,7 @@
     text("working", working.length + " working");
     text("waiting", waiting.length + (waiting.length === 1 ? " needs input" : " need input"));
     text("resting", (tabs.length - waiting.length - working.length) + " resting");
+    document.title = (waiting.length ? "● " + waiting.length + " waiting · " : "") + "onerig";
     hidden("inbox", !waiting.length);
     el("waiting").disabled = !waiting.length;
     el("decisions").replaceChildren(...waiting.map(t => house(t)));
@@ -561,7 +559,6 @@
     label.textContent = setting.key;
     help.textContent = setting.help;
     reset.textContent = "Default";
-    reset.className = "quiet";
     reset.setAttribute("aria-label", "Set " + setting.key + " to its default");
     if (setting.choices.length) {
       control.replaceChildren(...setting.choices.map(choice => new Option(choice)));
@@ -605,7 +602,6 @@
       const item = document.createElement("li");
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.className = "quiet";
       remove.textContent = picture.label + " ×";
       remove.setAttribute("aria-label", "Remove " + picture.label);
       remove.addEventListener("click", () => {
@@ -747,5 +743,24 @@
   el("map").addEventListener("click", () => { list = false; showMap(); });
   el("list").addEventListener("click", () => { list = true; showMap(); });
   el("waiting").addEventListener("click", () => el("inbox").scrollIntoView({block:"nearest"}));
+  // A control names its own key in aria-keyshortcuts, and the page shows it
+  // there. Approving and stopping have none: a stray key must not do either.
+  document.addEventListener("keydown", event => {
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (event.target.closest("input, select")) {
+      if (event.key === "Escape") event.target.blur();
+      return;
+    }
+    const tab = tabs[event.key - 1];
+    if (tab) return pick(tab.id, true);
+    if (!/^[a-z/]$/.test(event.key)) return;
+    const control = document.querySelector('[aria-keyshortcuts~="' + event.key + '"]');
+    if (!control || control.disabled || !control.offsetParent || control.closest("[inert]")) return;
+    // The slash is typed as well: it starts the command.
+    if (event.key !== "/") event.preventDefault();
+    if (control === el("text")) control.focus();
+    else control.click();
+  });
   poll();
 })();

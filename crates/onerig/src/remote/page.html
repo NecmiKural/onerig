@@ -3,32 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Village · onerig</title>
+<meta name="theme-color" content="#0d1117">
+<title>onerig</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header>
-  <div class="brand"><svg viewBox="0 0 24 24" width="33" height="33" aria-hidden="true"><path fill="#234b3c" d="M2 7h4V4h4V1h4v3h4v3h4v5h-2v10H4V12H2Z"/><path fill="#ffd983" d="M7 12h10v5H7z"/><path fill="#234b3c" d="M11 12h2v5h-2z"/></svg>onerig</div>
+  <svg class="brand" viewBox="0 0 38 10" width="114" height="30" shape-rendering="crispEdges" role="img" aria-label="onerig"><path fill="#E6EDF3" d="M0 0h1v1h-1zM0 1h1v1h-1zM0 2h1v1h-1zM0 3h1v1h-1zM0 4h1v1h-1zM0 5h1v1h-1zM0 6h1v1h-1zM0 7h1v1h-1zM0 8h1v1h-1zM0 9h1v1h-1zM13 3h2v1h-2zM12 4h1v1h-1zM15 4h1v1h-1zM12 5h1v1h-1zM15 5h1v1h-1zM12 6h1v1h-1zM15 6h1v1h-1zM13 7h2v1h-2zM17 3h3v1h-3zM17 4h1v1h-1zM20 4h1v1h-1zM17 5h1v1h-1zM20 5h1v1h-1zM17 6h1v1h-1zM20 6h1v1h-1zM17 7h1v1h-1zM20 7h1v1h-1zM23 3h2v1h-2zM22 4h1v1h-1zM25 4h1v1h-1zM22 5h4v1h-4zM22 6h1v1h-1zM23 7h3v1h-3zM27 3h1v1h-1zM29 3h2v1h-2zM27 4h2v1h-2zM27 5h1v1h-1zM27 6h1v1h-1zM27 7h1v1h-1zM32 1h1v1h-1zM32 3h1v1h-1zM32 4h1v1h-1zM32 5h1v1h-1zM32 6h1v1h-1zM32 7h1v1h-1zM35 3h3v1h-3zM34 4h1v1h-1zM37 4h1v1h-1zM34 5h1v1h-1zM37 5h1v1h-1zM34 6h1v1h-1zM37 6h1v1h-1zM35 7h3v1h-3zM37 8h1v1h-1zM34 9h3v1h-3z"/><path fill="#3CCFC4" d="M2 0h1v1h-1zM2 1h3v1h-3zM2 2h4v1h-4zM2 3h5v1h-5zM2 4h6v1h-6zM2 5h6v1h-6zM2 6h7v1h-7zM2 7h7v1h-7z"/></svg>
   <span id="status" role="status">Connecting…</span>
-  <button id="settings" class="quiet" hidden>Settings</button>
-  <button id="new" hidden>＋ New session</button>
+  <button id="settings" aria-keyshortcuts="s" hidden>Settings</button>
+  <button id="new" aria-keyshortcuts="n" hidden>New session</button>
 </header>
 <main>
-  <form id="pair" hidden>
-    <h1>Enter the village</h1>
+  <form id="pair" class="pane" hidden>
+    <h1 class="title">Pair this device</h1>
     <p>Run <code>/remote pair web</code> in onerig, then enter the six-digit code.</p>
     <label for="code">Pairing code</label>
     <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
-    <button type="submit">Pair device</button>
+    <button type="submit" class="main">Pair device</button>
   </form>
   <div id="workspace" hidden>
-    <section class="overview">
-      <div class="row">
-        <h1>Village</h1>
-        <div class="switch">
-          <button id="map" aria-pressed="true">Map</button>
-          <button id="list" aria-pressed="false">List</button>
-        </div>
+    <section class="overview pane">
+      <div class="title"><h1>Village</h1></div>
+      <div class="switch">
+        <button id="map" aria-pressed="true">Map</button>
+        <button id="list" aria-pressed="false">List</button>
       </div>
       <div id="land">
         <div id="stage">
@@ -37,22 +36,23 @@
         </div>
       </div>
       <div id="directory" hidden></div>
-      <div class="row totals">
+      <section id="inbox" hidden><h2>Needs you</h2><div id="decisions"></div></section>
+      <div class="totals">
         <span id="working"></span>
         <button id="waiting"></button>
         <span id="resting"></span>
+        <span class="keys"><kbd>1</kbd>–<kbd>9</kbd> session <kbd>m</kbd> message <kbd>/</kbd> command <kbd>esc</kbd> leave</span>
       </div>
-      <section id="inbox" hidden><h3>Needs you</h3><div id="decisions"></div></section>
     </section>
     <aside>
-      <div id="inspector">
-        <div class="row"><span id="tab"></span><strong id="activity"></strong></div>
-        <h2 id="name"></h2>
+      <div id="inspector" class="pane">
+        <div class="title"><span id="tab"></span></div>
+        <div class="row"><h2 id="name"></h2><strong id="activity"></strong></div>
         <p id="detail"></p>
         <progress id="progress" aria-label="Tasks completed" hidden></progress>
         <dl id="usage" hidden></dl>
         <section id="crew" aria-labelledby="crewTitle">
-          <h3 id="crewTitle">Agents</h3>
+          <h3 id="crewTitle" class="sr">Agents</h3>
           <ul id="tree"></ul>
           <div id="agent" hidden>
             <div class="row"><strong id="agentName"></strong><span id="agentState" class="dot"></span></div>
@@ -62,49 +62,47 @@
           </div>
         </section>
         <p id="question" hidden></p>
-        <button id="target" hidden>Make remote target</button>
+        <button id="target" aria-keyshortcuts="t" hidden>Make remote target</button>
         <small id="notice" hidden>Also changes the target for Telegram outside topics.</small>
         <div class="actions">
-          <button id="report" class="quiet">Status</button>
-          <button id="showDiff" class="quiet">Diff</button>
-          <button id="go" hidden>Approve plan</button>
+          <button id="go" class="main" hidden>Approve plan</button>
+          <button id="showDiff" aria-keyshortcuts="d">Diff</button>
+          <button id="report">Status</button>
           <button id="stop" hidden>Stop</button>
         </div>
       </div>
-      <section class="feed">
-        <h3>Remote feed</h3>
+      <section class="feed pane">
+        <h2 class="title">Remote feed</h2>
         <ol id="messages" aria-live="polite"></ol>
       </section>
-      <form id="send">
-        <label for="text" id="destination"></label>
+      <form id="send" class="pane">
+        <label for="text" id="destination" class="title"></label>
         <ul id="pictures" aria-label="Attached images" hidden></ul>
         <p id="sendNote" role="alert" hidden></p>
-        <div class="row">
-          <button type="button" id="attach" class="quiet" aria-label="Attach images">＋</button>
+        <div class="prompt">
+          <span aria-hidden="true">❯</span>
           <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-          <input id="text" autocomplete="off" placeholder="Message or /command" required>
-          <button type="submit" aria-label="Send message">↑</button>
+          <input id="text" autocomplete="off" placeholder="Message or /command" aria-keyshortcuts="m /" required>
+          <button type="button" id="attach">Image</button>
+          <button type="submit" class="main">Send</button>
         </div>
       </form>
     </aside>
   </div>
   <dialog id="create">
     <form id="createForm">
-      <h2>New session</h2>
-      <label for="title">Hamlet name (optional)</label>
+      <h2 class="title">New session</h2>
+      <label for="title">Title (optional)</label>
       <input id="title" autocomplete="off" maxlength="60" autofocus>
-      <div class="actions"><button type="button" id="cancel" class="quiet">Cancel</button><button>Create hamlet</button></div>
+      <div class="actions"><button class="main">Create session</button><button type="button" id="cancel">Cancel</button></div>
     </form>
   </dialog>
   <dialog id="diff" class="wide" aria-labelledby="diffTitle">
-    <div class="row"><h2 id="diffTitle">Diff</h2><button id="diffClose" class="quiet">Close</button></div>
-    <label for="diffTask">Show</label>
-    <select id="diffTask"></select>
+    <div class="row"><h2 id="diffTitle">Diff</h2><select id="diffTask" aria-label="Task to show"></select><button id="diffClose">Close</button></div>
     <div id="diffLines" tabindex="0" role="region" aria-labelledby="diffTitle"></div>
   </dialog>
   <dialog id="config" class="wide" aria-labelledby="configTitle">
-    <div class="row"><h2 id="configTitle">Settings</h2><button id="configClose" class="quiet">Close</button></div>
-    <p id="configNote" role="status"></p>
+    <div class="row"><h2 id="configTitle">Settings</h2><p id="configNote" role="status"></p><button id="configClose">Close</button></div>
     <div id="configRows"></div>
   </dialog>
 </main>

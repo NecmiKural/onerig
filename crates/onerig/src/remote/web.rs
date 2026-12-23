@@ -1843,6 +1843,14 @@ mod tests {
         assert!(!PAGE_HTML.contains("onerror"));
         assert!(!PAGE_HTML.contains("<script>"));
         assert!(!PAGE_HTML.contains("<style>"));
+        // A stray key must neither start nor end work.
+        for id in ["go", "stop"] {
+            let button = PAGE_HTML
+                .lines()
+                .find(|line| line.contains(&format!("<button id=\"{id}\"")))
+                .unwrap();
+            assert!(!button.contains("aria-keyshortcuts"), "{button}");
+        }
     }
 
     #[test]
