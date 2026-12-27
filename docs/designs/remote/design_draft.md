@@ -250,6 +250,11 @@ lanes = []                               # as [telegram] lanes
   unspecified addresses) for an owner with another private network.
 - `[web]` works without `[telegram]` and without a token. Both can run at
   once; the phone's lines from either reach the same target tab.
+- `/remote web <address> [<host name>…]` in a tab writes the table and serves
+  the page at once, `/remote web off` takes it out and stops the page, and
+  `/remote lanes <lane>…|none` sets both `lanes` lists (step 52). They are
+  commands of the screen alone: the lists limit what the phone may start, so
+  the phone may not change them. `allow_any_address` stays in the file only.
 
 ### 3.2 Server
 

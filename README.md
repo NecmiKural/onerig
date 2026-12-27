@@ -942,8 +942,10 @@ While the chat screen runs, you can follow and steer it from Telegram:
    (`<model> <effort> [ultracode|no-ultracode]` saves it; a bare effort word
    keeps the targeted lane's current toggle, and adding a fallback starts with
    `ultracode` off).
-   `@<lane> <task>` works only for lanes you list in `remote.toml` under
-   `[telegram] lanes`.
+   `@<lane> <task>` works only for the lanes you open with
+   `/remote lanes <lane>…` in a tab, for Telegram and the web page alike;
+   `/remote lanes none` closes them. The phone cannot change that list. In
+   `remote.toml` it is `[telegram] lanes` and `[web] lanes`.
 
 When the lead asks the owner a question (`ask_owner`) and names choices, the
 phone gets the same prompt with one button per choice: a tap answers the
@@ -1008,7 +1010,16 @@ belongs to which session is kept in `remote-topics.json` beside
 ### Or a page on your own network (Tailscale)
 
 Without Telegram, the chat screen can serve a small page that your phone
-opens over Tailscale (or on the same computer). Add to `remote.toml`:
+opens over Tailscale (or on the same computer). In a tab, name your computer's
+Tailscale address (`tailscale ip -4` prints it) and a free port, and the name
+you open it by, if any:
+
+```text
+/remote web 100.101.102.103:8765 mybox.tailnet.ts.net
+```
+
+The page is on at once and after every restart; `/remote web off` ends that.
+It is kept in `remote.toml`:
 
 ```toml
 [web]

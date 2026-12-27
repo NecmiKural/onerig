@@ -14,7 +14,7 @@ use onerig_core::config::WorkMode;
 use serde_json::Value;
 
 use super::project_cmd::ProjectCmd;
-use super::remote_web::{WebControl, WebStatus};
+use super::remote_web::{WebControl, WebStatus, open_lanes_lines};
 use super::render::RemoteBadge;
 use super::report_cmd::{diff_summary, usage_summary};
 use super::sessions::{SessionEntry, SessionResolve, list_recent_sessions, resolve_session_target};
@@ -307,7 +307,7 @@ impl Screen {
         self.install_remote(config, telegram_token);
     }
 
-    fn read_remote_config(&self) -> anyhow::Result<RemoteConfig> {
+    pub(super) fn read_remote_config(&self) -> anyhow::Result<RemoteConfig> {
         remote::load(&self.base.remote_path)
     }
 
@@ -2293,6 +2293,7 @@ impl Screen {
                     lines.push(format!("telegram: {}", remote.telegram_state_text()));
                 }
                 lines.extend(self.web_status_lines());
+                lines.extend(open_lanes_lines(&remote.config));
                 lines.push(format!("remote target: tab {}", self.remote_target + 1));
                 lines.push(format!("remote: {} messages ignored", remote.ignored));
                 lines
@@ -2329,6 +2330,19 @@ impl Screen {
             RemoteAction::Unpair => self.remote_unpair(index),
             RemoteAction::UnpairWeb => self.remote_unpair_web(index),
             RemoteAction::Topics(on) => self.remote_topics(index, on),
+            setting => self.write_remote_setting(index, setting),
+        }
+    }
+
+    /// The actions that write `remote.toml`.
+    fn write_remote_setting(&mut self, index: usize, action: RemoteAction) {
+        match action {
+            RemoteAction::Web { listen, host_names } => {
+                self.remote_web_on(index, listen, host_names);
+            }
+            RemoteAction::WebOff => self.remote_web_off(index),
+            RemoteAction::Lanes(lanes) => self.remote_lanes(index, lanes),
+            _ => {}
         }
     }
 

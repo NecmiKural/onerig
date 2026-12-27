@@ -730,6 +730,11 @@ impl WebState {
         self.sessions.create(now)
     }
 
+    /// Other host names or lanes, on the same address.
+    pub(crate) fn set_config(&mut self, config: WebConfig) {
+        self.config = config;
+    }
+
     fn set_listen(&mut self, listen: SocketAddr) {
         self.listen = listen;
     }

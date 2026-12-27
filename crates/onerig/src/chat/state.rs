@@ -48,7 +48,7 @@ pub fn spinner_frame(spin: u8) -> &'static str {
 /// The `/remote` usage line, shared by its parser error and `/help`.
 macro_rules! remote_usage {
     () => {
-        "/remote [off|pair [web]|unpair [web]|topics on|off]"
+        "/remote [off|pair [web]|unpair [web]|topics on|off|web <address>|web off|lanes <lane>|lanes none]"
     };
 }
 
@@ -302,7 +302,7 @@ pub struct RunPanel {
 }
 
 /// The `/remote` subcommands the screen answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteAction {
     Status,
     Off,
@@ -311,6 +311,14 @@ pub enum RemoteAction {
     Unpair,
     UnpairWeb,
     Topics(bool),
+    /// Serve the page on `listen`, for these host names too.
+    Web {
+        listen: String,
+        host_names: Vec<String>,
+    },
+    WebOff,
+    /// The lanes `@<lane>` may start from the phone and the page.
+    Lanes(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2165,13 +2173,23 @@ fn mouse_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
     }
 }
 
-/// `/remote topics on|off`; any other argument is a usage error.
-fn remote_topics_command(rest: &str) -> Result<CommandAction, &'static str> {
-    match rest {
-        "topics on" => Ok(CommandAction::Remote(RemoteAction::Topics(true))),
-        "topics off" => Ok(CommandAction::Remote(RemoteAction::Topics(false))),
-        _ => Err(concat!("usage: ", remote_usage!())),
-    }
+/// The `/remote` forms that change a setting; anything else is a usage error.
+fn remote_setting(rest: &str) -> Result<CommandAction, &'static str> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let owned = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+    let action = match words.as_slice() {
+        ["topics", "on"] => RemoteAction::Topics(true),
+        ["topics", "off"] => RemoteAction::Topics(false),
+        ["web", "off"] => RemoteAction::WebOff,
+        ["web", listen, host_names @ ..] => RemoteAction::Web {
+            listen: listen.to_string(),
+            host_names: owned(host_names),
+        },
+        ["lanes", "none"] => RemoteAction::Lanes(Vec::new()),
+        ["lanes", lanes @ ..] if !lanes.is_empty() => RemoteAction::Lanes(owned(lanes)),
+        _ => return Err(concat!("usage: ", remote_usage!())),
+    };
+    Ok(CommandAction::Remote(action))
 }
 
 /// `/remote` and its forms; it works while a tab is busy, like `/new`.
@@ -2183,7 +2201,7 @@ fn remote_command(rest: Option<&str>) -> Result<CommandAction, &'static str> {
         Some("pair web") => Ok(CommandAction::Remote(RemoteAction::PairWeb)),
         Some("unpair") => Ok(CommandAction::Remote(RemoteAction::Unpair)),
         Some("unpair web") => Ok(CommandAction::Remote(RemoteAction::UnpairWeb)),
-        Some(other) => remote_topics_command(other),
+        Some(other) => remote_setting(other),
     }
 }
 
@@ -3473,6 +3491,19 @@ mod tests {
             ("/remote unpair web", RemoteAction::UnpairWeb),
             ("/remote topics on", RemoteAction::Topics(true)),
             ("/remote topics off", RemoteAction::Topics(false)),
+            (
+                "/remote web 100.64.0.1:8765  box.ts.net",
+                RemoteAction::Web {
+                    listen: "100.64.0.1:8765".into(),
+                    host_names: vec!["box.ts.net".into()],
+                },
+            ),
+            ("/remote web off", RemoteAction::WebOff),
+            (
+                "/remote lanes pi w1",
+                RemoteAction::Lanes(vec!["pi".into(), "w1".into()]),
+            ),
+            ("/remote lanes none", RemoteAction::Lanes(Vec::new())),
         ] {
             assert_eq!(chat.submit_text(line, &cfg), CommandAction::Remote(action));
             assert_eq!(chat.input, "/draft");
@@ -3482,11 +3513,16 @@ mod tests {
         assert!(chat.lines.last().unwrap().contains("usage: /remote"));
         assert_eq!(chat.input, "/draft");
 
-        for bad in ["/remote topics", "/remote topics maybe"] {
+        for bad in [
+            "/remote topics",
+            "/remote topics maybe",
+            "/remote web",
+            "/remote lanes",
+        ] {
             assert_eq!(chat.submit_text(bad, &cfg), CommandAction::None);
             let usage = chat.lines.last().unwrap();
             assert!(
-                usage.contains("usage: /remote [off|pair [web]|unpair [web]|topics on|off]"),
+                usage.contains("usage: /remote [off|pair [web]|unpair [web]|topics on|off|web"),
                 "{usage}"
             );
             assert_eq!(chat.input, "/draft");

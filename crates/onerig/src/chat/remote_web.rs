@@ -1,20 +1,20 @@
 //! The web channel beside the Telegram one (design sections 3.3 to 3.5):
 //! starting the server, draining the page's lines, fanning outbound out to
 //! both channels, the `/remote pair web` and `/remote unpair web` commands,
-//! and the channel's place in `/remote`.
+//! the ones that write `remote.toml`, and the channel's place in `/remote`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::remote::web::{self, WebState};
-use crate::remote::{RemoteCommand, WebConfig};
+use crate::remote::{self, RemoteCommand, RemoteConfig, WebConfig};
 
 use super::now_ms;
-use super::remote::{RemoteControl, tab_remote_status};
+use super::remote::{RemoteControl, RemoteStatus, tab_remote_status};
 use super::tabs::Screen;
 
 /// The web server's state as `/remote` reports it.
@@ -29,7 +29,7 @@ pub(super) struct WebControl {
     pub(super) state: Option<Arc<Mutex<WebState>>>,
     pub(super) status: WebStatus,
     pub(super) stop: Arc<AtomicBool>,
-    _thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl RemoteControl {
@@ -182,6 +182,136 @@ impl Screen {
         }
     }
 
+    /// `/remote web <address> [<host name>…]`: writes the `[web]` table and
+    /// serves the page at once. What is not given stays as it was.
+    pub(super) fn remote_web_on(&mut self, index: usize, listen: String, names: Vec<String>) {
+        let changed = self.change_remote_config(index, |config| {
+            let known = config.web.take();
+            let lanes = match (&known, &config.telegram) {
+                (Some(web), _) => web.lanes.clone(),
+                (None, Some(telegram)) => telegram.lanes.clone(),
+                (None, None) => Vec::new(),
+            };
+            let known = known.unwrap_or(WebConfig {
+                listen: String::new(),
+                host_names: Vec::new(),
+                lanes,
+                allow_any_address: false,
+            });
+            web::check_listen(&listen, known.allow_any_address)?;
+            config.web = Some(WebConfig {
+                listen,
+                host_names: if names.is_empty() {
+                    known.host_names.clone()
+                } else {
+                    names
+                },
+                ..known
+            });
+            Ok(())
+        });
+        if changed {
+            let mut line = self.web_status_lines().join("\n");
+            if line.ends_with("(not paired)") {
+                line.push_str("; /remote pair web shows a code");
+            }
+            self.say_to(index, &line);
+        }
+    }
+
+    /// `/remote web off`: takes the `[web]` table out and stops the page.
+    pub(super) fn remote_web_off(&mut self, index: usize) {
+        let changed = self.change_remote_config(index, |config| {
+            let web = config.web.take();
+            web.map(|_| ()).ok_or("web is not configured".to_string())
+        });
+        if changed {
+            self.say_to(index, "the web page is off, and stays off after a restart");
+        }
+    }
+
+    /// `/remote lanes <lane>…|none`: the lanes `@<lane>` may start from the
+    /// phone. Only the screen says so, or the list would be no limit.
+    pub(super) fn remote_lanes(&mut self, index: usize, lanes: Vec<String>) {
+        let known = &self.base.config.lanes;
+        if let Some(lane) = lanes.iter().find(|lane| !known.contains_key(*lane)) {
+            let text = format!("there is no lane named {lane}");
+            self.say_to(index, &text);
+            return;
+        }
+        let changed = self.change_remote_config(index, |config| {
+            if config.telegram.is_none() && config.web.is_none() {
+                return Err("first /remote pair, or /remote web <address>".to_string());
+            }
+            if let Some(telegram) = &mut config.telegram {
+                telegram.lanes = lanes.clone();
+            }
+            if let Some(web) = &mut config.web {
+                web.lanes = lanes.clone();
+            }
+            Ok(())
+        });
+        if changed && let Ok(config) = self.read_remote_config() {
+            self.say_to(index, &open_lanes_lines(&config).join("\n"));
+        }
+    }
+
+    /// Writes `remote.toml` with `change` and works by it; false when it was
+    /// refused or could not be written, which `index` was told.
+    fn change_remote_config(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut RemoteConfig) -> Result<(), String>,
+    ) -> bool {
+        let written = self
+            .read_remote_config()
+            .map_err(|error| format!("cannot read remote.toml: {error}"))
+            .and_then(|mut config| {
+                change(&mut config)?;
+                remote::save(&self.base.remote_path, &config)
+                    .map_err(|error| format!("cannot write remote.toml: {error}"))?;
+                Ok(config)
+            });
+        match written {
+            Ok(config) => self.adopt_remote_config(index, config),
+            Err(error) => {
+                self.say_to(index, &error);
+                false
+            }
+        }
+    }
+
+    /// False when nothing runs by the new configuration before a restart.
+    fn adopt_remote_config(&mut self, index: usize, config: RemoteConfig) -> bool {
+        let Some(remote) = &mut self.remote else {
+            self.start_remote();
+            return true;
+        };
+        let web = config.web.clone();
+        remote.config = config;
+        if remote.status == RemoteStatus::Off {
+            self.say_to(index, "saved; remote control is off until onerig restarts");
+            return false;
+        }
+        let old = remote.web.take();
+        match (web, old) {
+            (Some(web), Some(old)) if old.serves(&web.listen) => {
+                old.set_config(web);
+                remote.web = Some(old);
+            }
+            (web, old) => {
+                if let Some(old) = old {
+                    old.stop();
+                }
+                if let Some(web) = web {
+                    self.start_web(web);
+                }
+            }
+        }
+        self.refresh_remote_taps();
+        true
+    }
+
     fn web_unavailable_reason(&self) -> String {
         match self.remote.as_ref().and_then(|remote| remote.web.as_ref()) {
             Some(web) => match &web.status {
@@ -212,7 +342,7 @@ impl Screen {
                 state: Some(Arc::clone(&state)),
                 status: WebStatus::Serving(listen),
                 stop: Arc::new(AtomicBool::new(false)),
-                _thread: None,
+                thread: None,
             });
         }
         self.refresh_remote_taps();
@@ -299,6 +429,22 @@ pub(super) fn usage_text(usage: &onerig_core::store::UsageTotals) -> Option<Stri
     (!usage.is_empty()).then(|| usage.summary())
 }
 
+/// One line per configured channel: the lanes its `@<lane>` may start.
+pub(super) fn open_lanes_lines(config: &RemoteConfig) -> Vec<String> {
+    let telegram = config.telegram.as_ref().map(|table| &table.lanes);
+    let web = config.web.as_ref().map(|table| &table.lanes);
+    [("telegram", telegram), ("web", web)]
+        .into_iter()
+        .filter_map(|(channel, lanes)| {
+            let lanes = match lanes?.join(", ") {
+                none if none.is_empty() => "no lane".to_string(),
+                lanes => lanes,
+            };
+            Some(format!("{channel}: @<lane> starts {lanes}"))
+        })
+        .collect()
+}
+
 fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
     let listen = config.listen.clone();
     if listen.is_empty() {
@@ -325,7 +471,7 @@ fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
             state: Some(state),
             status: WebStatus::Serving(bound),
             stop,
-            _thread: Some(handle),
+            thread: Some(handle),
         },
         Ok(Err(error)) => {
             let _ = handle.join();
@@ -333,7 +479,7 @@ fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
                 state: None,
                 status: WebStatus::Failed(friendly_bind_error(error, &listen)),
                 stop,
-                _thread: None,
+                thread: None,
             }
         }
         Err(_) => {
@@ -342,19 +488,40 @@ fn build_web(config: &WebConfig, data_dir: &Path) -> WebControl {
                 state: None,
                 status: WebStatus::Failed(format!("web did not start on {listen}")),
                 stop,
-                _thread: None,
+                thread: None,
             }
         }
     }
 }
 
 impl WebControl {
+    fn serves(&self, listen: &str) -> bool {
+        matches!(self.status, WebStatus::Serving(bound) if listen.trim().parse() == Ok(bound))
+    }
+
+    fn set_config(&self, config: WebConfig) {
+        if let Some(mut state) = self.state.as_ref().and_then(|state| state.lock().ok()) {
+            state.set_config(config);
+        }
+    }
+
+    /// Ends the server. A request that hangs is not waited for longer than two
+    /// seconds: the screen is still while this runs.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_secs(2);
+        let running = || self.thread.as_ref().is_some_and(|it| !it.is_finished());
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn failed(reason: String) -> Self {
         Self {
             state: None,
             status: WebStatus::Failed(reason),
             stop: Arc::new(AtomicBool::new(false)),
-            _thread: None,
+            thread: None,
         }
     }
 }
@@ -839,6 +1006,95 @@ mod tests {
         assert!(!lines.contains("ONERIG_TELEGRAM_TOKEN"), "{lines}");
         screen.stop_remote();
         std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// `/remote web` and `/remote lanes` from the screen, from no file at all
+    /// to a page that is on, changed and off again.
+    #[test]
+    fn the_screen_turns_the_page_on_opens_lanes_and_turns_it_off() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let run = |screen: &mut Screen, line: &str| {
+            screen.tabs[0].chat.lines.clear();
+            let config = screen.base.config.clone();
+            let action = screen.tabs[0].chat.submit_text(line, &config);
+            screen.handle_action_on(0, action).unwrap();
+            screen.tabs[0].chat.lines.join("\n")
+        };
+        let saved = || crate::remote::load(&case.base.remote_path).unwrap();
+        let free = || {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().to_string()
+        };
+
+        let refused = run(&mut screen, "/remote lanes w1");
+        assert!(refused.contains("first /remote pair"), "{refused}");
+        let refused = run(&mut screen, "/remote web 8.8.8.8:80");
+        assert!(refused.contains("not loopback or Tailscale"), "{refused}");
+        assert_eq!(saved(), RemoteConfig::default());
+        assert!(screen.remote.is_none());
+
+        let first = free();
+        let on = run(&mut screen, &format!("/remote web {first} box.ts.net"));
+        assert!(on.contains(&format!("web: serving {first}")), "{on}");
+        assert!(on.contains("/remote pair web shows a code"), "{on}");
+        assert!(std::net::TcpStream::connect(&first).is_ok());
+        assert_eq!(saved().web.unwrap().host_names, ["box.ts.net"]);
+
+        let state = screen.remote.as_ref().unwrap().web_state().unwrap();
+        let unknown = run(&mut screen, "/remote lanes w1 nobody");
+        assert!(unknown.contains("no lane named nobody"), "{unknown}");
+        let opened = run(&mut screen, "/remote lanes w1");
+        assert_eq!(saved().web.unwrap().lanes, ["w1"]);
+        assert!(opened.contains("web: @<lane> starts w1"), "{opened}");
+        let same = screen.remote.as_ref().unwrap().web_state().unwrap();
+        assert!(Arc::ptr_eq(&state, &same), "the page was not restarted");
+        let session = state.lock().unwrap().test_session(now_ms());
+        send_line(&state, &session, "@w1 hello");
+        let line = state.lock().unwrap().take_inbound().remove(0);
+        assert!(
+            matches!(line.command, RemoteCommand::Lane { .. }),
+            "{:?}",
+            line.command
+        );
+
+        let second = free();
+        run(&mut screen, &format!("/remote web {second}"));
+        let web = saved().web.unwrap();
+        assert_eq!(
+            (web.listen, web.host_names, web.lanes),
+            (second.clone(), vec!["box.ts.net".into()], vec!["w1".into()])
+        );
+        assert!(std::net::TcpStream::connect(&second).is_ok());
+
+        run(&mut screen, "/remote web off");
+        assert_eq!(saved(), RemoteConfig::default());
+        assert!(!screen.remote.as_ref().unwrap().web_live());
+        let again = run(&mut screen, "/remote web off");
+        assert!(again.contains("web is not configured"), "{again}");
+    }
+
+    #[test]
+    fn a_page_set_while_remote_control_is_off_waits_for_the_restart() {
+        let case = fixture(vec![]);
+        let mut screen = super::super::Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let _out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+        for action in [
+            RemoteAction::Off,
+            RemoteAction::Web {
+                listen: "127.0.0.1:0".into(),
+                host_names: Vec::new(),
+            },
+        ] {
+            screen
+                .handle_action_on(0, CommandAction::Remote(action))
+                .unwrap();
+        }
+        let lines = screen.tabs[0].chat.lines.join("\n");
+        assert!(lines.contains("saved; remote control is off"), "{lines}");
+        assert!(!screen.remote.as_ref().unwrap().web_live());
+        let web = crate::remote::load(&case.base.remote_path).unwrap().web;
+        assert_eq!(web.unwrap().listen, "127.0.0.1:0");
     }
 
     #[test]

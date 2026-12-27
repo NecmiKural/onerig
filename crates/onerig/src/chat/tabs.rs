@@ -1054,7 +1054,7 @@ impl Screen {
                 }
             }
             CommandAction::Title(title) => self.handle_title_on(index, title.as_deref()),
-            CommandAction::Remote(remote) => self.handle_remote_action_on(index, *remote),
+            CommandAction::Remote(remote) => self.handle_remote_action_on(index, remote.clone()),
             other => self.tab_cycle_on(other),
         }
     }
