@@ -635,21 +635,7 @@ impl Screen {
 
     fn on_bot_event(&mut self, event: BotEvent) {
         match event {
-            BotEvent::SendFailed { thread, error } => {
-                onerig_core::debuglog::record(
-                    &self.base.data_home,
-                    "remote",
-                    "send_failed",
-                    serde_json::json!({ "thread": thread, "error": error.to_string() }),
-                );
-                let index = thread
-                    .and_then(|id| self.mapped_tab(id)?.1)
-                    .unwrap_or(self.active);
-                self.say_to(
-                    index,
-                    &format!("Telegram delivery failed ({error}). Check the reply here."),
-                );
-            }
+            BotEvent::SendFailed { thread, error } => self.on_send_failed(thread, error),
             BotEvent::Me { topics, username } => self.on_me(topics, username),
             BotEvent::SettingsSaved { topics, ok } => self.on_settings_saved(topics, ok),
             BotEvent::ThreadGone { thread } => {
@@ -682,7 +668,28 @@ impl Screen {
             BotEvent::TopicRenameFailed { thread, name } => {
                 self.on_topic_rename_failed(thread, &name)
             }
+            BotEvent::PhotoFetched {
+                thread,
+                caption,
+                bytes,
+            } => self.on_photo_fetched(thread, caption, bytes),
         }
+    }
+
+    fn on_send_failed(&mut self, thread: Option<i64>, error: crate::remote::telegram::ApiError) {
+        onerig_core::debuglog::record(
+            &self.base.data_home,
+            "remote",
+            "send_failed",
+            serde_json::json!({ "thread": thread, "error": error.to_string() }),
+        );
+        let index = thread
+            .and_then(|id| self.mapped_tab(id)?.1)
+            .unwrap_or(self.active);
+        self.say_to(
+            index,
+            &format!("Telegram delivery failed ({error}). Check the reply here."),
+        );
     }
 
     fn on_me(&mut self, topics: bool, username: Option<String>) {
@@ -920,6 +927,13 @@ impl Screen {
                 let command = remote::parse_command(&text, lanes);
                 self.handle_telegram(thread, command, &text);
             }
+            Accepted::Photo {
+                first_name,
+                file_id,
+                caption,
+                thread,
+                ..
+            } => self.handle_accepted_photo(first_name, file_id, caption, thread),
             Accepted::Tap {
                 callback_id,
                 data,
@@ -931,6 +945,125 @@ impl Screen {
             } => {
                 self.handle_topic_created(thread, implicit);
             }
+        }
+    }
+
+    /// Queues a photo download unless the message is declined or misrouted.
+    fn handle_accepted_photo(
+        &mut self,
+        first_name: String,
+        file_id: String,
+        caption: String,
+        thread: Option<i64>,
+    ) {
+        if let Some(remote) = &mut self.remote {
+            remote.first_name = Some(first_name);
+        }
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.ensure_remote_target();
+        if self.declining_remote {
+            self.with_reply(thread, |screen| {
+                screen.tell_phone("not run: onerig was in a raw session")
+            });
+            return;
+        }
+        if let Some(refusal) = self.photo_pre_refusal(thread) {
+            self.with_reply(thread, |screen| screen.tell_phone(&refusal));
+            return;
+        }
+        if let Some(remote) = &self.remote {
+            let _ = remote.out_tx.send(Outbound::DownloadPhoto {
+                file_id,
+                thread,
+                caption,
+            });
+        }
+    }
+
+    /// Refusals that can be decided before downloading the photo bytes.
+    fn photo_pre_refusal(&self, thread: Option<i64>) -> Option<String> {
+        match self.topic_route(thread) {
+            TopicRoute::OtherFolder(repo) => Some(self.other_folder_line(&repo)),
+            TopicRoute::Outside => {
+                let target = self.remote_target;
+                self.tab_thread(target)
+                    .map(|target_thread| own_topic_line(target + 1, self.topic_link(target_thread)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Saves a downloaded photo into its target tab's attachments and dispatches it.
+    fn on_photo_fetched(
+        &mut self,
+        thread: Option<i64>,
+        caption: String,
+        bytes: Result<Vec<u8>, crate::remote::telegram::ApiError>,
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.declining_remote {
+            self.with_reply(thread, |screen| {
+                screen.tell_phone("not run: onerig was in a raw session")
+            });
+            return;
+        }
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.with_reply(thread, |screen| {
+                    screen.tell_phone(&format!("could not download the image ({error})"))
+                });
+                return;
+            }
+        };
+        let Some(index) = self.resolve_photo_tab(thread) else {
+            return;
+        };
+        let dir =
+            crate::attachments::dir(&self.tabs[index].main_repo, &self.tabs[index].session_id());
+        let path = match crate::attachments::save(&dir, &bytes) {
+            Ok(path) => path,
+            Err(err) => {
+                self.with_reply(thread, |screen| {
+                    screen.tell_phone(&format!("image was not attached: {err}"))
+                });
+                return;
+            }
+        };
+        let text = crate::attachments::message(&caption, &[("[image 1]".to_string(), path)]);
+        let lanes = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.config.telegram.as_ref())
+            .map(|telegram| telegram.lanes.clone())
+            .unwrap_or_default();
+        let command = remote::parse_command(&text, &lanes);
+        self.with_reply(thread, |screen| {
+            screen.run_remote_command(index, command, &text, false)
+        });
+    }
+
+    /// Finds or opens the tab that receives a downloaded Telegram photo.
+    fn resolve_photo_tab(&mut self, thread: Option<i64>) -> Option<usize> {
+        self.ensure_remote_target();
+        if let Some(refusal) = self.photo_pre_refusal(thread) {
+            self.with_reply(thread, |screen| screen.tell_phone(&refusal));
+            return None;
+        }
+        match self.topic_route(thread) {
+            TopicRoute::Target | TopicRoute::Outside => Some(self.remote_target),
+            TopicRoute::Tab(index) => Some(index),
+            TopicRoute::Closed(t, session, folder) => self.with_reply(thread, |screen| {
+                screen.reopen_topic_session(t, &session, folder)
+            }),
+            TopicRoute::NotMapped(t) => {
+                self.with_reply(thread, |screen| screen.open_topic_tab(t, true))
+            }
+            TopicRoute::OtherFolder(_) => None,
         }
     }
 
@@ -1317,16 +1450,29 @@ impl Screen {
         command: RemoteCommand,
         raw: &str,
     ) {
+        if let Some(index) = self.reopen_topic_session(thread, session, folder) {
+            self.handle_in_topic(index, command, raw);
+        }
+    }
+
+    /// Reopens a closed session for `thread`, unmapping it if its folder is gone.
+    fn reopen_topic_session(
+        &mut self,
+        thread: i64,
+        session: &str,
+        folder: Folder,
+    ) -> Option<usize> {
         let active = self.active;
         let opened = self.open_session_in(folder.clone(), session);
         self.active = active;
         match opened {
-            Ok(index) => self.handle_in_topic(index, command, raw),
+            Ok(index) => Some(index),
             Err(err) => {
                 if onerig_core::session::SessionDir::open(&folder.repo, session).is_err() {
                     self.unmap_topic(thread);
                 }
                 self.tell_phone(&err);
+                None
             }
         }
     }
@@ -1491,12 +1637,16 @@ impl Screen {
         Some(format!("https://t.me/{username}/{thread}"))
     }
 
-    fn answer_other_folder(&mut self, repo: &Path) {
-        let line = format!(
+    fn other_folder_line(&self, repo: &Path) -> String {
+        format!(
             "this topic is a session in {}; onerig runs in {}",
             folder_name(repo),
             folder_name(&self.base.main_repo)
-        );
+        )
+    }
+
+    fn answer_other_folder(&mut self, repo: &Path) {
+        let line = self.other_folder_line(repo);
         self.tell_phone(&line);
     }
 
@@ -2982,7 +3132,8 @@ mod tests {
                 | Outbound::Commands { .. }
                 | Outbound::Settings { .. }
                 | Outbound::RenameTopic { .. }
-                | Outbound::CreateTopic { .. } => None,
+                | Outbound::CreateTopic { .. }
+                | Outbound::DownloadPhoto { .. } => None,
             })
             .collect()
     }
@@ -8591,5 +8742,228 @@ mod tests {
             }),
             "{queued:?}"
         );
+    }
+
+    fn update_photo(thread: Option<i64>, file_id: &str, caption: Option<&str>) -> Value {
+        let mut message = json!({
+            "message_id": 10,
+            "date": now_ms() / 1000,
+            "chat": { "id": 700, "type": "private" },
+            "from": { "id": 800, "is_bot": false, "first_name": "Owner" },
+            "photo": [{ "file_id": file_id, "file_size": 1200, "width": 100, "height": 100 }],
+        });
+        if let Some(caption) = caption {
+            message["caption"] = json!(caption);
+        }
+        if let Some(thread) = thread {
+            message["is_topic_message"] = json!(true);
+            message["message_thread_id"] = json!(thread);
+        }
+        json!({ "update_id": 1, "message": message })
+    }
+
+    const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+
+    #[test]
+    fn a_telegram_photo_queues_download_saves_under_session_and_attaches_to_message() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_remote_update(update_photo(None, "photo-1", Some("fix this button")));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert_eq!(
+            queued,
+            vec![Outbound::DownloadPhoto {
+                file_id: "photo-1".to_string(),
+                thread: None,
+                caption: "fix this button".to_string(),
+            }]
+        );
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: "fix this button".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+
+        let dir = crate::attachments::dir(&screen.tabs[0].main_repo, "s1");
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), FAKE_PNG);
+        let text = screen.tabs[0].chat.lines.join("\n");
+        assert!(text.contains("fix this button"), "{text}");
+        assert!(text.contains("[image 1]"), "{text}");
+        assert!(
+            text.contains(&files[0].display().to_string()),
+            "{text} missing {}",
+            files[0].display()
+        );
+    }
+
+    #[test]
+    fn a_captionless_photo_and_an_open_lane_photo_dispatch_properly() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+        if let Some(remote) = &mut screen.remote {
+            remote.config.telegram.as_mut().unwrap().lanes = vec!["w1".to_string()];
+        }
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: String::new(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        let text = screen.tabs[0].chat.lines.join("\n");
+        assert!(text.contains("See the attached image(s)"), "{text}");
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: "@w1 update this".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        let text = screen.tabs[0].chat.lines.join("\n");
+        assert!(text.contains("@w1 update this"), "{text}");
+        let _ = outbound_all(&out);
+    }
+
+    #[test]
+    fn photo_download_and_invalid_bytes_report_errors_without_attaching() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: "nope".to_string(),
+            bytes: Err(crate::remote::telegram::ApiError::TooLarge),
+        });
+        screen.drain_all();
+        assert_eq!(
+            outbound_text(&out),
+            vec!["could not download the image (file is over 10 MB)"]
+        );
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: "nope".to_string(),
+            bytes: Ok(b"not an image".to_vec()),
+        });
+        screen.drain_all();
+        assert_eq!(
+            outbound_text(&out),
+            vec!["image was not attached: not a PNG, JPEG, GIF or WebP image"]
+        );
+        assert!(!crate::attachments::dir(&screen.tabs[0].main_repo, "s1").exists());
+    }
+
+    #[test]
+    fn raw_session_and_misrouted_topic_photos_refuse_before_downloading() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+
+        // Raw session declines before downloading and ignores late PhotoFetched.
+        screen.declining_remote = true;
+        screen.inject_remote_update(update_photo(None, "p-raw", Some("hi")));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            !queued
+                .iter()
+                .any(|m| matches!(m, Outbound::DownloadPhoto { .. }))
+        );
+        assert!(sent_text(&queued).contains("raw session"));
+
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: None,
+            caption: "late".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        assert!(sent_text(&outbound_all(&out)).contains("raw session"));
+        screen.declining_remote = false;
+
+        // Mapped topic routes the photo to that session; outside refuses without downloading.
+        screen.map_topic(50, 0);
+        screen.inject_remote_update(update_photo(None, "p-out", Some("outside")));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            !queued
+                .iter()
+                .any(|m| matches!(m, Outbound::DownloadPhoto { .. }))
+        );
+        assert!(sent_text(&queued).contains("tab 1 has its own topic"));
+
+        // Another folder's topic refuses without downloading.
+        let other = tempfile::tempdir().unwrap();
+        let other_repo = other.path().to_path_buf();
+        screen.change_topic(|map| {
+            map.insert(
+                60,
+                TopicEntry {
+                    repo: other_repo.clone(),
+                    session: "20261201-101500-ff99".to_string(),
+                },
+            )
+        });
+        screen.inject_remote_update(update_photo(Some(60), "p-other", Some("hi")));
+        screen.drain_all();
+        let queued = outbound_all(&out);
+        assert!(
+            !queued
+                .iter()
+                .any(|m| matches!(m, Outbound::DownloadPhoto { .. }))
+        );
+        assert!(sent_text(&queued).contains("this topic is a session in"));
+
+        // Mapped topic saves under that tab's session.
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: Some(50),
+            caption: "in topic".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        assert!(crate::attachments::dir(&screen.tabs[0].main_repo, "s1").is_dir());
+
+        // Unmapped topic opens and maps a new tab.
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: Some(77),
+            caption: "new topic".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.tab_thread(1), Some(77));
+        let new_id = screen.tabs[1].session_id();
+        assert!(crate::attachments::dir(&screen.tabs[1].main_repo, &new_id).is_dir());
+
+        // Closed topic session reopens it and attaches.
+        saved_session(&case, "20261203-101500-cc01", "closed session");
+        let main_repo = screen.base.main_repo.clone();
+        screen.change_topic(|map| {
+            map.insert(
+                88,
+                TopicEntry {
+                    repo: main_repo.clone(),
+                    session: "20261203-101500-cc01".to_string(),
+                },
+            )
+        });
+        screen.inject_bot_event(BotEvent::PhotoFetched {
+            thread: Some(88),
+            caption: "reopen me".to_string(),
+            bytes: Ok(FAKE_PNG.to_vec()),
+        });
+        screen.drain_all();
+        assert_eq!(screen.tabs.len(), 3);
+        assert_eq!(screen.tabs[2].session_id(), "20261203-101500-cc01");
+        assert!(crate::attachments::dir(&main_repo, "20261203-101500-cc01").is_dir());
+        let _ = outbound_all(&out);
     }
 }

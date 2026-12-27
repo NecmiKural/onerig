@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::Read;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,8 @@ pub(crate) enum ApiError {
     ThreadGone,
     /// An edit that changes nothing (Telegram answers TOPIC_NOT_MODIFIED).
     NotModified,
+    /// A downloaded file exceeded the attachment size limit.
+    TooLarge,
 }
 
 impl fmt::Display for ApiError {
@@ -57,6 +60,7 @@ impl fmt::Display for ApiError {
             Self::Timeout => formatter.write_str("timeout"),
             Self::ThreadGone => formatter.write_str("topic gone"),
             Self::NotModified => formatter.write_str("not modified"),
+            Self::TooLarge => formatter.write_str("file is over 10 MB"),
         }
     }
 }
@@ -104,6 +108,8 @@ pub(crate) trait BotApi {
     fn edit_forum_topic(&mut self, chat_id: i64, thread: i64, name: &str) -> Result<(), ApiError>;
     /// createForumTopic, reduced to the new thread id (design 11.4).
     fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError>;
+    /// Downloads a photo or image document through `getFile`, capped at `attachments::LIMIT`.
+    fn download_file(&mut self, file_id: &str) -> Result<Vec<u8>, ApiError>;
 }
 
 /// The only code that knows the token.
@@ -284,6 +290,69 @@ fn forum_topic_thread(response: &Value) -> Result<i64, ApiError> {
         .ok_or(ApiError::Network)
 }
 
+/// Validates a Telegram `getFile` `file_path` so it stays a clean relative path.
+fn safe_file_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path.contains("..")
+        && !path
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte == 0x7f || matches!(byte, b'?' | b'#' | b'\\'))
+}
+
+/// Extracts and validates `result.file_path` from a `getFile` response, checking `file_size`.
+fn file_path_from_response(response: &Value) -> Result<String, ApiError> {
+    if response
+        .pointer("/result/file_size")
+        .and_then(Value::as_u64)
+        .is_some_and(|size| size > crate::attachments::LIMIT as u64)
+    {
+        return Err(ApiError::TooLarge);
+    }
+    response
+        .pointer("/result/file_path")
+        .and_then(Value::as_str)
+        .filter(|path| safe_file_path(path))
+        .map(str::to_string)
+        .ok_or(ApiError::Network)
+}
+
+/// Builds the Bot API file download URL after validating `result.file_path`.
+fn file_download_url(token: &str, response: &Value) -> Result<String, ApiError> {
+    let path = file_path_from_response(response)?;
+    Ok(format!("https://api.telegram.org/file/bot{token}/{path}"))
+}
+
+/// Checks HTTP status and reads at most `attachments::LIMIT` bytes.
+fn read_limited_bytes(status: u16, reader: impl Read) -> Result<Vec<u8>, ApiError> {
+    if !(200..300).contains(&status) {
+        return Err(ApiError::Http(status));
+    }
+    let limit = crate::attachments::LIMIT as u64 + 1;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ApiError::Network)?;
+    if bytes.len() > crate::attachments::LIMIT {
+        return Err(ApiError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+impl UreqBot {
+    fn get_file_url(&mut self, file_id: &str) -> Result<String, ApiError> {
+        let info = self.call("getFile", &json!({ "file_id": file_id }))?;
+        file_download_url(&self.token, &info)
+    }
+
+    fn get_file_bytes(&mut self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let mut response = self.agent.get(url).call().map_err(map_ureq_error)?;
+        read_limited_bytes(response.status().as_u16(), response.body_mut().as_reader())
+    }
+}
+
 impl BotApi for UreqBot {
     fn get_updates(
         &mut self,
@@ -393,6 +462,11 @@ impl BotApi for UreqBot {
     fn create_forum_topic(&mut self, chat_id: i64, name: &str) -> Result<i64, ApiError> {
         self.call("createForumTopic", &create_topic_payload(chat_id, name))
             .and_then(|response| forum_topic_thread(&response))
+    }
+
+    fn download_file(&mut self, file_id: &str) -> Result<Vec<u8>, ApiError> {
+        let url = self.get_file_url(file_id)?;
+        self.get_file_bytes(&url)
     }
 }
 
@@ -616,6 +690,7 @@ fn drain_queue(
 ) {
     let start = clock.now_ms();
     fill_queue(rx, queue);
+    queue.retain(|outbound| !matches!(outbound, Outbound::DownloadPhoto { .. }));
     answer_queued(api, queue);
     while !queue.is_empty() && clock.now_ms().saturating_sub(start) < SENDER_DRAIN_MS {
         let Some(front) = queue.pop_front() else {
@@ -726,6 +801,18 @@ fn send_round(
         Outbound::Answer { callback_id, text } => {
             let _ = api.answer_callback_query(&callback_id, text.as_deref());
         }
+        other => send_control(api, clock, last_sent, other, on_event),
+    }
+}
+
+fn send_control(
+    api: &mut dyn BotApi,
+    clock: &dyn Clock,
+    last_sent: &mut Option<u64>,
+    outbound: Outbound,
+    on_event: &mut dyn FnMut(BotEvent),
+) {
+    match outbound {
         Outbound::Commands { chat_id } => {
             let _ = paced(last_sent, clock, || {
                 api.set_my_commands(chat_id, PHONE_COMMANDS)
@@ -751,6 +838,20 @@ fn send_round(
         } => {
             on_event(create_topic(api, clock, last_sent, chat_id, &name, session));
         }
+        Outbound::DownloadPhoto {
+            file_id,
+            thread,
+            caption,
+        } => {
+            // Not a message sent to Telegram: no one-a-second send pacing.
+            let bytes = api.download_file(&file_id);
+            on_event(BotEvent::PhotoFetched {
+                thread,
+                caption,
+                bytes,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1021,6 +1122,9 @@ mod tests {
         typing: Vec<(i64, Option<i64>)>,
         /// The message id the next sendMessage answers with.
         next_message_id: i64,
+        /// file_id values requested through `download_file`.
+        downloads: Vec<String>,
+        download_results: VecDeque<Result<Vec<u8>, ApiError>>,
     }
 
     impl Default for FakeApi {
@@ -1052,6 +1156,8 @@ mod tests {
                 deleted: Vec::new(),
                 typing: Vec::new(),
                 next_message_id: 100,
+                downloads: Vec::new(),
+                download_results: VecDeque::new(),
             }
         }
     }
@@ -1179,6 +1285,14 @@ mod tests {
             self.events.push("topic");
             self.created.push((chat_id, name.to_string()));
             self.topic_results
+                .pop_front()
+                .unwrap_or(Err(ApiError::Network))
+        }
+
+        fn download_file(&mut self, file_id: &str) -> Result<Vec<u8>, ApiError> {
+            self.events.push("download");
+            self.downloads.push(file_id.to_string());
+            self.download_results
                 .pop_front()
                 .unwrap_or(Err(ApiError::Network))
         }
@@ -2664,5 +2778,181 @@ mod tests {
 
         assert_eq!(api.events, vec!["send", "topic"]);
         assert_eq!(&*clock.sleeps.borrow(), &[1_000]);
+    }
+
+    #[test]
+    fn get_file_path_is_validated_and_size_capped() {
+        assert_eq!(
+            file_path_from_response(&json!({
+                "ok": true,
+                "result": { "file_path": "photos/file_1.jpg", "file_size": 1024 }
+            })),
+            Ok("photos/file_1.jpg".to_string())
+        );
+
+        assert_eq!(
+            file_path_from_response(&json!({
+                "ok": true,
+                "result": {
+                    "file_path": "photos/big.png",
+                    "file_size": crate::attachments::LIMIT as u64 + 1
+                }
+            })),
+            Err(ApiError::TooLarge)
+        );
+        assert_eq!(ApiError::TooLarge.to_string(), "file is over 10 MB");
+
+        for bad in [
+            json!({}),
+            json!(""),
+            json!("/etc/passwd"),
+            json!("../secret"),
+            json!("a/../b"),
+            json!("photos/a?x=1"),
+            json!("photos/a#x"),
+            json!("photos/a b"),
+            json!("photos/a\\b"),
+            json!("photos/a\nb"),
+            json!("photos/a\x7fb"),
+        ] {
+            assert_eq!(
+                file_path_from_response(&json!({ "ok": true, "result": { "file_path": bad } })),
+                Err(ApiError::Network),
+                "bad path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn downloading_a_photo_is_not_paced_and_emits_photo_fetched() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::Text {
+            quiet: false,
+            chat_id: 700,
+            thread: None,
+            text: "hello".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::DownloadPhoto {
+            file_id: "p1".to_string(),
+            thread: Some(55),
+            caption: "look".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::DownloadPhoto {
+            file_id: "p2".to_string(),
+            thread: None,
+            caption: String::new(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        api.download_results.push_back(Ok(vec![1, 2, 3]));
+        api.download_results.push_back(Err(ApiError::TooLarge));
+        let events = RefCell::new(Vec::new());
+        let rounds = Cell::new(0);
+        let quit = || {
+            rounds.set(rounds.get() + 1);
+            rounds.get() > 3
+        };
+
+        run_sender(&mut api, &rx, &clock, &quit, &mut |event| {
+            events.borrow_mut().push(event)
+        });
+
+        assert_eq!(api.events, vec!["send", "download", "download"]);
+        assert_eq!(api.downloads, vec!["p1", "p2"]);
+        assert!(clock.sleeps.borrow().is_empty());
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                BotEvent::PhotoFetched {
+                    thread: Some(55),
+                    caption: "look".to_string(),
+                    bytes: Ok(vec![1, 2, 3]),
+                },
+                BotEvent::PhotoFetched {
+                    thread: None,
+                    caption: String::new(),
+                    bytes: Err(ApiError::TooLarge),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn drain_queue_skips_photo_downloads_on_shutdown() {
+        let clock = FakeClock::default();
+        let (tx, rx) = channel();
+        tx.send(Outbound::DownloadPhoto {
+            file_id: "p1".to_string(),
+            thread: None,
+            caption: "skip me".to_string(),
+        })
+        .unwrap();
+        tx.send(Outbound::Text {
+            quiet: false,
+            chat_id: 700,
+            thread: None,
+            text: "bye".to_string(),
+        })
+        .unwrap();
+        let mut api = FakeApi::default();
+        let mut queue = VecDeque::new();
+        let mut statuses = StatusMessages::new();
+        let mut last_sent = None;
+        let events = RefCell::new(Vec::new());
+
+        drain_queue(
+            &mut api,
+            &clock,
+            &mut last_sent,
+            &mut statuses,
+            &mut queue,
+            &rx,
+            &mut |event| events.borrow_mut().push(event),
+        );
+
+        assert_eq!(api.events, vec!["send"]);
+        assert!(api.downloads.is_empty());
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn file_download_url_and_read_limited_bytes_enforce_status_and_size_cap() {
+        assert_eq!(
+            file_download_url(
+                "tok",
+                &json!({ "ok": true, "result": { "file_path": "photos/a.png" } })
+            ),
+            Ok("https://api.telegram.org/file/bottok/photos/a.png".to_string())
+        );
+        assert_eq!(
+            file_download_url("tok", &json!({ "ok": true, "result": {} })),
+            Err(ApiError::Network)
+        );
+
+        let ok = read_limited_bytes(200, std::io::Cursor::new(b"hello"));
+        assert_eq!(ok, Ok(b"hello".to_vec()));
+        assert_eq!(
+            read_limited_bytes(404, std::io::Cursor::new(b"nope")),
+            Err(ApiError::Http(404))
+        );
+        let too_big = vec![0u8; crate::attachments::LIMIT + 1];
+        assert_eq!(
+            read_limited_bytes(200, std::io::Cursor::new(too_big)),
+            Err(ApiError::TooLarge)
+        );
+
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        assert_eq!(
+            read_limited_bytes(200, BrokenReader),
+            Err(ApiError::Network)
+        );
     }
 }

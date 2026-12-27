@@ -850,7 +850,8 @@ mod tests {
                 | crate::remote::Outbound::Commands { .. }
                 | crate::remote::Outbound::Settings { .. }
                 | crate::remote::Outbound::RenameTopic { .. }
-                | crate::remote::Outbound::CreateTopic { .. } => None,
+                | crate::remote::Outbound::CreateTopic { .. }
+                | crate::remote::Outbound::DownloadPhoto { .. } => None,
             })
             .collect();
         assert_eq!(sent, ["an answer"]);

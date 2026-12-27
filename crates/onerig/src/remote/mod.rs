@@ -348,6 +348,16 @@ pub(crate) enum Accepted {
         text: String,
         thread: Option<i64>,
     },
+    /// A photo or image document from the paired owner (step 44).
+    Photo {
+        update_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        first_name: String,
+        file_id: String,
+        caption: String,
+        thread: Option<i64>,
+    },
     Tap {
         update_id: i64,
         chat_id: i64,
@@ -389,6 +399,12 @@ pub(crate) enum BotEvent {
     TopicFailed { session: String },
     /// editForumTopic failed for the topic.
     TopicRenameFailed { thread: i64, name: String },
+    /// A photo or image document downloaded by the bot thread (step 44).
+    PhotoFetched {
+        thread: Option<i64>,
+        caption: String,
+        bytes: Result<Vec<u8>, telegram::ApiError>,
+    },
 }
 
 /// Every check of design section 2.4. `now` is Unix milliseconds.
@@ -428,23 +444,78 @@ fn accept_message(
     let (user_id, from) = paired_sender(message, config)?;
     check_not_forwarded(message)?;
     check_fresh(message, now)?;
-    let text = message
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or(Dropped::NoText)?;
     let first_name = from
         .get("first_name")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Ok(Accepted::Message {
+    let thread = topic_thread(message);
+    if let Some(text) = message.get("text").and_then(Value::as_str) {
+        return Ok(Accepted::Message {
+            update_id,
+            chat_id,
+            user_id,
+            first_name,
+            text: text.to_string(),
+            thread,
+        });
+    }
+    let file_id = extract_photo_file_id(message).ok_or(Dropped::NoText)?;
+    let caption = message
+        .get("caption")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(Accepted::Photo {
         update_id,
         chat_id,
         user_id,
         first_name,
-        text: text.to_string(),
-        thread: topic_thread(message),
+        file_id,
+        caption,
+        thread,
     })
+}
+
+/// The `file_id` of a photo (largest size) or a supported image document.
+fn extract_photo_file_id(message: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(photos) = message.get("photo").and_then(Value::as_array) {
+        return largest_photo_id(photos);
+    }
+    document_image_id(message.get("document").and_then(Value::as_object)?)
+}
+
+fn largest_photo_id(photos: &[Value]) -> Option<String> {
+    photos
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let id = item
+                .get("file_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let size = item.get("file_size").and_then(Value::as_u64).unwrap_or(0);
+            let width = item.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = item.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let area = width.saturating_mul(height);
+            Some(((size, area, index), id))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id.to_string())
+}
+
+fn document_image_id(doc: &serde_json::Map<String, Value>) -> Option<String> {
+    let mime = doc.get("mime_type").and_then(Value::as_str)?;
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
+    doc.get("file_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 /// A tap on a button: the `callback_query` carries the message it belongs to.
@@ -1298,6 +1369,12 @@ pub(crate) enum Outbound {
         chat_id: i64,
         name: String,
         session: String,
+    },
+    /// Download a photo or image document via `getFile` (step 44).
+    DownloadPhoto {
+        file_id: String,
+        thread: Option<i64>,
+        caption: String,
     },
 }
 
@@ -2837,5 +2914,137 @@ mod tests {
             "the child did not see the token"
         };
         std::fs::write(report, message).unwrap();
+    }
+
+    #[test]
+    fn accept_picks_the_largest_photo_and_reads_its_caption_and_topic() {
+        let config = telegram();
+        let mut message = update();
+        message["message"].as_object_mut().unwrap().remove("text");
+        message["message"]["caption"] = json!("fix this layout");
+        message["message"]["is_topic_message"] = json!(true);
+        message["message"]["message_thread_id"] = json!(42);
+        message["message"]["photo"] = json!([
+            { "file_id": "small", "file_size": 100, "width": 90, "height": 90 },
+            { "file_id": "big", "file_size": 5000, "width": 800, "height": 600 },
+            { "file_id": "tie_small_area", "file_size": 5000, "width": 400, "height": 300 },
+            { "file_id": "", "file_size": 99999, "width": 2000, "height": 2000 }
+        ]);
+
+        assert_eq!(
+            accept(&message, &config, now_ms()).unwrap(),
+            Accepted::Photo {
+                update_id: 42,
+                chat_id: 700,
+                user_id: 800,
+                first_name: "Owner".to_string(),
+                file_id: "big".to_string(),
+                caption: "fix this layout".to_string(),
+                thread: Some(42),
+            }
+        );
+
+        message["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("caption");
+        message["message"]["photo"] = json!([
+            { "file_id": "first", "width": 100, "height": 100 },
+            { "file_id": "later", "width": 100, "height": 100 }
+        ]);
+        match accept(&message, &config, now_ms()).unwrap() {
+            Accepted::Photo {
+                file_id, caption, ..
+            } => {
+                assert_eq!(file_id, "later");
+                assert_eq!(caption, "");
+            }
+            other => panic!("expected photo, got {other:?}"),
+        }
+
+        for (sized, missing) in [
+            (
+                json!({ "file_id": "sized", "file_size": 1, "width": 1, "height": 1 }),
+                json!({ "file_id": "missing", "width": 1, "height": 1 }),
+            ),
+            (
+                json!({ "file_id": "sized", "file_size": 1, "width": 1, "height": 10 }),
+                json!({ "file_id": "missing", "file_size": 1, "height": 10 }),
+            ),
+            (
+                json!({ "file_id": "sized", "file_size": 1, "width": 10, "height": 1 }),
+                json!({ "file_id": "missing", "file_size": 1, "width": 10 }),
+            ),
+        ] {
+            message["message"]["photo"] = json!([sized, missing]);
+            assert!(
+                matches!(
+                    accept(&message, &config, now_ms()),
+                    Ok(Accepted::Photo { file_id, .. }) if file_id == "sized"
+                ),
+                "missing field must default to 0"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_takes_supported_image_documents_and_rejects_other_media() {
+        let config = telegram();
+        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            let mut message = update();
+            message["message"].as_object_mut().unwrap().remove("text");
+            message["message"]["document"] = json!({ "file_id": "doc-1", "mime_type": mime });
+            assert!(
+                matches!(
+                    accept(&message, &config, now_ms()),
+                    Ok(Accepted::Photo { file_id, .. }) if file_id == "doc-1"
+                ),
+                "expected document {mime} to be accepted"
+            );
+        }
+
+        for doc in [
+            json!({ "file_id": "pdf-1", "mime_type": "application/pdf" }),
+            json!({ "file_id": "no-mime" }),
+            json!({ "file_id": "", "mime_type": "image/png" }),
+        ] {
+            let mut message = update();
+            message["message"].as_object_mut().unwrap().remove("text");
+            message["message"]["document"] = doc;
+            assert_eq!(
+                accept(&message, &config, now_ms()).unwrap_err(),
+                Dropped::NoText
+            );
+        }
+
+        let mut forwarded = update();
+        forwarded["message"].as_object_mut().unwrap().remove("text");
+        forwarded["message"]["photo"] = json!([{ "file_id": "p1", "file_size": 10 }]);
+        forwarded["message"]["forward_origin"] = json!({ "type": "user" });
+        assert_eq!(
+            accept(&forwarded, &config, now_ms()).unwrap_err(),
+            Dropped::Forwarded
+        );
+
+        let mut stale = update();
+        stale["message"].as_object_mut().unwrap().remove("text");
+        stale["message"]["photo"] = json!([{ "file_id": "p1", "file_size": 10 }]);
+        stale["message"]["date"] = json!(1_699_999_900);
+        assert_eq!(
+            accept(&stale, &config, now_ms()).unwrap_err(),
+            Dropped::Stale
+        );
+
+        let mut wrong_user = update();
+        wrong_user["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("text");
+        wrong_user["message"]["photo"] = json!([{ "file_id": "p1", "file_size": 10 }]);
+        wrong_user["message"]["from"]["id"] = json!(801);
+        assert_eq!(
+            accept(&wrong_user, &config, now_ms()).unwrap_err(),
+            Dropped::WrongUser
+        );
     }
 }

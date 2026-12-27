@@ -963,7 +963,9 @@ whole proposals, a run's milestones and every delegated task's end
 (`lead → task T4 committed … · review approve`, or `paused (no_lane)`), and a
 turn that ends without a word still says it ended (`lead finished its turn
 with no message`); a failed turn names its own timeout (`lead turn failed:
-still running after 2h`, `planner turn failed: no output for 6 min`). Never
+still running after 2h`, `planner turn failed: no output for 6 min`). A photo
+or image file (PNG, JPEG, GIF or WebP, up to 10 MB, with or without a caption)
+is saved with the session and attached to the message. Never
 patches, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
