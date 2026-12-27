@@ -709,6 +709,7 @@ impl<'a> Machine<'a> {
     }
 
     fn drive(&mut self) -> Result<Exit, RunError> {
+        let _awake = crate::awake::hold();
         loop {
             if let Some(exit) = exit_of(self.state.phase) {
                 if exit != Exit::Paused {

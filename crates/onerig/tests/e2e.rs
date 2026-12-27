@@ -354,6 +354,81 @@ fn a_run_killed_during_a_worker_is_finished_by_resume() {
     assert_eq!(world.commits_on("main"), ["Task 1"]);
 }
 
+/// A `PATH` that finds `script` first, as the program that keeps the computer
+/// awake.
+#[cfg(unix)]
+fn path_with_awake_helper(world: &World, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = world.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["caffeinate", "systemd-inhibit"] {
+        let program = bin.join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_keeps_the_computer_awake_and_the_helper_ends_with_a_killed_onerig() {
+    let world = world(vec![plan(1), hang()]);
+    let pids = world.root.join("pids");
+    let path = path_with_awake_helper(
+        &world,
+        &format!("echo $$ >> '{}'\nexec cat", pids.display()),
+    );
+    let mut child = world
+        .onerig(&["run", "goal"])
+        .env("PATH", path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    world.wait_for_file("half.txt");
+    let started = std::fs::read_to_string(&pids).unwrap();
+    let is_running = || {
+        let mut ps = Command::new("ps");
+        ps.args(["-p", started.trim()]);
+        ps.output().unwrap().status.success()
+    };
+    assert_eq!(started.lines().count(), 1, "{started}");
+    assert!(is_running());
+
+    signal(&child, "KILL");
+    child.wait().unwrap();
+
+    let end = Instant::now() + Duration::from_secs(20);
+    while is_running() {
+        assert!(Instant::now() < end, "the helper outlived onerig");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_says_when_the_computer_can_go_to_sleep() {
+    let world = world(vec![]);
+    let path = path_with_awake_helper(&world, "echo 'Access denied' >&2\nexit 1");
+    let output = world
+        .command(env!("CARGO_BIN_EXE_onerig"))
+        .args(["doctor", "--config"])
+        .arg(world.root.join("config.toml"))
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.ends_with(
+            "\n\nthis computer can go to sleep while onerig works: systemd-inhibit: Access denied\n"
+        ),
+        "{text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_during_a_worker_pauses_the_run_as_interrupted() {
@@ -411,8 +486,9 @@ fn doctor_reports_every_lane_without_running_anything() {
 
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
+    // A computer that cannot be kept awake gets a line of its own after these.
     assert_eq!(
-        text.lines().collect::<Vec<_>>(),
+        text.lines().take(3).collect::<Vec<_>>(),
         [
             "plan       fake   ok fake",
             "review     fake   ok fake",

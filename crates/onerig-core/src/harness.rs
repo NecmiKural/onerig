@@ -124,6 +124,8 @@ impl Runner for HarnessRunner {
             idle: adapter.idle_timeout().unwrap_or(self.limits.idle),
             total: self.limits.total,
         };
+        // A run already holds this; a planner's or lead's turn in the chat does not.
+        let _awake = crate::awake::hold();
         let ended = process::run(
             &spawn,
             &job.cwd,
@@ -383,6 +385,23 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 2);
         assert_eq!(groups.len(), 1);
         assert!(!dir.path().join("raw-1.log").exists());
+    }
+
+    /// Unix is covered end to end, with a helper program in place of the
+    /// system's.
+    #[cfg(windows)]
+    #[test]
+    fn a_job_keeps_the_computer_awake_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::awake::enable();
+        let mut asked = Vec::new();
+
+        runner(shell("echo one"), ROOMY).run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {
+            asked.push(crate::awake::asked())
+        });
+
+        assert_eq!(asked, [true]);
+        assert!(!crate::awake::asked());
     }
 
     #[test]

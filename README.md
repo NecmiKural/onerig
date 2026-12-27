@@ -126,6 +126,10 @@ onerig run "add retries to the HTTP client"
    never merges, pushes or deletes anything; when the run is done it prints
    the branch name.
 
+The computer does not go to sleep by itself while a run works, or while the
+planner or the lead answers. The screen may turn off, and closing the lid still
+puts a laptop to sleep. Where the system refuses this, `onerig doctor` says so.
+
 ### Which branch a run works on
 
 No branch is made for a run or a task unless there is a reason for one:

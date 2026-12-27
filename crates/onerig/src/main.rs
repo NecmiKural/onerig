@@ -207,6 +207,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         update::remove_old_copies(&exe);
     }
     lanes::remember_exe(exe.clone());
+    onerig_core::awake::enable();
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let (cfg_path, is_default, data) = select_config(&cli, &cwd)?;
     let Some(config) = load_config(&cfg_path, is_default)? else {
@@ -718,6 +719,9 @@ fn run_doctor(config: &Config, runner: &mut lanes::Lanes, data: &Path, stop: &Ha
     let checker = checks.as_ref().map(|checks| checks as &dyn doctor::Checker);
     let (lines, ready) = doctor::report(config, runner, data, checker);
     lines.iter().for_each(|line| println!("{line}"));
+    if let Some(problem) = onerig_core::awake::problem() {
+        println!("\nthis computer can go to sleep while onerig works: {problem}");
+    }
     if ready {
         ExitCode::SUCCESS
     } else {
