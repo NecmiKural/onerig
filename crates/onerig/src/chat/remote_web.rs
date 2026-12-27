@@ -617,22 +617,26 @@ mod tests {
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
         let state = screen.install_test_web(web_config("127.0.0.1:8765"), &case.base.data_home);
         let session = state.lock().unwrap().test_session(now_ms());
-        let check = |state: &Arc<Mutex<WebState>>| {
+        let shown = |state: &Arc<Mutex<WebState>>, key: &str| {
             let cookie = format!("onerig_session={session}");
             let response = request(state, "GET", "/settings", Some(&cookie), "");
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             let settings = body["settings"].as_array().unwrap().clone();
-            let found = settings.into_iter().find(|s| s["key"] == "run.check");
+            let found = settings.into_iter().find(|s| s["key"] == key);
             found.unwrap()["value"].clone()
         };
-        assert_eq!(check(&state), "");
+        assert_eq!(shown(&state, "run.check"), "");
 
         send_line(&state, &session, "/settings run.check cargo test");
+        let budget = "/settings lanes.w1.budget usd=5 per=day";
+        send_line(&state, &session, budget);
         assert!(screen.drain_web());
         screen.sync_web_status();
 
         assert_eq!(screen.base.config.run.check.as_deref(), Some("cargo test"));
-        assert_eq!(check(&state), "cargo test");
+        assert_eq!(shown(&state, "run.check"), "cargo test");
+        assert!(screen.base.config.lanes["w1"].budget.is_some());
+        assert_eq!(shown(&state, "lanes.w1.budget"), "usd=5 per=day");
     }
 
     #[test]

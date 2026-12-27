@@ -409,6 +409,14 @@ pub enum Period {
 }
 
 impl Period {
+    pub fn name(self) -> &'static str {
+        match self {
+            Period::Day => "day",
+            Period::Week => "week",
+            Period::Month => "month",
+        }
+    }
+
     pub fn ms(self) -> u64 {
         const DAY: u64 = 86_400_000;
         match self {
@@ -429,12 +437,7 @@ impl Budget {
                 crate::store::tokens_text(self.tokens.unwrap_or(0))
             ),
         };
-        let per = match self.per {
-            Period::Day => "day",
-            Period::Week => "week",
-            Period::Month => "month",
-        };
-        format!("{limit} a {per}")
+        format!("{limit} a {}", self.per.name())
     }
 }
 
@@ -1337,76 +1340,85 @@ fn harness_kind(name: &str, text: &str, allow_fake: bool) -> Result<HarnessKind,
     }
 }
 
-fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+/// The lane keys that only some harnesses take; every other key is for all.
+/// A `command` lane reports no usage, so a budget has nothing to count there.
+const KEYS_BY_HARNESS: [(&str, &[HarnessKind]); 16] = {
     use HarnessKind::{
         Agy, Claude, Cline, Codex, Command, Copilot, Fake, Freehand, Goose, Hermes, OpenCode, Pi,
     };
-    let rules: [(&str, bool, &[HarnessKind]); 17] = [
-        ("provider", raw.provider.is_some(), &[Codex]),
+    [
+        ("provider", &[Codex]),
         (
             "bin",
-            raw.bin.is_some(),
             &[
                 Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose, Fake,
             ],
         ),
         (
             "model",
-            raw.model.is_some(),
             &[
                 Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose,
             ],
         ),
-        (
-            "base_url",
-            raw.base_url.is_some(),
-            &[Claude, Codex, OpenCode, Pi, Freehand],
-        ),
+        ("base_url", &[Claude, Codex, OpenCode, Pi, Freehand]),
         (
             "account",
-            raw.account.is_some(),
             &[Claude, Codex, OpenCode, Freehand, Cline, Goose],
         ),
+        ("effort", &[Claude, Codex, Copilot, Freehand, Cline, Goose]),
+        ("ultracode", &[Claude]),
+        ("mode", &[Agy]),
+        ("quota_group", &[Agy]),
+        ("accept_vendor_terms_risk", &[Agy, Pi]),
+        ("script", &[Fake]),
+        ("command", &[Command]),
+        ("probe", &[Command]),
+        ("quota_signs", &[Command]),
+        ("auth_signs", &[Command]),
         (
-            "effort",
-            raw.effort.is_some(),
-            &[Claude, Codex, Copilot, Freehand, Cline, Goose],
-        ),
-        ("ultracode", raw.ultracode.is_some(), &[Claude]),
-        ("mode", raw.mode.is_some(), &[Agy]),
-        ("quota_group", raw.quota_group.is_some(), &[Agy]),
-        (
-            "accept_vendor_terms_risk",
-            raw.accept_vendor_terms_risk.is_some(),
-            &[Agy, Pi],
-        ),
-        ("script", raw.script.is_some(), &[Fake]),
-        ("command", raw.command.is_some(), &[Command]),
-        ("probe", raw.probe.is_some(), &[Command]),
-        ("quota_signs", raw.quota_signs.is_some(), &[Command]),
-        ("auth_signs", raw.auth_signs.is_some(), &[Command]),
-        (
-            "idle_timeout",
-            raw.idle_timeout.is_some(),
-            &[
-                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose, Command,
-                Fake,
-            ],
-        ),
-        (
-            // A `command` lane reports no usage to count.
             "budget",
-            raw.budget.is_some(),
             &[
                 Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose, Fake,
             ],
         ),
-    ];
-    match rules
+    ]
+};
+
+/// Whether a lane of `harness` may have `key`.
+pub(crate) fn key_applies(key: &str, harness: HarnessKind) -> bool {
+    KEYS_BY_HARNESS
         .iter()
-        .find(|(_, set, allowed)| *set && !allowed.contains(&harness))
+        .find(|(name, _)| *name == key)
+        .is_none_or(|(_, harnesses)| harnesses.contains(&harness))
+}
+
+fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(), ConfigError> {
+    let given = [
+        ("provider", raw.provider.is_some()),
+        ("bin", raw.bin.is_some()),
+        ("model", raw.model.is_some()),
+        ("base_url", raw.base_url.is_some()),
+        ("account", raw.account.is_some()),
+        ("effort", raw.effort.is_some()),
+        ("ultracode", raw.ultracode.is_some()),
+        ("mode", raw.mode.is_some()),
+        ("quota_group", raw.quota_group.is_some()),
+        (
+            "accept_vendor_terms_risk",
+            raw.accept_vendor_terms_risk.is_some(),
+        ),
+        ("script", raw.script.is_some()),
+        ("command", raw.command.is_some()),
+        ("probe", raw.probe.is_some()),
+        ("quota_signs", raw.quota_signs.is_some()),
+        ("auth_signs", raw.auth_signs.is_some()),
+        ("budget", raw.budget.is_some()),
+    ];
+    match given
+        .iter()
+        .find(|(key, set)| *set && !key_applies(key, harness))
     {
-        Some((key, _, _)) => Err(invalid(
+        Some((key, _)) => Err(invalid(
             format!("lanes.{name}.{key}"),
             format!("does not apply to a {} lane", harness.name()),
         )),
@@ -1778,11 +1790,21 @@ pub fn session_models_from_config(config: &Config) -> SessionModels {
     }
 }
 
-/// Applies `models` over `base` without modifying `base`.
+/// Applies `models` over `base` without modifying `base`. A session chooses
+/// models: a lane's budget and idle limit stay the base's, and so does the
+/// price of the same model.
 pub fn apply_session_models(base: &Config, models: &SessionModels) -> Config {
     let mut config = base.clone();
     for (name, lane) in &models.lanes {
-        config.lanes.insert(name.clone(), lane.clone());
+        let mut lane = lane.clone();
+        if let Some(known) = base.lanes.get(name) {
+            lane.budget = known.budget;
+            lane.idle_timeout = known.idle_timeout;
+            if (known.harness, &known.model) == (lane.harness, &lane.model) {
+                lane.price = known.price;
+            }
+        }
+        config.lanes.insert(name.clone(), lane);
     }
     config.roles = models.roles.clone();
     config
@@ -4995,6 +5017,36 @@ script = "s.json"
         assert_eq!(applied.run.max_attempts, 9);
         assert_eq!(applied.profiles, base.profiles);
         assert_eq!(base.roles.planner, ["plan"]);
+    }
+
+    #[test]
+    fn a_session_keeps_its_models_and_takes_the_lanes_limits_from_the_base() {
+        let mut base = parse(EXAMPLE, false).unwrap();
+        let mut models = session_models_from_config(&base);
+        models.lanes.get_mut("plan").unwrap().model = Some("sonnet".into());
+        let price = Some(Price {
+            input: Some(1.0),
+            ..Price::default()
+        });
+        for name in ["plan", "deepseek"] {
+            let lane = base.lanes.get_mut(name).unwrap();
+            lane.budget = Some(Budget {
+                usd: Some(5.0),
+                tokens: None,
+                per: Period::Day,
+            });
+            lane.idle_timeout = Some(Duration::from_secs(60));
+            lane.price = price;
+        }
+
+        let lanes = apply_session_models(&base, &models).lanes;
+
+        assert_eq!(lanes["deepseek"], base.lanes["deepseek"]);
+        assert_eq!(lanes["plan"].model.as_deref(), Some("sonnet"));
+        assert_eq!(lanes["plan"].budget, base.lanes["plan"].budget);
+        assert_eq!(lanes["plan"].idle_timeout, base.lanes["plan"].idle_timeout);
+        assert_eq!(lanes["plan"].price, models.lanes["plan"].price);
+        assert_ne!(lanes["plan"].price, price);
     }
 
     #[test]

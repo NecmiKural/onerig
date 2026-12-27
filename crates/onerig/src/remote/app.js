@@ -543,6 +543,21 @@
     showDiff();
   }
 
+  const laneOf = setting => /^lanes\.([^.]+)\./.exec(setting.key)?.[1];
+
+  // The rows of the settings form; a lane's fold under its name.
+  function settingRows(settings) {
+    const rows = settings.filter(setting => !laneOf(setting)).map(settingRow);
+    for (const lane of new Set(settings.map(laneOf).filter(Boolean))) {
+      const fold = document.createElement("details");
+      const name = document.createElement("summary");
+      name.textContent = "lane " + lane;
+      fold.append(name, ...settings.filter(setting => laneOf(setting) === lane).map(settingRow));
+      rows.push(fold);
+    }
+    return rows;
+  }
+
   // One row of the settings form; a change is sent as the command it stands for.
   function settingRow(setting) {
     const row = document.createElement("div");
@@ -556,7 +571,7 @@
     help.id = control.id + "-help";
     control.setAttribute("aria-describedby", help.id);
     label.htmlFor = control.id;
-    label.textContent = setting.key;
+    label.textContent = laneOf(setting) ? setting.key.split(".").pop() : setting.key;
     help.textContent = setting.help;
     reset.textContent = "Default";
     reset.setAttribute("aria-label", "Set " + setting.key + " to its default");
@@ -565,7 +580,7 @@
     } else {
       control.placeholder = "not set";
       control.autocomplete = "off";
-      if (setting.kind !== "text") control.inputMode = "decimal";
+      if (["whole", "decimal"].includes(setting.kind)) control.inputMode = "decimal";
     }
     const change = value => saveSetting(setting.key, value);
     control.addEventListener("change", () => change(control.value.trim() || "default"));
@@ -585,7 +600,11 @@
     const data = await get("/settings");
     if (!data.settings) return text("configNote", data.error || "");
     const rows = el("configRows");
-    if (!rows.children.length) rows.replaceChildren(...data.settings.map(settingRow));
+    // A lane that came or went, or changed its harness, has other rows.
+    if (data.settings.some(setting => !el("set-" + setting.key)) ||
+        rows.querySelectorAll("[data-key]").length !== data.settings.length) {
+      rows.replaceChildren(...settingRows(data.settings));
+    }
     for (const setting of data.settings) {
       const control = el("set-" + setting.key);
       // What is being typed stays until it is sent.

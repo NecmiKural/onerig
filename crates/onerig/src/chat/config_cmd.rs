@@ -209,31 +209,44 @@ pub(super) fn yolo(tab: &mut Tab, base_config: &Config, wanted: Option<bool>) ->
     )
 }
 
-/// `/settings [<key> [<value>|default]]`: list the settings, show one, or save
-/// `base_config` with it changed.
+/// `/settings [<key> [<value>|default]]`: list the settings, show one or a
+/// table of them (`lanes.<lane>`), or save `base_config` with one changed.
 pub(super) fn settings(
     tab: &mut Tab,
     base_config: &Config,
     key: Option<&str>,
     value: Option<&str>,
 ) -> ConfigOutcome {
-    if let (Some(key), Some(value)) = (key, value) {
-        return match settings::change(base_config, key, value, allow_fake(tab)) {
-            Ok(config) if config == *base_config => {
-                tab.chat
-                    .push_system(&format!("{key} already has that value"));
-                ConfigOutcome::Handled
-            }
-            Ok(config) => ConfigOutcome::Save(config, format!("{key} = {value}")),
-            Err(error) => {
-                tab.chat.push_system(&error);
-                ConfigOutcome::Handled
-            }
-        };
+    let (Some(key), Some(value)) = (key, value) else {
+        list_settings(tab, base_config, key);
+        return ConfigOutcome::Handled;
+    };
+    match settings::change(base_config, key, value, allow_fake(tab)) {
+        Ok(config) if config == *base_config => {
+            tab.chat
+                .push_system(&format!("{key} already has that value"));
+            ConfigOutcome::Handled
+        }
+        Ok(config) => ConfigOutcome::Save(config, format!("{key} = {value}")),
+        Err(error) => {
+            tab.chat.push_system(&error);
+            ConfigOutcome::Handled
+        }
     }
+}
+
+/// The setting `key`, or those of the table `key`; without one, every setting
+/// but the lanes'.
+fn list_settings(tab: &mut Tab, base_config: &Config, key: Option<&str>) {
+    let wanted = |listed: &str| match key {
+        None => !listed.starts_with("lanes."),
+        Some(key) => listed
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
+    };
     let lines: Vec<String> = settings::all(base_config)
         .iter()
-        .filter(|setting| key.is_none_or(|key| setting.key == key))
+        .filter(|setting| wanted(&setting.key))
         .map(|setting| {
             let value = match setting.value.as_str() {
                 "" => "(not set)",
@@ -245,12 +258,15 @@ pub(super) fn settings(
     if lines.is_empty() {
         tab.chat
             .push_system("no such setting; /settings lists them");
-        return ConfigOutcome::Handled;
+        return;
     }
     tab.chat.push_lines(lines);
     tab.chat
         .push_system("change one with /settings <key> <value>, or <key> default");
-    ConfigOutcome::Handled
+    if key.is_none() {
+        tab.chat
+            .push_system("a lane's own: /settings lanes.<lane>, or /settings lanes for all");
+    }
 }
 
 /// `/profile <name>`: copy the profile's chains over `[roles]` in `base_config` and save.
@@ -536,6 +552,14 @@ mod tests {
         let all = lines(&c.tab);
         assert!(all.contains("run.check = (not set)"), "{all}");
         assert!(all.contains("policy.routing = order"), "{all}");
+        assert!(!all.contains("lanes.plan.budget"), "{all}");
+        assert!(all.contains("/settings lanes.<lane>"), "{all}");
+        c.tab.chat.lines.clear();
+        settings(&mut c.tab, &base, Some("lanes.plan"), None);
+        let lane = lines(&c.tab);
+        assert!(lane.contains("lanes.plan.budget = (not set)"), "{lane}");
+        assert!(!lane.contains("run.check"), "{lane}");
+        assert!(!lane.contains("lanes.deepseek"), "{lane}");
         c.tab.chat.lines.clear();
         settings(&mut c.tab, &base, Some("run.max_attempts"), None);
         let one = lines(&c.tab);

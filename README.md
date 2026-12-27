@@ -457,6 +457,8 @@ model = "opus"
 budget = { usd = 5, per = "day" }        # or { tokens = 2000000, per = "week" }
 ```
 
+or, from the screen or the phone, `/settings lanes.opus.budget usd=5 per=day`.
+
 Once the jobs onerig ran on the lane reach the budget, the lane counts as out
 of quota: the worker, planner, reviewer or lead chain goes on with its next
 lane, and a run with no lane left pauses until the budget is back. Other lanes
@@ -711,7 +713,21 @@ Inside interactive chat:
   `/settings <key> <value>` saves it; `default` as the value takes the key out
   of the file. A value the file could not hold is refused with the reason, and
   so is a change while another tab works; `/config undo` takes back a saved
-  one. Chains, lanes and profiles keep their own commands.
+  one. `/settings lanes.<lane>` lists what a lane has of its own: `budget`,
+  `price`, `idle_timeout`, `account`, `base_url`, `quota_group`, `bin`, and a
+  `command` lane's `command`, `probe` and signs, each where its harness takes
+  it. A budget and a price are written as words, and a quote keeps a text with
+  spaces together:
+
+  ```text
+  /settings lanes.deepseek.budget usd=5 per=day
+  /settings lanes.deepseek.price input=0.3 output=1.2 cache_read=0.03
+  /settings lanes.mine.quota_signs "rate limit" 429
+  ```
+
+  A lane's harness and model, the chains and the profiles keep their own
+  commands. A session with models of its own takes a lane's new budget, idle
+  limit and price, and keeps the program, address and account it was saved with.
 - `/go` approves a waiting plan (or resumes a paused run). A plan needs no
   `/go` when `[lead] yolo` is on, or in a tab answering another project's
   `ask_project`: it starts by itself and the transcript says why.
@@ -1033,7 +1049,8 @@ plan** and **Stop** have no key, so a stray one cannot start or end work.
 - **Image** beside the message (or a paste) attaches PNG, JPEG, GIF or WebP
   images up to 10 MB each. They are saved with the session, as an image pasted
   in the terminal is.
-- **Settings** has the `/settings` list as a form. A change is saved at once,
+- **Settings** has the `/settings` list as a form, with each lane's own
+  settings folded under its name. A change is saved at once,
   and what onerig answered is shown above the form.
 - **Remote feed** is shared across target changes. It shows the server's
   recent remote output. A paired device can also read session titles,

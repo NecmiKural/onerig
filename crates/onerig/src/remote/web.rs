@@ -2153,7 +2153,7 @@ mod tests {
         let session = cookie(&paired(&state));
         assert_eq!(answered(&state, &get("/settings", host()), NOW).status, 401);
         let setting = Setting {
-            key: "run.check",
+            key: "run.check".into(),
             kind: onerig_core::settings::Kind::Text,
             choices: &[],
             help: "a command",

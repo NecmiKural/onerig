@@ -189,6 +189,9 @@ dialog.wide h2 { color: var(--sail); font-weight: 400; min-width: 0; overflow-wr
 .setting label { color: var(--text) }
 .setting small { grid-column: 3; grid-row: 1 }
 .setting button { grid-column: 4 }
+#configRows details { border-top: 1px solid var(--line) }
+#configRows summary { padding: 8px 4px; cursor: pointer; color: var(--sail) }
+#configRows details .setting { padding-left: 18px }
 
 @media (min-width: 951px) {
   /* One screen: the panes scroll, the page does not. */
