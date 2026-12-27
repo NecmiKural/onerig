@@ -602,15 +602,23 @@ pub fn lane_row(lane: &PanelLane, color: Color, width: usize) -> Line<'static> {
         Span::raw(" "),
     ];
     let rest = width.saturating_sub(name_width + 10);
-    match &lane.quota {
-        Some(quota) => spans.push(Span::styled(fit(quota, rest), Style::new().fg(MUTED))),
+    match lane.quota_text() {
+        Some(quota) => spans.push(Span::styled(fit(&quota, rest), Style::new().fg(MUTED))),
         None => spans.extend(state_spans(&lane.status, rest)),
     }
     Line::from(spans)
 }
 
-/// A gateway row is green only while one of its members is ready.
+/// A gateway row is green only while one of its members is ready, and a lane
+/// that used up its budget is red whatever its login has left.
 fn lane_dot(lane: &PanelLane) -> Color {
+    if lane
+        .budget
+        .as_deref()
+        .is_some_and(onerig_core::budget::is_used_up)
+    {
+        return Color::Red;
+    }
     let Some(quota) = lane.quota.as_deref() else {
         return lane_dot_color(&lane.status);
     };
@@ -675,12 +683,14 @@ mod tests {
                 harness: "codex",
                 status: "…".into(),
                 quota: None,
+                budget: None,
             },
             PanelLane {
                 name: "m365".into(),
                 harness: "pi",
                 status: "…".into(),
                 quota: None,
+                budget: None,
             },
         ]
     }
@@ -947,6 +957,7 @@ mod tests {
             harness: "codex",
             status: "72% left".into(),
             quota: None,
+            budget: None,
         };
 
         let row = lane_row(&lane, Color::Cyan, 33);
@@ -969,6 +980,11 @@ mod tests {
         let row = lane_row(&lane, Color::Cyan, 60);
         assert!(text(&row).ends_with("14% of 7-day left, resets Tue 13:00"));
         assert_eq!(row.spans[0].style.fg, Some(Color::Green));
+
+        lane.budget = Some("budget used up, $5.02 of $5.00 a day, resets Tue 13:00".into());
+        let row = lane_row(&lane, Color::Cyan, 60);
+        assert!(text(&row).contains("budget used up, $5.02"));
+        assert_eq!(row.spans[0].style.fg, Some(Color::Red));
     }
 
     #[test]
@@ -978,6 +994,7 @@ mod tests {
             harness: "claude",
             status: "ok".into(),
             quota: Some("gateway 1/2".into()),
+            budget: None,
         };
 
         assert_eq!(

@@ -506,6 +506,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         })
     }
 

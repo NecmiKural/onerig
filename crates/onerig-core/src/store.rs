@@ -180,6 +180,15 @@ pub fn money(micros: u64) -> String {
     format!("${:.2}", micros as f64 / 1_000_000.0)
 }
 
+/// `950`, `12.4k`, `1.1M`: a token count as one row can carry it.
+pub fn tokens_text(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1_000.0),
+        _ => format!("{:.2}M", count as f64 / 1_000_000.0),
+    }
+}
+
 /// A worker session a harness may continue on the lane that ran it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSession {

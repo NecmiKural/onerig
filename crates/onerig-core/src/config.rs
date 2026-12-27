@@ -368,6 +368,8 @@ pub struct Lane {
     /// The lane's own rates for its model, in USD per million tokens; it
     /// wins over a harness's reported cost when both are known.
     pub price: Option<Price>,
+    /// What the lane may use in a period before its chain goes on without it.
+    pub budget: Option<Budget>,
 }
 
 /// What a lane's model costs, in US dollars per million tokens. At least one
@@ -383,6 +385,57 @@ pub struct Price {
     pub cache_read: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<f64>,
+}
+
+/// What a lane may use in one period: dollars or tokens, one of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+    /// Every kind of token, cache reads included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    pub per: Period,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Period {
+    Day,
+    Week,
+    /// Thirty days.
+    Month,
+}
+
+impl Period {
+    pub fn ms(self) -> u64 {
+        const DAY: u64 = 86_400_000;
+        match self {
+            Period::Day => DAY,
+            Period::Week => 7 * DAY,
+            Period::Month => 30 * DAY,
+        }
+    }
+}
+
+impl Budget {
+    /// `$5.00 a day`, `2.00M tokens a week`.
+    pub fn text(&self) -> String {
+        let limit = match self.usd {
+            Some(usd) => crate::store::money(usd_micros(usd).unwrap_or(0)),
+            None => format!(
+                "{} tokens",
+                crate::store::tokens_text(self.tokens.unwrap_or(0))
+            ),
+        };
+        let per = match self.per {
+            Period::Day => "day",
+            Period::Week => "week",
+            Period::Month => "month",
+        };
+        format!("{limit} a {per}")
+    }
 }
 
 impl Lane {
@@ -769,6 +822,7 @@ struct RawLane {
     auth_signs: Option<Vec<String>>,
     idle_timeout: Option<String>,
     price: Option<Price>,
+    budget: Option<Budget>,
 }
 
 fn run_settings(raw: &RawRun) -> Result<RunSettings, ConfigError> {
@@ -1079,6 +1133,7 @@ fn build_lane(
         auth_signs: signs_of(name, "auth_signs", raw.auth_signs.as_deref(), harness)?,
         idle_timeout: lane_idle_timeout(name, raw)?,
         price: price_of(name, raw)?,
+        budget: budget_of(name, raw)?,
     })
 }
 
@@ -1165,6 +1220,25 @@ fn lane_idle_timeout(name: &str, raw: &RawLane) -> Result<Option<Duration>, Conf
             "use a whole number followed by s, m or h, for example \"10m\"",
         )),
     }
+}
+
+fn budget_of(name: &str, raw: &RawLane) -> Result<Option<Budget>, ConfigError> {
+    let Some(budget) = raw.budget else {
+        return Ok(None);
+    };
+    let usable = match (budget.usd, budget.tokens) {
+        (Some(usd), None) => usd_micros(usd).is_some_and(|micros| micros > 0),
+        (None, Some(tokens)) => tokens > 0,
+        _ => false,
+    };
+    if usable {
+        return Ok(Some(budget));
+    }
+    Err(invalid(
+        format!("lanes.{name}.budget"),
+        "give one limit above zero, for example { usd = 5, per = \"day\" } or \
+         { tokens = 2000000, per = \"week\" }",
+    ))
 }
 
 fn price_of(name: &str, raw: &RawLane) -> Result<Option<Price>, ConfigError> {
@@ -1267,7 +1341,7 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
     use HarnessKind::{
         Agy, Claude, Cline, Codex, Command, Copilot, Fake, Freehand, Goose, Hermes, OpenCode, Pi,
     };
-    let rules: [(&str, bool, &[HarnessKind]); 16] = [
+    let rules: [(&str, bool, &[HarnessKind]); 17] = [
         ("provider", raw.provider.is_some(), &[Codex]),
         (
             "bin",
@@ -1317,6 +1391,14 @@ fn check_keys_apply(name: &str, raw: &RawLane, harness: HarnessKind) -> Result<(
             &[
                 Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose, Command,
                 Fake,
+            ],
+        ),
+        (
+            // A `command` lane reports no usage to count.
+            "budget",
+            raw.budget.is_some(),
+            &[
+                Claude, Agy, Codex, OpenCode, Pi, Hermes, Copilot, Freehand, Cline, Goose, Fake,
             ],
         ),
     ];
@@ -2215,6 +2297,8 @@ struct OutLane<'a> {
     idle_timeout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<&'a Price>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget: Option<&'a Budget>,
 }
 
 fn out_lane(lane: &Lane) -> OutLane<'_> {
@@ -2249,6 +2333,7 @@ fn out_lane(lane: &Lane) -> OutLane<'_> {
             .then_some(lane.auth_signs.as_slice()),
         idle_timeout: lane.idle_timeout.map(format_duration),
         price: lane.price.as_ref(),
+        budget: lane.budget.as_ref(),
     }
 }
 
@@ -3401,6 +3486,7 @@ script = "s.json"
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         config.lanes.insert("openai".into(), openai_lane);
         config.roles.worker.push("openai".into());
@@ -3423,6 +3509,7 @@ script = "s.json"
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         config.lanes.insert("opencode".into(), opencode_lane);
         config.roles.worker.push("opencode".into());
@@ -3445,6 +3532,7 @@ script = "s.json"
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         config.lanes.insert("copilot".into(), copilot_lane);
         config.roles.worker.push("copilot".into());
@@ -3472,6 +3560,7 @@ script = "s.json"
                 cache_read: None,
                 cache_write: None,
             }),
+            budget: None,
         };
         config.lanes.insert("local".into(), command_lane);
         config.roles.worker.push("local".into());
@@ -3536,6 +3625,50 @@ script = "s.json"
         assert_eq!(
             load(&path, false).unwrap().lanes["deepseek"].price,
             config.lanes["deepseek"].price
+        );
+    }
+
+    #[test]
+    fn a_lane_budget_loads_and_saves() {
+        for (text, shown) in [
+            ("{ usd = 5, per = \"day\" }", "$5.00 a day"),
+            ("{ usd = 0.5, per = \"month\" }", "$0.50 a month"),
+            (
+                "{ tokens = 2000000, per = \"week\" }",
+                "2.00M tokens a week",
+            ),
+        ] {
+            let config = parse(&with(&format!("\nbudget = {text}")), false).unwrap();
+
+            assert_eq!(config.lanes["deepseek"].budget.unwrap().text(), shown);
+            assert_eq!(parse(&to_toml(&config), false).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn a_budget_needs_one_limit_above_zero_and_a_harness_that_reports_usage() {
+        for text in [
+            "{ per = \"day\" }",
+            "{ usd = 5, tokens = 10, per = \"day\" }",
+            "{ usd = 0, per = \"day\" }",
+            "{ usd = -1, per = \"day\" }",
+            "{ usd = nan, per = \"day\" }",
+            "{ tokens = 0, per = \"day\" }",
+        ] {
+            assert_eq!(
+                invalid_key(&with(&format!("\nbudget = {text}"))),
+                "lanes.deepseek.budget",
+                "{text}"
+            );
+        }
+        assert!(parse(&with("\nbudget = { usd = 5 }"), false).is_err());
+        assert!(parse(&with("\nbudget = { usd = 5, per = \"hour\" }"), false).is_err());
+        assert_eq!(
+            invalid_key(&with(
+                "\n[lanes.c]\nharness = \"command\"\ncommand = [\"llm\"]\n\
+                 budget = { tokens = 5, per = \"day\" }"
+            )),
+            "lanes.c.budget"
         );
     }
 

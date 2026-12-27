@@ -741,6 +741,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             Path::new("/data"),
         );
@@ -773,6 +774,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             data_home,
         );
@@ -801,6 +803,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             Path::new("/data"),
         );
@@ -948,6 +951,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         let spawn = |effort, ultracode| {
             let mut adapter = Claude::new(&lane(effort, ultracode), Path::new("/data"));

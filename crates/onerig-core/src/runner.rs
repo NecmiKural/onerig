@@ -64,6 +64,13 @@ impl Usage {
         };
     }
 
+    /// Every kind of token added up.
+    pub fn tokens(&self) -> u64 {
+        [self.input, self.output, self.cache_read, self.cache_write]
+            .into_iter()
+            .fold(0, u64::saturating_add)
+    }
+
     /// No tokens and no cost: the harness told onerig nothing it can count.
     pub fn is_all_zero(&self) -> bool {
         self.input == 0

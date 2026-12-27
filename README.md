@@ -397,6 +397,27 @@ cost reaches $5; `onerig resume` (or `/go`) allows another $5. Jobs whose
 cost is unknown do not count toward the limit, and the pause says how many
 there were.
 
+A lane can have a budget of its own, in dollars or in tokens, for a `day`, a
+`week` or a `month` (30 days):
+
+```toml
+[lanes.opus]
+harness = "claude"
+model = "opus"
+budget = { usd = 5, per = "day" }        # or { tokens = 2000000, per = "week" }
+```
+
+Once the jobs onerig ran on the lane reach the budget, the lane counts as out
+of quota: the worker, planner, reviewer or lead chain goes on with its next
+lane, and a run with no lane left pauses until the budget is back. Other lanes
+on the same login go on. The period starts with the lane's first job after the
+last period ended. The budget is checked before a job and a running job is
+never cut short, so the job that reaches the limit can go over it. Tokens count
+every kind, cache reads included, as `[lead] token_cap` does; dollars need a
+harness that reports a cost or a `price`, and onerig warns when a lane has
+neither. The panel, `/usage` and `onerig doctor` show what is spent and when it
+starts again. What you do in `onerig raw` is not counted.
+
 ### Revisions continue the worker's own session
 
 When the reviewer asks for changes, or the check fails, and the next attempt

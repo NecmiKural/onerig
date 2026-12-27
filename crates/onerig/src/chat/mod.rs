@@ -711,6 +711,8 @@ impl Tab {
         {
             self.chat.add_session_usage(usage, *cost_micros);
             self.save_session_usage();
+            self.chat
+                .refresh_quota(&self.config, &self.data_home, now_ms());
         }
         self.tap_milestone(record);
     }

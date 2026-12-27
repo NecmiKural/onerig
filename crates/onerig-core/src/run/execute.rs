@@ -61,7 +61,7 @@ impl Machine<'_> {
         // An owner's task pinned to a lane never falls back to another one.
         let pinned = self.task().and_then(|task| task.lane.clone());
         let workers = self.roles().worker.clone();
-        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _, _)> = workers
+        let infos: Vec<(String, bool, bool, Option<String>, LaneMark, _, _, _)> = workers
             .iter()
             .filter(|name| pinned.as_ref().is_none_or(|lane| lane == *name))
             .map(|name| {
@@ -89,6 +89,7 @@ impl Machine<'_> {
                     mark,
                     quota,
                     seen_at,
+                    self.budget_spent(name),
                 )
             })
             .collect();
@@ -110,7 +111,7 @@ impl Machine<'_> {
         let views: Vec<LaneView<'_>> = infos
             .iter()
             .map(
-                |(name, off, manual, probe, mark, quota, seen_at)| LaneView {
+                |(name, off, manual, probe, mark, quota, seen_at, budget)| LaneView {
                     name,
                     off: *off,
                     manual: *manual,
@@ -118,6 +119,7 @@ impl Machine<'_> {
                     mark: *mark,
                     quota: *quota,
                     quota_seen_at: *seen_at,
+                    budget: budget.as_ref(),
                 },
             )
             .collect();
@@ -134,7 +136,13 @@ impl Machine<'_> {
     /// Marks a lane and the lanes its limit stops too: every lane on the same
     /// login, or only those on the same model when the tightest window the
     /// login last reported is that model's own.
+    ///
+    /// A budget the job's own usage used up stops that one lane and is read
+    /// again before each job, so it marks none.
     pub(super) fn mark_exhausted(&mut self, lane: &str, until: Option<u64>) {
+        if self.budget_spent(lane).is_some() {
+            return;
+        }
         let now = self.now();
         let mark = LaneMark {
             exhausted: true,

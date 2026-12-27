@@ -867,6 +867,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             Path::new("/data"),
         )
@@ -897,6 +898,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             data_home,
         )
@@ -923,6 +925,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
             Path::new("/data"),
         )
@@ -1879,6 +1882,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: Some(std::time::Duration::from_secs(900)),
                 price: None,
+                budget: None,
             },
             Path::new("/data"),
         );

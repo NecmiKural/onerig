@@ -696,6 +696,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         Codex::new("deepseek", &lane, Path::new("/data"))
     }
@@ -728,6 +729,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         Codex::new("gateway", &lane, data_home)
     }
@@ -752,6 +754,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         };
         Codex::new("gpt", &lane, Path::new("/data"))
     }

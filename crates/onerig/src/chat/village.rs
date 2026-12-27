@@ -270,7 +270,7 @@ fn task_text(run: Option<&RunPanel>) -> Option<String> {
 
 /// The panel's quota line, or a bare percent-left status.
 fn quota_line(row: Option<&PanelLane>, status: &str) -> Option<String> {
-    row.and_then(|row| row.quota.clone())
+    row.and_then(PanelLane::quota_text)
         .or_else(|| status.ends_with("% left").then(|| status.to_string()))
 }
 
@@ -288,6 +288,7 @@ mod tests {
             harness: "codex",
             status: status.to_string(),
             quota: quota.map(str::to_string),
+            budget: None,
         }
     }
 

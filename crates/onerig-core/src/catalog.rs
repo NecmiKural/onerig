@@ -465,6 +465,7 @@ pub fn lane_from_spec(spec: &LaneSpec, existing_bin: Option<&str>) -> Lane {
         auth_signs: Vec::new(),
         idle_timeout: None,
         price: None,
+        budget: None,
     }
 }
 
@@ -508,6 +509,8 @@ pub fn set_chain_lane(config: &mut Config, slot: RoleSlot, index: usize, spec: L
     keep_gateway(config.lanes.get(&target), &mut lane);
     keep_account(config.lanes.get(&target), &mut lane);
     keep_price(config.lanes.get(&target), &mut lane);
+    // The budget is the lane's, whatever model it runs.
+    lane.budget = config.lanes.get(&target).and_then(|lane| lane.budget);
     config.lanes.insert(target.clone(), lane);
     role_lanes_mut(config, slot)[index] = target;
 }
@@ -834,6 +837,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
         );
         config.roles.worker.push("oc".into());
@@ -957,6 +961,32 @@ mod tests {
         changed.lanes.get_mut("deepseek").unwrap().price = Some(price);
         set_chain_lane(&mut changed, RoleSlot::Worker, 1, spec("deepseek-chat"));
         assert_eq!(changed.lanes["deepseek"].price, None);
+    }
+
+    #[test]
+    fn a_model_change_keeps_the_lanes_budget() {
+        let mut config = base_config();
+        let budget = crate::config::Budget {
+            usd: Some(5.0),
+            tokens: None,
+            per: crate::config::Period::Day,
+        };
+        config.lanes.get_mut("deepseek").unwrap().budget = Some(budget);
+
+        set_chain_lane(
+            &mut config,
+            RoleSlot::Worker,
+            1,
+            LaneSpec {
+                provider: ProviderId::CodexDeepseek,
+                model: "deepseek-chat".into(),
+                effort: Some(Effort::Medium),
+                ultracode: false,
+                accept_vendor_terms_risk: false,
+            },
+        );
+
+        assert_eq!(config.lanes["deepseek"].budget, Some(budget));
     }
 
     #[test]
@@ -1257,6 +1287,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             };
             assert_eq!(harness_choice_of(&lane), Some(choice));
         }

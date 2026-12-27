@@ -231,6 +231,58 @@ fn a_run_commits_one_task_after_another_on_the_branch_it_started_on() {
     assert!(is_clean(&world, &world.repo));
 }
 
+/// The reviewer's first answer is no verdict and uses up its budget, so asking
+/// it again is refused. The refusal is that lane's alone: the worker's lane is on
+/// the same login and takes the review over, and a second run passes the reviewer
+/// over without a job.
+#[test]
+fn a_lane_that_uses_up_its_budget_hands_over_to_the_next_one() {
+    let approve_on_w1 = || {
+        let mut step = approve();
+        step["lane"] = json!("w1");
+        step
+    };
+    let no_verdict = json!({ "lane": "review", "usage": { "input": 150 },
+        "outcome": { "type": "done", "text": "hm", "structured": null } });
+    let world = world(vec![
+        plan(1),
+        work("a.txt"),
+        no_verdict,
+        approve_on_w1(),
+        plan(1),
+        work("b.txt"),
+        approve_on_w1(),
+    ]);
+    let path = world.root.join("config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("reviewer = [\"review\"]", "reviewer = [\"review\", \"w1\"]")
+        .replace(
+            "[lanes.review]\n",
+            "[lanes.review]\nbudget = { tokens = 100, per = \"week\" }\n",
+        );
+    std::fs::write(&path, config).unwrap();
+
+    for file in ["a.txt", "b.txt"] {
+        let output = world.run(&["run", "Add a file"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{file}: {text}");
+        assert!(world.repo.join(file).exists(), "{text}");
+    }
+
+    let doctor = world
+        .command(env!("CARGO_BIN_EXE_onerig"))
+        .args(["doctor", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = stdout(&doctor);
+    assert!(
+        text.contains("budget used up, 150 of 100 tokens a week, resets "),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_goals_hidden_characters_are_reported_and_reach_no_agent() {
     let world = world(vec![plan(1), work("a.txt"), approve()]);

@@ -69,6 +69,9 @@ pub fn summary(config: &Config, path: &Path) -> Vec<String> {
                 per_mtok(price.output)
             ));
         }
+        if let Some(budget) = &lane.budget {
+            line.push_str(&format!(" - budget {}", budget.text()));
+        }
         lines.push(line);
     }
     for (name, profile) in &config.profiles {
@@ -253,7 +256,8 @@ accept_vendor_terms_risk = true
     fn the_summary_shows_a_lanes_price_per_million_tokens() {
         let text = format!(
             "{BASE}\n[lanes.priced]\nharness = \"codex\"\nmodel = \"deepseek-flash\"\n\
-             price = {{ input = 0.27, output = 1.10, cache_read = 0.07 }}\n"
+             price = {{ input = 0.27, output = 1.10, cache_read = 0.07 }}\n\
+             budget = {{ usd = 5, per = \"day\" }}\n"
         );
         let config = crate::config::parse(&text, true).unwrap();
         let path = Path::new("/work/shop/.onerig/config.toml");
@@ -262,7 +266,8 @@ accept_vendor_terms_risk = true
 
         assert!(
             lines.contains(
-                &"  lane priced: codex (bin codex) - price 0.27/1.1 per Mtok".to_string()
+                &"  lane priced: codex (bin codex) - price 0.27/1.1 per Mtok - budget $5.00 a day"
+                    .to_string()
             ),
             "{lines:?}"
         );

@@ -19,6 +19,8 @@ pub struct LaneView<'a> {
     pub quota: Option<QuotaReport>,
     /// When a stored report was seen; `None` for a live one.
     pub quota_seen_at: Option<u64>,
+    /// Set while the lane's own budget is used up.
+    pub budget: Option<&'a Blocked>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,9 +75,11 @@ pub fn select(
 }
 
 /// Why a lane cannot take the attempt.
-struct Blocked {
-    reason: String,
-    until: Option<u64>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    pub reason: String,
+    /// When it can again, unix milliseconds, if that is known.
+    pub until: Option<u64>,
 }
 
 struct Judged<'a> {
@@ -118,6 +122,9 @@ fn blocked_by(
     }
     if let Some(error) = lane.probe_error {
         return (block(error, None), None);
+    }
+    if let Some(spent) = lane.budget {
+        return (Some(spent.clone()), None);
     }
     // A stored report seen after the mark, with room left, says the window
     // has renewed: the lane may run again.
@@ -339,6 +346,7 @@ mod tests {
             mark: LaneMark::default(),
             quota: None,
             quota_seen_at: None,
+            budget: None,
         }
     }
 

@@ -262,15 +262,26 @@ pub struct PanelLane {
     pub status: String,
     /// The pool's current report, as the panel shows it (step 14b).
     pub quota: Option<String>,
+    /// What the lane used of its own `budget`, when it has one.
+    pub budget: Option<String>,
 }
 
 const NOT_PROBED: &str = "not probed";
 
 impl PanelLane {
+    /// The lane's budget and its pool's report, whichever there are.
+    pub fn quota_text(&self) -> Option<String> {
+        let parts: Vec<&str> = [&self.budget, &self.quota]
+            .into_iter()
+            .filter_map(|part| part.as_deref())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     /// The status and the quota in one text, where there is room for both. The
     /// panel writes `…` while a probe has not answered; this says so.
     pub fn state(&self) -> String {
-        match (&self.quota, self.status.as_str()) {
+        match (self.quota_text(), self.status.as_str()) {
             (Some(quota), status) => format!("{status} · {quota}"),
             (None, "…") => NOT_PROBED.to_string(),
             (None, status) => status.to_string(),
@@ -613,6 +624,7 @@ impl Chat {
                     harness: lane.harness.name(),
                     status,
                     quota: prev.get(name).and_then(|(_, quota)| quota.clone()),
+                    budget: None,
                 }
             })
             .collect();
@@ -633,8 +645,8 @@ impl Chat {
         }
     }
 
-    /// Reads each lane's report for the panel: a lane on our gateway its
-    /// group's, any other lane its pool's. A stored report older than a
+    /// Reads each lane's report for the panel: what it spent of its own budget,
+    /// then, for a lane on our gateway its group's, for any other its pool's. A stored report older than a
     /// window's reset is not shown.
     pub fn refresh_quota(&mut self, config: &Config, data_home: &std::path::Path, now_ms: u64) {
         let store = onerig_core::quota::QuotaStore::read(data_home);
@@ -647,6 +659,7 @@ impl Chat {
                 onerig_core::quota::current_for_lane(lane, &store, &gateway, now_ms)
                     .map(|(report, _)| onerig_core::quota::panel_text(&report))
             });
+            row.budget = onerig_core::budget::panel_text(data_home, &row.name, lane, now_ms);
         }
     }
 
@@ -2224,6 +2237,35 @@ mod tests {
         assert_eq!(
             row.quota.as_deref(),
             Some(onerig_core::quota::panel_text(&report).as_str())
+        );
+    }
+
+    #[test]
+    fn a_lane_with_a_budget_shows_what_it_used_beside_its_quota() {
+        let mut cfg = cfg();
+        cfg.lanes.get_mut("deepseek").unwrap().budget = Some(onerig_core::config::Budget {
+            usd: Some(5.0),
+            tokens: None,
+            per: onerig_core::config::Period::Day,
+        });
+        let mut chat = Chat::new(&cfg);
+        let data = tempfile::tempdir().unwrap();
+
+        chat.refresh_quota(&cfg, data.path(), 1_795_464_900_000);
+
+        let row = chat
+            .lanes
+            .iter_mut()
+            .find(|row| row.name == "deepseek")
+            .unwrap();
+        assert_eq!(row.quota_text().as_deref(), Some("$0.00 of $5.00 a day"));
+        row.quota = Some("14% of 7-day left".into());
+        row.status = "ok".into();
+        assert_eq!(row.state(), "ok · $0.00 of $5.00 a day · 14% of 7-day left");
+        assert!(
+            chat.lanes
+                .iter()
+                .all(|row| row.name == "deepseek" || row.budget.is_none())
         );
     }
 

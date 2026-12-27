@@ -72,7 +72,10 @@ pub fn report(
                     }
                 }
             };
-            format!("{name:<10} {:<6} {status}", lane.harness.name())
+            let budget = onerig_core::budget::panel_text(data_home, name, lane, now)
+                .map(|text| format!("; {text}"))
+                .unwrap_or_default();
+            format!("{name:<10} {:<6} {status}{budget}", lane.harness.name())
         })
         .collect();
     let gateway_lines = gateway.doctor_lines(

@@ -153,3 +153,30 @@ a small `max_cost_usd` pause, with the go-ahead for that live run.
   once.
 - Cost in micro-dollars; one `JobUsage` log entry per job; a stopped job
   still counted; chat turn totals across retries; the older-binary note.
+
+## 8. A budget per lane (step 50)
+
+`max_cost_usd` caps one run and `[lead] token_cap` one lead session. A budget
+caps a lane over a day, a week or thirty days, whatever ran on it.
+
+- **Where it is checked.** Every job of a planner, reviewer, worker, kibitzer or
+  the lead goes through `Lanes` in the binary. It counts a job's usage after the
+  job and refuses the next one with a quota failure, so each chain falls through
+  as it does for a harness's own limit. A run also asks before it picks a worker
+  or a reviewer, so a spent lane costs no attempt.
+- **One lane, not its login.** A harness's quota failure marks every lane on the
+  same login. A budget is the lane's own, so nothing is marked and it is read
+  again before each job: a budget raised in the configuration counts at once.
+- **The period** starts with the first job after the last period ended, as a
+  harness's own window does. One sum per lane is enough, no usage history is
+  kept, and the end is known for the pause's `until`.
+- **Going over.** A running job is not cut short: the work would be lost and
+  paid for. The lane can go over by one job.
+- **Resumed sessions** count the difference of section 2, from the last usage of
+  the lane's twenty newest sessions, kept across periods.
+- **`budget.json`** is written under a lock, since tabs and other onerigs end jobs
+  at the same time. When it cannot be read, lanes with a budget stop and say
+  which file to delete; starting from zero would spend the budget twice.
+- **Not counted:** `onerig raw`, a native lead, and a `command` lane, which
+  reports no usage and may not have a budget. A lane with a budget in dollars and
+  no known cost gets a warning at the start.

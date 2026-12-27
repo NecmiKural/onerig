@@ -4,7 +4,9 @@
 use onerig_core::plan::{Plan, VerdictKind};
 use onerig_core::runner::HarnessEvent;
 use onerig_core::session::TranscriptEntry;
-use onerig_core::store::{LogEntry, LogRecord, PauseReason, PolicyEvent, StateEvent};
+use onerig_core::store::{
+    LogEntry, LogRecord, PauseReason, PolicyEvent, StateEvent, tokens_text as tokens,
+};
 
 /// What the phone hears about a failed turn: onerig's own timeout words
 /// (`no output for …`, `still running after …`) travel with the message; the
@@ -83,15 +85,6 @@ fn meter_tail(
         text.push_str(&format!(" · {}", seconds(ms)));
     }
     text
-}
-
-/// `950`, `12.4k`, `1.1M`: a token count as one row can carry it.
-fn tokens(count: u64) -> String {
-    match count {
-        0..1_000 => count.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1_000.0),
-        _ => format!("{:.2}M", count as f64 / 1_000_000.0),
-    }
 }
 
 /// `900ms`, `12.4s`, `2m 05s`.

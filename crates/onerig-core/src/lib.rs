@@ -4,6 +4,7 @@
 
 pub mod adapter;
 pub mod awake;
+pub mod budget;
 pub mod catalog;
 pub mod cleanup;
 pub mod config;

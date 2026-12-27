@@ -2141,6 +2141,7 @@ mod tests {
                 auth_signs: Vec::new(),
                 idle_timeout: None,
                 price: None,
+                budget: None,
             },
         );
         assert!(lane_summary(&cfg, "off").contains("agy/off"));

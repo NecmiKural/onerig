@@ -16,18 +16,26 @@ use onerig_core::adapter::goose::Goose;
 use onerig_core::adapter::opencode::OpenCode;
 use onerig_core::adapter::pi::Pi;
 use onerig_core::adapter::{self, Adapter};
+use onerig_core::budget;
 use onerig_core::config::{self, Config, HarnessKind, Lane};
 use onerig_core::fake::FakeRunner;
 use onerig_core::halt::Halt;
 use onerig_core::harness::HarnessRunner;
 use onerig_core::process::Limits;
-use onerig_core::runner::{HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner};
+use onerig_core::quota::now_ms;
+use onerig_core::runner::{
+    FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Runner, Usage,
+};
 
 pub struct Lanes {
     scripted: Option<FakeRunner>,
     scripted_lanes: BTreeSet<String>,
     harness: HarnessRunner,
     guard_warning: Option<String>,
+    /// The lanes that have a budget; every job goes through `Lanes`, so what a
+    /// planner, a reviewer, a worker or the lead uses counts on its lane.
+    budgeted: BTreeMap<String, Lane>,
+    data_home: PathBuf,
 }
 
 /// The binary's path, read once at start (design section 6.8).
@@ -92,6 +100,13 @@ impl Lanes {
             )
             .with_worker_push(config.run.worker_push),
             guard_warning,
+            budgeted: config
+                .lanes
+                .iter()
+                .filter(|(_, lane)| lane.budget.is_some())
+                .map(|(name, lane)| (name.clone(), lane.clone()))
+                .collect(),
+            data_home: data_home.to_path_buf(),
         })
     }
 
@@ -105,6 +120,46 @@ impl Lanes {
             (Some(scripted), true) => scripted,
             _ => &mut self.harness,
         }
+    }
+
+    /// Runs a job only while its lane's budget has room, and counts what the
+    /// job used. A spent budget ends it as a spent quota does, so every chain
+    /// goes on with its next lane.
+    fn run_on_budget(
+        &mut self,
+        (name, lane): (&str, &Lane),
+        job: &Job,
+        on_spawn: &mut dyn FnMut(i32),
+        on_event: &mut dyn FnMut(HarnessEvent),
+    ) -> Outcome {
+        if let Some(spent) = budget::blocked(&self.data_home, name, lane, now_ms()) {
+            return Outcome::Failed {
+                kind: FailureKind::Quota,
+                message: format!("lane {name}: {}", spent.reason),
+                reset_at: spent.until,
+            };
+        }
+        let mut usage = Usage::default();
+        let mut session = None;
+        let outcome = self.pick(name).run(name, job, on_spawn, &mut |event| {
+            match &event {
+                HarnessEvent::Usage(reported) => usage.add(*reported),
+                HarnessEvent::Session { id } => session = Some(id.clone()),
+                _ => {}
+            }
+            on_event(event);
+        });
+        // The job's answer must not be lost because its usage cannot be written.
+        let _ = budget::record(
+            &self.data_home,
+            name,
+            lane,
+            job,
+            session.as_deref(),
+            usage,
+            now_ms(),
+        );
+        outcome
     }
 }
 
@@ -286,23 +341,40 @@ fn vendor_warning(name: &str, message: &str) -> String {
 }
 
 /// Warns when `max_cost_usd` is set but no lane in the run can report a cost
-/// or work one out from its tokens, so the brake could never fire.
+/// or work one out from its tokens, so the brake could never fire, and when a
+/// lane has a budget in dollars and no cost to count against it.
 pub fn cost_warning(config: &Config, data_home: &Path) -> Option<String> {
-    let max = config.run.max_cost_usd?;
-    let can_price = lanes_in_roles(config).into_iter().any(|name| {
-        let lane = &config.lanes[name];
-        if lane.is_off() || lane.is_manual() {
-            return false;
-        }
-        lane.price.is_some()
-            || adapter_for(name, lane, data_home, false).is_ok_and(|a| a.reports_cost())
-    });
-    (!can_price).then(|| {
-        format!(
+    let running: Vec<(&String, bool)> = lanes_in_roles(config)
+        .into_iter()
+        .filter(|name| !config.lanes[*name].is_off() && !config.lanes[*name].is_manual())
+        .map(|name| (name, has_cost(name, &config.lanes[name], data_home)))
+        .collect();
+    let mut warnings = Vec::new();
+    if let Some(max) = config.run.max_cost_usd
+        && !running.iter().any(|(_, has_cost)| *has_cost)
+    {
+        warnings.push(format!(
             "onerig: warning: max_cost_usd = {max} is set, but no lane in this run reports or \
              can work out a cost; the brake cannot stop the run"
-        )
-    })
+        ));
+    }
+    let in_dollars = |name: &String| config.lanes[name].budget.is_some_and(|b| b.usd.is_some());
+    for (name, _) in running
+        .iter()
+        .filter(|(name, has_cost)| !has_cost && in_dollars(name))
+    {
+        warnings.push(format!(
+            "onerig: warning: lane {name} has a budget in dollars, but its harness reports no \
+             cost; give the lane a price or a budget in tokens, or the budget cannot stop it"
+        ));
+    }
+    (!warnings.is_empty()).then(|| warnings.join("\n"))
+}
+
+/// Whether a job on the lane has a cost: from its price or from its harness.
+fn has_cost(name: &str, lane: &Lane, data_home: &Path) -> bool {
+    lane.price.is_some()
+        || adapter_for(name, lane, data_home, false).is_ok_and(|a| a.reports_cost())
 }
 
 impl Runner for Lanes {
@@ -321,7 +393,10 @@ impl Runner for Lanes {
         on_spawn: &mut dyn FnMut(i32),
         on_event: &mut dyn FnMut(HarnessEvent),
     ) -> Outcome {
-        self.pick(lane).run(lane, job, on_spawn, on_event)
+        match self.budgeted.get(lane).cloned() {
+            Some(budgeted) => self.run_on_budget((lane, &budgeted), job, on_spawn, on_event),
+            None => self.pick(lane).run(lane, job, on_spawn, on_event),
+        }
     }
 }
 
@@ -595,6 +670,7 @@ command = ["llm", "-m", "qwen-coder"]
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
         }
     }
 
@@ -727,6 +803,83 @@ model = "deepseek-flash"
             cache_write: None,
         });
         assert_eq!(cost_warning(&config, data), None);
+    }
+
+    #[test]
+    fn a_dollar_budget_warns_on_a_lane_that_has_no_cost() {
+        let text = |budget: &str| {
+            format!(
+                "[roles]\nplanner = [\"c\"]\nreviewer = [\"c\"]\nworker = [\"d\", \"c\"]\n\n\
+                 [lanes.c]\nharness = \"claude\"\nmodel = \"sonnet\"\n\
+                 budget = {{ usd = 5, per = \"day\" }}\n\n\
+                 [lanes.d]\nharness = \"codex\"\nmodel = \"m\"\n{budget}\n"
+            )
+        };
+        let warning = |budget: &str| {
+            let config = config::parse(&text(budget), false).unwrap();
+            cost_warning(&config, Path::new("/data"))
+        };
+
+        let shown = warning("budget = { usd = 5, per = \"day\" }").unwrap();
+        assert!(shown.contains("lane d has a budget in dollars"), "{shown}");
+        assert_eq!(shown.lines().count(), 1, "{shown}");
+        assert_eq!(warning("budget = { tokens = 5, per = \"day\" }"), None);
+        assert_eq!(
+            warning("budget = { usd = 5, per = \"day\" }\nprice = { input = 0.1 }"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_lane_at_its_budget_starts_no_job_and_says_when_it_can_again() {
+        let data = tempfile::tempdir().unwrap();
+        let script = data.path().join("script.json");
+        let step = r#"{ "lane": "w", "usage": { "input": 60 },
+                        "outcome": { "type": "done", "text": "ok", "structured": null } }"#;
+        std::fs::write(
+            &script,
+            format!("{{ \"steps\": [{step}, {step}, {step}] }}"),
+        )
+        .unwrap();
+        let mut config = config_with("\"w\"", "", &script);
+        config.lanes.get_mut("w").unwrap().budget = Some(config::Budget {
+            usd: None,
+            tokens: Some(100),
+            per: config::Period::Day,
+        });
+        let job = Job {
+            role: Role::Worker,
+            prompt: String::new(),
+            cwd: data.path().to_path_buf(),
+            run_dir: data.path().to_path_buf(),
+            raw_log: data.path().join("raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+            yolo: false,
+        };
+        let build = || Lanes::build(&config, &Halt::new(), Path::new("."), data.path()).unwrap();
+        let mut lanes = build();
+        let mut seen = 0;
+        let mut run = |lanes: &mut Lanes| lanes.run("w", &job, &mut |_| {}, &mut |_| seen += 1);
+
+        assert!(matches!(run(&mut lanes), Outcome::Done { .. }));
+        assert!(matches!(run(&mut lanes), Outcome::Done { .. }));
+        // The sum is in a file, so another onerig stops at it too.
+        for mut lanes in [lanes, build()] {
+            let Outcome::Failed {
+                kind,
+                message,
+                reset_at,
+            } = run(&mut lanes)
+            else {
+                panic!("the lane went over its budget");
+            };
+            assert_eq!(kind, FailureKind::Quota);
+            assert_eq!(message, "lane w: budget used up, 120 of 100 tokens a day");
+            assert!(reset_at.is_some_and(|at| at > now_ms()));
+        }
+        assert_eq!(seen, 2, "the usage events still reach the caller");
     }
 
     #[test]

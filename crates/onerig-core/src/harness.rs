@@ -754,6 +754,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: Some(Duration::from_millis(200)),
             price: None,
+            budget: None,
         };
         let adapters: BTreeMap<String, Box<dyn Adapter>> = BTreeMap::from([(
             "lane".to_string(),

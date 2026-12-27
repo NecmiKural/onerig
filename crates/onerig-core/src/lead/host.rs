@@ -482,7 +482,7 @@ impl Capture {
     }
 
     fn add(&mut self, usage: &Usage) {
-        let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+        let total = usage.tokens();
         self.tokens = self.tokens.saturating_add(total);
     }
 }

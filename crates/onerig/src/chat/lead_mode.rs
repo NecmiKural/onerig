@@ -320,6 +320,8 @@ impl Tab {
         }) = &record.entry
         {
             self.chat.add_session_usage(usage, *cost_micros);
+            self.chat
+                .refresh_quota(&self.config, &self.data_home, now_ms());
             self.save_session_usage();
         }
         self.tap_milestone(record);
@@ -350,7 +352,7 @@ impl Tab {
         match result {
             Ok(answer) => {
                 let usage = answer.usage;
-                let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+                let total = usage.tokens();
                 let tokens = if let Some(lead) = &self.lead {
                     lead.tools().record_lead_tokens(total);
                     lead.tools().lead_tokens()

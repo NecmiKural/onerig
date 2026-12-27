@@ -941,6 +941,14 @@ impl<'a> Machine<'a> {
             if !self.role_lane_usable(lane) {
                 continue;
             }
+            if let Some(spent) = self.budget_spent(lane) {
+                last_pause = Some((
+                    PauseReason::Quota,
+                    format!("lane {lane}: {}", spent.reason),
+                    spent.until,
+                ));
+                continue;
+            }
             match self.ask_one(lane, role, prompt, schema, parse)? {
                 Asked::Answer(answer) => return Ok(Asked::Answer(answer)),
                 Asked::Stopped => return Ok(Asked::Stopped),
@@ -958,6 +966,14 @@ impl<'a> Machine<'a> {
         if reason == PauseReason::Quota {
             self.mark_exhausted(lane, until);
         }
+    }
+
+    /// Why the lane's own budget keeps it from starting a job. It is asked for
+    /// each time and never stored as a mark, so a budget the owner raises counts
+    /// at once.
+    fn budget_spent(&self, lane: &str) -> Option<policy::Blocked> {
+        let config_lane = self.config.lanes.get(lane)?;
+        crate::budget::blocked(&self.data_home, lane, config_lane, self.now())
     }
 
     fn role_lane_usable(&self, lane: &str) -> bool {
@@ -1305,7 +1321,7 @@ fn finish_unanswered<T>(
 /// A resumed job may report its session's running total. When none of its
 /// token kinds is smaller than the session's last figure, the difference is
 /// this job's usage; otherwise the figures were per job and count as they are.
-fn session_difference(reported: Usage, previous: Usage) -> Usage {
+pub(crate) fn session_difference(reported: Usage, previous: Usage) -> Usage {
     let tokens_not_smaller = reported.input >= previous.input
         && reported.output >= previous.output
         && reported.cache_read >= previous.cache_read

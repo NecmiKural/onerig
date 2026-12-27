@@ -1356,6 +1356,88 @@ fn two_lanes_without_an_account_share_an_exhausted_mark() {
     }
 }
 
+/// Gives the lane a budget and spends all of it, in the period that ends a day
+/// after `NOW`.
+fn use_up_budget(f: &mut Fixture, lane: &str) {
+    let config_lane = f.config.lanes.get_mut(lane).unwrap();
+    config_lane.budget = Some(config::Budget {
+        usd: None,
+        tokens: Some(100),
+        per: config::Period::Day,
+    });
+    let job = Job {
+        role: Role::Worker,
+        prompt: String::new(),
+        cwd: PathBuf::new(),
+        run_dir: PathBuf::new(),
+        raw_log: PathBuf::new(),
+        schema: None,
+        resume: None,
+        persist: false,
+        yolo: false,
+    };
+    let usage = Usage {
+        input: 100,
+        ..Usage::default()
+    };
+    crate::budget::record(&f.data, lane, config_lane, &job, None, usage, NOW).unwrap();
+}
+
+#[test]
+fn a_worker_at_its_budget_is_passed_over_and_the_others_on_its_login_go_on() {
+    let mut f = fixture(
+        r#"["w1", "w2"]"#,
+        5,
+        vec![plan(1), work("w2", "a.txt"), approve()],
+    );
+    use_up_budget(&mut f, "w1");
+
+    let (result, _) = f.go(Call::Start, &f.main);
+
+    let finished = result.unwrap();
+    assert_eq!(finished.exit, Exit::Done);
+    assert_eq!(finished.state.attempts_used, 1, "w1 was started");
+    assert!(
+        finished.state.lanes.values().all(|mark| !mark.exhausted),
+        "a budget leaves no mark, so raising it counts at once"
+    );
+}
+
+#[test]
+fn a_run_whose_only_lane_is_at_its_budget_waits_for_the_next_period() {
+    for (lane, steps, reason) in [
+        ("w1", vec![plan(1)], PauseReason::NoLane),
+        ("plan", vec![], PauseReason::Quota),
+    ] {
+        let mut f = fixture(r#"["w1"]"#, 5, steps);
+        use_up_budget(&mut f, lane);
+
+        let (result, _) = f.go(Call::Start, &f.main);
+
+        let finished = result.unwrap();
+        let paused = paused(&finished);
+        assert_eq!(paused.reason, reason);
+        assert_eq!(paused.until, Some(NOW + 86_400_000));
+        let expected = format!("{lane}: budget used up, 100 of 100 tokens a day");
+        assert!(paused.message.contains(&expected), "{}", paused.message);
+    }
+}
+
+#[test]
+fn a_reviewer_at_its_budget_hands_the_review_to_the_next_one() {
+    let mut f = fixture(
+        r#"["w1"]"#,
+        5,
+        vec![plan(1), work("w1", "a.txt"), approve_on("w2")],
+    );
+    f.config.roles.reviewer = vec!["review".into(), "w2".into()];
+    use_up_budget(&mut f, "review");
+
+    let (result, _) = f.go(Call::Start, &f.main);
+
+    assert_eq!(result.unwrap().exit, Exit::Done);
+}
+
 #[test]
 fn a_live_report_below_the_minimum_passes_the_lane_over_until_its_reset() {
     let reset = NOW + 3_600_000;

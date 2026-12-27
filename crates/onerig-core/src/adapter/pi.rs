@@ -392,6 +392,7 @@ mod tests {
             auth_signs: Vec::new(),
             idle_timeout: None,
             price: None,
+            budget: None,
             base_url: Some("http://127.0.0.1:4143/v1".into()),
         }
     }
