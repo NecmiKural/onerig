@@ -785,8 +785,7 @@ fn run_login(config: &Config, lane: &str, data: &Path) -> anyhow::Result<ExitCod
     for name in &command.env_remove {
         child.env_remove(name);
     }
-    let status = child
-        .status()
+    let status = onerig_core::process::when_not_busy(|| child.status())
         .with_context(|| format!("cannot run {}", command.program.display()))?;
     Ok(ExitCode::from(
         status.code().unwrap_or(1).clamp(0, 255) as u8

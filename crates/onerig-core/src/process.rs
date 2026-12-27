@@ -369,7 +369,7 @@ impl Job {
             }
         }
         command.envs(spawn.env_set.iter().map(|(k, v)| (k, v)));
-        let mut child = spawn_patiently(&mut command)
+        let mut child = when_not_busy(|| command.spawn())
             .map_err(|e| spawn_failure(&spawn.program, &spawn.args, &e))?;
         feed_stdin(&mut child, spawn.stdin.clone());
         let pieces = read_pipes(&mut child);
@@ -487,12 +487,12 @@ impl Job {
 
 /// Linux refuses to start a file that is open for writing. A script or program
 /// written a moment ago can still be: a child that another thread is starting
-/// holds a copy of the handle until its own program runs. So that one error is
-/// waited out for a second.
-pub fn spawn_patiently(command: &mut Command) -> std::io::Result<Child> {
+/// holds a copy of the handle until its own program runs. So that one error of
+/// `start` (a `Command`'s `spawn` or `status`) is waited out for a second.
+pub fn when_not_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let started = Instant::now();
     loop {
-        match command.spawn() {
+        match start() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && started.elapsed() < Duration::from_secs(1) =>

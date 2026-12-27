@@ -29,7 +29,9 @@ pub fn run(program: &str, args: &[String]) -> i32 {
         return 127;
     };
     let _signals = SignalHold::install();
-    match Command::new(&found).args(args).status() {
+    let mut command = Command::new(&found);
+    command.args(args);
+    match onerig_core::process::when_not_busy(|| command.status()) {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             not_installed(program);

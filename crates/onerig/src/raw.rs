@@ -396,8 +396,7 @@ pub fn run_attached(plan: &RawPlan) -> anyhow::Result<i32> {
     for name in &plan.env_remove {
         command.env_remove(name);
     }
-    let status = command
-        .status()
+    let status = onerig_core::process::when_not_busy(|| command.status())
         .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", plan.program.display()))?;
     Ok(status.code().unwrap_or(1))
 }
