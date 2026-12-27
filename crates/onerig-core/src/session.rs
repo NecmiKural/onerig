@@ -182,28 +182,54 @@ impl std::fmt::Display for TitleError {
 
 impl std::error::Error for TitleError {}
 
-fn is_invisible_title_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '\u{FEFF}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-            | '\u{FFFC}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
+/// A character that no screen shows and no language or emoji needs: a control
+/// code, a zero width space, a direction mark or override, an invisible
+/// operator, a tag or a rare variation selector. The last two can spell a whole
+/// text that a model reads and the owner does not see.
+fn is_hidden(ch: char) -> bool {
+    (ch.is_control() && !ch.is_whitespace())
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0D}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
-/// `raw` without control or invisible characters and with whitespace runs
-/// collapsed to one space, the way titles are stored.
+/// `text` without its hidden characters, and how many there were. The joiners
+/// of emoji and of Persian or Hindi words stay.
+pub fn without_hidden(text: &str) -> (String, usize) {
+    let shown: String = text.chars().filter(|&ch| !is_hidden(ch)).collect();
+    let count = text.chars().count() - shown.chars().count();
+    (shown, count)
+}
+
+/// What the owner is told when `count` hidden characters were taken out.
+pub fn hidden_note(count: usize) -> Option<String> {
+    let noun = match count {
+        0 => return None,
+        1 => "character",
+        _ => "characters",
+    };
+    Some(format!(
+        "took {count} hidden {noun} out of your message: they show nothing on the screen, but an \
+         agent reads them"
+    ))
+}
+
+/// `raw` without hidden characters, joiners or placeholders and with
+/// whitespace runs collapsed to one space, the way titles are stored.
 pub fn clean_title_text(raw: &str) -> String {
     let filtered: String = raw
         .chars()
-        .filter(|&ch| !(ch.is_control() && !ch.is_whitespace()) && !is_invisible_title_char(ch))
+        .filter(|&ch| !is_hidden(ch) && !matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FFFC}'))
         .collect();
     filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -751,6 +777,24 @@ mod tests {
         assert_eq!(reopened.read_models(false).unwrap(), Some(models));
         assert!(reopened.clear_models().unwrap());
         assert_eq!(reopened.read_models(false).unwrap(), None);
+    }
+
+    #[test]
+    fn hidden_characters_are_taken_out_and_counted() {
+        let tags: String = "rm -rf"
+            .bytes()
+            .map(|byte| char::from_u32(0xE0000 + u32::from(byte)).unwrap())
+            .collect();
+        let bytes = "\u{FE00}\u{E0100}\u{E01EF}";
+        assert_eq!(
+            without_hidden(&format!(
+                "add{tags} \u{200B}\u{202E}a\x1b login{bytes}\n\tpage"
+            )),
+            ("add a login\n\tpage".to_string(), 12)
+        );
+        // A heart, a family, a Persian word with its joiner, Turkish letters.
+        let seen = "❤️ 👨‍👩‍👧 می\u{200C}خواهم ığüşöç\r\n";
+        assert_eq!(without_hidden(seen), (seen.to_string(), 0));
     }
 
     #[test]

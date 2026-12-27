@@ -29,7 +29,7 @@ use onerig_core::config::{self, Config, ConfigError};
 use onerig_core::halt::Halt;
 use onerig_core::projects::Projects;
 use onerig_core::run::{self, Exit, Finished};
-use onerig_core::session::SessionDir;
+use onerig_core::session::{SessionDir, hidden_note, without_hidden};
 use onerig_core::store::LogRecord;
 use onerig_core::worktree::{Git, env_data_home};
 
@@ -232,9 +232,12 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             .as_deref()
             .map(|old| update::result_line(old, env!("CARGO_PKG_VERSION"), cli.update_failed)),
     };
-    let Some(command) = cli.command else {
+    let Some(mut command) = cli.command else {
         return run_chat(config, cfg_path, &cwd, data, stop, launch);
     };
+    if let Command::Run { goal, .. } = &mut command {
+        *goal = shown_goal(goal);
+    }
     if let Command::Login { lane } = &command {
         return run_login(&config, lane, &data);
     }
@@ -254,6 +257,15 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     check_run_profile(&config, &command)?;
     dispatch_command(&command, &config, &cwd, &data, &stop)
+}
+
+/// The goal without characters the owner cannot see, which stderr reports.
+fn shown_goal(goal: &str) -> String {
+    let (shown, hidden) = without_hidden(goal);
+    if let Some(note) = hidden_note(hidden) {
+        eprintln!("onerig: {note}");
+    }
+    shown
 }
 
 /// An unknown `run --profile` name is a usage error that lists the known ones.

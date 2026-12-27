@@ -232,6 +232,20 @@ fn a_run_commits_one_task_after_another_on_the_branch_it_started_on() {
 }
 
 #[test]
+fn a_goals_hidden_characters_are_reported_and_reach_no_agent() {
+    let world = world(vec![plan(1), work("a.txt"), approve()]);
+
+    let output = world.run(&["run", "add\u{E0041} a file"]);
+
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{error}");
+    assert!(error.contains("took 1 hidden character out"), "{error}");
+    let jobs = std::fs::read_to_string(world.root.join("script.json.jobs")).unwrap();
+    assert!(jobs.contains("add a file"), "{jobs}");
+    assert!(!jobs.contains('\u{E0041}'), "{jobs}");
+}
+
+#[test]
 fn a_named_branch_gets_the_commits() {
     let world = world(vec![plan(1), work("a.txt"), approve()]);
 

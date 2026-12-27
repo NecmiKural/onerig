@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Hidden characters are taken out of what the owner sends, and onerig says how
+  many (step 65): control codes, zero width spaces, direction marks and
+  overrides, tags and rare variation selectors, which can spell an instruction
+  that an agent reads and the owner does not see. It covers the screen, the
+  phone, the web page and `onerig run`; the joiners of emoji and of Persian or
+  Hindi words stay. `session::without_hidden` is the one list, and titles use
+  it too.
 - `onerig clean` removes the worktrees finished runs left behind (step 64;
   `docs/designs/cleanup/design_draft.md`). It lists what goes and what stays with
   the reason, then asks; the latest run, an unfinished or used one, uncommitted
@@ -1811,7 +1818,7 @@ to finish a task, and the owner's first live lane | done |
 | 62 | Cline as a worker harness (owner's request, 2026-12-21; `docs/designs/cline/design_draft.md`): `harness = "cline"` drives the Cline CLI (`cline --json --yolo`), worker only, `model = "<provider>/<model>"`, accounts through `CLINE_DATA_DIR` | built, on output recorded from the real CLI 3.0.77 against a scripted endpoint. open: the owner's first run with a real model (prices, the words of a real spent allowance), a place on the `/model` screen, macOS and Windows |
 | 63 | Keep the computer awake while a run works (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6): one helper per system holds the sleep lock while a job runs and ends with onerig (`caffeinate`, `systemd-inhibit`, `SetThreadExecutionState`) | built 2026-12-27, `docs/designs/awake/design_draft.md`; see Unreleased. open: a computer that only waits for the phone still goes to sleep |
 | 64 | Clean up old run worktrees (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; a finished run's own worktree stays on the disk today): only finished runs, never one with uncommitted or untracked files, the branch stays, and the owner sees what goes and what stays with the reason before anything is deleted | built 2026-12-27, `docs/designs/cleanup/design_draft.md`; see Unreleased. open: from the screen and the phone |
-| 65 | Take invisible characters (zero width, direction and tag characters) out of a goal from the screen or the phone and say so (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; `session.rs` does it for titles) | idea; not decided |
+| 65 | Take invisible characters (zero width, direction and tag characters) out of a goal from the screen or the phone and say so (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; `session.rs` does it for titles) | built 2026-12-27; see Unreleased |
 | 66 | The lead in its harness's own screen (owner's request, 2026-12-22, after herdr shows each provider's own TUI: "Kendi TUI'ımızı geliştirme yükümüz inanılmaz hafifler"; `docs/designs/native-lead/design_draft.md`): `onerig lead [<lane>]` opens Claude Code, Codex, OpenCode or Antigravity in the terminal with onerig's `delegate` and `wait`, the chat screen's host behind it | built for claude, codex, opencode and agy. open: the first real `agy` session, since that command was never run; the owner's first real session; Copilot; whether bare `onerig` should open it one day, which needs an answer for Telegram and the web page first |
 | 67 | goose as a worker harness (owner's idea, 2026-12-23; `docs/designs/goose/concepts_brief.md`): `goose run -i - -q --output-format stream-json`, worker only, resumable by session name | captured with 1.64.0 on Windows against a scripted endpoint (`crates/onerig-core/tests/fixtures/goose/`), designed in `docs/designs/goose/design_draft.md`, built 2026-12-23; see Unreleased. open: the first run with a real model, which shows how real providers word a spent allowance |
 | 68 | A model's own weekly limit takes out only the lanes on that model (found 2026-12-23, `docs/designs/inspirations/openharness.md` section 3): a rejected `seven_day_opus` or `seven_day_sonnet` marks every Claude lane of the account today, because `pool_key` is the account alone | built 2026-12-23; see Unreleased. open: the first real one, which shows how Claude Code words the event |

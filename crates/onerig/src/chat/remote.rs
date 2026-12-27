@@ -5645,6 +5645,22 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_from_the_phone_reach_no_agent_and_the_phone_is_told() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));
+        let out = screen.install_test_remote(paired_remote(), case.base.remote_path.clone());
+
+        let text = "/btw why\u{E0072}\u{E006D}?";
+        screen.inject_remote_update(update_text(700, 800, "private", text));
+        screen.drain_all();
+
+        let recorded = format!("{:?}", screen.tabs[0].session.read_transcript().unwrap());
+        assert!(recorded.contains("why?"), "{recorded}");
+        let sent = outbound_text(&out).join("\n");
+        assert!(sent.contains("took 2 hidden characters"), "{sent}");
+    }
+
+    #[test]
     fn a_bare_btw_from_the_phone_answers_with_its_usage_and_runs_nothing() {
         let case = fixture(vec![]);
         let mut screen = Screen::new(case.base.clone(), open(&case, &["s1"]));

@@ -852,9 +852,11 @@ impl Tab {
         });
     }
 
+    /// The next planner turn reads the transcript, so it gets the text without
+    /// what `submit_text` takes out.
     fn append_remote_line(&mut self, text: &str) {
         self.append_record(TranscriptEntry::Owner {
-            text: text.to_string(),
+            text: onerig_core::session::without_hidden(text).0,
             btw: false,
             remote: true,
         });

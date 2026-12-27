@@ -6,7 +6,7 @@ use onerig_core::catalog::ProviderId;
 use onerig_core::config::{Config, HarnessKind, WorkMode};
 use onerig_core::memory::EntryKind;
 use onerig_core::runner::{HarnessEvent, Usage};
-use onerig_core::session::TranscriptEntry;
+use onerig_core::session::{TranscriptEntry, hidden_note, without_hidden};
 use onerig_core::store::{LogEntry, LogRecord, PolicyEvent, StateEvent, UsageTotals};
 use onerig_core::turn::{ActiveRun, Proposal, TaskMark};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1459,7 +1459,11 @@ impl Chat {
         config: &Config,
         record_history: bool,
     ) -> (CommandAction, bool) {
-        let expanded = self.expanded_message(raw);
+        let (shown, hidden) = without_hidden(raw);
+        if let Some(note) = hidden_note(hidden) {
+            self.push_system(&note);
+        }
+        let expanded = self.expanded_message(shown.trim());
         let raw = expanded.as_str();
         if raw.is_empty() {
             return (CommandAction::None, false);
@@ -3322,6 +3326,33 @@ mod tests {
         // The new line does not cap the scroll either.
         chat.scroll_by(1000, true);
         assert_eq!(chat.scroll_from_bottom, 90);
+    }
+
+    #[test]
+    fn hidden_characters_are_taken_out_of_a_message_and_the_owner_is_told() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+
+        assert_eq!(
+            type_line(&mut chat, &cfg, "fix\u{E0041}\u{E0042} it \u{200B}"),
+            CommandAction::SendPlanner("fix it".into())
+        );
+        let told = "onerig  took 3 hidden characters out of your message";
+        assert!(chat.lines.last().unwrap().starts_with(told));
+
+        // The history holds what was sent, so a second time says nothing.
+        let lines = chat.lines.len();
+        assert_eq!(chat.history, ["fix it"]);
+        chat.submit_text("fix it", &cfg);
+        assert_eq!(chat.lines.len(), lines);
+
+        chat.submit_text("\u{200B}", &cfg);
+        assert!(
+            chat.lines
+                .last()
+                .unwrap()
+                .contains("took 1 hidden character out")
+        );
     }
 
     #[test]
