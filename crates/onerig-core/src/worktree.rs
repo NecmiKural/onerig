@@ -419,10 +419,13 @@ impl Git {
         self.run(main, &["branch", "-D", branch]).map(|_| ())
     }
 
-    /// Removes a linked worktree that holds nothing uncommitted.
+    /// Removes a linked worktree that holds nothing uncommitted. Git looks for
+    /// untracked files too, unless the owner turned that off for `git status`.
     pub(crate) fn remove_worktree(&self, main: &Path, worktree: &Path) -> Result<(), GitError> {
         let path = worktree.to_string_lossy();
-        self.run(main, &["worktree", "remove", &path]).map(|_| ())
+        let look = "status.showUntrackedFiles=normal";
+        self.run(main, &["-c", look, "worktree", "remove", &path])
+            .map(|_| ())
     }
 
     /// The commits on the checked-out branch that `base` does not hold, newest

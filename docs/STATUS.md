@@ -5,14 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `onerig clean` removes the worktrees finished runs left behind (step 64;
+  `docs/designs/cleanup/design_draft.md`). It lists what goes and what stays with
+  the reason, then asks; the latest run, an unfinished or used one, uncommitted
+  or untracked files and commits on no branch stay, and so does every branch. A
+  test found that git deletes untracked files when `status.showUntrackedFiles` is
+  `no`; onerig's removals now set it back for the call. Tried on Windows with
+  two scripted runs. Not tried: a big repository.
 - The computer stays awake while a run works or a planner or lead answers (step
   63; `docs/designs/awake/design_draft.md`): `SetThreadExecutionState` on Windows,
   `caffeinate` on macOS, `systemd-inhibit` on Linux, ended with the work and with
   a killed onerig. `onerig doctor` says when the system refuses. Tests: Windows
   is asked what the thread requested, on macOS `pmset` lists the helper, and end
-  to end a stand-in helper starts once and dies with onerig. Not tried: a
-  computer left alone past its sleep time, and a Linux desktop (WSL refuses the
-  request; there the doctor's line is what was seen).
+  to end a stand-in helper starts once and dies with onerig; all passed in CI.
+  Not tried: a computer left alone past its sleep time, and a Linux desktop (WSL
+  refuses the request; there the doctor's line is what was seen).
 - `/update` renews the desktop window too, and there are packages for Linux on
   ARM (step 61; `docs/designs/packages/design_draft.md`). A downloaded onerig
   fetches `onerig-desktop-<target>` when the window lies beside it; a release
@@ -1803,7 +1810,7 @@ to finish a task, and the owner's first live lane | done |
 | 61 | Release packages and version notes from CI (owner's request, 2026-12-16: "release'lerde Mac, windows, linux için paket çıkartıp versiyon notlarını falan çıkartmak gerekir CI ile"): until then `.github/workflows/release.yml` bumped the patch version, committed `chore: release X.Y.Z` and published the three crates only; add a matrix building archives for macOS, Windows and Linux with checksums, a GitHub Release at the version tag with notes generated from the commits/tracker since the previous tag, and keep the crates.io publish as it is. Decide the targets (for example macOS arm64/x86_64, Windows x86_64-msvc, Linux x86_64-gnu) and whether the packages come from the same workflow | built 2026-12-23, `docs/designs/packages/design_draft.md`: `packages.yml`, called by `release`; first used for 0.2.62; `/update` for a downloaded onerig built the same day; see Unreleased. open: signing |
 | 62 | Cline as a worker harness (owner's request, 2026-12-21; `docs/designs/cline/design_draft.md`): `harness = "cline"` drives the Cline CLI (`cline --json --yolo`), worker only, `model = "<provider>/<model>"`, accounts through `CLINE_DATA_DIR` | built, on output recorded from the real CLI 3.0.77 against a scripted endpoint. open: the owner's first run with a real model (prices, the words of a real spent allowance), a place on the `/model` screen, macOS and Windows |
 | 63 | Keep the computer awake while a run works (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6): one helper per system holds the sleep lock while a job runs and ends with onerig (`caffeinate`, `systemd-inhibit`, `SetThreadExecutionState`) | built 2026-12-27, `docs/designs/awake/design_draft.md`; see Unreleased. open: a computer that only waits for the phone still goes to sleep |
-| 64 | Clean up old run worktrees (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; a finished run's own worktree stays on the disk today): only finished runs, never one with uncommitted or untracked files, the branch stays, and the owner sees what goes and what stays with the reason before anything is deleted | idea; not decided |
+| 64 | Clean up old run worktrees (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; a finished run's own worktree stays on the disk today): only finished runs, never one with uncommitted or untracked files, the branch stays, and the owner sees what goes and what stays with the reason before anything is deleted | built 2026-12-27, `docs/designs/cleanup/design_draft.md`; see Unreleased. open: from the screen and the phone |
 | 65 | Take invisible characters (zero width, direction and tag characters) out of a goal from the screen or the phone and say so (idea of 2026-12-21, from `docs/designs/inspirations/t3code.md` section 6; `session.rs` does it for titles) | idea; not decided |
 | 66 | The lead in its harness's own screen (owner's request, 2026-12-22, after herdr shows each provider's own TUI: "Kendi TUI'ımızı geliştirme yükümüz inanılmaz hafifler"; `docs/designs/native-lead/design_draft.md`): `onerig lead [<lane>]` opens Claude Code, Codex, OpenCode or Antigravity in the terminal with onerig's `delegate` and `wait`, the chat screen's host behind it | built for claude, codex, opencode and agy. open: the first real `agy` session, since that command was never run; the owner's first real session; Copilot; whether bare `onerig` should open it one day, which needs an answer for Telegram and the web page first |
 | 67 | goose as a worker harness (owner's idea, 2026-12-23; `docs/designs/goose/concepts_brief.md`): `goose run -i - -q --output-format stream-json`, worker only, resumable by session name | captured with 1.64.0 on Windows against a scripted endpoint (`crates/onerig-core/tests/fixtures/goose/`), designed in `docs/designs/goose/design_draft.md`, built 2026-12-23; see Unreleased. open: the first run with a real model, which shows how real providers word a spent allowance |

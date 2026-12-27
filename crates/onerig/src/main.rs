@@ -3,6 +3,7 @@
 
 mod attachments;
 mod chat;
+mod clean;
 mod clipboard;
 mod doctor;
 mod gateway_cmd;
@@ -85,6 +86,13 @@ enum Command {
     Runs {
         #[arg(long)]
         all: bool,
+    },
+    /// Remove the worktrees that finished runs left behind. Shows first what
+    /// goes and what stays, and why; every branch stays.
+    Clean {
+        /// Remove them without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Check that every lane can run. Makes no model call.
     Doctor,
@@ -329,8 +337,20 @@ fn standalone_flag(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-/// The standalone flags must not follow a subcommand, and `undo` is answered
-/// before any runner, configuration or terminal is needed.
+/// `onerig clean`: asks at a terminal, and only lists without one.
+fn run_clean(yes: bool) -> anyhow::Result<ExitCode> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    clean::command(&cwd, |question| {
+        if yes || at_terminal() {
+            return yes || says_yes(question);
+        }
+        println!("nothing removed; `onerig clean --yes` removes what goes");
+        false
+    })
+}
+
+/// The standalone flags must not follow a subcommand, and `undo` and `clean`
+/// are answered before any runner, configuration or terminal is needed.
 fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     if cli.command.is_some()
         && let Some(flag) = standalone_flag(cli)
@@ -341,6 +361,9 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
         let data = data_dir()?;
         let cwd = std::env::current_dir().context("cannot read the current directory")?;
         return Ok(Some(run_undo(&cwd, &data)));
+    }
+    if let Some(Command::Clean { yes }) = cli.command {
+        return run_clean(yes).map(Some);
     }
     if let Some(Command::Gateway { args }) = &cli.command {
         return Ok(Some(gateway_cmd::command(args)));
@@ -391,11 +414,14 @@ fn dispatch_command(
         Command::Doctor => true,
         Command::Login { .. }
         | Command::Undo
+        | Command::Clean { .. }
         | Command::Raw { .. }
         | Command::Lead { .. }
         | Command::Gateway { .. }
         | Command::Mcp { .. } => {
-            unreachable!("login, undo, raw, lead, gateway and mcp are answered before a run starts")
+            unreachable!(
+                "login, undo, clean, raw, lead, gateway and mcp are answered before a run starts"
+            )
         }
         Command::Runs { .. } => unreachable!("runs is answered before a run starts"),
     };
@@ -923,13 +949,14 @@ fn dispatch<'a>(
         Command::Doctor
         | Command::Login { .. }
         | Command::Undo
+        | Command::Clean { .. }
         | Command::Raw { .. }
         | Command::Lead { .. }
         | Command::Gateway { .. }
         | Command::Mcp { .. }
         | Command::Runs { .. } => {
             unreachable!(
-                "doctor, login, undo, raw, lead, gateway, mcp and runs are answered before a run starts"
+                "doctor, login, undo, clean, raw, lead, gateway, mcp and runs are answered before a run starts"
             )
         }
     }
@@ -1080,7 +1107,12 @@ fn parse_project_config(path: &Path, bytes: &[u8]) -> anyhow::Result<Config> {
 /// Shows the project configuration and asks the owner to trust it.
 fn confirm_project_config(lines: &[String]) -> bool {
     lines.iter().for_each(|line| eprintln!("{line}"));
-    eprint!("Use this project's onerig configuration? [y/N] ");
+    says_yes("Use this project's onerig configuration?")
+}
+
+/// Asks at the terminal; anything but a yes is a no.
+fn says_yes(question: &str) -> bool {
+    eprint!("{question} [y/N] ");
     let mut answer = String::new();
     if std::io::stdin().lock().read_line(&mut answer).is_err() {
         return false;

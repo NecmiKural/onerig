@@ -29,7 +29,7 @@ Where a change lives:
   `store.rs` (the run's log and state), `plan.rs` (the plan format),
   `worktree.rs` (git in the worktree), `config.rs` (the whole configuration),
   `policy.rs` (quota and lane choice), `memory.rs`, `rewind.rs`, `awake.rs`
-  (no sleep while a run works), `lead/`.
+  (no sleep while a run works), `cleanup.rs` (`onerig clean`), `lead/`.
 - `crates/onerig/src/chat/`: the screen — `state.rs` (commands and keys),
   `render.rs` (drawing), `format.rs` (log lines), `tabs.rs` (dispatch).
 - `crates/onerig/src/update.rs` with `update/download.rs`: `/update`, through

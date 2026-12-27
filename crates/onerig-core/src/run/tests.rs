@@ -1,6 +1,7 @@
 //! State machine tests with the scripted runner against real repositories:
 //! one test per pause reason and per path through a task.
 
+mod cleanup;
 mod in_place;
 
 use std::path::{Path, PathBuf};

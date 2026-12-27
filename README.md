@@ -156,6 +156,9 @@ that your checkout is never touched:
 worktree = true          # default false
 ```
 
+Such a worktree stays on the disk after its run; `onerig clean` removes the ones
+nobody needs any more.
+
 ### Lead mode in the chat screen
 
 In the chat screen, a message goes by default to one lead agent that decides
@@ -580,6 +583,8 @@ onerig resume --all        resume every paused or interrupted run of this folder
 onerig lead [<lane>]       open the lead in the own screen of Claude Code, Codex, OpenCode
                            or Antigravity (needs a terminal)
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
+onerig clean [--yes]       remove the worktrees finished runs left behind; shows first what goes and
+                           what stays, and why; every branch stays
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call
 onerig login <lane>        sign one lane's own account in with its harness's login (needs a terminal)
 onerig undo                in a folder that is not a git repository, put back

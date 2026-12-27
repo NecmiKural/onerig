@@ -278,6 +278,45 @@ fn a_run_with_its_own_worktree_leaves_the_checkout_alone() {
     assert!(is_clean(&world, &world.repo));
 }
 
+#[test]
+fn clean_shows_what_goes_and_removes_it_only_when_told_to() {
+    let steps = [plan(1), work("a.txt"), approve()];
+    let world = world([steps.clone(), steps].concat());
+    world.use_own_worktrees();
+    let old = world.run(&["run", "the older goal"]);
+    let old = last_line(&stdout(&old))
+        .rsplit_once(' ')
+        .unwrap()
+        .1
+        .to_string();
+    let run_id = old.strip_prefix("onerig/").unwrap();
+    // Two runs of one second could get their ids in the other order.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    world.run(&["run", "the newer goal"]);
+    let folder = world.root.join("data/onerig/worktrees/shop").join(run_id);
+    let clean = |args: &[&str]| {
+        let mut command = world.command(env!("CARGO_BIN_EXE_onerig"));
+        let output = command.arg("clean").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        stdout(&output)
+    };
+
+    let text = clean(&[]);
+    assert!(
+        text.contains(&format!("goes   {run_id}  the older goal\n")),
+        "{text}"
+    );
+    assert!(text.starts_with("stays  "), "{text}");
+    assert!(text.ends_with("`onerig clean --yes` removes what goes\n"));
+    assert!(folder.is_dir());
+
+    let text = clean(&["--yes"]);
+    assert!(text.ends_with(&format!("; branch {old} stays\n")), "{text}");
+    assert!(!folder.exists());
+    assert_eq!(world.commits_on(&old), ["Task 1"]);
+    assert!(!clean(&["--yes"]).contains("goes"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_command_lane_works_a_task_and_the_run_ends_done() {

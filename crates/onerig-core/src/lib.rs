@@ -5,6 +5,7 @@
 pub mod adapter;
 pub mod awake;
 pub mod catalog;
+pub mod cleanup;
 pub mod config;
 pub mod config_history;
 pub mod debuglog;
