@@ -48,5 +48,6 @@ The branch always stays, so every commit does.
 
 ## 4. Open
 
-- A command on the screen or the phone: the removal can take a while, so it
-  needs a thread of its own there.
+- Done (2026-12-27): `/clean [yes]` on the chat screen, Telegram, and the web
+  page runs scan and removal on a background thread and re-scans after the
+  owner confirms (with a button offer on Telegram).

@@ -1,6 +1,7 @@
 //! Interactive chat screen loop, session replay, background workers, and
 //! `/model` config persistence (design sections 5, 6, 8 and 9).
 
+pub(crate) mod clean_cmd;
 mod config_cmd;
 pub(crate) mod diff_view;
 pub mod format;
@@ -970,6 +971,7 @@ impl Tab {
             | CommandAction::Memory
             | CommandAction::MemoryAdd { .. }
             | CommandAction::MemoryEdit
+            | CommandAction::Clean { .. }
             | CommandAction::Remote(_) => {}
         }
     }

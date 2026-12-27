@@ -241,6 +241,7 @@ fn is_unmapped_global(command: &RemoteCommand) -> bool {
             | RemoteCommand::Mode(_)
             | RemoteCommand::Yolo(_)
             | RemoteCommand::Settings(..)
+            | RemoteCommand::Clean { .. }
             | RemoteCommand::Update { .. }
             | RemoteCommand::Pair(_)
             | RemoteCommand::Tab(_)
@@ -1210,7 +1211,11 @@ impl Screen {
 
     /// Runs `run` with `thread` as the reply thread, restoring the previous
     /// one afterwards (design 11.3).
-    fn with_reply<T>(&mut self, thread: Option<i64>, run: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn with_reply<T>(
+        &mut self,
+        thread: Option<i64>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let previous = self.remote_reply;
         self.remote_reply = thread;
         let result = run(self);
@@ -1679,6 +1684,10 @@ impl Screen {
             RemoteCommand::Tab(number) => self.handle_remote_tab_command(index, raw, number),
             RemoteCommand::Go(id) => self.handle_remote_go_command(index, raw, id),
             RemoteCommand::Title(title) => self.handle_remote_title(index, raw, title.as_deref()),
+            RemoteCommand::Clean { confirm } => {
+                self.tabs[index].append_remote_line(raw);
+                self.request_clean(index, confirm, true);
+            }
             command @ (RemoteCommand::New(_)
             | RemoteCommand::Resume(_)
             | RemoteCommand::Project(_)) => self.dispatch_open_command(index, raw, command),
@@ -2759,6 +2768,7 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         | RemoteCommand::Mode(_)
         | RemoteCommand::Yolo(_)
         | RemoteCommand::Settings(..)
+        | RemoteCommand::Clean { .. }
         | RemoteCommand::Update { .. }
         | RemoteCommand::Pair(_)
         | RemoteCommand::Refused(_) => None,
@@ -8965,5 +8975,89 @@ mod tests {
         assert_eq!(screen.tabs[2].session_id(), "20261203-101500-cc01");
         assert!(crate::attachments::dir(&main_repo, "20261203-101500-cc01").is_dir());
         let _ = outbound_all(&out);
+    }
+
+    #[test]
+    fn a_remote_clean_offers_a_button_and_tapping_it_removes_the_worktree() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = phone_screen(&case, &["s1"]);
+        let repo = screen.base.main_repo.clone();
+        let data = screen.base.data_home.clone();
+        let old = crate::chat::clean_cmd::tests::make_finished_worktree(
+            &repo,
+            &data,
+            "20260101-000000-0001",
+            "old finished run",
+        );
+        let _latest = crate::chat::clean_cmd::tests::make_finished_worktree(
+            &repo,
+            &data,
+            "20260101-000000-0002",
+            "latest run",
+        );
+
+        screen.inject_remote_update(update_text(700, 800, "private", "/clean"));
+        let start = std::time::Instant::now();
+        let mut offer_id = None;
+        while start.elapsed() < Duration::from_secs(5) && offer_id.is_none() {
+            screen.drain_all();
+            for msg in out.try_iter() {
+                if let Outbound::Choices {
+                    offer,
+                    labels,
+                    text,
+                    ..
+                } = msg
+                {
+                    assert!(text.contains("goes   20260101-000000-0001"), "{text}");
+                    assert!(text.contains("stays  20260101-000000-0002"), "{text}");
+                    assert_eq!(labels, vec!["Remove 1 worktree".to_string()]);
+                    offer_id = Some(offer);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let offer_id = offer_id.expect("/clean offer button");
+        assert!(old.worktree.exists());
+
+        screen.inject_remote_update(update_tap(700, 800, "private", &format!("{offer_id} 1")));
+        let start = std::time::Instant::now();
+        let mut removed = false;
+        while start.elapsed() < Duration::from_secs(5) && !removed {
+            screen.drain_all();
+            for msg in out.try_iter() {
+                if let Outbound::Text { text, .. } = msg
+                    && text.contains("removed")
+                {
+                    assert!(text.contains(&old.branch), "{text}");
+                    removed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(removed, "expected removal confirmation message");
+        assert!(!old.worktree.exists());
+
+        // Re-running /clean when only the kept latest run remains sends text, no button offer.
+        screen.inject_remote_update(update_text(700, 800, "private", "/clean"));
+        let start = std::time::Instant::now();
+        let mut saw_text = false;
+        while start.elapsed() < Duration::from_secs(5) && !saw_text {
+            screen.drain_all();
+            for msg in out.try_iter() {
+                assert!(
+                    !matches!(msg, Outbound::Choices { .. }),
+                    "unexpected button offer: {msg:?}"
+                );
+                if let Outbound::Text { text, .. } = msg
+                    && text.contains("stays  20260101-000000-0002")
+                {
+                    assert!(!text.contains("/clean yes"), "{text}");
+                    saw_text = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_text, "expected kept-only scan message");
     }
 }

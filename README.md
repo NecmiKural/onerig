@@ -156,8 +156,9 @@ that your checkout is never touched:
 worktree = true          # default false
 ```
 
-Such a worktree stays on the disk after its run; `onerig clean` removes the ones
-nobody needs any more.
+Such a worktree stays on the disk after its run; `onerig clean` (or `/clean`
+on the chat screen, Telegram, and the web page) removes the ones nobody needs
+any more.
 
 ### Lead mode in the chat screen
 

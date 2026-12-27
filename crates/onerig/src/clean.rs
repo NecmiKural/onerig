@@ -46,7 +46,7 @@ pub fn command(cwd: &Path, agreed: impl FnOnce(&str) -> bool) -> anyhow::Result<
     Ok(code)
 }
 
-fn line(leftover: &Leftover) -> String {
+pub(crate) fn line(leftover: &Leftover) -> String {
     let (word, text) = match &leftover.kept {
         Some(reason) => ("stays", reason),
         None => ("goes", &leftover.goal),
@@ -58,7 +58,7 @@ fn line(leftover: &Leftover) -> String {
     )
 }
 
-fn question(count: usize) -> String {
+pub(crate) fn question(count: usize) -> String {
     let what = if count == 1 {
         "this worktree? Its branch stays".to_string()
     } else {

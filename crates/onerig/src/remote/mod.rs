@@ -771,6 +771,11 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "list, show or change the other settings",
     },
     PhoneCommand {
+        name: "clean",
+        usage: "/clean [yes]",
+        description: "list or remove worktrees of finished runs",
+    },
+    PhoneCommand {
         name: "update",
         usage: "/update",
         description: "check for a newer onerig and install it",
@@ -863,6 +868,9 @@ pub(crate) enum RemoteCommand {
     Mode(Option<onerig_core::config::WorkMode>),
     Yolo(Option<bool>),
     Settings(Option<String>, Option<String>),
+    Clean {
+        confirm: bool,
+    },
     Update {
         now: bool,
     },
@@ -892,7 +900,10 @@ pub(crate) fn parse_command(text: &str, open_lanes: &[String]) -> RemoteCommand 
 }
 
 fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
-    if let Some(command) = parse_change(head, rest).or_else(|| parse_tab_words(head, rest)) {
+    if let Some(command) = parse_change(head, rest)
+        .or_else(|| parse_maintenance(head, rest))
+        .or_else(|| parse_tab_words(head, rest))
+    {
         return command;
     }
     if rest.is_empty() {
@@ -932,8 +943,24 @@ fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
             Some(RemoteCommand::Settings(key, value))
         }
         "/model" => Some(parse_model(rest)),
+        _ => None,
+    }
+}
+
+/// The maintenance commands, bare or with arguments.
+fn parse_maintenance(head: &str, rest: &str) -> Option<RemoteCommand> {
+    match head {
+        "/clean" => Some(parse_clean_remote(rest)),
         "/update" => Some(parse_update(rest)),
         _ => None,
+    }
+}
+
+/// `/clean [yes]`, parsed by the screen's parser.
+fn parse_clean_remote(rest: &str) -> RemoteCommand {
+    match crate::chat::clean_cmd::parse_clean((!rest.is_empty()).then_some(rest)) {
+        Ok(confirm) => RemoteCommand::Clean { confirm },
+        Err(usage) => RemoteCommand::Refused(usage.to_string()),
     }
 }
 
@@ -2409,6 +2436,30 @@ mod tests {
         assert_eq!(last.usage, "/update");
         assert_eq!(last.description, "check for a newer onerig and install it");
         assert!(help_text().contains("/update  check for a newer onerig and install it"));
+    }
+
+    #[test]
+    fn clean_parses_bare_and_yes_and_refuses_other_words() {
+        let lanes = vec!["work".to_string()];
+        assert_eq!(
+            parse_command("/clean", &lanes),
+            RemoteCommand::Clean { confirm: false }
+        );
+        assert_eq!(
+            parse_command("/clean yes", &lanes),
+            RemoteCommand::Clean { confirm: true }
+        );
+        assert_eq!(
+            parse_command("/clean nope", &lanes),
+            RemoteCommand::Refused("usage: /clean [yes]".to_string())
+        );
+        let cmd = PHONE_COMMANDS
+            .iter()
+            .find(|command| command.name == "clean")
+            .unwrap();
+        assert_eq!(cmd.usage, "/clean [yes]");
+        assert_eq!(cmd.description, "list or remove worktrees of finished runs");
+        assert!(help_text().contains("/clean [yes]  list or remove worktrees of finished runs"));
     }
 
     #[test]

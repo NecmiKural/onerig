@@ -60,7 +60,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 32] = [
+const SLASH_COMMANDS: [SlashCommand; 33] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -198,6 +198,12 @@ const SLASH_COMMANDS: [SlashCommand; 32] = [
         usage: "/rewind [<task>] [yes] [--force]",
         description: "take the run back to before an earlier task",
         takes_arg: true,
+    },
+    SlashCommand {
+        name: "/clean",
+        usage: "/clean [yes]",
+        description: "list or remove worktrees of finished runs",
+        takes_arg: false,
     },
     SlashCommand {
         name: "/export",
@@ -353,6 +359,9 @@ pub enum CommandAction {
     Settings(Option<String>, Option<String>),
     Project(crate::chat::project_cmd::ProjectCmd),
     StopMain,
+    Clean {
+        confirm: bool,
+    },
     Update,
     Quit,
     NewTab(Option<String>),
@@ -2138,6 +2147,10 @@ fn screen_toggle_command(
     match name {
         "/mouse" => Some(mouse_command(rest)),
         "/remote" => Some(remote_command(rest)),
+        "/clean" => Some(
+            crate::chat::clean_cmd::parse_clean(rest)
+                .map(|confirm| CommandAction::Clean { confirm }),
+        ),
         _ => None,
     }
 }

@@ -2,7 +2,9 @@
 //! background work, the update check, and the shutdown that releases every
 //! session lock (design section 6.9). The tab strip itself is part B.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -17,6 +19,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 
+use super::clean_cmd::{self, CleanResult, CleanTarget};
 use super::models::{FETCHED_PROVIDERS, Fetched, ModelEfforts, ModelLists};
 use super::palette::{Palette, PaletteAction};
 use super::remote::{RemoteControl, updating_line};
@@ -152,6 +155,10 @@ pub(super) struct Screen {
     update_next_check: Option<Instant>,
     update_rx: Receiver<String>,
     pub(super) update_tx: Sender<String>,
+    clean_rx: Receiver<CleanResult>,
+    clean_tx: Sender<CleanResult>,
+    clean_busy: bool,
+    clean_pending: HashMap<PathBuf, Vec<String>>,
     pub(super) update_note: Option<String>,
     /// The line an update's restart handed to this screen.
     pub(super) update_result: Option<String>,
@@ -196,6 +203,7 @@ impl Screen {
         let active = tabs.len().saturating_sub(1);
         let mouse = base.config.ui.mouse;
         let (update_tx, update_rx) = mpsc::channel();
+        let (clean_tx, clean_rx) = mpsc::channel();
         Screen {
             base,
             tabs,
@@ -209,6 +217,10 @@ impl Screen {
             update_next_check: None,
             update_rx,
             update_tx,
+            clean_rx,
+            clean_tx,
+            clean_busy: false,
+            clean_pending: HashMap::new(),
             update_note: None,
             update_result: None,
             sessions: None,
@@ -1029,6 +1041,10 @@ impl Screen {
                 self.project_command_on(index, cmd.clone());
                 Some(false)
             }
+            CommandAction::Clean { confirm } => {
+                self.request_clean(index, *confirm, false);
+                Some(false)
+            }
             CommandAction::NewTab(_)
             | CommandAction::NextTab
             | CommandAction::PrevTab
@@ -1652,7 +1668,159 @@ impl Screen {
         self.drop_answered_question_offers();
         changed |= self.serve_project_asks();
         self.sync_shared_models();
-        changed | self.drain_updates() | self.drain_remote()
+        changed | self.drain_updates() | self.drain_clean() | self.drain_remote()
+    }
+
+    /// Starts a background `/clean` scan or removal for the repository of `tabs[index]`.
+    pub(super) fn request_clean(&mut self, index: usize, confirm: bool, from_remote: bool) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let plain = self.tabs[index].plain_folder;
+        let repo = self.tabs[index].main_repo.clone();
+        let session_id = self.tabs[index].session_id();
+        let reply_thread = self.remote_reply;
+        if plain {
+            let msg = "no git repository in this folder; /clean removes git worktrees";
+            self.clean_reply(index, reply_thread, from_remote, msg);
+            return;
+        }
+        if self.clean_busy {
+            self.clean_reply(
+                index,
+                reply_thread,
+                from_remote,
+                "/clean is already running",
+            );
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| repo.clone());
+        let target = CleanTarget {
+            session_id,
+            repo: repo.clone(),
+            cwd,
+            reply_thread,
+            from_remote,
+        };
+        if confirm {
+            self.start_clean_remove(index, repo, target);
+        } else {
+            self.clean_pending.remove(&repo);
+            self.clean_busy = true;
+            self.say_to(index, "checking worktrees...");
+            clean_cmd::spawn_scan(self.clean_tx.clone(), target);
+        }
+    }
+
+    fn start_clean_remove(&mut self, index: usize, repo: PathBuf, target: CleanTarget) {
+        let Some(shown) = self.clean_pending.remove(&repo) else {
+            let msg = "run /clean first to list what will be removed";
+            self.clean_reply(index, target.reply_thread, target.from_remote, msg);
+            return;
+        };
+        self.clean_busy = true;
+        self.say_to(index, "removing worktrees...");
+        clean_cmd::spawn_remove(self.clean_tx.clone(), target, shown);
+    }
+
+    fn drain_clean(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(done) = self.clean_rx.try_recv() {
+            changed = true;
+            self.clean_busy = false;
+            match done {
+                CleanResult::Scanned {
+                    session_id,
+                    repo,
+                    reply_thread,
+                    from_remote,
+                    result,
+                } => self.finish_clean_scan(&session_id, repo, reply_thread, from_remote, result),
+                CleanResult::Removed {
+                    session_id,
+                    reply_thread,
+                    from_remote,
+                    result,
+                } => self.finish_clean_remove(&session_id, reply_thread, from_remote, result),
+            }
+        }
+        changed
+    }
+
+    fn clean_tab_index(&self, session_id: &str) -> Option<usize> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        Some(
+            self.tabs
+                .iter()
+                .position(|tab| tab.session_id() == session_id)
+                .unwrap_or(self.active),
+        )
+    }
+
+    fn finish_clean_scan(
+        &mut self,
+        session_id: &str,
+        repo: PathBuf,
+        reply_thread: Option<i64>,
+        from_remote: bool,
+        result: Result<Vec<onerig_core::cleanup::Leftover>, String>,
+    ) {
+        let Some(index) = self.clean_tab_index(session_id) else {
+            return;
+        };
+        let leftovers = match result {
+            Ok(leftovers) => leftovers,
+            Err(error) => {
+                let text = format!("cannot list worktrees: {error}");
+                self.clean_reply(index, reply_thread, from_remote, &text);
+                return;
+            }
+        };
+        let (text, going) = clean_cmd::scan_report(&repo, &leftovers);
+        if !going.is_empty() {
+            self.clean_pending.insert(repo, going.clone());
+        }
+        if from_remote && !going.is_empty() {
+            let noun = if going.len() == 1 { "" } else { "s" };
+            let label = format!("Remove {} worktree{noun}", going.len());
+            self.with_reply(reply_thread, |screen| {
+                screen.send_remote_offer(index, &text, vec![(label, "/clean yes".to_string())]);
+            });
+        } else {
+            self.clean_reply(index, reply_thread, from_remote, &text);
+        }
+    }
+
+    fn finish_clean_remove(
+        &mut self,
+        session_id: &str,
+        reply_thread: Option<i64>,
+        from_remote: bool,
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some(index) = self.clean_tab_index(session_id) else {
+            return;
+        };
+        let text = match result {
+            Ok(lines) => lines.join("\n"),
+            Err(error) => format!("cannot remove worktrees: {error}"),
+        };
+        self.clean_reply(index, reply_thread, from_remote, &text);
+    }
+
+    fn clean_reply(
+        &mut self,
+        index: usize,
+        reply_thread: Option<i64>,
+        from_remote: bool,
+        text: &str,
+    ) {
+        self.say_to(index, text);
+        if from_remote {
+            self.with_reply(reply_thread, |screen| screen.tell_phone(text));
+        }
     }
 
     /// Every `ask_project` a tab's lead is waiting on (cross-project design
@@ -5087,5 +5255,95 @@ mod tests {
             "more rows than one screenful: {}",
             picked.len()
         );
+    }
+
+    fn wait_clean(screen: &mut Screen) {
+        let start = Instant::now();
+        while screen.clean_busy && start.elapsed() < Duration::from_secs(5) {
+            screen.drain_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        screen.drain_all();
+        assert!(!screen.clean_busy, "clean job never finished");
+    }
+
+    #[test]
+    fn screen_clean_scans_confirms_and_enforces_guard_rails() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        assert_eq!(screen.active, 1);
+        let repo = screen.base.main_repo.clone();
+        let data = screen.base.data_home.clone();
+        let has_in = |screen: &Screen, index: usize, needle: &str| {
+            screen.tabs[index].chat.lines.join("\n").contains(needle)
+        };
+
+        // /clean yes before scanning is refused.
+        screen.tab_command_on(0, &CommandAction::Clean { confirm: true });
+        assert!(has_in(&screen, 0, "run /clean first"));
+
+        // Busy guard refuses concurrent /clean.
+        screen.clean_busy = true;
+        screen.tab_command_on(0, &CommandAction::Clean { confirm: false });
+        assert!(has_in(&screen, 0, "already running"));
+        screen.clean_busy = false;
+
+        // Real scan + confirmed removal route back to tab 0, not active tab 1.
+        let old = crate::chat::clean_cmd::tests::make_finished_worktree(
+            &repo,
+            &data,
+            "20260101-000000-0001",
+            "old run",
+        );
+        let _latest = crate::chat::clean_cmd::tests::make_finished_worktree(
+            &repo,
+            &data,
+            "20260101-000000-0002",
+            "latest run",
+        );
+        screen.tab_command_on(0, &CommandAction::Clean { confirm: false });
+        assert!(screen.clean_busy);
+        wait_clean(&mut screen);
+        assert!(has_in(&screen, 0, "goes   20260101-000000-0001"));
+        assert!(!has_in(&screen, 1, "goes   20260101-000000-0001"));
+        assert!(old.worktree.exists());
+
+        screen.tab_command_on(0, &CommandAction::Clean { confirm: true });
+        assert!(screen.clean_busy);
+        wait_clean(&mut screen);
+        assert!(!old.worktree.exists());
+        assert!(has_in(&screen, 0, "removed"));
+        assert!(!has_in(&screen, 1, "removed"));
+
+        // Plain folder refuses /clean immediately.
+        screen.tabs[0].plain_folder = true;
+        screen.tab_command_on(0, &CommandAction::Clean { confirm: false });
+        assert!(has_in(&screen, 0, "no git repository"));
+
+        // Error reporting paths and fallback to active tab (index 1).
+        screen.finish_clean_scan("missing", repo.clone(), None, false, Err("boom".into()));
+        assert!(has_in(&screen, 1, "cannot list worktrees: boom"));
+        screen.finish_clean_remove("missing", None, false, Err("kaboom".into()));
+        assert!(has_in(&screen, 1, "cannot remove worktrees: kaboom"));
+
+        // drain_clean reports false when idle and true when a result lands.
+        assert!(!screen.drain_clean());
+        screen
+            .clean_tx
+            .send(CleanResult::Removed {
+                session_id: "missing".to_string(),
+                reply_thread: None,
+                from_remote: false,
+                result: Ok(vec!["drained".to_string()]),
+            })
+            .unwrap();
+        assert!(screen.drain_clean());
+        assert!(has_in(&screen, 1, "drained"));
+
+        // Empty tabs safely ignore clean requests and results.
+        screen.tabs.clear();
+        screen.request_clean(0, false, false);
+        screen.finish_clean_scan("s1", repo, None, false, Ok(Vec::new()));
+        screen.finish_clean_remove("s1", None, false, Ok(Vec::new()));
     }
 }
