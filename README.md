@@ -875,7 +875,10 @@ stops. It keeps one progress message that is edited in place: `⏳ Working`, the
 which minute the work is in (`under a minute` first, then whole minutes such as
 `24 min`, so the message changes at most once a minute), then the lead's latest
 tool call when there is one (such as `ask_project PMS`), else the busy label
-(`lead`, `planner`, `run`, `btw`). It is removed when the tab stops working. A reply longer than one
+(`lead`, `planner`, `run`, `btw`). It is removed when the tab stops working. That
+message and the steps on the way (a run's start, the reviewer's verdict, a
+delegated task's commit) arrive without a sound; an answer, a question, a plan
+to approve, a pause, a failure and a finished run ring. A reply longer than one
 Telegram message is split at line boundaries and each part ends with its
 number, such as `(1/3)`, `(2/3)` and `(3/3)`, so a long answer stays in order.
 

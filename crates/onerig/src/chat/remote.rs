@@ -2154,7 +2154,7 @@ impl Screen {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.owner_recorded = false;
                 if new_turn && tab.chat.main_busy.is_some() {
-                    self.tell_phone("Working on it.");
+                    self.tell_phone_as(self.remote_reply, "Working on it.", true);
                 }
             }
         }
@@ -2189,15 +2189,16 @@ impl Screen {
     }
 
     pub(super) fn tell_phone(&self, text: &str) {
-        self.tell_phone_in(self.remote_reply, text);
+        self.tell_phone_as(self.remote_reply, text, false);
     }
 
     /// The phone line that always goes outside topics (design 11.5).
     fn tell_phone_outside(&self, text: &str) {
-        self.tell_phone_in(None, text);
+        self.tell_phone_as(None, text, false);
     }
 
-    fn tell_phone_in(&self, thread: Option<i64>, text: &str) {
+    /// `quiet`: the phone shows the text without a sound.
+    fn tell_phone_as(&self, thread: Option<i64>, text: &str, quiet: bool) {
         if text.is_empty() {
             return;
         }
@@ -2209,6 +2210,7 @@ impl Screen {
                 chat_id,
                 thread,
                 text: text.to_string(),
+                quiet,
             });
         }
         if let Some(state) = remote.web_state()
@@ -3029,6 +3031,16 @@ mod tests {
         update
     }
 
+    fn texts_and_quiet(queued: &[Outbound]) -> Vec<(String, bool)> {
+        queued
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { text, quiet, .. } => Some((text.clone(), *quiet)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn text_threads(queued: &[Outbound]) -> Vec<(Option<i64>, String)> {
         queued
             .iter()
@@ -3322,14 +3334,14 @@ mod tests {
         ] {
             screen.tabs[0].on_main_record(&state_record(event));
         }
-        let milestones = outbound_text(&out);
+        let quiet = true;
         assert_eq!(
-            milestones,
+            texts_and_quiet(&outbound_all(&out)),
             [
-                "run r1 started: goal",
-                "reviewer: approve — good",
-                "paused (quota): wait",
-                "run done: b",
+                ("run r1 started: goal".to_string(), quiet),
+                ("reviewer: approve — good".to_string(), quiet),
+                ("paused (quota): wait".to_string(), !quiet),
+                ("run done: b".to_string(), !quiet),
             ]
         );
 
@@ -6563,14 +6575,23 @@ mod tests {
         screen.tabs[1].config.run.mode = onerig_core::config::WorkMode::Pipeline;
         screen.inject_remote_update(update_in_topic("Status?", 66));
         screen.drain_remote();
-        let before = text_threads(&outbound_all(&out));
+        let in_topic = |text: &str, quiet| Outbound::Text {
+            chat_id: 700,
+            thread: Some(66),
+            text: text.into(),
+            quiet,
+        };
+        let texts = |queued: Vec<Outbound>| -> Vec<Outbound> {
+            queued
+                .into_iter()
+                .filter(|outbound| matches!(outbound, Outbound::Text { .. }))
+                .collect()
+        };
+        let before = texts(outbound_all(&out));
         screen.tabs[1].main_thread.take().unwrap().join().unwrap();
         screen.drain_all();
-        assert_eq!(before, [(Some(66), "Working on it.".into())]);
-        assert_eq!(
-            text_threads(&outbound_all(&out)),
-            [(Some(66), "Ready.".into())]
-        );
+        assert_eq!(before, [in_topic("Working on it.", true)]);
+        assert_eq!(texts(outbound_all(&out)), [in_topic("Ready.", false)]);
     }
 
     #[test]
@@ -6735,13 +6756,25 @@ mod tests {
         screen.refresh_remote_taps();
         let tab = &mut screen.tabs[1];
         tab.on_lead_task_done("t4", committed_outcome());
+        let mut stopped = committed_outcome();
+        stopped.state = onerig_core::lead::TaskState::Stopped;
+        tab.on_lead_task_done("t5", stopped);
 
+        let queued = outbound_all(&out);
+        assert!(
+            text_threads(&queued)
+                .iter()
+                .all(|(thread, _)| *thread == Some(66))
+        );
         assert_eq!(
-            text_threads(&outbound_all(&out)),
-            [(
-                Some(66),
-                "lead → task T4 committed abc1234 · review approve".into()
-            )]
+            texts_and_quiet(&queued),
+            [
+                (
+                    "lead → task T4 committed abc1234 · review approve".into(),
+                    true
+                ),
+                ("lead → task T5 stopped".into(), false),
+            ]
         );
         assert!(screen.tabs[1].ring, "the owner is told the work ended");
     }
@@ -7694,6 +7727,7 @@ mod tests {
         let queued = outbound_all(&out);
         assert!(
             queued.contains(&Outbound::Text {
+                quiet: false,
                 chat_id: 700,
                 thread: None,
                 text: note.to_string(),

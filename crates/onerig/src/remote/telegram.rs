@@ -71,13 +71,14 @@ pub(crate) trait BotApi {
         timeout_secs: u64,
     ) -> Result<Vec<Value>, ApiError>;
     /// `sendMessage`, with the id of the message it made (the progress line
-    /// is edited in place by that id).
+    /// is edited in place by that id). A `quiet` one makes no sound.
     fn send_message(
         &mut self,
         chat_id: i64,
         thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
+        quiet: bool,
     ) -> Result<i64, ApiError>;
     /// `editMessageText` for the progress line.
     fn edit_message_text(
@@ -206,6 +207,7 @@ fn send_message_payload(
     thread: Option<i64>,
     text: &str,
     reply_markup: Option<&Value>,
+    quiet: bool,
 ) -> Value {
     let (text, entities) = super::markup::entities(text);
     let mut payload = json!({ "chat_id": chat_id, "text": text });
@@ -217,6 +219,9 @@ fn send_message_payload(
     }
     if !entities.is_empty() {
         payload["entities"] = Value::Array(entities);
+    }
+    if quiet {
+        payload["disable_notification"] = json!(true);
     }
     payload
 }
@@ -306,10 +311,11 @@ impl BotApi for UreqBot {
         thread: Option<i64>,
         text: &str,
         reply_markup: Option<&Value>,
+        quiet: bool,
     ) -> Result<i64, ApiError> {
         let response = self.call(
             "sendMessage",
-            &send_message_payload(chat_id, thread, text, reply_markup),
+            &send_message_payload(chat_id, thread, text, reply_markup, quiet),
         )?;
         response
             .pointer("/result/message_id")
@@ -646,11 +652,12 @@ fn answer_queued(api: &mut dyn BotApi, queue: &mut VecDeque<Outbound>) {
 }
 
 /// Where one outbound text goes: the chat and, in topic mode, its topic
-/// (design 11.5).
+/// (design 11.5), and whether it goes there without a sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dest {
     chat_id: i64,
     thread: Option<i64>,
+    quiet: bool,
 }
 
 /// The progress message each chat (and topic) currently shows, by id, so the
@@ -671,9 +678,14 @@ fn send_round(
             chat_id,
             thread,
             text,
+            quiet,
         } => {
-            let dest = Dest { chat_id, thread };
-            let joined = join_texts(queue, dest, text);
+            let mut dest = Dest {
+                chat_id,
+                thread,
+                quiet,
+            };
+            let joined = join_texts(queue, &mut dest, text);
             send_parts(api, clock, last_sent, dest, &joined, None, on_event);
         }
         Outbound::Choices {
@@ -684,7 +696,11 @@ fn send_round(
             labels,
         } => {
             let keyboard = inline_keyboard(&offer, &labels);
-            let dest = Dest { chat_id, thread };
+            let dest = Dest {
+                chat_id,
+                thread,
+                quiet: false,
+            };
             send_parts(
                 api,
                 clock,
@@ -737,7 +753,7 @@ fn send_round(
     }
 }
 
-/// One progress line: the first one is sent and its id kept, the next ones edit
+/// One progress line: the first one is sent without a sound and its id kept, the next ones edit
 /// that message, and `None` deletes it. A message that is gone (the owner
 /// deleted it, or the topic with it) is forgotten so the next line starts a
 /// new one instead of failing every minute.
@@ -764,7 +780,11 @@ fn send_progress(
                 }
             }
             None => {
-                let dest = Dest { chat_id, thread };
+                let dest = Dest {
+                    chat_id,
+                    thread,
+                    quiet: true,
+                };
                 if let Ok(message_id) = send_part(api, clock, last_sent, dest, &text, None) {
                     statuses.insert(key, message_id);
                 }
@@ -823,8 +843,9 @@ fn paced<T>(last_sent: &mut Option<u64>, clock: &dyn Clock, call: impl FnOnce() 
 }
 
 /// Joins the texts waiting for the same destination, stopping at anything else
-/// and leaving it for the next round.
-fn join_texts(queue: &mut VecDeque<Outbound>, dest: Dest, first: String) -> String {
+/// and leaving it for the next round. One text that may ring makes the joined
+/// message ring.
+fn join_texts(queue: &mut VecDeque<Outbound>, dest: &mut Dest, first: String) -> String {
     let mut joined = first;
     while let Some(next) = queue.pop_front() {
         match next {
@@ -832,7 +853,9 @@ fn join_texts(queue: &mut VecDeque<Outbound>, dest: Dest, first: String) -> Stri
                 chat_id,
                 thread,
                 text,
+                quiet,
             } if chat_id == dest.chat_id && thread == dest.thread => {
+                dest.quiet &= quiet;
                 if !joined.ends_with('\n') {
                     joined.push('\n');
                 }
@@ -926,7 +949,7 @@ fn send_part(
     markup: Option<&Value>,
 ) -> Result<i64, ApiError> {
     paced(last_sent, clock, || {
-        api.send_message(dest.chat_id, dest.thread, text, markup)
+        api.send_message(dest.chat_id, dest.thread, text, markup, dest.quiet)
     })
 }
 
@@ -970,6 +993,7 @@ mod tests {
         calls: Vec<(Option<i64>, u64)>,
         sent: Vec<(i64, String)>,
         threads: Vec<Option<i64>>,
+        quiet: Vec<bool>,
         /// Sends into these threads fail with the given error (design 11.5).
         fail_sends: Vec<(Option<i64>, ApiError)>,
         markups: Vec<Option<Value>>,
@@ -1005,6 +1029,7 @@ mod tests {
                 calls: Vec::new(),
                 sent: Vec::new(),
                 threads: Vec::new(),
+                quiet: Vec::new(),
                 fail_sends: Vec::new(),
                 markups: Vec::new(),
                 answers: Vec::new(),
@@ -1047,8 +1072,10 @@ mod tests {
             thread: Option<i64>,
             text: &str,
             reply_markup: Option<&Value>,
+            quiet: bool,
         ) -> Result<i64, ApiError> {
             self.events.push("send");
+            self.quiet.push(quiet);
             self.sent.push((chat_id, text.to_string()));
             self.threads.push(thread);
             self.markups.push(reply_markup.cloned());
@@ -1425,6 +1452,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 5,
             thread: None,
             text: "before".to_string(),
@@ -1432,6 +1460,7 @@ mod tests {
         .unwrap();
         tx.send(Outbound::Commands { chat_id: 5 }).unwrap();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 5,
             thread: None,
             text: "after".to_string(),
@@ -1458,17 +1487,22 @@ mod tests {
     #[test]
     fn the_send_message_payload_carries_the_thread_only_when_given() {
         assert_eq!(
-            send_message_payload(7, None, "hi", None),
+            send_message_payload(7, None, "hi", None, false),
             json!({ "chat_id": 7, "text": "hi" })
         );
         assert_eq!(
-            send_message_payload(7, Some(66), "hi", None),
+            send_message_payload(7, Some(66), "hi", None, false),
             json!({ "chat_id": 7, "message_thread_id": 66, "text": "hi" })
+        );
+
+        assert_eq!(
+            send_message_payload(7, None, "hi", None, true),
+            json!({ "chat_id": 7, "text": "hi", "disable_notification": true })
         );
 
         let keyboard = json!({ "inline_keyboard": [] });
         assert_eq!(
-            send_message_payload(7, None, "hi", Some(&keyboard)),
+            send_message_payload(7, None, "hi", Some(&keyboard), false),
             json!({
                 "chat_id": 7,
                 "text": "hi",
@@ -1480,7 +1514,7 @@ mod tests {
     #[test]
     fn the_send_message_payload_strips_markers_into_entities() {
         assert_eq!(
-            send_message_payload(7, None, "**a** b", None),
+            send_message_payload(7, None, "**a** b", None, false),
             json!({
                 "chat_id": 7,
                 "text": "a b",
@@ -1488,7 +1522,7 @@ mod tests {
             })
         );
         assert_eq!(
-            send_message_payload(7, None, "`a` b", None),
+            send_message_payload(7, None, "`a` b", None, false),
             json!({
                 "chat_id": 7,
                 "text": "a b",
@@ -1553,6 +1587,7 @@ mod tests {
         let (tx, rx) = channel();
         for (thread, text) in [(5, "a"), (5, "b"), (6, "c")] {
             tx.send(Outbound::Text {
+                quiet: false,
                 chat_id: 700,
                 thread: Some(thread),
                 text: text.to_string(),
@@ -1584,6 +1619,7 @@ mod tests {
         let (tx, rx) = channel();
         for thread in [9, 10] {
             tx.send(Outbound::Text {
+                quiet: false,
                 chat_id: 700,
                 thread: Some(thread),
                 text: "hello".into(),
@@ -1623,6 +1659,7 @@ mod tests {
             &clock,
             &mut None,
             Dest {
+                quiet: false,
                 chat_id: 700,
                 thread: Some(9),
             },
@@ -1640,6 +1677,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: Some(9),
             text: "hello".to_string(),
@@ -1673,6 +1711,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: Some(9),
             text: "hello".to_string(),
@@ -1699,6 +1738,7 @@ mod tests {
         let (tx, rx) = channel();
         let long = "x".repeat(MAX_OUTBOUND_CHARS + 10);
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: Some(9),
             text: long,
@@ -1760,6 +1800,42 @@ mod tests {
             vec![(700, 100, "⏳ Working — 1 min — lead".to_string())]
         );
         assert_eq!(api.deleted, vec![(700, 100)]);
+        assert_eq!(api.quiet, vec![true]);
+    }
+
+    #[test]
+    fn a_joined_message_is_quiet_only_when_every_text_in_it_is() {
+        let quiet_send = |texts: &[(&str, bool)]| {
+            let (tx, rx) = channel();
+            for (text, quiet) in texts {
+                tx.send(Outbound::Text {
+                    chat_id: 700,
+                    thread: None,
+                    text: text.to_string(),
+                    quiet: *quiet,
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let mut api = FakeApi::default();
+            run_sender(&mut api, &rx, &FakeClock::default(), &|| false, &mut |_| {});
+            assert_eq!(api.sent.len(), 1);
+            api.quiet
+        };
+
+        assert_eq!(quiet_send(&[("run started", true)]), [true]);
+        assert_eq!(
+            quiet_send(&[("run started", true), ("reviewer: approve", true)]),
+            [true]
+        );
+        assert_eq!(
+            quiet_send(&[("reviewer: approve", true), ("run done", false)]),
+            [false]
+        );
+        assert_eq!(
+            quiet_send(&[("Ready.", false), ("run started", true)]),
+            [false]
+        );
     }
 
     #[test]
@@ -1831,6 +1907,7 @@ mod tests {
         let (tx, rx) = channel();
         let long = "x".repeat(MAX_OUTBOUND_CHARS + 10);
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: long,
@@ -1860,6 +1937,7 @@ mod tests {
             &clock,
             &mut None,
             Dest {
+                quiet: false,
                 chat_id: 700,
                 thread: None,
             },
@@ -1875,6 +1953,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "hello".to_string(),
@@ -1976,12 +2055,14 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "first".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "second".to_string(),
@@ -2007,6 +2088,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "one".to_string(),
@@ -2016,11 +2098,13 @@ mod tests {
         let sent_count = Rc::clone(&api.sent_count);
         api.outbound = Some(tx.clone());
         api.next_on_send.push_back(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "two".to_string(),
         });
         api.next_on_send.push_back(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "three".to_string(),
@@ -2043,12 +2127,14 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 1,
             thread: None,
             text: "one".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 2,
             thread: None,
             text: "two".to_string(),
@@ -2071,6 +2157,7 @@ mod tests {
         let (tx, rx) = channel();
         for chat_id in 1..=5 {
             tx.send(Outbound::Text {
+                quiet: false,
                 chat_id,
                 thread: None,
                 text: format!("text {chat_id}"),
@@ -2091,12 +2178,14 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 1,
             thread: None,
             text: "one".to_string(),
         })
         .unwrap();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 2,
             thread: None,
             text: "two".to_string(),
@@ -2129,6 +2218,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "before".to_string(),
@@ -2143,6 +2233,7 @@ mod tests {
         })
         .unwrap();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "after".to_string(),
@@ -2422,6 +2513,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "hello".to_string(),
@@ -2549,6 +2641,7 @@ mod tests {
         let clock = FakeClock::default();
         let (tx, rx) = channel();
         tx.send(Outbound::Text {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "hello".to_string(),

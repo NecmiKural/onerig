@@ -332,8 +332,9 @@ impl Tab {
         self.append_record(TranscriptEntry::System { text: line.clone() });
         self.chat.push_system(&line);
         // The phone hears a delegated task's end (committed or paused) even
-        // when the lead has not finished its own turn yet.
-        self.tap(&line);
+        // when the lead has not finished its own turn yet; a commit is one more
+        // step, so it makes no sound.
+        self.tap_as(&line, outcome.state == TaskState::Committed);
         self.chat
             .refresh_quota(&self.config, &self.data_home, now_ms());
     }

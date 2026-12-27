@@ -1207,6 +1207,9 @@ pub(crate) enum Outbound {
         chat_id: i64,
         thread: Option<i64>,
         text: String,
+        /// The phone shows it without a sound: a step on the way, not
+        /// something the owner has to look at now.
+        quiet: bool,
     },
     /// A text with one button per choice of an offer.
     Choices {

@@ -260,7 +260,7 @@ struct OutboundTap {
 }
 
 impl OutboundTap {
-    fn send(&self, text: &str) {
+    fn send(&self, text: &str, quiet: bool) {
         // Blank text (a turn that said nothing) sends nothing; the caller
         // that cares says so itself.
         if text.trim().is_empty() {
@@ -271,6 +271,7 @@ impl OutboundTap {
                 chat_id: *chat_id,
                 thread: self.thread,
                 text: text.to_string(),
+                quiet,
             });
         }
         self.send_web(text);
@@ -306,6 +307,7 @@ impl OutboundTap {
                     chat_id: *chat_id,
                     thread: self.thread,
                     text: part,
+                    quiet: false,
                 });
             }
         }
@@ -808,7 +810,7 @@ impl Tab {
         };
         let id = self.chat.waiting_plan_id.take().unwrap_or_default();
         let line = format!("plan {id} approved automatically ({reason})");
-        self.tap(&line);
+        self.tap_as(&line, true);
         self.append_record(TranscriptEntry::System { text: line });
         self.start_run(proposal.goal, proposal.plan, false);
     }
@@ -1595,6 +1597,8 @@ impl Tab {
         let LogEntry::State(event) = &record.entry else {
             return;
         };
+        // The steps on the way make no sound; an end or a pause does.
+        let quiet = matches!(event, StateEvent::Run { .. } | StateEvent::Verdict { .. });
         let line = match event {
             StateEvent::Run { run_id, goal, .. } => {
                 format!("run {run_id} started: {goal}")
@@ -1615,12 +1619,17 @@ impl Tab {
             StateEvent::Failed { message } => format!("run failed: {message}"),
             _ => return,
         };
-        self.tap(&line);
+        self.tap_as(&line, quiet);
     }
 
     fn tap(&self, text: &str) {
+        self.tap_as(text, false);
+    }
+
+    /// `quiet`: the phone shows the text without a sound.
+    fn tap_as(&self, text: &str, quiet: bool) {
         if let Some(tap) = &self.outbound {
-            tap.send(text);
+            tap.send(text, quiet);
         }
     }
 
