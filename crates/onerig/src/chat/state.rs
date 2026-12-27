@@ -60,7 +60,7 @@ pub struct SlashCommand {
     pub takes_arg: bool,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 30] = [
+const SLASH_COMMANDS: [SlashCommand; 32] = [
     SlashCommand {
         name: "/go",
         usage: "/go",
@@ -114,6 +114,18 @@ const SLASH_COMMANDS: [SlashCommand; 30] = [
         usage: "/btw <question>",
         description: "ask planner a side question while running",
         takes_arg: true,
+    },
+    SlashCommand {
+        name: "/queue",
+        usage: "/queue [<message>|clear]",
+        description: "line up a message for when the tab is free",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/mute",
+        usage: "/mute [<n>m|<n>h|<n>d|off]",
+        description: "this tab's messages reach the phone without a sound",
+        takes_arg: false,
     },
     SlashCommand {
         name: "/new",
@@ -425,6 +437,13 @@ pub struct Chat {
     /// Counts lines pushed since the screen started, so a remote command can
     /// collect only the lines its own handling pushed.
     pub push_count: u64,
+    /// What `/queue` lined up, first to go first. Kept only while onerig runs.
+    pub later: Vec<String>,
+    /// The tab's last work failed or paused, so `later` waits.
+    pub work_failed: bool,
+    /// `/mute`: until when (ms) this tab's messages reach the phone silently;
+    /// 0 is not muted.
+    pub muted_until: u64,
     /// The lead's open `ask_owner` question: the next submitted text answers
     /// it even while the tab is busy (step 46).
     pub pending_question: Option<(String, Vec<String>)>,
@@ -482,6 +501,9 @@ impl Chat {
             has_session_models: false,
             session_usage: UsageTotals::default(),
             push_count: 0,
+            later: Vec::new(),
+            work_failed: false,
+            muted_until: 0,
             pending_question: None,
             question_selected: 0,
             question_typing: false,
@@ -1482,11 +1504,12 @@ impl Chat {
         if raw.is_empty() {
             return (CommandAction::None, false);
         }
-        if raw == "/stop" {
-            return (CommandAction::StopMain, true);
+        if let Some(action) = end_command(raw) {
+            return (action, true);
         }
-        if raw == "/quit" {
-            return (CommandAction::Quit, true);
+        // Before an open question: neither is ever the answer to one.
+        if self.queue_or_mute_line(raw, onerig_core::quota::now_ms()) {
+            return (CommandAction::None, true);
         }
         if self.pending_question.is_some() {
             self.close_question();
@@ -2045,6 +2068,15 @@ fn char_kind(ch: char) -> u8 {
         0
     } else {
         1
+    }
+}
+
+/// The two commands that are taken whatever the tab does.
+fn end_command(raw: &str) -> Option<CommandAction> {
+    match raw {
+        "/stop" => Some(CommandAction::StopMain),
+        "/quit" => Some(CommandAction::Quit),
+        _ => None,
     }
 }
 

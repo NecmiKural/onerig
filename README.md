@@ -619,6 +619,12 @@ Inside interactive chat:
   go as the next message the moment the tab is free. Slash commands that
   need an idle tab still wait for one, and `/btw` asks meanwhile without
   steering.
+- `/queue <message>` lines up work for later without touching what runs now:
+  each queued message gets a turn of its own, in order, when the tab is free.
+  `/queue` lists them and `/queue clear` drops them, as `/stop` does. The queue
+  waits while a plan waits for `/go`, and after a failure or a pause until the
+  next work ends well. It is not kept when onerig closes, so `/update` waits for
+  it.
 - An image on the clipboard pastes as a reference: `Ctrl+V` (or `Alt+V`
   where the terminal keeps Ctrl+V for itself) attaches the picture; it
   shows as `[image 1]` in the input and the sent message names the saved
@@ -823,7 +829,9 @@ While the chat screen runs, you can follow and steer it from Telegram:
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
    and `/tab <n>` work as on the screen. `/diff [<task>]` names the files the
    run changed with their line counts, and `/usage` gives the tokens, the cost
-   and what is left on each lane. `/help` lists the commands, `/new`
+   and what is left on each lane. `/queue <message>` lines up work as on the
+   screen, and `/mute [<n>m|<n>h|<n>d|off]` lets this tab's messages come
+   without a sound for a while. `/help` lists the commands, `/new`
    `/resume <id>` open a tab, `/model` (`[default|session]`, `/model reset`) and
    `/profile` change role models or profiles, `/project` lists the registered
    projects with a button for each, `/project <name> [<title>]` opens a tab in

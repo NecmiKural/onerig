@@ -645,6 +645,16 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "stop the target tab's planner or run",
     },
     PhoneCommand {
+        name: "queue",
+        usage: "/queue [<message>|clear]",
+        description: "line up a message for when the tab is free",
+    },
+    PhoneCommand {
+        name: "mute",
+        usage: "/mute [<n>m|<n>h|<n>d|off]",
+        description: "this tab's messages come without a sound",
+    },
+    PhoneCommand {
         name: "diff",
         usage: "/diff [<task>]",
         description: "which files the run changed, and by how much",
@@ -772,6 +782,9 @@ pub(crate) enum RemoteCommand {
     Stop,
     Diff(Option<usize>),
     Usage,
+    /// The words after `/queue` and `/mute`; the tab reads them itself.
+    Queue(String),
+    Mute(String),
     Btw(String),
     Model(RemoteModelCmd),
     Profile(Option<String>),
@@ -779,8 +792,13 @@ pub(crate) enum RemoteCommand {
     Mode(Option<onerig_core::config::WorkMode>),
     Yolo(Option<bool>),
     Settings(Option<String>, Option<String>),
-    Update { now: bool },
-    Lane { lane: String, task: String },
+    Update {
+        now: bool,
+    },
+    Lane {
+        lane: String,
+        task: String,
+    },
     Planner(String),
     Pair(String),
     Refused(String),
@@ -803,7 +821,7 @@ pub(crate) fn parse_command(text: &str, open_lanes: &[String]) -> RemoteCommand 
 }
 
 fn parse_slash(head: &str, rest: &str) -> RemoteCommand {
-    if let Some(command) = parse_change(head, rest) {
+    if let Some(command) = parse_change(head, rest).or_else(|| parse_tab_words(head, rest)) {
         return command;
     }
     if rest.is_empty() {
@@ -844,6 +862,15 @@ fn parse_change(head: &str, rest: &str) -> Option<RemoteCommand> {
         }
         "/model" => Some(parse_model(rest)),
         "/update" => Some(parse_update(rest)),
+        _ => None,
+    }
+}
+
+/// The commands whose words the tab reads itself.
+fn parse_tab_words(head: &str, rest: &str) -> Option<RemoteCommand> {
+    match head {
+        "/queue" => Some(RemoteCommand::Queue(rest.to_string())),
+        "/mute" => Some(RemoteCommand::Mute(rest.to_string())),
         _ => None,
     }
 }
@@ -1236,6 +1263,8 @@ pub(crate) enum Outbound {
         text: String,
         offer: String,
         labels: Vec<String>,
+        /// As for a text.
+        quiet: bool,
     },
     /// The one progress line of a working tab: `Some` shows it or edits it in
     /// place (the minutes and the step change), `None` removes it.

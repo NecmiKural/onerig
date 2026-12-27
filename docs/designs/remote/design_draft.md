@@ -117,6 +117,8 @@ Commands, an allowlist:
 | `/go <id>` | the target tab's `/go`, only if `<id>` is the id of the plan waiting there (2.5); otherwise "that plan is no longer the one waiting" |
 | `/stop` | the target tab's `/stop` |
 | `/diff [<task>]` | the changed files with their line counts (`git diff --stat`), never the patch |
+| `/queue [<message>\|clear]` | the target tab's `/queue`: a message for when the tab is free, the list, or an empty queue |
+| `/mute [<n>m\|<n>h\|<n>d\|off]` | the target tab's `/mute`: its messages come without a sound; replies to a command still ring |
 | `/usage` | the run's and the session's tokens and cost, and each lane's status and quota |
 | `/btw <question>` | the target tab's `/btw` |
 | `@<lane> <task>` | the target tab's `@<lane>`, only for a lane listed in `remote.toml` `lanes`; otherwise "@<lane> is not open to remote control" |

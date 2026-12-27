@@ -10,6 +10,7 @@ pub mod models;
 pub(super) mod palette;
 pub mod picker;
 pub(crate) mod project_cmd;
+mod queue_cmd;
 mod remote;
 mod remote_model;
 mod remote_web;
@@ -300,14 +301,14 @@ impl OutboundTap {
     }
 
     /// Telegram needs a long text in parts; the web page takes it whole.
-    fn send_parts(&self, text: &str) {
+    fn send_parts(&self, text: &str, quiet: bool) {
         if let Some((chat_id, tx)) = &self.telegram {
             for part in crate::remote::split_outbound(text) {
                 let _ = tx.send(crate::remote::Outbound::Text {
                     chat_id: *chat_id,
                     thread: self.thread,
                     text: part,
-                    quiet: false,
+                    quiet,
                 });
             }
         }
@@ -611,8 +612,11 @@ impl Tab {
     /// else runs on it: the words were recorded when they were taken, so
     /// the turn that starts must not record them a second time.
     fn drain_queue(&mut self) -> bool {
-        if self.queue.is_empty() || !self.is_idle() {
+        if !self.is_idle() {
             return false;
+        }
+        if self.queue.is_empty() {
+            return self.start_queued();
         }
         let text = std::mem::take(&mut self.queue).join("\n");
         self.owner_recorded = true;
@@ -623,6 +627,21 @@ impl Tab {
         if let Err(error) = self.handle_action(action) {
             self.chat.push_system(&format!("queued message: {error}"));
         }
+        true
+    }
+
+    /// Starts the next `/queue` message as a turn of its own.
+    fn start_queued(&mut self) -> bool {
+        if self.chat.later.is_empty() || self.chat.queue_waits().is_some() {
+            return false;
+        }
+        let text = self.chat.later.remove(0);
+        let line = format!("from the queue, {} left: {text}", self.chat.later.len());
+        self.chat.push_system(&line);
+        self.tap_as(&line, true);
+        self.send_text(text);
+        // A turn that cannot start must not take the rest of the queue along.
+        self.chat.work_failed = self.chat.main_busy.is_none();
         true
     }
 
@@ -700,6 +719,7 @@ impl Tab {
         self.runner = Some(runner);
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
+        self.chat.work_failed = !matches!(result, TurnResult::Answered(_));
         self.finish_turn(result, false);
     }
 
@@ -826,6 +846,8 @@ impl Tab {
         self.runner = Some(runner);
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
+        self.chat.work_failed =
+            !matches!(&result, Ok(finished) if finished.exit == run::Exit::Done);
         if let Err(err) = result {
             self.append_record(TranscriptEntry::System {
                 text: format!("run error: {err}"),
@@ -838,6 +860,7 @@ impl Tab {
     fn on_main_panic(&mut self, err: &str) {
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
+        self.chat.work_failed = true;
         self.rebuild_runner();
         self.tap("worker panicked. See the terminal for details.");
         self.append_record(TranscriptEntry::System {
@@ -868,15 +891,7 @@ impl Tab {
         match action {
             CommandAction::None => {}
             CommandAction::Quit => return Ok(true),
-            CommandAction::StopMain => {
-                self.main_halt.stop();
-                if let Some(lead) = &self.lead {
-                    lead.tools().stop();
-                    lead.tools().clear_steer();
-                }
-                // Stopped is stopped: words still waiting are not sent.
-                self.queue.clear();
-            }
+            CommandAction::StopMain => self.stop_main(),
             CommandAction::OpenModelPicker => self.open_model_picker(),
             CommandAction::SaveConfig(new_cfg, summary) => {
                 self.apply_new_config(new_cfg, &summary);
@@ -885,6 +900,21 @@ impl Tab {
             other => self.dispatch_work_action(other),
         }
         Ok(false)
+    }
+
+    /// Stopped is stopped: words still waiting are not sent either.
+    fn stop_main(&mut self) {
+        self.main_halt.stop();
+        if let Some(lead) = &self.lead {
+            lead.tools().stop();
+            lead.tools().clear_steer();
+        }
+        self.queue.clear();
+        let dropped = std::mem::take(&mut self.chat.later).len();
+        if dropped > 0 {
+            self.chat
+                .push_system(&format!("{dropped} queued message(s) dropped"));
+        }
     }
 
     fn dispatch_work_action(&mut self, action: CommandAction) {
@@ -1626,10 +1656,11 @@ impl Tab {
         self.tap_as(text, false);
     }
 
-    /// `quiet`: the phone shows the text without a sound.
+    /// `quiet`: the phone shows the text without a sound, as it does for
+    /// everything while the tab is muted.
     fn tap_as(&self, text: &str, quiet: bool) {
         if let Some(tap) = &self.outbound {
-            tap.send(text, quiet);
+            tap.send(text, quiet || self.chat.is_muted(now_ms()));
         }
     }
 
@@ -1642,7 +1673,7 @@ impl Tab {
 
     fn tap_parts(&self, text: &str) {
         if let Some(tap) = &self.outbound {
-            tap.send_parts(text);
+            tap.send_parts(text, self.chat.is_muted(now_ms()));
         }
     }
 
@@ -2412,6 +2443,91 @@ mod tests {
             "{:?}",
             h.tab.chat.lines
         );
+    }
+
+    fn planner_says(reply: &str) -> serde_json::Value {
+        json!({
+            "lane": "plan",
+            "outcome": { "type": "done", "text": "", "structured": {
+                "reply": reply, "goal": "", "tasks": []
+            } }
+        })
+    }
+
+    #[test]
+    fn queued_messages_run_one_after_another_as_turns_of_their_own() {
+        let mut h = make_harness(
+            vec![planner_says("One."), planner_says("Two.")],
+            false,
+            "q3",
+        );
+        h.tab.chat.main_busy = Some("run".into());
+        for line in ["/queue first", "/queue second"] {
+            h.tab.chat.submit_text(line, &h.base.config);
+        }
+        assert!(!h.tab.drain_bg(), "nothing starts while the tab works");
+
+        h.tab.chat.main_busy = None;
+        h.tab.drain_bg();
+        assert_eq!(h.tab.chat.later, ["second"], "one turn at a time");
+        wait_idle(&mut h.tab);
+
+        assert!(h.tab.chat.later.is_empty());
+        let said: Vec<&str> = h
+            .tab
+            .transcript
+            .iter()
+            .filter_map(|record| match &record.entry {
+                TranscriptEntry::Owner { text, .. } => Some(text.as_str()),
+                TranscriptEntry::Planner { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["first", "One.", "second", "Two."]);
+    }
+
+    #[test]
+    fn the_queue_waits_after_a_failure_and_while_a_plan_waits() {
+        let mut h = make_harness(
+            vec![planner_says("Back."), planner_says("Next.")],
+            false,
+            "q4",
+        );
+        h.tab.chat.later = vec!["next".into()];
+
+        let runner = h.tab.runner.take().unwrap();
+        h.tab
+            .on_main_turn_done(runner, TurnResult::Failed("no quota".into()));
+        assert!(!h.tab.drain_bg(), "the same failure would meet it");
+        h.tab.chat.work_failed = false;
+        h.tab.chat.waiting_plan = Some(Proposal {
+            goal: "goal".into(),
+            plan: owner_plan("w1", "task").unwrap(),
+        });
+        assert!(!h.tab.drain_bg(), "it would change the plan");
+        h.tab.chat.waiting_plan = None;
+        h.tab.chat.work_failed = true;
+
+        // The owner's own message goes at once; when it ends well, so does the
+        // queue.
+        let action = h.tab.chat.submit_text("try again", &h.base.config);
+        h.tab.handle_action(action).unwrap();
+        wait_idle(&mut h.tab);
+        assert!(h.tab.chat.later.is_empty());
+        assert!(h.tab.chat.lines.iter().any(|line| line.contains("Next.")));
+    }
+
+    #[test]
+    fn a_stop_drops_the_queue_and_says_how_much() {
+        let mut h = make_harness(vec![], false, "q5");
+        h.tab.chat.main_busy = Some("run".into());
+        h.tab.chat.submit_text("/queue later", &h.base.config);
+
+        h.tab.handle_action(CommandAction::StopMain).unwrap();
+
+        assert!(h.tab.chat.later.is_empty());
+        let last = h.tab.chat.lines.last().unwrap();
+        assert!(last.contains("1 queued message(s) dropped"), "{last}");
     }
 
     #[test]

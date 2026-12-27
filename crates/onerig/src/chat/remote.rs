@@ -221,6 +221,8 @@ fn runs_in_tab(command: &RemoteCommand) -> bool {
             | RemoteCommand::Stop
             | RemoteCommand::Diff(_)
             | RemoteCommand::Usage
+            | RemoteCommand::Queue(_)
+            | RemoteCommand::Mute(_)
             | RemoteCommand::Title(_)
     )
 }
@@ -551,6 +553,7 @@ impl Screen {
                     text: prompt.clone(),
                     offer: offer_id,
                     labels: kept,
+                    quiet: self.tabs[index].chat.is_muted(now_ms()),
                 });
             }
             if let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state)
@@ -1123,7 +1126,10 @@ impl Screen {
             RemoteCommand::Project(ProjectCmd::Open { name, title }) => {
                 self.open_topic_project(thread, &name, title.as_deref());
             }
-            RemoteCommand::Title(None) | RemoteCommand::Diff(_) | RemoteCommand::Usage => {
+            RemoteCommand::Title(None)
+            | RemoteCommand::Diff(_)
+            | RemoteCommand::Usage
+            | RemoteCommand::Mute(_) => {
                 self.tell_phone("no session in this topic yet; send a message or /title <name>");
             }
             RemoteCommand::Resume(Some(query)) => self.handle_unmapped_resume(thread, &query, raw),
@@ -2131,6 +2137,7 @@ impl Screen {
                 text: text.clone(),
                 offer: offer_id,
                 labels,
+                quiet: false,
             });
         }
         if let Some(state) = self.remote.as_ref().and_then(RemoteControl::web_state)
@@ -2569,6 +2576,8 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
     match command {
         RemoteCommand::Stop => Some("/stop".to_string()),
         RemoteCommand::Btw(question) => Some(format!("/btw {question}")),
+        RemoteCommand::Queue(rest) => Some(format!("/queue {rest}")),
+        RemoteCommand::Mute(rest) => Some(format!("/mute {rest}")),
         RemoteCommand::Lane { lane, task } => Some(format!("@{lane} {task}")),
         RemoteCommand::Planner(text) => Some(text.clone()),
         RemoteCommand::Help
@@ -2624,6 +2633,12 @@ pub(super) fn tab_remote_status(tab: &Tab) -> String {
             .unwrap_or_default();
         let phase = run.phase.clone().unwrap_or_else(|| "run".to_string());
         parts.push(format!("run{id} {phase}"));
+    }
+    if !tab.chat.later.is_empty() {
+        parts.push(format!("{} queued", tab.chat.later.len()));
+    }
+    if tab.chat.is_muted(now_ms()) {
+        parts.push("muted".to_string());
     }
     parts.join(" · ")
 }
@@ -6776,6 +6791,51 @@ mod tests {
         assert!(usage.contains("session: nothing used yet"), "{usage}");
         assert!(none.contains("no session in this topic yet"), "{none}");
         assert_eq!(screen.tabs.len(), 2);
+    }
+
+    #[test]
+    fn queue_and_mute_from_the_phone_act_on_the_topics_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        screen.tabs[1].chat.main_busy = Some("run".into());
+        // An open question takes typed words, but these two are never its answer.
+        screen.tabs[1]
+            .chat
+            .open_question("which?".into(), vec!["a".into()]);
+        outbound_all(&out);
+
+        screen.inject_remote_update(update_in_topic("/queue then the docs", 66));
+        screen.inject_remote_update(update_in_topic("/mute 2h", 66));
+        screen.inject_remote_update(update_in_topic("/mute 2h", 99));
+        screen.drain_all();
+
+        assert_eq!(screen.tabs[1].chat.later, ["then the docs"]);
+        assert!(screen.tabs[1].chat.pending_question.is_some());
+        let sent = text_threads(&outbound_all(&out));
+        let [(_, queued), (_, muted), (_, none)] = &sent[..] else {
+            panic!("three answers: {sent:?}");
+        };
+        assert_eq!(queued, "queued as 1 — goes on when run finishes");
+        assert!(muted.starts_with("muted until 2"), "{muted}");
+        assert!(none.contains("no session in this topic yet"), "{none}");
+        let status = tab_remote_status(&screen.tabs[1]);
+        assert!(status.ends_with("1 queued · muted"), "{status}");
+
+        // What rings on any other day is silent now, long texts and questions too.
+        screen.tabs[1].tap("an answer");
+        screen.tabs[1].tap_parts("a plan");
+        screen.tabs[1].question_offer = Some(("which?".into(), vec!["a".into()]));
+        screen.flush_question_offers();
+        let quiet: Vec<bool> = outbound_all(&out)
+            .iter()
+            .filter_map(|outbound| match outbound {
+                Outbound::Text { quiet, .. } | Outbound::Choices { quiet, .. } => Some(*quiet),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quiet, [true, true, true]);
     }
 
     #[test]

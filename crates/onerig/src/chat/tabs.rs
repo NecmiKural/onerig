@@ -1855,6 +1855,14 @@ impl Screen {
             tab.chat.push_system("busy: btw — wait for its answer");
             return false;
         }
+        // The restart reopens the sessions, but a queue lives only in memory.
+        if let Some(waiting) = self.tabs.iter().position(|tab| !tab.chat.later.is_empty()) {
+            self.tabs[index].chat.push_system(&format!(
+                "tab {} has queued messages an update would lose: let them run, or /queue clear there",
+                waiting + 1
+            ));
+            return false;
+        }
         if let Err(message) = update::origin(&self.base.exe) {
             self.tabs[index].chat.push_system(&message);
             return false;
@@ -2276,6 +2284,18 @@ mod tests {
                 from_remote: false,
             }
         );
+    }
+
+    #[test]
+    fn an_update_waits_for_the_queued_messages_it_would_lose() {
+        let case = fixture(vec![]);
+        let mut screen = Screen::new(case.base.clone(), open(&case, &["s1", "s2"]));
+        screen.tabs[1].chat.later = vec!["later".into()];
+
+        assert!(!screen.request_update(0, false));
+
+        let last = screen.tabs[0].chat.lines.last().unwrap();
+        assert!(last.contains("tab 2 has queued messages"), "{last}");
     }
 
     /// A fake `cargo install` root, so `request_update` passes its check.

@@ -428,6 +428,22 @@ fn words_while_the_lead_runs_are_steered_to_its_next_tool_result() {
 }
 
 #[test]
+fn a_queued_message_is_not_steered_to_the_working_lead() {
+    let (_tmp, mut tab) = make_tab(vec![]);
+    assert!(tab.ensure_lead());
+    tab.chat.main_busy = Some("lead".into());
+
+    let action = tab.chat.submit_text("/queue after this", &tab.config);
+    tab.handle_action(action).unwrap();
+    tab.trim_delivered_steers();
+
+    let tools = tab.lead.as_ref().unwrap().tools();
+    assert!(tools.steer_pending().is_empty());
+    assert_eq!(tab.chat.later, ["after this"]);
+    tab.close();
+}
+
+#[test]
 fn a_steer_the_lead_never_saw_stays_queued_for_the_next_turn() {
     let (_tmp, mut tab) = make_tab(vec![]);
     assert!(tab.ensure_lead());

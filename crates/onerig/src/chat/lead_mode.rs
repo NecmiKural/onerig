@@ -343,6 +343,7 @@ impl Tab {
         self.runner = Some(runner);
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
+        self.chat.work_failed = result.is_err();
         self.trim_delivered_steers();
         self.chat.close_question();
         self.mark_finished();

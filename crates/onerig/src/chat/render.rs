@@ -1046,6 +1046,13 @@ fn render_footer(chat: &Chat, frame: &mut Frame, area: Rect) {
         ));
         spans.push(Span::styled("  ·  ", Style::new().fg(MUTED)));
     }
+    if !chat.later.is_empty() {
+        spans.push(Span::styled(" /queue", Style::new().fg(ACCENT)));
+        spans.push(Span::styled(
+            format!(" {} waiting  ·  ", chat.later.len()),
+            Style::new().fg(MUTED),
+        ));
+    }
     spans.extend(hint_spans(hints));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -2235,6 +2242,17 @@ mod tests {
             !text.contains("ONE RIG"),
             "the banner scrolled away: {text}"
         );
+    }
+
+    #[test]
+    fn the_footer_counts_the_queued_messages() {
+        let cfg = parse(EXAMPLE, false).unwrap();
+        let mut chat = Chat::new(&cfg);
+        assert!(!screen_text(&chat, 100, 24).contains("/queue"));
+
+        chat.later = vec!["one".into(), "two".into()];
+
+        assert!(screen_text(&chat, 100, 24).contains("/queue 2 waiting"));
     }
 
     #[test]

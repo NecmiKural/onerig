@@ -694,12 +694,13 @@ fn send_round(
             text,
             offer,
             labels,
+            quiet,
         } => {
             let keyboard = inline_keyboard(&offer, &labels);
             let dest = Dest {
                 chat_id,
                 thread,
-                quiet: false,
+                quiet,
             };
             send_parts(
                 api,
@@ -1985,6 +1986,7 @@ mod tests {
         let (tx, rx) = channel();
         let labels = vec!["only".to_string()];
         tx.send(Outbound::Choices {
+            quiet: false,
             chat_id: 700,
             thread: Some(66),
             text: "choose".to_string(),
@@ -2225,6 +2227,7 @@ mod tests {
         })
         .unwrap();
         tx.send(Outbound::Choices {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "choose".to_string(),
@@ -2266,6 +2269,7 @@ mod tests {
         let (tx, rx) = channel();
         let labels = vec!["only".to_string()];
         tx.send(Outbound::Choices {
+            quiet: false,
             chat_id: 700,
             thread: None,
             text: "x".repeat(MAX_OUTBOUND_CHARS + 10),
