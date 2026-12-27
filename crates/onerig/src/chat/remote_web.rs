@@ -295,7 +295,7 @@ fn village_tab(tab: &super::Tab, target: bool) -> web::VillageTab {
 }
 
 /// The tokens and cost the terminal's panel shows, or nothing before a job.
-fn usage_text(usage: &onerig_core::store::UsageTotals) -> Option<String> {
+pub(super) fn usage_text(usage: &onerig_core::store::UsageTotals) -> Option<String> {
     (!usage.is_empty()).then(|| usage.summary())
 }
 

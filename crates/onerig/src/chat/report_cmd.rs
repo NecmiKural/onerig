@@ -14,6 +14,8 @@ use onerig_core::worktree::Git;
 
 use super::Tab;
 use super::diff_view::{DiffLine, DiffView};
+use super::remote_web::usage_text;
+use super::state::Chat;
 
 /// The most patch lines `/diff` shows before its card ends with a note
 /// saying how much is left and where the whole patch is.
@@ -53,6 +55,43 @@ pub(crate) fn run_diff(
         Some(number) => committed(&git, repo, &state, number, cap),
         None => working(&git, &state, cap),
     }
+}
+
+/// `/diff [<task>]` from the phone: which files changed and by how much. The
+/// patch itself stays on this computer and on the web page.
+pub(super) fn diff_summary(tab: &Tab, task: Option<usize>) -> String {
+    match run_diff(&tab.folder().repo, tab.run_id().as_deref(), task, 0) {
+        Ok(view) => {
+            let mut text = view.title.trim().to_string();
+            for line in &view.lines {
+                text.push('\n');
+                text.push_str(&line.text);
+            }
+            text
+        }
+        Err(message) => message,
+    }
+}
+
+/// `/usage` from the phone: the tokens, cost and quotas the panel shows.
+pub(super) fn usage_summary(chat: &Chat) -> String {
+    let mut lines = Vec::new();
+    if let Some(run) = &chat.active_run
+        && let Some(usage) = usage_text(&run.usage)
+    {
+        lines.push(format!("run: {usage}"));
+    }
+    let session = usage_text(&chat.session_usage);
+    lines.push(format!(
+        "session: {}",
+        session.as_deref().unwrap_or("nothing used yet")
+    ));
+    lines.extend(
+        chat.lanes
+            .iter()
+            .map(|lane| format!("{}  {}", lane.name, lane.state())),
+    );
+    lines.join("\n")
 }
 
 /// What the task the run is at changed so far, its new files included.
@@ -671,6 +710,51 @@ mod tests {
         );
         let gone = run_diff(repo, Some("r9"), None, 100).unwrap_err();
         assert!(gone.contains("cannot read run r9"), "{gone}");
+    }
+
+    #[test]
+    fn the_phones_diff_names_the_files_and_leaves_the_patch_out() {
+        let case = fixture(vec![]);
+        let repo = &case.base.main_repo;
+        std::fs::write(repo.join(".git/info/exclude"), ".onerig/\n").unwrap();
+        run_at_a_new_file(repo, "r1", "new.txt");
+        let tab = tab(&case);
+
+        let text = diff_summary(&tab, None);
+
+        assert!(text.starts_with("Diff — run r1"), "{text}");
+        assert!(text.contains("new.txt | 2 ++"), "{text}");
+        assert!(!text.contains("+one"), "{text}");
+        assert!(
+            text.ends_with("more lines; the whole patch is in the run's worktree"),
+            "{text}"
+        );
+        assert!(diff_summary(&tab, Some(3)).contains("0 committed task(s)"));
+    }
+
+    #[test]
+    fn the_phones_usage_gives_totals_and_each_lanes_quota() {
+        let case = fixture(vec![]);
+        let mut tab = tab(&case);
+        let chat = &mut tab.chat;
+        chat.lanes.truncate(2);
+        chat.lanes[0].status = "ready".into();
+        chat.lanes[0].quota = Some("5h 40%".into());
+        chat.lanes[1].status = "…".into();
+        let (first, second) = (chat.lanes[0].name.clone(), chat.lanes[1].name.clone());
+
+        assert_eq!(
+            usage_summary(chat),
+            format!("session: nothing used yet\n{first}  ready · 5h 40%\n{second}  not probed")
+        );
+
+        chat.session_usage.input = 1_200;
+        chat.session_usage.cost_micros = 420_000;
+        let text = usage_summary(chat);
+        assert!(
+            text.starts_with("session: in 1200 out 0 (cache 0 read) $0.42\n"),
+            "{text}"
+        );
     }
 
     #[test]

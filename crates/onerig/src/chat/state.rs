@@ -252,6 +252,20 @@ pub struct PanelLane {
     pub quota: Option<String>,
 }
 
+const NOT_PROBED: &str = "not probed";
+
+impl PanelLane {
+    /// The status and the quota in one text, where there is room for both. The
+    /// panel writes `…` while a probe has not answered; this says so.
+    pub fn state(&self) -> String {
+        match (&self.quota, self.status.as_str()) {
+            (Some(quota), status) => format!("{status} · {quota}"),
+            (None, "…") => NOT_PROBED.to_string(),
+            (None, status) => status.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPanel {
     pub run_id: Option<String>,
@@ -1717,14 +1731,7 @@ impl Chat {
                 .lanes
                 .iter()
                 .find(|row| &row.name == name)
-                .map(|row| match &row.quota {
-                    Some(quota) => format!("{} · {quota}", row.status),
-                    None => row.status.clone(),
-                })
-                // The panel writes `…` while a probe has not answered; here
-                // there is room to say so.
-                .filter(|state| state != "…")
-                .unwrap_or_else(|| "not probed".to_string());
+                .map_or_else(|| NOT_PROBED.to_string(), PanelLane::state);
             lines.push(format!(
                 "  {name:<width$}  {:<8}  {model:<24}  {state}",
                 lane.harness.name()
@@ -2101,7 +2108,7 @@ fn export_line(raw: &str) -> CommandAction {
 }
 
 /// A whole number of one or more, as `/tab` takes it.
-fn whole_number(text: &str) -> Option<usize> {
+pub(crate) fn whole_number(text: &str) -> Option<usize> {
     text.parse::<usize>().ok().filter(|number| *number >= 1)
 }
 

@@ -821,7 +821,9 @@ While the chat screen runs, you can follow and steer it from Telegram:
 3. From the phone: plain text goes to the lead (the planner in pipeline
    mode); `/go <id>` approves the
    plan whose id the phone was sent; `/stop`, `/btw <question>`, `/status`
-   and `/tab <n>` work as on the screen. `/help` lists the commands, `/new`
+   and `/tab <n>` work as on the screen. `/diff [<task>]` names the files the
+   run changed with their line counts, and `/usage` gives the tokens, the cost
+   and what is left on each lane. `/help` lists the commands, `/new`
    `/resume <id>` open a tab, `/model` (`[default|session]`, `/model reset`) and
    `/profile` change role models or profiles, `/project` lists the registered
    projects with a button for each, `/project <name> [<title>]` opens a tab in
@@ -865,7 +867,7 @@ whole proposals, a run's milestones and every delegated task's end
 turn that ends without a word still says it ended (`lead finished its turn
 with no message`); a failed turn names its own timeout (`lead turn failed:
 still running after 2h`, `planner turn failed: no output for 6 min`). Never
-diffs, tool steps or logs. onerig opens no
+patches, tool steps or logs. onerig opens no
 port: it polls Telegram outward. `/remote off` stops it until onerig
 restarts; `/remote unpair` forgets the phone.
 

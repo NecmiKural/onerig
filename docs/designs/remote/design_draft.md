@@ -116,6 +116,8 @@ Commands, an allowlist:
 | `/tab <n>` | the target tab for the next messages (the remote's own choice; the screen's active tab does not change) |
 | `/go <id>` | the target tab's `/go`, only if `<id>` is the id of the plan waiting there (2.5); otherwise "that plan is no longer the one waiting" |
 | `/stop` | the target tab's `/stop` |
+| `/diff [<task>]` | the changed files with their line counts (`git diff --stat`), never the patch |
+| `/usage` | the run's and the session's tokens and cost, and each lane's status and quota |
 | `/btw <question>` | the target tab's `/btw` |
 | `@<lane> <task>` | the target tab's `@<lane>`, only for a lane listed in `remote.toml` `lanes`; otherwise "@<lane> is not open to remote control" |
 | plain text (not starting with `/` or `@`) | a message to the planner in the target tab |

@@ -16,6 +16,7 @@ use serde_json::Value;
 use super::project_cmd::ProjectCmd;
 use super::remote_web::{WebControl, WebStatus};
 use super::render::RemoteBadge;
+use super::report_cmd::{diff_summary, usage_summary};
 use super::sessions::{SessionEntry, SessionResolve, list_recent_sessions, resolve_session_target};
 use super::state::RemoteAction;
 use super::tabs::Screen;
@@ -218,6 +219,8 @@ fn runs_in_tab(command: &RemoteCommand) -> bool {
             | RemoteCommand::Btw(_)
             | RemoteCommand::Go(_)
             | RemoteCommand::Stop
+            | RemoteCommand::Diff(_)
+            | RemoteCommand::Usage
             | RemoteCommand::Title(_)
     )
 }
@@ -1120,7 +1123,7 @@ impl Screen {
             RemoteCommand::Project(ProjectCmd::Open { name, title }) => {
                 self.open_topic_project(thread, &name, title.as_deref());
             }
-            RemoteCommand::Title(None) => {
+            RemoteCommand::Title(None) | RemoteCommand::Diff(_) | RemoteCommand::Usage => {
                 self.tell_phone("no session in this topic yet; send a message or /title <name>");
             }
             RemoteCommand::Resume(Some(query)) => self.handle_unmapped_resume(thread, &query, raw),
@@ -1512,7 +1515,7 @@ impl Screen {
         raw: &str,
         in_mapped_topic: bool,
     ) {
-        if let Some(answer) = self.remote_answer(&command) {
+        if let Some(answer) = self.remote_answer(index, &command) {
             self.remote_record_and_answer(index, raw, &answer);
             return;
         }
@@ -1583,8 +1586,10 @@ impl Screen {
     }
 
     /// The commands that only answer with a text of their own.
-    fn remote_answer(&self, command: &RemoteCommand) -> Option<String> {
+    fn remote_answer(&self, index: usize, command: &RemoteCommand) -> Option<String> {
         match command {
+            RemoteCommand::Diff(task) => Some(diff_summary(&self.tabs[index], *task)),
+            RemoteCommand::Usage => Some(usage_summary(&self.tabs[index].chat)),
             RemoteCommand::Help => Some(remote::help_text()),
             RemoteCommand::Status => Some(self.remote_status_text()),
             RemoteCommand::Refused(reason) => Some(reason.clone()),
@@ -2568,6 +2573,8 @@ fn submitted_line(command: &RemoteCommand) -> Option<String> {
         RemoteCommand::Planner(text) => Some(text.clone()),
         RemoteCommand::Help
         | RemoteCommand::Status
+        | RemoteCommand::Diff(_)
+        | RemoteCommand::Usage
         | RemoteCommand::New(_)
         | RemoteCommand::Resume(_)
         | RemoteCommand::Title(_)
@@ -6746,6 +6753,29 @@ mod tests {
             issues: vec![],
         });
         outcome
+    }
+
+    #[test]
+    fn diff_and_usage_answer_in_the_topic_and_open_no_tab() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+
+        screen.inject_remote_update(update_in_topic("/diff", 66));
+        screen.inject_remote_update(update_in_topic("/usage", 66));
+        screen.inject_remote_update(update_in_topic("/usage", 99));
+        screen.drain_all();
+
+        let sent = text_threads(&outbound_all(&out));
+        let [(first, diff), (second, usage), (third, none)] = &sent[..] else {
+            panic!("three answers: {sent:?}");
+        };
+        assert_eq!([*first, *second, *third], [Some(66), Some(66), Some(99)]);
+        assert!(diff.contains("no run in this folder yet"), "{diff}");
+        assert!(usage.contains("session: nothing used yet"), "{usage}");
+        assert!(none.contains("no session in this topic yet"), "{none}");
+        assert_eq!(screen.tabs.len(), 2);
     }
 
     #[test]

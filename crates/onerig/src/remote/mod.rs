@@ -645,6 +645,16 @@ pub(crate) const PHONE_COMMANDS: &[PhoneCommand] = &[
         description: "stop the target tab's planner or run",
     },
     PhoneCommand {
+        name: "diff",
+        usage: "/diff [<task>]",
+        description: "which files the run changed, and by how much",
+    },
+    PhoneCommand {
+        name: "usage",
+        usage: "/usage",
+        description: "tokens, cost and what is left on each lane",
+    },
+    PhoneCommand {
         name: "btw",
         usage: "/btw <question>",
         description: "ask the planner a side question",
@@ -760,6 +770,8 @@ pub(crate) enum RemoteCommand {
     Tab(Option<u32>),
     Go(Option<String>),
     Stop,
+    Diff(Option<usize>),
+    Usage,
     Btw(String),
     Model(RemoteModelCmd),
     Profile(Option<String>),
@@ -808,6 +820,10 @@ fn parse_slash_with_arg(head: &str, rest: &str) -> Option<RemoteCommand> {
         "/go" if is_proposal_id(rest) => Some(RemoteCommand::Go(Some(rest.to_string()))),
         "/resume" => Some(RemoteCommand::Resume(Some(rest.to_string()))),
         "/btw" => Some(RemoteCommand::Btw(rest.to_string())),
+        "/diff" => Some(match crate::chat::state::whole_number(rest) {
+            Some(task) => RemoteCommand::Diff(Some(task)),
+            None => usage_refusal("diff"),
+        }),
         "/pair" if !rest.contains(char::is_whitespace) => {
             Some(RemoteCommand::Pair(rest.to_string()))
         }
@@ -1022,6 +1038,8 @@ fn plain_command(head: &str) -> Option<RemoteCommand> {
         "/new" => Some(RemoteCommand::New(None)),
         "/title" => Some(RemoteCommand::Title(None)),
         "/stop" => Some(RemoteCommand::Stop),
+        "/diff" => Some(RemoteCommand::Diff(None)),
+        "/usage" => Some(RemoteCommand::Usage),
         "/help" => Some(RemoteCommand::Help),
         _ => None,
     }
@@ -2059,6 +2077,24 @@ mod tests {
     }
 
     #[test]
+    fn diff_takes_a_task_number_and_usage_takes_nothing() {
+        let parse = |text| parse_command(text, &[]);
+        assert_eq!(parse("/diff"), RemoteCommand::Diff(None));
+        assert_eq!(parse("/diff 2"), RemoteCommand::Diff(Some(2)));
+        for text in ["/diff 0", "/diff two"] {
+            assert_eq!(
+                parse(text),
+                RemoteCommand::Refused("usage: /diff [<task>]".to_string())
+            );
+        }
+        assert_eq!(parse("/usage"), RemoteCommand::Usage);
+        assert_eq!(
+            parse("/usage all"),
+            RemoteCommand::Refused("not from remote control".to_string())
+        );
+    }
+
+    #[test]
     fn help_takes_no_argument() {
         let lanes = vec!["work".to_string()];
         assert_eq!(parse_command("/help", &lanes), RemoteCommand::Help);
@@ -2262,13 +2298,10 @@ mod tests {
             assert_eq!(parse_command(text, &lanes), plain_refusal, "{text}");
         }
 
-        assert_eq!(PHONE_COMMANDS.len(), 16);
-        assert_eq!(PHONE_COMMANDS[15].name, "update");
-        assert_eq!(PHONE_COMMANDS[15].usage, "/update");
-        assert_eq!(
-            PHONE_COMMANDS[15].description,
-            "check for a newer onerig and install it"
-        );
+        let last = PHONE_COMMANDS.last().unwrap();
+        assert_eq!(last.name, "update");
+        assert_eq!(last.usage, "/update");
+        assert_eq!(last.description, "check for a newer onerig and install it");
         assert!(help_text().contains("/update  check for a newer onerig and install it"));
     }
 
