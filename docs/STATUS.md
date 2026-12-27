@@ -5,6 +5,10 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- On Linux a program that was just written is started even when another thread
+  still holds it open ("Text file busy"): `process::spawn_patiently` waits that
+  one error out for a second. It made a test fail in CI and stopped a release;
+  the update tests failed in 2 of 208 rounds before and in none of 227 after.
 - `onerig doctor` adds "newer than the <version> onerig was checked with" to a
   harness's line (step 69). A note only: the lane stays ready. The versions are
   in `harness_update::CHECKED_WITH`, each from a try this file or a design

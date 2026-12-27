@@ -369,8 +369,7 @@ impl Job {
             }
         }
         command.envs(spawn.env_set.iter().map(|(k, v)| (k, v)));
-        let mut child = command
-            .spawn()
+        let mut child = spawn_patiently(&mut command)
             .map_err(|e| spawn_failure(&spawn.program, &spawn.args, &e))?;
         feed_stdin(&mut child, spawn.stdin.clone());
         let pieces = read_pipes(&mut child);
@@ -482,6 +481,25 @@ impl Job {
             exit_code: self.status.and_then(|status| status.code()),
             stdout: self.stdout,
             stderr_tail: String::from_utf8_lossy(&self.stderr).into_owned(),
+        }
+    }
+}
+
+/// Linux refuses to start a file that is open for writing. A script or program
+/// written a moment ago can still be: a child that another thread is starting
+/// holds a copy of the handle until its own program runs. So that one error is
+/// waited out for a second.
+pub fn spawn_patiently(command: &mut Command) -> std::io::Result<Child> {
+    let started = Instant::now();
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < Duration::from_secs(1) =>
+            {
+                thread::sleep(TICK);
+            }
+            result => return result,
         }
     }
 }
@@ -637,6 +655,31 @@ mod tests {
 
         std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_another_thread_still_holds_open_is_started_once_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tool");
+        executable(&program);
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        let spawn = Spawn {
+            program,
+            ..Spawn::default()
+        };
+
+        let seen = drive_here(&spawn, ROOMY);
+
+        holder.join().unwrap();
+        assert_eq!(exited(seen.ended).exit_code, Some(0));
     }
 
     /// A `PATH` value made of `dirs`, in order.

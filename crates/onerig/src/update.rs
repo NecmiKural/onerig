@@ -314,7 +314,8 @@ fn move_aside_failure(_exe: &Path) -> Option<String> {
 
 /// Runs cargo and hands back the line a failure prints, without waiting.
 fn run_install(exe: &Path, root: &Path, cwd: &Path) -> Option<String> {
-    failed_install(install_command(&cargo_path(exe), root, cwd).status())
+    let mut cargo = install_command(&cargo_path(exe), root, cwd);
+    failed_install(process::spawn_patiently(&mut cargo).and_then(|mut child| child.wait()))
 }
 
 /// The line a failed cargo install prints, or `None` when it succeeded.
