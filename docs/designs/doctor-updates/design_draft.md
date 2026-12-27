@@ -43,6 +43,9 @@ agy 1.5.14: updates itself
 
 - The path is shown with the home directory as `~`, so two programs of one
   harness can be told apart.
+- A program newer than the one onerig was tried with ends its line with
+  `; newer than the 0.179.0 onerig was checked with` (step 69). It points at a
+  cause when a harness acts up after an update, and never makes a lane unready.
 - `claude` and `opencode` update themselves; their "is out" line says so,
   since a newer version can show for a few hours before they take it, and
   Claude Code's stable channel can trail npm's `latest`.

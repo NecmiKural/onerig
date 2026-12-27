@@ -357,8 +357,33 @@ fn action_name(name: &str, spawn: &Spawn) -> String {
     }
 }
 
+/// The newest version of each harness that onerig's command line or parser was
+/// tried against. Raise one only after such a try, and say in
+/// `docs/STATUS.md` what was tried.
+const CHECKED_WITH: [(&str, &str); 9] = [
+    ("agy", "1.5.24"),
+    ("claude", "2.1.346"),
+    ("cline", "3.0.77"),
+    ("codex", "0.179.0"),
+    ("copilot", "1.0.105"),
+    ("freehand", "0.1.5"),
+    ("goose", "1.64.0"),
+    ("opencode", "2.6.6"),
+    ("pi", "1.5.0"),
+];
+
+/// Points at a possible cause when a harness acts up after an update.
+fn newer_than_checked(harness: &str, installed: &str) -> String {
+    match CHECKED_WITH.iter().find(|(name, _)| *name == harness) {
+        Some((_, checked)) if is_newer(checked, installed) => {
+            format!("; newer than the {checked} onerig was checked with")
+        }
+        _ => String::new(),
+    }
+}
+
 /// One line for one program: the version, its path with the home directory as
-/// `~`, and whether a newer one is out.
+/// `~`, whether a newer one is out, and whether onerig knows this one.
 pub fn update_line(
     harness: &str,
     canonical_path: &Path,
@@ -371,15 +396,16 @@ pub fn update_line(
     let version = installed
         .clone()
         .unwrap_or_else(|| "could not read the installed version".into());
+    let note = newer_than_checked(harness, &version);
     if matches!(method, InstallMethod::Agy) {
-        return format!("{harness} {version}: updates itself");
+        return format!("{harness} {version}: updates itself{note}");
     }
     let shown = show_path(canonical_path, home);
     let Some(installed) = installed else {
         return format!("{harness} ({shown}): could not read the installed version");
     };
     let state = state_line(harness, &installed, latest, method);
-    format!("{harness} {installed} ({shown}): {state}")
+    format!("{harness} {installed} ({shown}): {state}{note}")
 }
 
 fn state_line(
@@ -921,6 +947,29 @@ mod tests {
             ),
             format!("pi ({shown}): could not read the installed version")
         );
+    }
+
+    #[test]
+    fn a_line_says_when_the_program_is_newer_than_onerig_knows() {
+        let line = |harness: &str, version: &str, method: &InstallMethod| {
+            let (path, home) = (Path::new("/bin/x"), Path::new("/home/u"));
+            update_line(harness, path, home, version, Ok(version.into()), method)
+        };
+        let npm = InstallMethod::Npm {
+            package: "x".into(),
+        };
+
+        for (harness, known) in CHECKED_WITH {
+            assert!(line(harness, known, &npm).ends_with(": up to date"));
+            assert!(line(harness, "0.0.1", &npm).ends_with(": up to date"));
+            assert!(line(harness, "99.0.0", &npm).ends_with(&format!(
+                ": up to date; newer than the {known} onerig was checked with"
+            )));
+        }
+        assert!(
+            line("agy", "99.0.0", &InstallMethod::Agy).starts_with("agy 99.0.0: updates itself; ")
+        );
+        assert!(line("other", "99.0.0", &npm).ends_with(": up to date"));
     }
 
     #[test]

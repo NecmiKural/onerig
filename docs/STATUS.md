@@ -5,6 +5,12 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `onerig doctor` adds "newer than the <version> onerig was checked with" to a
+  harness's line (step 69). A note only: the lane stays ready. The versions are
+  in `harness_update::CHECKED_WITH`, each from a try this file or a design
+  records: a real job for claude 2.1.346 and pi 1.5.0, recorded output for cline,
+  copilot, freehand and goose, a scripted model for opencode 2.6.6, and commands
+  without a model call for codex 0.179.0 and agy 1.5.24.
 - Hidden characters are taken out of what the owner sends, and onerig says how
   many (step 65): control codes, zero width spaces, direction marks and
   overrides, tags and rare variation selectors, which can spell an instruction
@@ -1822,7 +1828,7 @@ to finish a task, and the owner's first live lane | done |
 | 66 | The lead in its harness's own screen (owner's request, 2026-12-22, after herdr shows each provider's own TUI: "Kendi TUI'ımızı geliştirme yükümüz inanılmaz hafifler"; `docs/designs/native-lead/design_draft.md`): `onerig lead [<lane>]` opens Claude Code, Codex, OpenCode or Antigravity in the terminal with onerig's `delegate` and `wait`, the chat screen's host behind it | built for claude, codex, opencode and agy. open: the first real `agy` session, since that command was never run; the owner's first real session; Copilot; whether bare `onerig` should open it one day, which needs an answer for Telegram and the web page first |
 | 67 | goose as a worker harness (owner's idea, 2026-12-23; `docs/designs/goose/concepts_brief.md`): `goose run -i - -q --output-format stream-json`, worker only, resumable by session name | captured with 1.64.0 on Windows against a scripted endpoint (`crates/onerig-core/tests/fixtures/goose/`), designed in `docs/designs/goose/design_draft.md`, built 2026-12-23; see Unreleased. open: the first run with a real model, which shows how real providers word a spent allowance |
 | 68 | A model's own weekly limit takes out only the lanes on that model (found 2026-12-23, `docs/designs/inspirations/openharness.md` section 3): a rejected `seven_day_opus` or `seven_day_sonnet` marks every Claude lane of the account today, because `pool_key` is the account alone | built 2026-12-23; see Unreleased. open: the first real one, which shows how Claude Code words the event |
-| 69 | `onerig doctor` says when a harness is newer than the version onerig was checked with (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3): a note, never a refusal | idea; not decided |
+| 69 | `onerig doctor` says when a harness is newer than the version onerig was checked with (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3): a note, never a refusal | built 2026-12-27; see Unreleased |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
