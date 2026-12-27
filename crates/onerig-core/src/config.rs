@@ -1526,7 +1526,7 @@ fn remote_gateway(key: String) -> ConfigError {
 
 /// `http(s)://<loopback host>[:<digits>][/<path>]`, with no user part and no
 /// other host. Anything else is a remote endpoint.
-fn local_gateway(url: &str) -> bool {
+pub(crate) fn local_gateway(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))

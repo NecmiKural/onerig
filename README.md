@@ -340,6 +340,56 @@ harness runs long silent test commands can be given more than the global
 
 As a planner or reviewer it must answer with the JSON it is asked for.
 
+### A model gateway behind a lane
+
+A gateway on this computer can stand behind a `claude`, `codex` or `opencode`
+lane and change the model or the account while the conversation goes on. onerig
+only accepts an address on this computer and sends the key `onerig`. It neither
+installs nor starts a gateway of someone else's; `onerig doctor` says when
+nothing answers at a lane's address.
+
+**[magpie](https://github.com/yetone/magpie)** listens on port 3425:
+
+1. Install it and add your providers, then make a group:
+   `magpie group add "Opus anywhere" models=claude/claude-opus-5-6,copilot/claude-opus-5.6`
+2. Keep it open, or run `magpie serve`.
+3. Give a lane the group as its model:
+
+```toml
+[lanes.opus]
+harness = "claude"
+model = "group/opus-anywhere"
+base_url = "http://127.0.0.1:3425"
+
+[lanes.codex-pool]
+harness = "codex"
+provider = "gateway"
+model = "group/opus-anywhere"
+base_url = "http://127.0.0.1:3425/v1"      # codex and opencode need the /v1
+```
+
+**[LiteLLM](https://docs.litellm.ai/docs/simple_proxy)** listens on port 4000,
+on every network interface unless you name one:
+
+1. `uv tool install 'litellm[proxy]'`
+2. Name your models in `litellm.yaml`:
+
+   ```yaml
+   model_list:
+     - model_name: opus
+       litellm_params:
+         model: anthropic/claude-opus-5-6
+         api_key: os.environ/ANTHROPIC_API_KEY
+   ```
+
+3. Start it with the environment variable `LITELLM_MASTER_KEY` set to `onerig`,
+   the key onerig sends: `litellm --config litellm.yaml --host 127.0.0.1`.
+   Any program on this computer can then use it with that key.
+4. The lane: `model = "opus"` and `base_url = "http://127.0.0.1:4000"`.
+
+onerig's own companion, `onerig-gateway`, does this for API keys: `onerig
+gateway check` prints the lanes to paste, and `onerig gateway serve` starts it.
+
 ### The debug log
 
 onerig keeps its own debug log while it is used: one JSON object per line in

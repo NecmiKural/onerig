@@ -78,13 +78,20 @@ pub fn report(
             format!("{name:<10} {:<6} {status}{budget}", lane.harness.name())
         })
         .collect();
-    let gateway_lines = gateway.doctor_lines(
+    let mut gateway_lines = gateway.doctor_lines(
         names
             .iter()
             .map(|name| &config.lanes[*name])
             .filter(|lane| !lane.is_off()),
         now,
     );
+    gateway_lines.extend(onerig_core::gateway::silent_gateways(
+        &gateway,
+        names
+            .iter()
+            .map(|name| (*name, &config.lanes[*name]))
+            .filter(|(_, lane)| !lane.is_off()),
+    ));
     if !gateway_lines.is_empty() {
         lines.push(String::new());
         lines.extend(gateway_lines);
@@ -480,6 +487,9 @@ base_url = "http://127.0.0.1:4610"
         use onerig_core::halt::Halt;
 
         let dir = tempfile::tempdir().unwrap();
+        // Doctor names a gateway that takes no connection, so this one does.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = gateway.local_addr().unwrap();
         let bin = dir.path().join("codex");
         std::fs::write(
             &bin,
@@ -495,7 +505,7 @@ base_url = "http://127.0.0.1:4610"
             &format!(
                 "[roles]\nplanner = [\"pool\"]\nreviewer = [\"pool\"]\nworker = [\"pool\"]\n\n\
                  [lanes.pool]\nharness = \"codex\"\nprovider = \"gateway\"\n\
-                 model = \"group/gpt-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n\
+                 model = \"group/gpt-anywhere\"\nbase_url = \"http://{address}\"\n\
                  bin = '{}'\n",
                 bin.display()
             ),
@@ -520,6 +530,9 @@ base_url = "http://127.0.0.1:4610"
         use onerig_core::halt::Halt;
 
         let dir = tempfile::tempdir().unwrap();
+        // Doctor names a gateway that takes no connection, so this one does.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = gateway.local_addr().unwrap();
         let bin = dir.path().join("opencode");
         std::fs::write(&bin, "#!/bin/sh\necho 'opencode 2.4.1'\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -527,7 +540,7 @@ base_url = "http://127.0.0.1:4610"
             &format!(
                 "[roles]\nplanner = [\"pool\"]\nreviewer = [\"pool\"]\nworker = [\"pool\"]\n\n\
                  [lanes.pool]\nharness = \"opencode\"\n\
-                 model = \"group/coder-anywhere\"\nbase_url = \"http://127.0.0.1:3425\"\n\
+                 model = \"group/coder-anywhere\"\nbase_url = \"http://{address}\"\n\
                  bin = '{}'\n",
                 bin.display()
             ),
@@ -761,7 +774,7 @@ model = "m"
 harness = "pi"
 bin = "pi"
 model = "m"
-base_url = "http://127.0.0.1:4141/v1"
+base_url = "https://proxy.invalid/v1"
 accept_vendor_terms_risk = true
 
 [lanes.fail]

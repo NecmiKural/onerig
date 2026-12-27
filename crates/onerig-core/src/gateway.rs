@@ -250,6 +250,70 @@ impl View {
     }
 }
 
+/// How long a gateway on this computer gets to take a connection.
+const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One line per gateway on this computer that the lanes use, that is not ours
+/// and that takes no connection. Only a connection is made: no request, no model
+/// call. onerig never starts such a gateway, so the line says how to.
+pub fn silent_gateways<'a>(
+    view: &View,
+    lanes: impl IntoIterator<Item = (&'a String, &'a crate::config::Lane)>,
+) -> Vec<String> {
+    let mut used: std::collections::BTreeMap<(String, u16), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for (name, lane) in lanes {
+        if let Some(address) = lane.base_url.as_deref().and_then(loopback_address)
+            && !view.is_ours(lane)
+        {
+            used.entry(address).or_default().push(name);
+        }
+    }
+    used.into_iter()
+        .filter(|((host, port), _)| !takes_a_connection(host, *port))
+        .map(|((host, port), names)| {
+            format!(
+                "gateway {host}:{port} ({}): nothing answers; {}",
+                names.join(", "),
+                start_hint(port)
+            )
+        })
+        .collect()
+}
+
+/// The two gateways the README describes, by the port each uses on its own.
+fn start_hint(port: u16) -> String {
+    match port {
+        3425 => "start magpie, or run `magpie serve`".to_string(),
+        4000 => "start LiteLLM: `litellm --config <file> --host 127.0.0.1`".to_string(),
+        _ => "onerig does not start it, so start it before a run".to_string(),
+    }
+}
+
+/// The host and port of a URL on this computer; `None` for any other URL.
+fn loopback_address(url: &str) -> Option<(String, u16)> {
+    if !crate::config::local_gateway(url) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+        _ => (authority, if scheme == "https" { 443 } else { 80 }),
+    };
+    Some((host.to_string(), port))
+}
+
+fn takes_a_connection(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    format!("{host}:{port}")
+        .to_socket_addrs()
+        .is_ok_and(|mut addresses| {
+            addresses
+                .any(|address| std::net::TcpStream::connect_timeout(&address, ANSWER_LIMIT).is_ok())
+        })
+}
+
 /// The harnesses whose adapters send our token (`lane_key`). A `pi` lane at
 /// the same address sends none, so the gateway refuses it and its group says
 /// nothing about it.
@@ -1082,6 +1146,64 @@ mod tests {
                 "gateway g2 (messages): two ready"
             ]
         );
+    }
+
+    #[test]
+    fn a_gateway_that_takes_no_connection_is_named_with_its_lanes_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        // A port that was free a moment ago; nothing listens on it now.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let lane = |url: String| crate::config::Lane {
+            base_url: Some(url),
+            ..gateway_lane(Some("m"))
+        };
+        let lanes = BTreeMap::from([
+            ("a".to_string(), lane(format!("http://127.0.0.1:{closed}"))),
+            (
+                "b".to_string(),
+                lane(format!("http://127.0.0.1:{closed}/v1")),
+            ),
+            ("c".to_string(), lane(format!("http://127.0.0.1:{open}/v1"))),
+            (
+                "remote".to_string(),
+                lane("https://example.invalid/v1".into()),
+            ),
+            ("ours".to_string(), gateway_lane(Some("g"))),
+        ]);
+
+        assert_eq!(
+            silent_gateways(&view_with(None), &lanes),
+            [format!(
+                "gateway 127.0.0.1:{closed} (a, b): nothing answers; onerig does not start it, \
+                 so start it before a run"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_loopback_address_is_read_with_its_port_or_the_schemes_own() {
+        let read = |url| loopback_address(url).map(|(host, port)| format!("{host} {port}"));
+
+        for (url, expected) in [
+            ("http://127.0.0.1:3425", Some("127.0.0.1 3425")),
+            ("http://localhost:4000/v1", Some("localhost 4000")),
+            ("https://[::1]:8443/v1", Some("[::1] 8443")),
+            ("http://localhost/v1", Some("localhost 80")),
+            ("https://127.0.0.1", Some("127.0.0.1 443")),
+            ("http://localhost.example.com:80", None),
+            ("http://127.0.0.1:99999", None),
+            ("http://192.168.1.4:4000", None),
+            ("ftp://localhost:21", None),
+        ] {
+            assert_eq!(read(url).as_deref(), expected, "{url}");
+        }
+        assert!(start_hint(3425).contains("magpie serve"));
+        assert!(start_hint(4000).contains("--host 127.0.0.1"));
     }
 
     #[test]
