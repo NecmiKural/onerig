@@ -257,6 +257,18 @@ impl HarnessKind {
         "claude, codex, opencode or copilot"
     }
 
+    /// Whether lanes of this harness may only appear in `roles.worker`.
+    pub fn is_worker_only(self) -> bool {
+        matches!(
+            self,
+            HarnessKind::Pi
+                | HarnessKind::Hermes
+                | HarnessKind::Freehand
+                | HarnessKind::Cline
+                | HarnessKind::Goose
+        )
+    }
+
     /// The name used in the configuration file.
     pub fn name(self) -> &'static str {
         match self {
@@ -1993,14 +2005,7 @@ fn auto_role_lanes(
     distinct_lanes(key, names, lanes)?;
     for name in names {
         let lane = &lanes[name];
-        if matches!(
-            lane.harness,
-            HarnessKind::Pi
-                | HarnessKind::Hermes
-                | HarnessKind::Freehand
-                | HarnessKind::Cline
-                | HarnessKind::Goose
-        ) {
+        if lane.harness.is_worker_only() {
             let harness = lane.harness.name();
             return Err(invalid(
                 key,

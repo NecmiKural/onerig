@@ -166,6 +166,7 @@ pub fn run_turn(
         };
         let resume = saved_session(turn.saved.as_ref(), lane, config_lane.account.as_deref());
         let job = lead_job(turn, prompt.clone(), resume);
+        turn.tools.set_active_lead_lane(Some(lane.clone()));
         let (outcome, usage, session) = run_lane(turn, lane, job, on_event);
         if turn.stop.is_set() {
             return Err("stopped".to_string());
@@ -232,6 +233,11 @@ fn run_lane(
 
 /// The next `raw-lead-<n>.log` number in the session directory.
 fn raw_seq(session_dir: &Path) -> u64 {
+    next_log_seq(session_dir, "raw-lead-")
+}
+
+/// The next `<prefix><n>.log` sequence number in `session_dir`.
+pub(super) fn next_log_seq(session_dir: &Path, prefix: &str) -> u64 {
     let Ok(entries) = std::fs::read_dir(session_dir) else {
         return 1;
     };
@@ -241,7 +247,7 @@ fn raw_seq(session_dir: &Path) -> u64 {
             entry
                 .file_name()
                 .to_string_lossy()
-                .strip_prefix("raw-lead-")
+                .strip_prefix(prefix)
                 .and_then(|rest| rest.strip_suffix(".log"))
                 .and_then(|n| n.parse::<u64>().ok())
         })

@@ -1141,6 +1141,9 @@ impl Tab {
     fn install_config(&mut self, config: Config, runner: Lanes) {
         self.pending_undo = None;
         self.config = config;
+        if let Some(lead) = &self.lead {
+            lead.tools().set_config(self.config.clone());
+        }
         self.runner = Some(runner);
         self.chat.has_session_models = self.session_models.is_some();
         self.chat.refresh_config(&self.config);

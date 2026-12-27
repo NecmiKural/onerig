@@ -577,6 +577,8 @@ fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
         "ask_owner(question, choices?)",
         "ask_project(project, message, seconds?)",
         "list_projects()",
+        "status()",
+        "second_opinion(question, task_id?, lane?, stance?)",
     ] {
         assert!(LEAD_ROLE.contains(tool), "{tool} is not in LEAD_ROLE");
     }
@@ -651,6 +653,11 @@ fn a_tool_call_line_names_the_tool_and_its_argument() {
         "lead → ask_owner \"\" — waiting"
     );
     assert_eq!(describe_call("status", &json!({})), "lead → status");
+    assert_eq!(
+        describe_call("second_opinion", &json!({ "question": "Safe?\nMore" })),
+        "lead → second_opinion \"Safe?\" — asking"
+    );
+    assert_eq!(describe_call("other_tool", &json!({})), "lead → other_tool");
 }
 
 fn inner_with(limits: LeadLimits) -> Inner {
@@ -667,6 +674,8 @@ fn inner_with(limits: LeadLimits) -> Inner {
         project_ask: None,
         next_ask: 0,
         projects_path: None,
+        runtime: None,
+        active_lead_lane: None,
         stopping: false,
         queue,
         steer: Vec::new(),
@@ -1021,5 +1030,498 @@ fn an_answer_is_reported_only_when_the_question_was_not_declined() {
     assert_eq!(
         question_answer(open_question(false, Some("yes")), true),
         declined_answer()
+    );
+}
+
+struct OpinionRunner {
+    outcomes: std::sync::Arc<Mutex<std::collections::VecDeque<crate::runner::Outcome>>>,
+    seen: std::sync::Arc<Mutex<Vec<(String, crate::runner::Job)>>>,
+    tokens: u64,
+}
+
+impl crate::runner::Runner for OpinionRunner {
+    fn preflight(
+        &mut self,
+        _lane: &str,
+    ) -> Result<crate::runner::Probe, crate::runner::ProbeError> {
+        Ok(crate::runner::Probe {
+            version: "test".to_string(),
+        })
+    }
+
+    fn quota(&mut self, _lane: &str) -> Option<crate::runner::QuotaReport> {
+        None
+    }
+
+    fn run(
+        &mut self,
+        lane: &str,
+        job: &crate::runner::Job,
+        _on_spawn: &mut dyn FnMut(i32),
+        on_event: &mut dyn FnMut(crate::runner::HarnessEvent),
+    ) -> crate::runner::Outcome {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((lane.to_string(), job.clone()));
+        if self.tokens > 0 {
+            on_event(crate::runner::HarnessEvent::Usage(crate::runner::Usage {
+                input: self.tokens,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                cost_micros: None,
+            }));
+        }
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(crate::runner::Outcome::Failed {
+                kind: crate::runner::FailureKind::Unknown,
+                message: "no scripted outcome".to_string(),
+                reset_at: None,
+            })
+    }
+}
+
+fn opinion_config() -> crate::config::Config {
+    crate::config::parse(
+        "[run]\nmode = \"lead\"\n\n\
+         [roles]\nlead = [\"lead_c\"]\nplanner = [\"lead_c\"]\nreviewer = [\"lead_c\", \"rev_o\", \"rev_d\"]\nworker = [\"worker_pi\"]\n\n\
+         [lanes.lead_c]\nharness = \"claude\"\nmodel = \"opus\"\n\n\
+         [lanes.rev_c]\nharness = \"claude\"\nmodel = \"sonnet\"\n\n\
+         [lanes.rev_o]\nharness = \"codex\"\nmodel = \"gpt-5\"\nprovider = \"openai\"\n\n\
+         [lanes.rev_d]\nharness = \"codex\"\nmodel = \"deepseek-chat\"\nprovider = \"deepseek\"\n\n\
+         [lanes.worker_pi]\nharness = \"pi\"\nmodel = \"m\"\nbase_url = \"http://127.0.0.1:11434/v1\"\naccept_vendor_terms_risk = true\n\n\
+         [lanes.rev_off]\nharness = \"agy\"\nmodel = \"gemini-4-hydrogen-medium\"\nmode = \"off\"\n\n\
+         [lanes.rev_manual]\nharness = \"agy\"\nmodel = \"gemini-4-hydrogen-medium\"\nmode = \"handover\"\n",
+        true,
+    )
+    .unwrap()
+}
+
+fn attach_runtime(
+    dir: &Path,
+    tools: &LeadTools,
+    config: crate::config::Config,
+    outcomes: Vec<crate::runner::Outcome>,
+    tokens: u64,
+) -> std::sync::Arc<Mutex<Vec<(String, crate::runner::Job)>>> {
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let queue = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(outcomes)));
+    let seen_ref = Arc::clone(&seen);
+    let make_runner: Arc<Mutex<RunnerFactory>> = Arc::new(Mutex::new(Box::new(move |_| {
+        Some(Box::new(OpinionRunner {
+            outcomes: Arc::clone(&queue),
+            seen: Arc::clone(&seen_ref),
+            tokens,
+        }))
+    })));
+    tools.set_runtime(LeadRuntime {
+        config,
+        repo: dir.to_path_buf(),
+        session_dir: dir.to_path_buf(),
+        data_home: dir.to_path_buf(),
+        stop: crate::halt::Halt::new(),
+        make_runner,
+    });
+    seen
+}
+
+#[test]
+fn opinion_args_validates_question_optionals_and_stance() {
+    assert!(opinion_args(&json!({})).is_err());
+    assert!(opinion_args(&json!({ "question": "   " })).is_err());
+    assert!(opinion_args(&json!({ "question": "ok", "task_id": " " })).is_err());
+    assert!(opinion_args(&json!({ "question": "ok", "lane": "" })).is_err());
+    assert!(opinion_args(&json!({ "question": "ok", "stance": "maybe" })).is_err());
+    assert!(opinion_args(&json!({ "question": "ok", "stance": 3 })).is_err());
+
+    let default = opinion_args(&json!({ "question": "  why? " })).unwrap();
+    assert_eq!(default.question, "why?");
+    assert_eq!(default.stance, args::Stance::Neutral);
+    assert_eq!(default.task_id, None);
+    assert_eq!(default.lane, None);
+
+    let parsed = opinion_args(&json!({
+        "question": "Ship?",
+        "task_id": " t1 ",
+        "lane": "rev_o",
+        "stance": "against",
+    }))
+    .unwrap();
+    assert_eq!(parsed.task_id.as_deref(), Some("t1"));
+    assert_eq!(parsed.lane.as_deref(), Some("rev_o"));
+    assert_eq!(parsed.stance, args::Stance::Against);
+
+    let pro = opinion_args(&json!({ "question": "Ship?", "stance": "for" })).unwrap();
+    assert_eq!(pro.stance, args::Stance::For);
+}
+
+#[test]
+fn select_lanes_and_same_vendor_pick_only_usable_other_vendor_reviewers() {
+    let config = opinion_config();
+    assert!(opinion::same_vendor(
+        "lead_c",
+        &config.lanes["lead_c"],
+        "rev_c",
+        &config.lanes["rev_c"]
+    ));
+    assert!(!opinion::same_vendor(
+        "rev_o",
+        &config.lanes["rev_o"],
+        "rev_d",
+        &config.lanes["rev_d"]
+    ));
+
+    let fake_cfg = crate::config::parse(
+        "[roles]\nlead = [\"f1\"]\nplanner = [\"f1\"]\nreviewer = [\"f1\", \"f2\"]\nworker = [\"f1\"]\n\
+         [lanes.f1]\nharness = \"fake\"\nscript = \"a.json\"\n\
+         [lanes.f2]\nharness = \"fake\"\nscript = \"a.json\"\n",
+        true,
+    )
+    .unwrap();
+    assert!(opinion::same_vendor(
+        "f1",
+        &fake_cfg.lanes["f1"],
+        "f1",
+        &fake_cfg.lanes["f1"]
+    ));
+    assert!(!opinion::same_vendor(
+        "f1",
+        &fake_cfg.lanes["f1"],
+        "f2",
+        &fake_cfg.lanes["f2"]
+    ));
+
+    let mut auto_cfg = config.clone();
+    auto_cfg.roles.reviewer.push("rev_off".to_string());
+    auto_cfg.roles.reviewer.push("rev_manual".to_string());
+    auto_cfg.roles.reviewer.push("worker_pi".to_string());
+    auto_cfg.roles.reviewer.push("missing".to_string());
+    let auto = opinion::select_lanes(&auto_cfg, Some("lead_c"), None).unwrap();
+    assert_eq!(auto, vec!["rev_o".to_string(), "rev_d".to_string()]);
+
+    assert!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("nope"))
+            .unwrap_err()
+            .contains("no lane named nope")
+    );
+    assert!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("rev_off"))
+            .unwrap_err()
+            .contains("is off")
+    );
+    assert!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("rev_manual"))
+            .unwrap_err()
+            .contains("is manual")
+    );
+    assert!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("worker_pi"))
+            .unwrap_err()
+            .contains("cannot review")
+    );
+    assert!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("rev_c"))
+            .unwrap_err()
+            .contains("same vendor")
+    );
+    assert_eq!(
+        opinion::select_lanes(&config, Some("lead_c"), Some("rev_d")).unwrap(),
+        vec!["rev_d".to_string()]
+    );
+
+    let same_only = crate::config::parse(
+        "[roles]\nlead = [\"lead_c\"]\nplanner = [\"lead_c\"]\nreviewer = [\"rev_c\"]\nworker = [\"rev_c\"]\n\
+         [lanes.lead_c]\nharness = \"claude\"\nmodel = \"opus\"\n\
+         [lanes.rev_c]\nharness = \"claude\"\nmodel = \"sonnet\"\n",
+        true,
+    )
+    .unwrap();
+    assert!(
+        opinion::select_lanes(&same_only, Some("lead_c"), None)
+            .unwrap_err()
+            .contains("no reviewer lane on another vendor")
+    );
+    let mut empty_rev = same_only.clone();
+    empty_rev.roles.reviewer.clear();
+    assert!(
+        opinion::select_lanes(&empty_rev, None, None)
+            .unwrap_err()
+            .contains("no reviewer lane is available")
+    );
+}
+
+#[test]
+fn build_prompt_and_status_payload_include_expected_fields() {
+    let for_prompt = opinion::build_prompt("Use Arc?", args::Stance::For, Some("ctx"));
+    assert!(for_prompt.contains("FOR"), "{for_prompt}");
+    assert!(for_prompt.contains("# Task context\nctx"), "{for_prompt}");
+    let against_prompt = opinion::build_prompt("Use Arc?", args::Stance::Against, None);
+    assert!(against_prompt.contains("AGAINST"), "{against_prompt}");
+    assert!(!against_prompt.contains("# Task context"));
+
+    let (dir, tools, _rx) = tools(limits());
+    let no_rt = tools.call("status", &json!({})).unwrap();
+    assert_eq!(no_rt["mode"], "lead");
+    assert_eq!(no_rt["delegations_left"], 2);
+    assert_eq!(no_rt["lanes"], json!([]));
+
+    let config = opinion_config();
+    attach_runtime(dir.path(), &tools, config, Vec::new(), 0);
+    tools.begin_message(None);
+    delegate(&tools, "First").unwrap();
+    tools.finish(
+        "t1",
+        TaskOutcome {
+            state: TaskState::Committed,
+            run_task: "lead-1".into(),
+            run: "r1".into(),
+            branch: "main".into(),
+            commit: Some("abc123".into()),
+            summary: "Secret summary".into(),
+            diffstat: "1 file changed".into(),
+            check: None,
+            review: None,
+            paused: None,
+            message: None,
+            tokens: 0,
+        },
+    );
+    let mut queued = TaskRecord::new("t2".into(), "Second".into());
+    queued.state = TaskState::Queued;
+    tools.lock().tasks.insert("t2".into(), queued);
+
+    let out = tools.call("status", &json!({})).unwrap();
+    assert_eq!(out["mode"], "lead");
+    assert_eq!(out["lead_chain"], json!(["lead_c"]));
+    assert_eq!(out["delegations_left"], 1);
+    let tasks = out["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["id"], "t1");
+    assert_eq!(tasks[0]["branch"], "main");
+    assert!(tasks[0].get("summary").is_none());
+    assert!(tasks[0].get("diffstat").is_none());
+    assert_eq!(tasks[1]["id"], "t2");
+    assert!(tasks[1].get("branch").is_none());
+    let lanes = out["lanes"].as_array().unwrap();
+    let off = lanes.iter().find(|l| l["name"] == "rev_off").unwrap();
+    let manual = lanes.iter().find(|l| l["name"] == "rev_manual").unwrap();
+    let worker = lanes.iter().find(|l| l["name"] == "worker_pi").unwrap();
+    assert_eq!(off["status"], "off");
+    assert_eq!(manual["status"], "manual");
+    assert_eq!(worker["status"], "ready");
+    assert_eq!(worker["roles"], json!(["worker"]));
+}
+
+#[test]
+fn second_opinion_falls_back_across_reviewers_records_tokens_and_refuses_invalid_calls() {
+    let (dir, tools, _rx) = tools(limits());
+    assert!(
+        tools
+            .call("second_opinion", &json!({ "question": "ok?" }))
+            .unwrap_err()
+            .contains("no live host runtime")
+    );
+
+    let seen = attach_runtime(
+        dir.path(),
+        &tools,
+        opinion_config(),
+        vec![
+            crate::runner::Outcome::Failed {
+                kind: crate::runner::FailureKind::Unknown,
+                message: "first down".into(),
+                reset_at: None,
+            },
+            crate::runner::Outcome::Done {
+                text: "Looks risky.".into(),
+                structured: None,
+            },
+        ],
+        42,
+    );
+    tools.set_active_lead_lane(Some("lead_c".into()));
+    assert!(
+        tools
+            .call(
+                "second_opinion",
+                &json!({ "question": "ok?", "task_id": "t99" })
+            )
+            .unwrap_err()
+            .contains("no task t99")
+    );
+
+    let out = tools
+        .call(
+            "second_opinion",
+            &json!({ "question": "Keep retry?", "stance": "against" }),
+        )
+        .unwrap();
+    assert_eq!(out["lane"], "rev_d");
+    assert_eq!(out["answer"], "Looks risky.");
+    assert_eq!(tools.lead_tokens(), 84);
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "rev_o");
+    assert_eq!(recorded[1].0, "rev_d");
+    assert_eq!(recorded[0].1.role, crate::runner::Role::Reviewer);
+    assert!(recorded[0].1.schema.is_none());
+    assert!(!recorded[0].1.yolo);
+    assert!(recorded[0].1.prompt.contains("AGAINST"));
+    drop(recorded);
+
+    tools.stop();
+    assert!(
+        tools
+            .call("second_opinion", &json!({ "question": "after stop?" }))
+            .unwrap_err()
+            .contains("stopping")
+    );
+}
+
+#[test]
+fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors() {
+    // status with unlimited delegations, pipeline mode, and set_config
+    let (dir, tools, _rx) = tools(LeadLimits {
+        delegations: usize::MAX,
+        ..limits()
+    });
+    let mut pipe_cfg = opinion_config();
+    pipe_cfg.run.mode = crate::config::WorkMode::Pipeline;
+    attach_runtime(dir.path(), &tools, opinion_config(), Vec::new(), 0);
+    tools.set_config(pipe_cfg);
+    let st = tools.call("status", &json!({})).unwrap();
+    assert_eq!(st["mode"], "pipeline");
+    assert_eq!(st["delegations_left"], Value::Null);
+
+    // resolve_lead_lane fallback order: active -> saved LeadSession -> roles.lead.first()
+    let cfg = opinion_config();
+    assert_eq!(
+        opinion::resolve_lead_lane(&cfg, Some("rev_o"), dir.path()).as_deref(),
+        Some("rev_o")
+    );
+    assert_eq!(
+        opinion::resolve_lead_lane(&cfg, None, dir.path()).as_deref(),
+        Some("lead_c")
+    );
+    let saved = turn::LeadSession {
+        v: 1,
+        lane: "rev_d".to_string(),
+        account: None,
+        session: Some("sess-1".to_string()),
+        tokens: 0,
+    };
+    saved.write(dir.path()).unwrap();
+    assert_eq!(
+        opinion::resolve_lead_lane(&cfg, None, dir.path()).as_deref(),
+        Some("rev_d")
+    );
+
+    // task_context with empty branch, non-empty branch, review, diffstat, and real git commit
+    let mut empty = TaskRecord::new("t1".into(), "Empty".into());
+    empty.state = TaskState::Queued;
+    let empty_ctx = opinion::task_context(dir.path(), &empty);
+    assert!(empty_ctx.contains("no branch"), "{empty_ctx}");
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git_cmd = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git_cmd(&["init", "-q", "-b", "main"]);
+    git_cmd(&["config", "user.name", "Test"]);
+    git_cmd(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git_cmd(&["add", "a.txt"]);
+    git_cmd(&["commit", "-q", "-m", "init"]);
+    let hash = git_cmd(&["rev-parse", "HEAD"]);
+
+    let mut full = TaskRecord::new("t2".into(), "Full".into());
+    full.state = TaskState::Committed;
+    full.branch = "feat/x".into();
+    full.review = Some(ReviewInfo {
+        verdict: "approve".into(),
+        summary: "Looks good".into(),
+        issues: Vec::new(),
+    });
+    full.diffstat = "1 file changed".into();
+    full.commit = Some(hash.clone());
+    let full_ctx = opinion::task_context(&repo, &full);
+    assert!(full_ctx.contains("feat/x"), "{full_ctx}");
+    assert!(full_ctx.contains("Last review: approve"), "{full_ctx}");
+    assert!(full_ctx.contains("Diffstat:\n1 file changed"), "{full_ctx}");
+    assert!(
+        full_ctx.contains(&format!("Commit {hash} diff:")),
+        "{full_ctx}"
+    );
+    assert!(full_ctx.contains("+hello"), "{full_ctx}");
+
+    // run_opinion: make_runner returns None
+    let no_runner_rt = LeadRuntime {
+        config: opinion_config(),
+        repo: repo.clone(),
+        session_dir: dir.path().to_path_buf(),
+        data_home: dir.path().to_path_buf(),
+        stop: crate::halt::Halt::new(),
+        make_runner: Arc::new(Mutex::new(Box::new(|_| None))),
+    };
+    tools.set_runtime(no_runner_rt);
+    tools.set_active_lead_lane(Some("lead_c".into()));
+    assert!(
+        tools
+            .call("second_opinion", &json!({ "question": "q" }))
+            .unwrap_err()
+            .contains("cannot build reviewer lanes")
+    );
+
+    // run_opinion: all lanes fail -> returns last error message
+    attach_runtime(
+        dir.path(),
+        &tools,
+        opinion_config(),
+        vec![
+            crate::runner::Outcome::Failed {
+                kind: crate::runner::FailureKind::Unknown,
+                message: "first err".into(),
+                reset_at: None,
+            },
+            crate::runner::Outcome::Failed {
+                kind: crate::runner::FailureKind::Unknown,
+                message: "last err".into(),
+                reset_at: None,
+            },
+        ],
+        0,
+    );
+    let err = tools
+        .call("second_opinion", &json!({ "question": "q" }))
+        .unwrap_err();
+    assert!(err.contains("last err"), "{err}");
+
+    // run_opinion: runtime.stop stops immediately
+    let stopped_halt = crate::halt::Halt::new();
+    stopped_halt.stop();
+    tools.set_runtime(LeadRuntime {
+        config: opinion_config(),
+        repo,
+        session_dir: dir.path().to_path_buf(),
+        data_home: dir.path().to_path_buf(),
+        stop: stopped_halt,
+        make_runner: Arc::new(Mutex::new(Box::new(|_| None))),
+    });
+    assert!(
+        tools
+            .call("second_opinion", &json!({ "question": "q" }))
+            .unwrap_err()
+            .contains("stopping")
     );
 }

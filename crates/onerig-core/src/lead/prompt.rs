@@ -58,6 +58,14 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
                 clip(message, ASK_PROJECT_LINE_CHARS)
             )
         }
+        "status" => "lead → status".to_string(),
+        "second_opinion" => {
+            let question = args["question"].as_str().unwrap_or_default();
+            format!(
+                "lead → second_opinion \"{}\" — asking",
+                clip(question, ASK_PROJECT_LINE_CHARS)
+            )
+        }
         other => format!("lead → {other}"),
     }
 }

@@ -7,9 +7,9 @@
 //! reached through a `Runner` the caller builds.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,8 +22,8 @@ use crate::store::{LogEntry, LogRecord, StateEvent};
 use crate::worktree::Git;
 
 use super::{
-    CheckInfo, Conn, LeadTools, Listener, PausedInfo, ReviewInfo, TaskOutcome, TaskSpec, TaskState,
-    describe_call, token_eq,
+    CheckInfo, Conn, LeadRuntime, LeadTools, Listener, PausedInfo, ReviewInfo, TaskOutcome,
+    TaskSpec, TaskState, describe_call, token_eq,
 };
 
 /// What the host tells the screen: one variant per thing the owner sees.
@@ -89,6 +89,15 @@ impl Host {
             tokens,
             queue.clone(),
         ));
+        let make_runner = Arc::new(Mutex::new(make_runner));
+        tools.set_runtime(LeadRuntime {
+            config: cfg.config.clone(),
+            repo: cfg.repo.to_path_buf(),
+            session_dir: cfg.session_dir.to_path_buf(),
+            data_home: cfg.data_home.to_path_buf(),
+            stop: cfg.stop.clone(),
+            make_runner: Arc::clone(&make_runner),
+        });
         let listener = Listener::bind(
             cfg.session_dir,
             cfg.data_home,
@@ -118,7 +127,7 @@ impl Host {
                     repo: &repo,
                     data_home: &data_home,
                 };
-                run_tasks(&env, tasks, &tx, &tools, make_runner);
+                run_tasks(&env, tasks, &tx, &tools, &make_runner);
             })
         };
         Ok(Host {
@@ -252,11 +261,16 @@ fn run_tasks(
     tasks: Receiver<TaskSpec>,
     tx: &Sender<HostEvent>,
     tools: &Arc<LeadTools>,
-    make_runner: RunnerFactory,
+    make_runner: &Arc<Mutex<RunnerFactory>>,
 ) {
     let mut task_config = env.config.clone();
     task_config.run.review_other_model = true;
-    let Some(mut runner) = make_runner(&task_config) else {
+    let Some(mut runner) = ({
+        let factory = make_runner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        factory(&task_config)
+    }) else {
         return;
     };
     while let Ok(spec) = tasks.recv() {
@@ -429,7 +443,7 @@ fn stopped(message: &str) -> TaskOutcome {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -488,7 +502,7 @@ impl Capture {
 }
 
 /// A text cut at `limit` bytes on a character boundary.
-fn cut(text: &str, limit: usize) -> String {
+pub(super) fn cut(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
     }

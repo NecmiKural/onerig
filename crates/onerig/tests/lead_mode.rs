@@ -236,7 +236,9 @@ fn delegate_then_wait_commits_a_reviewed_task() {
             "wait",
             "ask_owner",
             "ask_project",
-            "list_projects"
+            "list_projects",
+            "status",
+            "second_opinion"
         ]
     );
 
@@ -524,4 +526,58 @@ fn without_a_screen_onerig_mcp_says_so_and_exits() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not running"), "{err}");
+}
+
+#[test]
+fn status_and_second_opinion_run_over_mcp() {
+    let opinion_reply = json!({
+        "lane": "review",
+        "outcome": { "type": "done", "text": "Use a smaller helper.", "structured": null }
+    });
+    let case = case(vec![work(), approve(), opinion_reply], 2, 5);
+    let host = host(&case);
+    host.tools.set_active_lead_lane(Some("plan".into()));
+    let mut harness = Harness::start(&case.repo, "s1");
+
+    harness.tool(
+        "delegate",
+        json!({ "title": "Add retry", "instructions": "Add a retry line.",
+                "acceptance": ["retry.txt exists"] }),
+    );
+    let waited = harness.tool("wait", json!({ "task_ids": ["t1"], "seconds": 30 }));
+    assert_eq!(waited["tasks"][0]["state"], "committed");
+
+    let status = harness.tool("status", json!({}));
+    assert_eq!(status["mode"], "lead", "{status}");
+    assert_eq!(status["delegations_left"], 1, "{status}");
+    let task = &status["tasks"][0];
+    assert_eq!(task["id"], "t1", "{task}");
+    assert!(task.get("summary").is_none(), "{task}");
+    assert!(task.get("diffstat").is_none(), "{task}");
+    assert!(
+        status["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|lane| lane["name"] == "review" && lane["status"] == "ready"),
+        "{status}"
+    );
+
+    let refused = harness.tool_error(
+        "second_opinion",
+        json!({ "question": "Any flaw?", "lane": "plan" }),
+    );
+    assert!(refused.contains("same vendor"), "{refused}");
+
+    let opinion = harness.tool(
+        "second_opinion",
+        json!({
+            "question": "Is the retry clean?",
+            "task_id": "t1",
+            "stance": "against"
+        }),
+    );
+    assert_eq!(opinion["lane"], "review", "{opinion}");
+    assert_eq!(opinion["answer"], "Use a smaller helper.", "{opinion}");
+    drop(host);
 }

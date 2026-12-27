@@ -45,6 +45,15 @@ there.";
 const LIST_PROJECTS_DESCRIPTION: &str = "List the registered projects: each name and its \
 folder. Use it before ask_project when you do not know a project's name.";
 
+const STATUS_DESCRIPTION: &str = "Return the session mode, lead chain, remaining delegations, \
+all delegated tasks (without full summary or diffstat), and every configured lane with its \
+roles, status, quota, and budget.";
+
+const SECOND_OPINION_DESCRIPTION: &str = "Ask a read-only reviewer lane on another vendor than \
+the lead for a second opinion. Optionally attach a delegated task's diff and review context, \
+name a specific lane, or request a stance (for, against, or neutral). Never edits files or \
+changes task state.";
+
 /// What answers a `tools/call`. The MCP process forwards to the link; the
 /// tests use a plain struct.
 pub trait ToolBackend {
@@ -180,6 +189,44 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
             schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "status",
+            description: STATUS_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "second_opinion",
+            description: SECOND_OPINION_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "What to ask the reviewer lane."
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional delegated task id whose diff and review context to include."
+                    },
+                    "lane": {
+                        "type": "string",
+                        "description": "Optional reviewer lane from status(); must not share the lead's vendor."
+                    },
+                    "stance": {
+                        "type": "string",
+                        "enum": ["for", "against", "neutral"],
+                        "default": "neutral",
+                        "description": "Optional perspective to argue."
+                    }
+                },
+                "required": ["question"],
                 "additionalProperties": false
             }),
         },
@@ -500,7 +547,9 @@ mod tests {
                 "wait",
                 "ask_owner",
                 "ask_project",
-                "list_projects"
+                "list_projects",
+                "status",
+                "second_opinion"
             ]
         );
         for tool in listed {
@@ -583,7 +632,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "second_opinion" },
+            "params": { "name": "nonexistent_tool" },
         });
         let response = dispatch(&request, &TestBackend, &catalog()).unwrap();
         assert_eq!(response["error"]["code"], json!(INVALID_PARAMS));
@@ -635,7 +684,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(5)
+            Some(7)
         );
     }
 

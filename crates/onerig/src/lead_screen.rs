@@ -56,6 +56,7 @@ pub fn run(ctx: &Context<'_>, lane: Option<&str>) -> anyhow::Result<ExitCode> {
         projects_path: &onerig_core::projects::path(ctx.config_path),
     })
     .map_err(anyhow::Error::msg)?;
+    lead.tools().set_active_lead_lane(Some(lane.to_string()));
     let plan = screen_plan(&config, lane, ctx.data_home, session.path(), &checkout);
 
     let ended = raw::run_attached(&plan);

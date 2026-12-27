@@ -12,18 +12,20 @@ pub mod turn;
 
 mod args;
 mod link;
+mod opinion;
 mod prompt;
+mod status;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use self::args::{delegation, project_args, question_args, strings_arg};
+use self::args::{delegation, opinion_args, project_args, question_args, strings_arg};
 
 /// The lead's system prompt: stable across messages so the harness can cache
 /// it. Kept in step with design section 4.2.
@@ -40,6 +42,13 @@ Every change is made by a worker through onerig's tools:
 - wait(task_ids, seconds) tells you how a task ended, with its summary,
   diffstat, branch, the project's check and the review's verdict and
   issues.
+- status() returns the mode, lead chain, remaining delegations, all tasks
+  (without full summary or diffstat), and every lane's status, quota, and
+  budget.
+- second_opinion(question, task_id?, lane?, stance?) asks a read-only
+  reviewer lane on another vendor than yours for an independent view
+  (optionally arguing for, against, or neutral). It never edits files or
+  changes task state.
 - ask_owner(question, choices?) asks the owner; use it for decisions that
   are theirs and when a limit stops you.
 - ask_project(project, message, seconds?) sends one message to another
@@ -84,8 +93,9 @@ your turn.";
 pub const NATIVE_NOTE: &str = "\
 This session runs in your own interactive screen: the owner reads it and types
 here. That changes four things above.
-- Ask the owner directly in your answer. The tools ask_owner, ask_project and
-  list_projects are not here, and no tool result carries owner_steer.
+- Ask the owner directly in your answer. The tools ask_owner, ask_project,
+  list_projects, status and second_opinion are not here, and no tool result
+  carries owner_steer.
 - onerig adds nothing to the owner's messages, so there is no tools: or shell:
   line. A command that is not allowed in advance is put to the owner by your
   harness; merge or push only when the owner asks.
@@ -228,6 +238,17 @@ impl TaskRecord {
 
     /// The result `wait` returns for this task.
     pub fn result(&self) -> Value {
+        self.base_result(true)
+    }
+
+    /// The compact record `status()` returns, omitting `summary` and `diffstat`.
+    pub fn status_result(&self) -> Value {
+        let mut out = self.base_result(false);
+        out["title"] = json!(self.title);
+        out
+    }
+
+    fn base_result(&self, include_detail: bool) -> Value {
         let mut out = json!({
             "id": self.id,
             "state": self.state.name(),
@@ -237,8 +258,10 @@ impl TaskRecord {
             return out;
         }
         out["branch"] = json!(self.branch);
-        out["summary"] = json!(self.summary);
-        out["diffstat"] = json!(self.diffstat);
+        if include_detail {
+            out["summary"] = json!(self.summary);
+            out["diffstat"] = json!(self.diffstat);
+        }
         out["check"] = json!(self.check);
         out["review"] = json!(self.review);
         out["commit"] = json!(self.commit);
@@ -268,6 +291,17 @@ impl TaskRecord {
         }
         line
     }
+}
+
+/// Live host context needed by `status` and `second_opinion`.
+#[derive(Clone)]
+pub struct LeadRuntime {
+    pub config: crate::config::Config,
+    pub repo: PathBuf,
+    pub session_dir: PathBuf,
+    pub data_home: PathBuf,
+    pub stop: crate::halt::Halt,
+    pub make_runner: Arc<Mutex<RunnerFactory>>,
 }
 
 /// What `delegate` hands the executor.
@@ -375,6 +409,8 @@ struct Inner {
     /// `projects.toml`, for `list_projects`; set by the host that starts a
     /// lead session.
     projects_path: Option<std::path::PathBuf>,
+    runtime: Option<LeadRuntime>,
+    active_lead_lane: Option<String>,
     stopping: bool,
     queue: Sender<TaskSpec>,
     /// Owner words sent while the turn runs, waiting for the next tool
@@ -438,6 +474,8 @@ impl LeadTools {
                 project_ask: None,
                 next_ask: 0,
                 projects_path: None,
+                runtime: None,
+                active_lead_lane: None,
                 stopping: false,
                 queue,
                 steer: Vec::new(),
@@ -628,19 +666,25 @@ impl LeadTools {
     /// One tool call from the link. `Err` is the sentence the lead sees.
     /// Steered owner words ride along with the value of the next call.
     pub fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
-        let mut out = match tool {
-            "delegate" => self.delegate(args),
-            "wait" => self.wait(args),
-            "ask_owner" => self.ask_owner(args),
-            "ask_project" => self.ask_project(args),
-            "list_projects" => self.list_projects(),
-            other => return Err(format!("there is no tool named {other}")),
-        }?;
+        let mut out = self.dispatch(tool, args)?;
         let steered = self.take_steer();
         if !steered.is_empty() {
             out["owner_steer"] = json!(steered);
         }
         Ok(out)
+    }
+
+    fn dispatch(&self, tool: &str, args: &Value) -> Result<Value, String> {
+        match tool {
+            "delegate" => self.delegate(args),
+            "wait" => self.wait(args),
+            "ask_owner" => self.ask_owner(args),
+            "ask_project" => self.ask_project(args),
+            "list_projects" => self.list_projects(),
+            "status" => self.status(),
+            "second_opinion" => self.second_opinion(args),
+            other => Err(format!("there is no tool named {other}")),
+        }
     }
 
     fn delegate(&self, args: &Value) -> Result<Value, String> {
@@ -753,6 +797,59 @@ impl LeadTools {
     /// Where `projects.toml` lives, read by `list_projects` (once, by the host).
     pub fn set_projects_path(&self, path: std::path::PathBuf) {
         self.lock().projects_path = Some(path);
+    }
+
+    /// Attaches the live host runtime used by `status` and `second_opinion`.
+    pub fn set_runtime(&self, runtime: LeadRuntime) {
+        self.lock().runtime = Some(runtime);
+    }
+
+    /// Refreshes the runtime configuration after settings change on screen.
+    pub fn set_config(&self, config: crate::config::Config) {
+        if let Some(runtime) = &mut self.lock().runtime {
+            runtime.config = config;
+        }
+    }
+
+    /// Records the lane currently acting as lead so `second_opinion` skips its vendor.
+    pub fn set_active_lead_lane(&self, lane: Option<String>) {
+        self.lock().active_lead_lane = lane;
+    }
+
+    /// `status`: session mode, lead chain, delegation budget, tasks, and lanes.
+    fn status(&self) -> Result<Value, String> {
+        let inner = self.lock();
+        Ok(status::build_status(&inner, host::now_ms()))
+    }
+
+    /// `second_opinion`: asks a read-only reviewer lane on another vendor than
+    /// the lead. Drops the `LeadTools` lock before invoking the reviewer CLI.
+    fn second_opinion(&self, args: &Value) -> Result<Value, String> {
+        let req = opinion_args(args)?;
+        let (runtime, active_lead_lane, task) = {
+            let inner = self.lock();
+            let runtime = inner
+                .runtime
+                .clone()
+                .ok_or_else(|| "second_opinion: no live host runtime is attached".to_string())?;
+            let task = match &req.task_id {
+                Some(id) => Some(
+                    inner
+                        .tasks
+                        .get(id)
+                        .cloned()
+                        .ok_or_else(|| format!("second_opinion: there is no task {id}"))?,
+                ),
+                None => None,
+            };
+            (runtime, inner.active_lead_lane.clone(), task)
+        };
+        let lead_lane = opinion::resolve_lead_lane(
+            &runtime.config,
+            active_lead_lane.as_deref(),
+            &runtime.session_dir,
+        );
+        opinion::run_opinion(&runtime, self, lead_lane.as_deref(), req, task)
     }
 
     /// `list_projects`: the registry `projects.toml` holds, so a lead can name

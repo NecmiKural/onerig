@@ -56,6 +56,61 @@ pub(super) fn project_args(args: &Value) -> Result<(String, String), String> {
     Ok((project, message))
 }
 
+/// The perspective requested for a `second_opinion` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stance {
+    Neutral,
+    For,
+    Against,
+}
+
+/// Validated `second_opinion` arguments.
+pub(super) struct OpinionRequest {
+    pub question: String,
+    pub task_id: Option<String>,
+    pub lane: Option<String>,
+    pub stance: Stance,
+}
+
+/// Parses `second_opinion { question, task_id?, lane?, stance? }`.
+pub(super) fn opinion_args(args: &Value) -> Result<OpinionRequest, String> {
+    let question =
+        string_arg(args, "question").map_err(|_| "second_opinion: give a question".to_string())?;
+    if question.trim().is_empty() {
+        return Err("second_opinion: give a question".to_string());
+    }
+    let task_id = optional_non_empty(args, "task_id", "second_opinion: task_id must be a task id")?;
+    let lane = optional_non_empty(args, "lane", "second_opinion: lane must be a lane name")?;
+    let stance = stance_arg(args)?;
+    Ok(OpinionRequest {
+        question: question.trim().to_string(),
+        task_id,
+        lane,
+        stance,
+    })
+}
+
+fn optional_non_empty(args: &Value, key: &str, err: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
+        Some(_) => Err(err.to_string()),
+    }
+}
+
+fn stance_arg(args: &Value) -> Result<Stance, String> {
+    match args.get("stance") {
+        None | Some(Value::Null) => Ok(Stance::Neutral),
+        Some(Value::String(value)) => match value.trim() {
+            "neutral" => Ok(Stance::Neutral),
+            "for" => Ok(Stance::For),
+            "against" => Ok(Stance::Against),
+            _ => Err("second_opinion: stance must be for, against, or neutral".to_string()),
+        },
+        Some(_) => Err("second_opinion: stance must be for, against, or neutral".to_string()),
+    }
+}
+
 pub(super) fn string_arg(args: &Value, key: &str) -> Result<String, String> {
     match args.get(key) {
         Some(Value::String(text)) => Ok(text.clone()),

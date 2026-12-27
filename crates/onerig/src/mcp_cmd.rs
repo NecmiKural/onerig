@@ -66,16 +66,24 @@ struct Link {
 impl ToolBackend for Link {
     fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
         let args = capped_args(name, args, self.wait_max);
-        let seconds = wait_seconds(&args);
-        match self
-            .client
-            .call(name, &args, Duration::from_secs(seconds + 20))
-        {
+        match self.client.call(name, &args, call_timeout(name, &args)) {
             Ok(Reply::Ok(value)) => Ok(value),
             Ok(Reply::Error(error)) => Err(error),
             Err(error) => Err(format!("the chat screen is gone: {error}")),
         }
     }
+}
+
+/// The link call timeout: `second_opinion` may run a reviewer CLI turn, so it
+/// gets at least five minutes plus the reply margin.
+fn call_timeout(name: &str, args: &Value) -> Duration {
+    let seconds = wait_seconds(args);
+    let wait = if name == "second_opinion" {
+        seconds.max(300)
+    } else {
+        seconds
+    };
+    Duration::from_secs(wait + 20)
 }
 
 /// The arguments the screen sees: a `wait` asks for no more than the
@@ -329,7 +337,12 @@ mod tests {
         };
 
         assert_eq!(names(true), ["delegate", "wait"]);
-        assert_eq!(names(false).len(), 5);
+        assert_eq!(names(false).len(), 7);
+        assert_eq!(
+            call_timeout("second_opinion", &json!({"question": "hi"})),
+            Duration::from_secs(320)
+        );
+        assert_eq!(call_timeout("status", &json!({})), Duration::from_secs(50));
     }
 
     #[test]
