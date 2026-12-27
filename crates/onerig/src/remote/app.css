@@ -26,15 +26,15 @@ code { font: inherit; color: var(--sail) }
 .sr { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
 
 /* Controls */
-button, input, select { font: inherit; color: inherit; border-radius: 3px; border: 1px solid var(--line) }
+button, input, select, textarea { font: inherit; color: inherit; border-radius: 3px; border: 1px solid var(--line) }
 button { padding: 5px 12px; background: var(--ink); cursor: pointer; white-space: nowrap }
 button:hover:not(:disabled) { border-color: var(--sail); color: var(--sail) }
 button:disabled { opacity: .55; cursor: default }
 button.main { background: var(--sail); border-color: var(--sail); color: #04211f; font-weight: 700 }
 button.main:hover:not(:disabled) { background: #7fe5dd; color: #04211f }
 #stop { color: var(--red); border-color: currentColor }
-input, select { padding: 6px 9px; background: #090d12; min-width: 0; width: 100% }
-input::placeholder { color: var(--muted); opacity: 1 }
+input, select, textarea { padding: 6px 9px; background: #090d12; min-width: 0; width: 100% }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1 }
 :focus-visible { outline: 2px solid var(--amber); outline-offset: 1px }
 /* The key that presses a button, silent for a screen reader. */
 button[aria-keyshortcuts]::before, kbd {
@@ -151,9 +151,9 @@ dd { min-width: 0 }
 
 /* The prompt stays in reach; its shadow hides what scrolls behind the title. */
 #send { position: sticky; bottom: 0; background: var(--ink); z-index: 1; box-shadow: 0 -12px var(--ink) }
-.prompt { gap: 8px }
-.prompt > span { color: var(--sail); font-weight: 700 }
-#text { border-color: transparent; background: none; padding-left: 2px; text-overflow: ellipsis }
+.prompt { gap: 8px; align-items: flex-end }
+.prompt > span { color: var(--sail); font-weight: 700; align-self: flex-start; padding-top: 6px }
+#text { border-color: transparent; background: none; padding-left: 2px; resize: none; overflow-y: auto; max-height: 168px; line-height: 1.5 }
 #text:focus-visible { outline: none }
 #pictures { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; font-size: 13px }
 #pictures button { padding: 2px 8px }
@@ -220,6 +220,6 @@ dialog.wide h2 { color: var(--sail); font-weight: 400; min-width: 0; overflow-wr
   /* A finger needs room, has no keys, and iOS zooms into smaller fields. */
   .keys, button[aria-keyshortcuts]::before { display: none }
   button { min-height: 40px }
-  input, select { font-size: 16px }
+  input, select, textarea { font-size: 16px }
   .switch button, #plots button, #waiting { min-height: 0 }
 }

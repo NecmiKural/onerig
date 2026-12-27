@@ -2391,4 +2391,17 @@ mod tests {
         let response = raw(server.addr, &request);
         assert_eq!(status(&response), 413, "{response}");
     }
+
+    #[test]
+    fn the_page_uses_a_multi_line_prompt_with_guarded_shortcuts() {
+        assert!(PAGE_HTML.contains("<textarea id=\"text\""));
+        assert!(!PAGE_HTML.contains("<input id=\"text\""));
+        assert!(PAGE_JS.contains("event.target.closest(\"input, select, textarea\")"));
+        assert!(PAGE_JS.contains("event.key !== \"Enter\" || event.isComposing"));
+        assert!(
+            PAGE_JS.contains("event.shiftKey || event.ctrlKey || event.altKey || event.metaKey")
+        );
+        assert!(PAGE_CSS.contains("input, select, textarea { font-size: 16px }"));
+        assert!(PAGE_CSS.contains("max-height: 168px"));
+    }
 }

@@ -40,6 +40,12 @@
     el("send").inert = !live;
   }
 
+  function sizePrompt() {
+    const input = el("text");
+    input.style.height = "auto";
+    input.style.height = input.value ? Math.min(input.scrollHeight, 168) + "px" : "";
+  }
+
   function showPairing() {
     status("Pair device");
     hidden("workspace", true);
@@ -65,6 +71,7 @@
     selected = null;
     layout = null;
     el("text").value = "";
+    sizePrompt();
     boot = null;
     after = 0;
     view = "";
@@ -149,6 +156,7 @@
     if (tabs.some(t => t.id === selected)) drafts.set(selected, el("text").value);
     selected = id;
     el("text").value = drafts.get(id) || "";
+    sizePrompt();
     render();
     if (focus) scrollHamlet(id);
   }
@@ -719,7 +727,10 @@
     hidden("sendNote", true);
     pictures.set(id, (pictures.get(id) || []).filter(picture => !attached.includes(picture)));
     showPictures();
-    if (id === selected && input.value === line) input.value = "";
+    if (id === selected && input.value === line) {
+      input.value = "";
+      sizePrompt();
+    }
     if (drafts.get(id) === line) drafts.delete(id);
   });
   el("new").addEventListener("click", () => el("create").showModal());
@@ -749,6 +760,13 @@
     el("file").value = "";
     await attach(files);
   });
+  el("text").addEventListener("input", sizePrompt);
+  el("text").addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    event.preventDefault();
+    el("send").requestSubmit();
+  });
   el("text").addEventListener("paste", event => {
     const files = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
     if (!files.length) return;
@@ -767,7 +785,7 @@
   document.addEventListener("keydown", event => {
     if (event.ctrlKey || event.altKey || event.metaKey) return;
     if (document.querySelector("dialog[open]")) return;
-    if (event.target.closest("input, select")) {
+    if (event.target.closest("input, select, textarea")) {
       if (event.key === "Escape") event.target.blur();
       return;
     }
