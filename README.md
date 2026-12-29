@@ -680,7 +680,9 @@ Inside interactive chat:
   Left/Right jump a word, Shift with the arrows or Home/End selects, typing
   or Backspace replaces the selection, Ctrl/Alt Backspace/Delete and Ctrl+W
   remove a word, Ctrl+U clears to the start of the line, Ctrl+A/E go to the
-  line's ends. Text pastes whole, newlines included. On macOS the Option
+  line's ends. Text pastes whole, newlines included; long pastes (6+ lines or
+  over 400 characters) collapse to a `[Pasted text #1 +N lines]` token that
+  Backspace removes whole and Enter sends in full. On macOS the Option
   chords work whichever way the terminal sends them: iTerm2's natural
   editing and Terminal.app's Option-as-Esc+ deliver Option+Left/Right as
   `Esc b`/`Esc f` or as an Esc-prefixed arrow, and onerig reads both as a

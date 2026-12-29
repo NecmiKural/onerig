@@ -496,6 +496,9 @@ pub struct Chat {
     /// Images attached to the message being typed: the `[image N]` token
     /// shown in the input and the file that holds the image.
     pub attachments: Vec<(String, std::path::PathBuf)>,
+    /// Long pastes collapsed into `[Pasted text #N ...]` tokens in the input.
+    pub pastes: Vec<(String, String)>,
+    paste_seq: usize,
 }
 
 impl Chat {
@@ -538,6 +541,8 @@ impl Chat {
             text_selection: None,
             meta_escape: false,
             attachments: Vec::new(),
+            pastes: Vec::new(),
+            paste_seq: 0,
         };
         chat.refresh_config(config);
         chat
@@ -1263,117 +1268,138 @@ impl Chat {
             key
         };
         let mods = key.modifiers;
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let alt = mods.contains(KeyModifiers::ALT);
         let shift = mods.contains(KeyModifiers::SHIFT);
-        let command = mods.contains(KeyModifiers::SUPER);
         let total = self.input.chars().count();
         if self.meta_escape {
-            self.meta_escape = false;
-            if let KeyCode::Char(ch) = key.code {
-                match ch.to_ascii_lowercase() {
-                    '1' | '3' | ';' | '[' | 'o' => self.meta_escape = true,
-                    'd' => {
-                        let to = word_left(&self.input, self.cursor);
-                        self.move_caret_to(to, shift);
-                    }
-                    'c' => {
-                        let to = word_right(&self.input, self.cursor);
-                        self.move_caret_to(to, shift);
-                    }
-                    'a' => self.move_caret_to(0, shift),
-                    'b' => self.move_caret_to(total, shift),
-                    _ => {}
-                }
-            }
+            self.edit_meta_escape(key.code, shift, total);
             self.slash_selected = 0;
             return;
         }
-        match key.code {
+        let word = mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if !self.edit_move_key(key.code, word, shift, total) {
+            match key.code {
+                KeyCode::Backspace => self.edit_backspace(word),
+                KeyCode::Delete => self.edit_delete(word, total),
+                KeyCode::Char(ch) => self.edit_char_key(ch, mods, total),
+                _ => {}
+            }
+        }
+        self.slash_selected = 0;
+    }
+
+    fn edit_meta_escape(&mut self, code: KeyCode, shift: bool, total: usize) {
+        self.meta_escape = false;
+        let KeyCode::Char(ch) = code else {
+            return;
+        };
+        let lower = ch.to_ascii_lowercase();
+        if "13;[o".contains(lower) {
+            self.meta_escape = true;
+            return;
+        }
+        match lower {
+            'd' => self.move_caret_to(word_left(&self.input, self.cursor), shift),
+            'c' => self.move_caret_to(word_right(&self.input, self.cursor), shift),
+            'a' => self.move_caret_to(0, shift),
+            'b' => self.move_caret_to(total, shift),
+            _ => {}
+        }
+    }
+
+    fn edit_move_key(&mut self, code: KeyCode, word: bool, shift: bool, total: usize) -> bool {
+        let to = match code {
             KeyCode::Left => {
-                let to = if alt || ctrl || command {
+                if word {
                     word_left(&self.input, self.cursor)
                 } else {
                     self.cursor.saturating_sub(1)
-                };
-                self.move_caret_to(to, shift);
+                }
             }
             KeyCode::Right => {
-                let to = if alt || ctrl || command {
+                if word {
                     word_right(&self.input, self.cursor)
                 } else {
                     (self.cursor + 1).min(total)
-                };
-                self.move_caret_to(to, shift);
-            }
-            KeyCode::Home => self.move_caret_to(0, shift),
-            KeyCode::End => self.move_caret_to(total, shift),
-            KeyCode::Backspace => {
-                if !self.delete_selection() {
-                    let start = if ctrl || alt || command {
-                        word_left(&self.input, self.cursor)
-                    } else {
-                        self.cursor.saturating_sub(1)
-                    };
-                    if start < self.cursor {
-                        self.replace_range(start, self.cursor, "");
-                    }
                 }
             }
-            KeyCode::Delete => {
-                if !self.delete_selection() {
-                    let end = if ctrl || alt || command {
-                        word_right(&self.input, self.cursor)
-                    } else {
-                        (self.cursor + 1).min(total)
-                    };
-                    if end > self.cursor {
-                        self.replace_range(self.cursor, end, "");
-                    }
-                }
+            KeyCode::Home => 0,
+            KeyCode::End => total,
+            _ => return false,
+        };
+        self.move_caret_to(to, shift);
+        true
+    }
+
+    fn edit_backspace(&mut self, word: bool) {
+        if self.delete_selection() {
+            return;
+        }
+        let start = if word {
+            word_left(&self.input, self.cursor)
+        } else {
+            self.paste_token_before_caret()
+                .unwrap_or_else(|| self.cursor.saturating_sub(1))
+        };
+        if start < self.cursor {
+            self.replace_range(start, self.cursor, "");
+        }
+    }
+
+    fn edit_delete(&mut self, word: bool, total: usize) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = if word {
+            word_right(&self.input, self.cursor)
+        } else {
+            (self.cursor + 1).min(total)
+        };
+        if end > self.cursor {
+            self.replace_range(self.cursor, end, "");
+        }
+    }
+
+    fn edit_char_key(&mut self, ch: char, mods: KeyModifiers, total: usize) {
+        let ctrl_or_cmd = mods.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        if mods.contains(KeyModifiers::ALT) && !ctrl_or_cmd {
+            self.edit_alt_char(ch, shift, total);
+        } else if ctrl_or_cmd {
+            self.edit_ctrl_char(ch, shift, total);
+        } else {
+            self.insert_str(&ch.to_string());
+        }
+    }
+
+    // Option on macOS: iTerm2's natural editing and readline send
+    // Esc b / Esc f / Esc d / Esc [ for word moves, and Terminal.app
+    // with Option as Esc+ sends Esc Esc [ D, which arrives as
+    // Alt+`[` then the arrow's letters. Other Option chords type
+    // the characters of their own (Option+e then e is é).
+    fn edit_alt_char(&mut self, ch: char, shift: bool, total: usize) {
+        match ch.to_ascii_lowercase() {
+            'b' => self.move_caret_to(word_left(&self.input, self.cursor), shift),
+            'f' => self.move_caret_to(word_right(&self.input, self.cursor), shift),
+            'd' => self.edit_delete(true, total),
+            '[' | 'o' => self.meta_escape = true,
+            _ => self.insert_str(&ch.to_string()),
+        }
+    }
+
+    fn edit_ctrl_char(&mut self, ch: char, shift: bool, total: usize) {
+        match ch.to_ascii_lowercase() {
+            'a' => self.move_caret_to(0, shift),
+            'e' => self.move_caret_to(total, shift),
+            'u' => {
+                let start = self.line_start();
+                self.replace_range(start, self.cursor, "");
             }
-            // Option on macOS: iTerm2's natural editing and readline send
-            // Esc b / Esc f / Esc d / Esc [ for word moves, and Terminal.app
-            // with Option as Esc+ sends Esc Esc [ D, which arrives as
-            // Alt+`[` then the arrow's letters. Other Option chords type
-            // the characters of their own (Option+e then e is é).
-            KeyCode::Char(ch) if alt && !ctrl && !command => match ch.to_ascii_lowercase() {
-                'b' => {
-                    let to = word_left(&self.input, self.cursor);
-                    self.move_caret_to(to, shift);
-                }
-                'f' => {
-                    let to = word_right(&self.input, self.cursor);
-                    self.move_caret_to(to, shift);
-                }
-                'd' => {
-                    if !self.delete_selection() {
-                        let end = word_right(&self.input, self.cursor);
-                        if end > self.cursor {
-                            self.replace_range(self.cursor, end, "");
-                        }
-                    }
-                }
-                '[' | 'o' => self.meta_escape = true,
-                _ => self.insert_str(&ch.to_string()),
-            },
-            KeyCode::Char(ch) if ctrl || command => match ch.to_ascii_lowercase() {
-                'a' => self.move_caret_to(0, shift),
-                'e' => self.move_caret_to(total, shift),
-                'u' => {
-                    let start = self.line_start();
-                    self.replace_range(start, self.cursor, "");
-                }
-                'w' => {
-                    let start = word_left(&self.input, self.cursor);
-                    self.replace_range(start, self.cursor, "");
-                }
-                _ => {}
-            },
-            KeyCode::Char(ch) => self.insert_str(&ch.to_string()),
+            'w' => {
+                let start = word_left(&self.input, self.cursor);
+                self.replace_range(start, self.cursor, "");
+            }
             _ => {}
         }
-        self.slash_selected = 0;
     }
 
     /// Moves the caret to `to`, starting or keeping a selection for Shift
@@ -1422,6 +1448,8 @@ impl Chat {
         }
         self.cursor = start + with.chars().count();
         self.selection_anchor = None;
+        self.pastes
+            .retain(|(label, _)| self.input.contains(label.as_str()));
     }
 
     /// Attaches `path` to the message being typed and puts its `[image N]`
@@ -1434,15 +1462,50 @@ impl Chat {
     }
 
     /// Text pasted into the input (bracketed paste or the clipboard): it
-    /// replaces a selection and keeps its own newlines, so a multi-line
-    /// paste arrives whole. A paste while the lead's question is on screen
-    /// counts as typing the answer.
+    /// replaces a selection and keeps its own newlines, collapsing long pastes
+    /// into a `[Pasted text #N ...]` token while sending the whole text on
+    /// submit. A paste while the lead's question is on screen counts as typing
+    /// the answer.
     pub fn insert_paste(&mut self, text: &str) {
         if self.question_modal_open() {
             self.question_typing = true;
         }
         let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.insert_str(&clean);
+        if should_collapse_paste(&clean) {
+            self.paste_seq += 1;
+            let label = paste_label(self.paste_seq, &clean);
+            self.insert_str(&format!("{label} "));
+            self.pastes.push((label, clean));
+        } else {
+            self.insert_str(&clean);
+        }
+    }
+
+    /// Returns the character start index if the text immediately before the
+    /// caret ends with a collapsed paste token (with or without its trailing space).
+    fn paste_token_before_caret(&self) -> Option<usize> {
+        let before = &self.input[..char_to_byte(&self.input, self.cursor)];
+        for (label, _) in &self.pastes {
+            let spaced = format!("{label} ");
+            for candidate in [spaced.as_str(), label.as_str()] {
+                if before.ends_with(candidate) {
+                    return Some(self.cursor.saturating_sub(candidate.chars().count()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Replaces every collapsed paste token in `raw` with its stored text.
+    fn expand_pastes(&self, raw: &str) -> String {
+        if self.pastes.is_empty() {
+            return raw.to_string();
+        }
+        let mut out = raw.to_string();
+        for (label, content) in &self.pastes {
+            out = out.replace(label.as_str(), content);
+        }
+        out
     }
 
     /// The line that is sent: every `[image N]` token taken out, and the
@@ -1500,7 +1563,8 @@ impl Chat {
             self.insert_str("\n");
             return CommandAction::None;
         }
-        let raw = self.input.trim().to_string();
+        let expanded = self.expand_pastes(&self.input);
+        let raw = expanded.trim().to_string();
         if raw.is_empty() && self.attachments.is_empty() {
             return CommandAction::None;
         }
@@ -1944,6 +2008,8 @@ impl Chat {
         self.cursor = 0;
         self.selection_anchor = None;
         self.attachments.clear();
+        self.pastes.clear();
+        self.paste_seq = 0;
         self.history_pos = None;
         self.scroll_from_bottom = 0;
         self.slash_selected = 0;
@@ -1967,6 +2033,7 @@ impl Chat {
         self.input = self.history[next].clone();
         self.cursor = self.input.chars().count();
         self.selection_anchor = None;
+        self.pastes.clear();
     }
 
     fn history_down(&mut self) {
@@ -1977,13 +2044,31 @@ impl Chat {
             self.history_pos = None;
             self.input.clear();
             self.cursor = 0;
+            self.pastes.clear();
         } else {
             let next = pos + 1;
             self.history_pos = Some(next);
             self.input = self.history[next].clone();
             self.cursor = self.input.chars().count();
             self.selection_anchor = None;
+            self.pastes.clear();
         }
+    }
+}
+
+const COLLAPSE_LINES: usize = 6;
+const COLLAPSE_CHARS: usize = 400;
+
+fn should_collapse_paste(text: &str) -> bool {
+    text.matches('\n').count() + 1 >= COLLAPSE_LINES || text.chars().count() > COLLAPSE_CHARS
+}
+
+fn paste_label(seq: usize, text: &str) -> String {
+    let extra = text.matches('\n').count();
+    if extra > 0 {
+        format!("[Pasted text #{seq} +{extra} lines]")
+    } else {
+        format!("[Pasted text #{seq} {} chars]", text.chars().count())
     }
 }
 
@@ -3730,6 +3815,26 @@ mod tests {
         press(&mut chat, &cfg, KeyCode::Char('C'), KeyModifiers::NONE);
         assert_eq!(chat.cursor, 13, "and the right one a word right");
 
+        // Escaped A/B jump to line start/end, unknown letter is ignored, and a non-char clears meta_escape.
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('A'), KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 0);
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('B'), KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 13);
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Char('X'), KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 13);
+        press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 13);
+        assert_eq!(chat.input, "one two three");
+        press(&mut chat, &cfg, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(chat.cursor, 12);
+        press(&mut chat, &cfg, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(chat.input, "one two thre");
+        press(&mut chat, &cfg, KeyCode::Char('e'), KeyModifiers::NONE);
+
         // A CSI arrow with parameters arrives letter by letter too.
         press(&mut chat, &cfg, KeyCode::Char('['), KeyModifiers::ALT);
         for ch in ['1', ';', '3', 'D'] {
@@ -4064,5 +4169,138 @@ mod tests {
             press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
             CommandAction::SendPlanner("hello line one\nline two".to_string())
         );
+    }
+
+    #[test]
+    fn long_multi_line_and_single_line_pastes_collapse_and_expand_on_enter() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let six_lines = "l1\nl2\nl3\nl4\nl5\nl6";
+        chat.insert_paste(six_lines);
+        assert_eq!(chat.input, "[Pasted text #1 +5 lines] ");
+        assert_eq!(chat.pastes.len(), 1);
+        assert_eq!(
+            press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::SendPlanner(six_lines.to_string())
+        );
+        assert!(chat.pastes.is_empty());
+        assert!(chat.input.is_empty());
+
+        let long_one_line = "a".repeat(401);
+        chat.insert_paste(&long_one_line);
+        assert_eq!(chat.input, "[Pasted text #1 401 chars] ");
+        assert_eq!(
+            press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::SendPlanner(long_one_line)
+        );
+
+        let two_long_lines = format!("{}\n{}", "a".repeat(201), "b".repeat(200));
+        chat.insert_paste(&two_long_lines);
+        assert_eq!(chat.input, "[Pasted text #1 +1 lines] ");
+        assert_eq!(
+            press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE),
+            CommandAction::SendPlanner(two_long_lines)
+        );
+    }
+
+    #[test]
+    fn pastes_at_or_below_thresholds_stay_inline() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let five_lines = "l1\nl2\nl3\nl4\nl5";
+        chat.insert_paste(five_lines);
+        assert_eq!(chat.input, five_lines);
+        assert!(chat.pastes.is_empty());
+
+        chat.clear_input();
+        let exact_400 = "b".repeat(400);
+        chat.insert_paste(&exact_400);
+        assert_eq!(chat.input, exact_400);
+        assert!(chat.pastes.is_empty());
+    }
+
+    #[test]
+    fn plain_backspace_removes_collapsed_paste_token_and_keeps_monotonic_ids() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let six = "1\n2\n3\n4\n5\n6";
+        chat.insert_paste(six);
+        assert_eq!(chat.input, "[Pasted text #1 +5 lines] ");
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(chat.input.is_empty());
+        assert!(chat.pastes.is_empty());
+
+        // Next paste after deleting #1 gets #2 (not reset until clear_input).
+        chat.insert_paste(six);
+        assert_eq!(chat.input, "[Pasted text #2 +5 lines] ");
+        // Delete only the trailing space via replace_range, then Backspace removes bare token.
+        let len = chat.input.chars().count();
+        chat.replace_range(len - 1, len, "");
+        assert_eq!(chat.input, "[Pasted text #2 +5 lines]");
+        assert_eq!(chat.pastes.len(), 1);
+        press(&mut chat, &cfg, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(chat.input.is_empty());
+        assert!(chat.pastes.is_empty());
+    }
+
+    #[test]
+    fn collapsed_paste_strips_hidden_chars_combines_with_images_and_isolates_submit_text() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        let hidden = "l1\u{200B}\nl2\nl3\nl4\nl5\nl6";
+        chat.insert_paste(hidden);
+        chat.insert_paste(&"x".repeat(401));
+        chat.insert_str("look ");
+        chat.attach_image(std::path::PathBuf::from("/tmp/shot.png"));
+
+        // submit_text must not expand or clear the TUI paste buffer.
+        let _ = chat.submit_text("hello", &cfg);
+        assert_eq!(chat.pastes.len(), 2);
+        assert!(chat.input.contains("[Pasted text #1 +5 lines]"));
+
+        let action = press_action(&mut chat, &cfg, KeyCode::Enter, KeyModifiers::NONE);
+        let CommandAction::SendPlanner(sent) = action else {
+            panic!("{action:?}");
+        };
+        assert!(sent.contains("l1\nl2\nl3\nl4\nl5\nl6"), "{sent}");
+        assert!(sent.contains(&"x".repeat(401)), "{sent}");
+        assert!(sent.contains("look"), "{sent}");
+        assert!(sent.contains("- [image 1]: /tmp/shot.png"), "{sent}");
+        assert!(!sent.contains('\u{200B}'), "{sent}");
+        assert!(
+            chat.lines.iter().any(|line| line.contains("hidden")),
+            "{:?}",
+            chat.lines
+        );
+    }
+
+    #[test]
+    fn clear_input_and_history_navigation_drop_collapsed_pastes() {
+        let cfg = cfg();
+        let mut chat = Chat::new(&cfg);
+        chat.history.push("first".to_string());
+        chat.history.push("second".to_string());
+
+        chat.insert_paste("1\n2\n3\n4\n5\n6");
+        assert_eq!(chat.pastes.len(), 1);
+        chat.clear_input();
+        assert!(chat.pastes.is_empty());
+        chat.insert_paste("1\n2\n3\n4\n5\n6");
+        assert_eq!(chat.input, "[Pasted text #1 +5 lines] ");
+
+        press(&mut chat, &cfg, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(chat.input, "second");
+        assert!(chat.pastes.is_empty());
+
+        chat.insert_paste("1\n2\n3\n4\n5\n6");
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        assert!(chat.input.is_empty());
+        assert!(chat.pastes.is_empty());
+
+        chat.history_pos = Some(0);
+        chat.insert_paste("1\n2\n3\n4\n5\n6");
+        press(&mut chat, &cfg, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(chat.input, "second");
+        assert!(chat.pastes.is_empty());
     }
 }
