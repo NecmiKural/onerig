@@ -54,6 +54,11 @@ the lead for a second opinion. Optionally attach a delegated task's diff and rev
 name a specific lane, or request a stance (for, against, or neutral). Never edits files or \
 changes task state.";
 
+const DELEGATE_IN_DESCRIPTION: &str = "Run one reviewed worker task in another registered \
+project's repository and wait for its outcome. Opens or reuses an idle tab for that project, \
+reviews every diff on another model before committing, and counts against this message's \
+delegation limit (refunded if the task could not start there).";
+
 /// What answers a `tools/call`. The MCP process forwards to the link; the
 /// tests use a plain struct.
 pub trait ToolBackend {
@@ -180,6 +185,49 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                     }
                 },
                 "required": ["project", "message"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "delegate_in",
+            description: DELEGATE_IN_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "A registered project's name from list_projects()."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "One line, at most 100 characters."
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "What to change in that project, and what to leave alone."
+                    },
+                    "acceptance": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "How a reviewer can tell it is done."
+                    },
+                    "lane": {
+                        "type": "string",
+                        "description": "Optional worker lane in that project; omit to let onerig choose."
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Optional branch name in that project."
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 900,
+                        "default": ask_max
+                    }
+                },
+                "required": ["project", "title", "instructions", "acceptance"],
                 "additionalProperties": false
             }),
         },
@@ -547,6 +595,7 @@ mod tests {
                 "wait",
                 "ask_owner",
                 "ask_project",
+                "delegate_in",
                 "list_projects",
                 "status",
                 "second_opinion"
@@ -684,7 +733,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(7)
+            Some(8)
         );
     }
 

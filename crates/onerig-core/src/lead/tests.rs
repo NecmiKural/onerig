@@ -539,8 +539,8 @@ fn the_prompt_says_whether_the_lead_reaches_for_its_tools_on_its_own() {
     let yolo = turn_prompt("Go", &[], limits(), 0, None);
     assert!(
         yolo.contains(
-            "tools: yolo is on — delegate, list_projects and ask_project are yours to call on \
-             your own judgement, without asking the owner first\n"
+            "tools: yolo is on — delegate, list_projects, ask_project and delegate_in are yours \
+             to call on your own judgement, without asking the owner first\n"
         ),
         "{yolo}"
     );
@@ -557,8 +557,8 @@ fn the_prompt_says_whether_the_lead_reaches_for_its_tools_on_its_own() {
     );
     assert!(
         ask_first.contains(
-            "tools: yolo is off — before you delegate or ask another project, say which tool \
-             you would use and why, and wait for the owner's answer\n"
+            "tools: yolo is off — before you delegate, ask or delegate in another project, say \
+             which tool you would use and why, and wait for the owner's answer\n"
         ),
         "{ask_first}"
     );
@@ -576,6 +576,7 @@ fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
         "wait(task_ids, seconds)",
         "ask_owner(question, choices?)",
         "ask_project(project, message, seconds?)",
+        "delegate_in(project, title, instructions, acceptance, lane?, branch?, seconds?)",
         "list_projects()",
         "status()",
         "second_opinion(question, task_id?, lane?, stance?)",
@@ -657,6 +658,20 @@ fn a_tool_call_line_names_the_tool_and_its_argument() {
         describe_call("second_opinion", &json!({ "question": "Safe?\nMore" })),
         "lead → second_opinion \"Safe?\" — asking"
     );
+    assert_eq!(
+        describe_call(
+            "ask_project",
+            &json!({ "project": "PMS", "message": "Status?" })
+        ),
+        "lead → ask_project PMS \"Status?\" — waiting"
+    );
+    assert_eq!(
+        describe_call(
+            "delegate_in",
+            &json!({ "project": "PMS", "title": "Fix bug\nMore" })
+        ),
+        "lead → delegate_in PMS \"Fix bug\" · running"
+    );
     assert_eq!(describe_call("other_tool", &json!({})), "lead → other_tool");
 }
 
@@ -672,6 +687,7 @@ fn inner_with(limits: LeadLimits) -> Inner {
         tasks: std::collections::BTreeMap::new(),
         question: None,
         project_ask: None,
+        project_delegation: None,
         next_ask: 0,
         projects_path: None,
         runtime: None,
@@ -1524,4 +1540,315 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
             .unwrap_err()
             .contains("stopping")
     );
+}
+
+fn delegation_args_json(project: &str, seconds: u64) -> Value {
+    json!({
+        "project": project,
+        "title": "Add helper",
+        "instructions": "Write helper.",
+        "acceptance": ["helper exists"],
+        "seconds": seconds,
+    })
+}
+
+fn fake_outcome(state: TaskState, tokens: u64) -> TaskOutcome {
+    TaskOutcome {
+        state,
+        run_task: "lead-1".into(),
+        run: "r1".into(),
+        branch: "main".into(),
+        commit: (state == TaskState::Committed).then(|| "deadbeef".into()),
+        summary: "Done.".into(),
+        diffstat: "1 file changed".into(),
+        check: None,
+        review: None,
+        paused: (state == TaskState::Paused).then(|| PausedInfo {
+            reason: "attempts_exhausted".into(),
+            message: "stop".into(),
+        }),
+        message: (state == TaskState::Failed).then(|| "boom".into()),
+        tokens,
+    }
+}
+
+#[test]
+fn project_delegation_args_validates_project_and_task_fields() {
+    assert!(
+        project_delegation_args(&json!({}))
+            .err()
+            .unwrap_or_default()
+            .contains("delegate_in: name a registered project")
+    );
+    assert!(
+        project_delegation_args(&delegation_args_json("  ", 30))
+            .err()
+            .unwrap_or_default()
+            .contains("delegate_in: name a registered project")
+    );
+    assert!(
+        project_delegation_args(&json!({ "project": "PMS" }))
+            .err()
+            .is_some()
+    );
+    let parsed = project_delegation_args(&delegation_args_json(" PMS ", 45)).unwrap();
+    assert_eq!(parsed.project, "PMS");
+    assert_eq!(parsed.task.title, "Add helper");
+    assert_eq!(parsed.seconds, Some(45));
+}
+
+#[test]
+fn delegate_in_records_outcome_tokens_refuses_second_and_refunds_on_error() {
+    let (_dir, one, _rx) = tools(LeadLimits {
+        delegations: 1,
+        ..limits()
+    });
+    assert!(
+        !one.answer_project_delegation(1, Err("none open".into())),
+        "no delegation open yet"
+    );
+    one.begin_message(None);
+
+    // Refused start refunds the delegation slot.
+    let refused_run = {
+        let one = Arc::clone(&one);
+        thread::spawn(move || {
+            one.call("delegate_in", &delegation_args_json("Nope", 30))
+                .unwrap()
+        })
+    };
+    let req = loop {
+        if let Some(req) = one.take_project_delegation() {
+            break req;
+        }
+        thread::yield_now();
+    };
+    assert!(one.take_project_delegation().is_none());
+    assert!(
+        one.call("delegate_in", &delegation_args_json("Other", 30))
+            .unwrap_err()
+            .contains("delegation limit reached")
+    );
+    assert!(!one.answer_project_delegation(req.id + 1, Err("wrong".into())));
+    assert!(one.answer_project_delegation(req.id, Err("no project Nope".into())));
+    let refused = refused_run.join().unwrap();
+    assert_eq!(refused["delegated"], false);
+    assert_eq!(refused["error"], "no project Nope");
+
+    // The refunded slot allows a retry right away.
+    let retried = {
+        let one = Arc::clone(&one);
+        thread::spawn(move || {
+            one.call("delegate_in", &delegation_args_json("PMS", 30))
+                .unwrap()
+        })
+    };
+    let retry_req = loop {
+        if let Some(req) = one.take_project_delegation() {
+            break req;
+        }
+        thread::yield_now();
+    };
+    assert!(retry_req.id > req.id, "each delegation gets a fresh id");
+    assert!(one.answer_project_delegation(retry_req.id, Ok(fake_outcome(TaskState::Committed, 5))));
+    let retry_done = retried.join().unwrap();
+    assert_eq!(retry_done["delegated"], true);
+    assert_eq!(retry_done["delegations_left"], 0);
+
+    // Successful run records tokens and blocks a second concurrent call.
+    let (_d2, tools_two, _r2) = tools(LeadLimits {
+        delegations: 2,
+        ..limits()
+    });
+    tools_two.begin_message(None);
+    let running = {
+        let tools_two = Arc::clone(&tools_two);
+        thread::spawn(move || {
+            tools_two
+                .call("delegate_in", &delegation_args_json("PMS", 30))
+                .unwrap()
+        })
+    };
+    let req = loop {
+        if let Some(req) = tools_two.take_project_delegation() {
+            break req;
+        }
+        thread::yield_now();
+    };
+    assert!(
+        tools_two
+            .call("delegate_in", &delegation_args_json("Other", 30))
+            .unwrap_err()
+            .contains("already running")
+    );
+    assert!(
+        tools_two.answer_project_delegation(req.id, Ok(fake_outcome(TaskState::Committed, 123)))
+    );
+    let done = running.join().unwrap();
+    assert_eq!(done["delegated"], true);
+    assert_eq!(done["timed_out"], false);
+    assert_eq!(done["state"], "committed");
+    assert_eq!(done["commit"], "deadbeef");
+    assert_eq!(done["delegations_left"], 1);
+    assert_eq!(tools_two.lock().message_tokens, 123);
+
+    // Timeout and stop paths keep delegated: true without hanging.
+    let (_d3, timed, _r3) = tools(limits());
+    let mut inner = timed.lock();
+    let out = timed.finish_project_delegation(&mut inner, "Slow", 10, None);
+    drop(inner);
+    assert_eq!(out["delegated"], true);
+    assert_eq!(out["timed_out"], true);
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still running in Slow")
+    );
+
+    let (_d4, stopped, _r4) = tools(LeadLimits {
+        delegations: usize::MAX,
+        ..limits()
+    });
+    stopped.begin_message(None);
+    let waiter = {
+        let stopped = Arc::clone(&stopped);
+        thread::spawn(move || {
+            stopped
+                .call("delegate_in", &delegation_args_json("PMS", 30))
+                .unwrap()
+        })
+    };
+    loop {
+        if stopped.take_project_delegation().is_some() {
+            break;
+        }
+        thread::yield_now();
+    }
+    stopped.stop();
+    let stop_out = waiter.join().unwrap();
+    assert_eq!(stop_out["delegated"], true);
+    assert_eq!(stop_out["timed_out"], false);
+    assert_eq!(stop_out["error"], "stopping");
+}
+
+#[test]
+fn run_capture_observes_events_and_builds_task_outcomes() {
+    let git = crate::worktree::Git::new();
+    let rec = |entry| crate::store::LogRecord {
+        ts: 0,
+        task: Some(1),
+        attempt: Some(1),
+        lane: Some("w1".into()),
+        entry,
+    };
+    let mut cap = RunCapture::default();
+    cap.observe(&rec(crate::store::LogEntry::State(
+        crate::store::StateEvent::Commit {
+            hash: "abc123".into(),
+            title: "t".into(),
+        },
+    )));
+    cap.observe(&rec(crate::store::LogEntry::State(
+        crate::store::StateEvent::Check {
+            command: "cargo test".into(),
+            passed: true,
+            exit_code: Some(0),
+            tail: "ok".into(),
+        },
+    )));
+    cap.observe(&rec(crate::store::LogEntry::State(
+        crate::store::StateEvent::Verdict {
+            verdict: crate::plan::VerdictKind::Approve,
+            summary: "good".into(),
+            issues: vec![crate::plan::Issue {
+                file: "a.rs".into(),
+                note: "nit".into(),
+            }],
+        },
+    )));
+    cap.observe(&rec(crate::store::LogEntry::State(
+        crate::store::StateEvent::JobUsage {
+            lane: "w1".into(),
+            role: crate::runner::Role::Worker,
+            usage: crate::runner::Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+                cost_micros: None,
+            },
+            cost_micros: None,
+            elapsed_ms: None,
+        },
+    )));
+    let err_out = cap.into_outcome(&git, Err("run exploded"));
+    assert_eq!(err_out.state, TaskState::Failed);
+    assert_eq!(err_out.message.as_deref(), Some("run exploded"));
+    assert_eq!(err_out.tokens, 15);
+    assert_eq!(err_out.check.unwrap().command, "cargo test");
+    assert_eq!(err_out.review.unwrap().verdict, "approve");
+
+    let state: crate::store::State = serde_json::from_value(json!({
+        "v": 1,
+        "run_id": "r1",
+        "goal": "g",
+        "updated_at": 0,
+        "repo": "/tmp",
+        "worktree": "/tmp",
+        "branch": "main",
+        "phase": "done",
+        "task_index": 1,
+        "task_base": null,
+        "attempt": 1,
+        "attempts_used": 1,
+        "lane": "w1",
+        "unknown_streak": 0,
+        "skipped": [],
+        "last_end": null,
+        "approved": true,
+        "issues": [],
+        "last_output_tail": "finished ok",
+        "job_seq": 1,
+        "lanes": {}
+    }))
+    .unwrap();
+    let finished = crate::run::Finished {
+        exit: crate::run::Exit::Done,
+        run_id: "r1".into(),
+        state: state.clone(),
+    };
+    let mut committed = RunCapture::default();
+    committed.observe(&rec(crate::store::LogEntry::State(
+        crate::store::StateEvent::Commit {
+            hash: "cafebabe".into(),
+            title: "t".into(),
+        },
+    )));
+    assert_eq!(
+        committed.into_outcome(&git, Ok(&finished)).state,
+        TaskState::Committed
+    );
+    assert_eq!(
+        RunCapture::default()
+            .into_outcome(&git, Ok(&finished))
+            .state,
+        TaskState::Failed,
+        "done without commit is reported failed"
+    );
+    let mut paused_state = state;
+    paused_state.paused = Some(crate::store::Paused {
+        reason: crate::store::PauseReason::AttemptsExhausted,
+        resume_phase: crate::store::Phase::Executing,
+        message: "no more".into(),
+        until: None,
+    });
+    let paused = crate::run::Finished {
+        exit: crate::run::Exit::Paused,
+        run_id: "r2".into(),
+        state: paused_state,
+    };
+    let p_out = RunCapture::default().into_outcome(&git, Ok(&paused));
+    assert_eq!(p_out.state, TaskState::Paused);
+    assert_eq!(p_out.paused.unwrap().reason, "attempts_exhausted");
 }

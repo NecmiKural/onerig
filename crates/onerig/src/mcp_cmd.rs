@@ -75,13 +75,17 @@ impl ToolBackend for Link {
 }
 
 /// The link call timeout: `second_opinion` may run a reviewer CLI turn, so it
-/// gets at least five minutes plus the reply margin.
+/// gets at least five minutes; `delegate_in` waits for a remote project's run
+/// and defaults to 900 s (clamped to 1..=3600 s).
 fn call_timeout(name: &str, args: &Value) -> Duration {
-    let seconds = wait_seconds(args);
-    let wait = if name == "second_opinion" {
-        seconds.max(300)
-    } else {
-        seconds
+    let wait = match name {
+        "second_opinion" => wait_seconds(args).max(300),
+        "delegate_in" => args
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(900)
+            .clamp(1, 3600),
+        _ => wait_seconds(args),
     };
     Duration::from_secs(wait + 20)
 }
@@ -337,10 +341,18 @@ mod tests {
         };
 
         assert_eq!(names(true), ["delegate", "wait"]);
-        assert_eq!(names(false).len(), 7);
+        assert_eq!(names(false).len(), 8);
         assert_eq!(
             call_timeout("second_opinion", &json!({"question": "hi"})),
             Duration::from_secs(320)
+        );
+        assert_eq!(
+            call_timeout("delegate_in", &json!({"project": "p"})),
+            Duration::from_secs(920)
+        );
+        assert_eq!(
+            call_timeout("delegate_in", &json!({"project": "p", "seconds": 0})),
+            Duration::from_secs(21)
         );
         assert_eq!(call_timeout("status", &json!({})), Duration::from_secs(50));
     }

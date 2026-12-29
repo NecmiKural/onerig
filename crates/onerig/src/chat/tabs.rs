@@ -1667,6 +1667,7 @@ impl Screen {
         self.flush_question_offers();
         self.drop_answered_question_offers();
         changed |= self.serve_project_asks();
+        changed |= self.serve_project_delegations();
         self.sync_shared_models();
         changed | self.drain_updates() | self.drain_clean() | self.drain_remote()
     }
@@ -1859,75 +1860,16 @@ impl Screen {
         tools: std::sync::Arc<onerig_core::lead::LeadTools>,
         ask: onerig_core::lead::ProjectAsk,
     ) {
-        let refuse = |screen: &mut Self, reason: String| {
-            tools.answer_project(ask.id, Err(reason.clone()));
-            screen.say_to(
-                from,
-                &format!("lead → ask_project {} refused: {reason}", ask.project),
-            );
-        };
-        let projects = match onerig_core::projects::Projects::load(&self.base.projects_path) {
-            Ok(projects) => projects,
-            Err(err) => {
-                refuse(self, format!("cannot read the projects: {err}"));
+        let to = match self.resolve_project_tab(from, &ask.project, false) {
+            Ok(to) => to,
+            Err(reason) => {
+                tools.answer_project(ask.id, Err(reason.clone()));
+                self.say_to(
+                    from,
+                    &format!("lead → ask_project {} refused: {reason}", ask.project),
+                );
                 return;
             }
-        };
-        let folder = match self.project_folder(&projects, &ask.project) {
-            Ok(folder) => folder,
-            Err(err) => {
-                // The registry's names travel with the refusal, so a lead that
-                // guessed wrongly learns what it could have asked.
-                let names: Vec<&str> = projects.iter().map(|(name, _)| name).collect();
-                let reason = if names.is_empty() {
-                    format!("{err}; no project is registered yet")
-                } else {
-                    format!("{err}; registered: {}", names.join(", "))
-                };
-                refuse(self, reason);
-                return;
-            }
-        };
-        // An idle tab already in that folder answers; a busy one refuses
-        // rather than queue behind the owner's work, and only a project with
-        // no tab at all gets a new one.
-        let repo = folder.repo.clone();
-        let open: Vec<usize> = (0..self.tabs.len())
-            .filter(|&index| self.tabs[index].main_repo == repo)
-            .collect();
-        let to = if open.is_empty() {
-            match self.new_tab_in(folder, None) {
-                Ok(to) => {
-                    // The owner stays where they were; the new tab is in the bar.
-                    self.active = from;
-                    to
-                }
-                Err(err) => {
-                    refuse(self, format!("cannot open a tab in {}: {err}", ask.project));
-                    return;
-                }
-            }
-        } else if let Some(idle) = open
-            .iter()
-            .copied()
-            .find(|&index| index == self.active && index != from && self.tabs[index].is_idle())
-            .or_else(|| {
-                open.iter()
-                    .rev()
-                    .copied()
-                    .find(|&index| index != from && self.tabs[index].is_idle())
-            })
-        {
-            idle
-        } else {
-            refuse(
-                self,
-                format!(
-                    "project {} is busy: its tab is working on something",
-                    ask.project
-                ),
-            );
-            return;
         };
         self.tabs[to].reply_to = Some(super::ProjectReply {
             tools,
@@ -1943,6 +1885,119 @@ impl Screen {
                 to + 1
             ),
         );
+    }
+
+    fn serve_project_delegations(&mut self) -> bool {
+        let mut any = false;
+        for index in 0..self.tabs.len() {
+            let req = self.tabs[index]
+                .lead
+                .as_ref()
+                .and_then(|lead| lead.tools().take_project_delegation());
+            if let Some(req) = req {
+                any = true;
+                if let Some(tools) = self.tabs[index].lead.as_ref().map(|lead| lead.tools()) {
+                    self.serve_project_delegation_with(index, tools, req);
+                }
+            }
+        }
+        any
+    }
+
+    /// Starts a cross-project `delegate_in` run in an idle or newly opened tab
+    /// for `req.project`, refusing the asking tab's own repository.
+    pub(super) fn serve_project_delegation_with(
+        &mut self,
+        from: usize,
+        tools: std::sync::Arc<onerig_core::lead::LeadTools>,
+        req: onerig_core::lead::ProjectDelegation,
+    ) {
+        let project = req.project.clone();
+        let to = match self.resolve_project_tab(from, &project, true) {
+            Ok(to) => to,
+            Err(reason) => {
+                tools.answer_project_delegation(req.id, Err(reason.clone()));
+                self.say_to(
+                    from,
+                    &format!("lead → delegate_in {project} refused: {reason}"),
+                );
+                return;
+            }
+        };
+        let id = req.id;
+        let title = req.title.clone();
+        if let Err(reason) = self.tabs[to].start_project_delegation(tools.clone(), req) {
+            tools.answer_project_delegation(id, Err(reason.clone()));
+            self.say_to(
+                from,
+                &format!("lead → delegate_in {project} refused: {reason}"),
+            );
+            return;
+        }
+        self.say_to(
+            from,
+            &format!(
+                "lead → delegate_in {project} \"{title}\" in tab {}: running",
+                to + 1
+            ),
+        );
+    }
+
+    pub(super) fn resolve_project_tab(
+        &mut self,
+        from: usize,
+        project: &str,
+        refuse_same_repo: bool,
+    ) -> Result<usize, String> {
+        let projects = onerig_core::projects::Projects::load(&self.base.projects_path)
+            .map_err(|err| format!("cannot read the projects: {err}"))?;
+        let folder = match self.project_folder(&projects, project) {
+            Ok(folder) => folder,
+            Err(err) => {
+                let names: Vec<&str> = projects.iter().map(|(name, _)| name).collect();
+                return Err(if names.is_empty() {
+                    format!("{err}; no project is registered yet")
+                } else {
+                    format!("{err}; registered: {}", names.join(", "))
+                });
+            }
+        };
+        let repo = folder.repo.clone();
+        if refuse_same_repo && repo == self.tabs[from].main_repo {
+            return Err(format!(
+                "project {project} is this tab's own repository; use delegate instead"
+            ));
+        }
+        self.find_or_open_project_tab(from, project, folder, &repo)
+    }
+
+    fn find_or_open_project_tab(
+        &mut self,
+        from: usize,
+        project: &str,
+        folder: super::Folder,
+        repo: &std::path::Path,
+    ) -> Result<usize, String> {
+        let open: Vec<usize> = (0..self.tabs.len())
+            .filter(|&index| self.tabs[index].main_repo == repo)
+            .collect();
+        if open.is_empty() {
+            let to = self
+                .new_tab_in(folder, None)
+                .map_err(|err| format!("cannot open a tab in {project}: {err}"))?;
+            self.active = from;
+            return Ok(to);
+        }
+        open.iter()
+            .copied()
+            .find(|&index| index == self.active && index != from && self.tabs[index].is_idle())
+            .or_else(|| {
+                open.iter()
+                    .rev()
+                    .copied()
+                    .find(|&index| index != from && self.tabs[index].is_idle())
+            })
+            .ok_or_else(|| format!("project {project} is busy: its tab is working on something"))
     }
 
     fn sync_shared_models(&mut self) {

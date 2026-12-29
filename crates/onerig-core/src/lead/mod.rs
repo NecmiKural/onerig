@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use self::args::{delegation, opinion_args, project_args, question_args, strings_arg};
+use self::args::{
+    delegation, opinion_args, project_args, project_delegation_args, question_args, strings_arg,
+};
 
 /// The lead's system prompt: stable across messages so the harness can cache
 /// it. Kept in step with design section 4.2.
@@ -55,15 +57,21 @@ Every change is made by a worker through onerig's tools:
   registered project's session and returns its answer. Use it to check that
   project or to direct its agent; it talks to that project, it does not edit
   it or start a run there.
-- list_projects() lists the registered projects (name and folder) you may ask.
+- delegate_in(project, title, instructions, acceptance, lane?, branch?, seconds?)
+  runs one reviewed worker task in another registered project's repository
+  and waits for its outcome. It counts against this message's delegation
+  limit (refunded if the task could not start there) and uses that
+  project's own review and commits.
+- list_projects() lists the registered projects (name and folder) you may ask
+  or delegate in.
 
 These tools are yours to reach for: when the owner's message needs a change,
 delegate it instead of asking whether you should; when the answer or the
 change lives in another registered project, look its name up and ask_project
-it instead of guessing or asking the owner; before you ask about a project,
-list_projects if you are not sure of its name. The prompt's tools: line says
-whether this message lets you act on your own judgement (yolo is on) or
-wants you to propose the call first.
+or delegate_in there instead of guessing or asking the owner; before you act
+on another project, list_projects if you are not sure of its name. The
+prompt's tools: line says whether this message lets you act on your own
+judgement (yolo is on) or wants you to propose the call first.
 
 onerig reviews every diff on a model other than the worker's and commits
 it only when the review approves. You cannot skip that review.
@@ -94,8 +102,8 @@ pub const NATIVE_NOTE: &str = "\
 This session runs in your own interactive screen: the owner reads it and types
 here. That changes four things above.
 - Ask the owner directly in your answer. The tools ask_owner, ask_project,
-  list_projects, status and second_opinion are not here, and no tool result
-  carries owner_steer.
+  delegate_in, list_projects, status and second_opinion are not here, and no
+  tool result carries owner_steer.
 - onerig adds nothing to the owner's messages, so there is no tools: or shell:
   line. A command that is not allowed in advance is put to the owner by your
   harness; merge or push only when the owner asks.
@@ -370,6 +378,22 @@ pub struct ProjectAsk {
     pub answer: Option<Result<String, String>>,
 }
 
+/// A worker task delegated into another registered project's repository. The
+/// screen takes it once, opens or reuses that project's tab, starts a reviewed
+/// run there, and reports the finished [`TaskOutcome`] back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDelegation {
+    pub id: u64,
+    pub project: String,
+    pub title: String,
+    pub instructions: String,
+    pub acceptance: Vec<String>,
+    pub lane: Option<String>,
+    pub branch: Option<String>,
+    pub taken: bool,
+    pub outcome: Option<Result<TaskOutcome, String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Question {
     text: String,
@@ -405,6 +429,8 @@ struct Inner {
     question: Option<Question>,
     /// At most one project is asked at a time, as one owner question is.
     project_ask: Option<ProjectAsk>,
+    /// At most one cross-project delegation waits at a time.
+    project_delegation: Option<ProjectDelegation>,
     next_ask: u64,
     /// `projects.toml`, for `list_projects`; set by the host that starts a
     /// lead session.
@@ -472,6 +498,7 @@ impl LeadTools {
                 tasks: BTreeMap::new(),
                 question: None,
                 project_ask: None,
+                project_delegation: None,
                 next_ask: 0,
                 projects_path: None,
                 runtime: None,
@@ -675,15 +702,25 @@ impl LeadTools {
     }
 
     fn dispatch(&self, tool: &str, args: &Value) -> Result<Value, String> {
+        if let Some(result) = self.dispatch_project(tool, args) {
+            return result;
+        }
         match tool {
             "delegate" => self.delegate(args),
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
-            "ask_project" => self.ask_project(args),
-            "list_projects" => self.list_projects(),
             "status" => self.status(),
             "second_opinion" => self.second_opinion(args),
             other => Err(format!("there is no tool named {other}")),
+        }
+    }
+
+    fn dispatch_project(&self, tool: &str, args: &Value) -> Option<Result<Value, String>> {
+        match tool {
+            "ask_project" => Some(self.ask_project(args)),
+            "delegate_in" => Some(self.delegate_in(args)),
+            "list_projects" => Some(self.list_projects()),
+            _ => None,
         }
     }
 
@@ -897,7 +934,12 @@ impl LeadTools {
             answer: None,
         });
         self.ready.notify_all();
-        inner = self.wait_for_project(inner, deadline);
+        inner = self.wait_until(inner, deadline, |state| {
+            state
+                .project_ask
+                .as_ref()
+                .is_some_and(|ask| ask.answer.is_some() || state.stopping)
+        });
         let ask = inner.project_ask.take();
         self.save(&inner);
         let answer = ask.and_then(|ask| {
@@ -912,19 +954,88 @@ impl LeadTools {
         })
     }
 
-    /// Parks until the screen has answered the project ask, the lead is
-    /// stopping, or the deadline passes.
-    fn wait_for_project<'a>(
+    /// `delegate_in`: runs one reviewed worker task in another registered
+    /// project's repository and waits for its outcome. Counts against the
+    /// message's delegation limit; refunded if the task cannot start there.
+    fn delegate_in(&self, args: &Value) -> Result<Value, String> {
+        let req = project_delegation_args(args)?;
+        let project = req.project.clone();
+        let mut inner = self.lock();
+        check_can_delegate(&inner)?;
+        if inner.project_delegation.is_some() {
+            return Err(
+                "delegate_in: another cross-project task is already running; wait for it"
+                    .to_string(),
+            );
+        }
+        let seconds = inner.limits.ask(req.seconds);
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        inner.used_delegations += 1;
+        inner.next_ask += 1;
+        let id = inner.next_ask;
+        inner.project_delegation = Some(ProjectDelegation {
+            id,
+            project: req.project,
+            title: req.task.title,
+            instructions: req.task.instructions,
+            acceptance: req.task.acceptance,
+            lane: req.task.lane,
+            branch: req.task.branch,
+            taken: false,
+            outcome: None,
+        });
+        self.ready.notify_all();
+        inner = self.wait_until(inner, deadline, |state| {
+            state
+                .project_delegation
+                .as_ref()
+                .is_some_and(|pending| pending.outcome.is_some() || state.stopping)
+        });
+        let outcome = inner
+            .project_delegation
+            .take()
+            .and_then(|pending| pending.outcome);
+        Ok(self.finish_project_delegation(&mut inner, &project, seconds, outcome))
+    }
+
+    fn finish_project_delegation(
+        &self,
+        inner: &mut Inner,
+        project: &str,
+        seconds: u64,
+        outcome: Option<Result<TaskOutcome, String>>,
+    ) -> Value {
+        match outcome {
+            Some(Ok(done)) => {
+                inner.message_tokens = inner.message_tokens.saturating_add(done.tokens);
+                self.save(inner);
+                delegation_result(project, &done, inner)
+            }
+            Some(Err(reason)) => {
+                inner.used_delegations = inner.used_delegations.saturating_sub(1);
+                json!({ "delegated": false, "project": project, "error": reason })
+            }
+            None => {
+                let stopping = inner.stopping;
+                let error = if stopping {
+                    "stopping".to_string()
+                } else {
+                    format!("still running in {project} after {seconds} s")
+                };
+                json!({ "delegated": true, "project": project, "timed_out": !stopping, "error": error })
+            }
+        }
+    }
+
+    /// Parks until `done(inner)` is true or `deadline` passes.
+    fn wait_until<'a>(
         &'a self,
         mut inner: MutexGuard<'a, Inner>,
         deadline: Instant,
+        mut done: impl FnMut(&Inner) -> bool,
     ) -> MutexGuard<'a, Inner> {
         loop {
-            let done = inner
-                .project_ask
-                .as_ref()
-                .is_some_and(|ask| ask.answer.is_some() || inner.stopping);
-            if done {
+            if done(&inner) {
                 break;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -943,26 +1054,52 @@ impl LeadTools {
     /// The project ask waiting for the screen, once: `taken` makes a second
     /// look see nothing.
     pub fn take_project_ask(&self) -> Option<ProjectAsk> {
-        let mut inner = self.lock();
-        let ask = inner.project_ask.as_mut()?;
-        if ask.taken {
-            return None;
-        }
-        ask.taken = true;
-        Some(ask.clone())
+        take_pending(self.lock().project_ask.as_mut(), |ask| &mut ask.taken)
     }
 
     /// The screen's answer to the ask — the other session's reply, or the
     /// reason it could not be asked. `false` when the id is not the open ask.
     pub fn answer_project(&self, id: u64, outcome: Result<String, String>) -> bool {
+        self.answer_slot(id, outcome, |inner| {
+            inner
+                .project_ask
+                .as_mut()
+                .map(|ask| (ask.id, &mut ask.answer))
+        })
+    }
+
+    /// The cross-project delegation waiting for the screen, once.
+    pub fn take_project_delegation(&self) -> Option<ProjectDelegation> {
+        take_pending(self.lock().project_delegation.as_mut(), |req| {
+            &mut req.taken
+        })
+    }
+
+    /// Records the finished [`TaskOutcome`] (or start refusal) for a
+    /// cross-project delegation. `false` when `id` is not the open delegation.
+    pub fn answer_project_delegation(&self, id: u64, outcome: Result<TaskOutcome, String>) -> bool {
+        self.answer_slot(id, outcome, |inner| {
+            inner
+                .project_delegation
+                .as_mut()
+                .map(|req| (req.id, &mut req.outcome))
+        })
+    }
+
+    fn answer_slot<R>(
+        &self,
+        id: u64,
+        value: R,
+        fields: impl FnOnce(&mut Inner) -> Option<(u64, &mut Option<R>)>,
+    ) -> bool {
         let mut inner = self.lock();
-        let Some(ask) = inner.project_ask.as_mut() else {
+        let Some((item_id, answer)) = fields(&mut inner) else {
             return false;
         };
-        if ask.id != id {
+        if item_id != id {
             return false;
         }
-        ask.answer = Some(outcome);
+        *answer = Some(value);
         self.ready.notify_all();
         true
     }
@@ -970,28 +1107,15 @@ impl LeadTools {
     /// Parks until the question is answered, declined, or the deadline passes.
     fn wait_for_answer<'a>(
         &'a self,
-        mut inner: MutexGuard<'a, Inner>,
+        inner: MutexGuard<'a, Inner>,
         deadline: Instant,
     ) -> MutexGuard<'a, Inner> {
-        loop {
-            let done = inner
+        self.wait_until(inner, deadline, |state| {
+            state
                 .question
                 .as_ref()
-                .is_some_and(|q| q.answer.is_some() || q.declined || inner.stopping);
-            if done {
-                break;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let (guard, _) = self
-                .ready
-                .wait_timeout(inner, left)
-                .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
-        }
-        inner
+                .is_some_and(|q| q.answer.is_some() || q.declined || state.stopping)
+        })
     }
 
     /// The per-turn prompt's task lines, newest first.
@@ -1069,6 +1193,51 @@ fn project_answer(reply: Option<String>, error: Option<String>) -> Value {
         (_, Some(reason)) => json!({ "answered": false, "error": reason }),
         (None, None) => json!({ "answered": false, "error": "no answer" }),
     }
+}
+
+/// The `delegate_in` result when the target project's run finished.
+fn delegation_result(project: &str, done: &TaskOutcome, inner: &Inner) -> Value {
+    let mut out = json!({
+        "delegated": true,
+        "project": project,
+        "timed_out": false,
+        "state": done.state.name(),
+        "run": done.run,
+        "branch": done.branch,
+        "commit": done.commit,
+        "summary": done.summary,
+        "diffstat": done.diffstat,
+        "check": done.check,
+        "review": done.review,
+    });
+    if let Some(paused) = &done.paused {
+        out["paused"] = json!(paused);
+    }
+    if let Some(message) = &done.message {
+        out["message"] = json!(message);
+    }
+    if inner.limits.delegations != usize::MAX {
+        out["delegations_left"] = json!(
+            inner
+                .limits
+                .delegations
+                .saturating_sub(inner.used_delegations)
+        );
+    }
+    out
+}
+
+fn take_pending<T: Clone>(
+    slot: Option<&mut T>,
+    taken: impl FnOnce(&mut T) -> &mut bool,
+) -> Option<T> {
+    let item = slot?;
+    let flag = taken(item);
+    if *flag {
+        return None;
+    }
+    *flag = true;
+    Some(item.clone())
 }
 
 fn declined_answer() -> Value {

@@ -236,6 +236,7 @@ fn delegate_then_wait_commits_a_reviewed_task() {
             "wait",
             "ask_owner",
             "ask_project",
+            "delegate_in",
             "list_projects",
             "status",
             "second_opinion"

@@ -333,6 +333,13 @@ pub(super) struct ProjectReply {
     pub project: String,
 }
 
+/// Which cross-project delegation this tab's running task belongs to.
+pub(super) struct ProjectDelegateReply {
+    pub tools: std::sync::Arc<onerig_core::lead::LeadTools>,
+    pub id: u64,
+    pub capture: onerig_core::lead::RunCapture,
+}
+
 struct Tab {
     config: Config,
     config_path: PathBuf,
@@ -406,6 +413,8 @@ struct Tab {
     /// the ask's id (cross-project design section 2). The planner turn's reply
     /// goes back there when it ends.
     reply_to: Option<ProjectReply>,
+    /// A cross-project `delegate_in` run currently active in this tab.
+    delegated_reply: Option<ProjectDelegateReply>,
     /// Whether the "no lane can lead" notice was shown.
     lead_notice: bool,
 }
@@ -537,6 +546,7 @@ impl Tab {
             exe: base.exe.clone(),
             lead: None,
             reply_to: None,
+            delegated_reply: None,
             lead_notice: false,
         };
         tab.chat.session_usage = session_usage;
@@ -696,6 +706,9 @@ impl Tab {
         if let LogEntry::State(event) = &record.entry {
             self.log_state(event);
         }
+        if let Some(reply) = &mut self.delegated_reply {
+            reply.capture.observe(record);
+        }
         if let LogEntry::State(StateEvent::Run { run_id, .. }) = &record.entry
             && let Some(from_owner) = self.record_next_run.take()
         {
@@ -851,6 +864,16 @@ impl Tab {
         self.chat.main_busy = None;
         self.chat.work_failed =
             !matches!(&result, Ok(finished) if finished.exit == run::Exit::Done);
+        if let Some(reply) = self.delegated_reply.take() {
+            let outcome = match &result {
+                Ok(finished) => reply.capture.into_outcome(&Git::new(), Ok(finished)),
+                Err(err) => {
+                    let msg = err.to_string();
+                    reply.capture.into_outcome(&Git::new(), Err(&msg))
+                }
+            };
+            reply.tools.answer_project_delegation(reply.id, Ok(outcome));
+        }
         if let Err(err) = result {
             self.append_record(TranscriptEntry::System {
                 text: format!("run error: {err}"),
@@ -864,6 +887,10 @@ impl Tab {
         join_thread(&mut self.main_thread);
         self.chat.main_busy = None;
         self.chat.work_failed = true;
+        if let Some(reply) = self.delegated_reply.take() {
+            let outcome = reply.capture.into_outcome(&Git::new(), Err(err));
+            reply.tools.answer_project_delegation(reply.id, Ok(outcome));
+        }
         self.rebuild_runner();
         self.tap("worker panicked. See the terminal for details.");
         self.append_record(TranscriptEntry::System {
@@ -981,7 +1008,10 @@ impl Tab {
     /// True when the tab has nothing running and is not answering an ask, so
     /// another project's lead may put a planner turn on it.
     pub(super) fn is_idle(&self) -> bool {
-        self.chat.main_busy.is_none() && !self.chat.side_busy && self.reply_to.is_none()
+        self.chat.main_busy.is_none()
+            && !self.chat.side_busy
+            && self.reply_to.is_none()
+            && self.delegated_reply.is_none()
     }
 
     fn send_text(&mut self, text: String) {
@@ -1393,16 +1423,57 @@ impl Tab {
     }
 
     fn start_run(&mut self, goal: String, plan: onerig_core::plan::Plan, from_owner: bool) {
+        let _ = self.start_run_with(goal, plan, from_owner, None, false);
+    }
+
+    pub(super) fn start_project_delegation(
+        &mut self,
+        tools: std::sync::Arc<onerig_core::lead::LeadTools>,
+        req: onerig_core::lead::ProjectDelegation,
+    ) -> Result<(), String> {
+        let plan = onerig_core::plan::Plan {
+            branch: None,
+            tasks: vec![onerig_core::plan::Task {
+                id: "lead-1".to_string(),
+                title: req.title.clone(),
+                instructions: req.instructions,
+                acceptance: req.acceptance,
+                lane: req.lane,
+                from_owner: false,
+            }],
+        };
+        if !self.start_run_with(req.title, plan, false, req.branch, true) {
+            return Err(format!("project {} has no runner ready", req.project));
+        }
+        self.delegated_reply = Some(ProjectDelegateReply {
+            tools,
+            id: req.id,
+            capture: onerig_core::lead::RunCapture::default(),
+        });
+        Ok(())
+    }
+
+    fn start_run_with(
+        &mut self,
+        goal: String,
+        plan: onerig_core::plan::Plan,
+        from_owner: bool,
+        branch: Option<String>,
+        review_other_model: bool,
+    ) -> bool {
         self.main_halt.clear_stop();
         let Some(mut runner) = self.runner.take() else {
-            return;
+            return false;
         };
         let runs = session_runs(&self.main_repo, &self.transcript);
         self.formatter = LogFormatter::default();
         self.formatter.load_plan(&plan);
         self.record_next_run = Some(from_owner);
         self.chat.main_busy = Some("run".into());
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if review_other_model {
+            config.run.review_other_model = true;
+        }
         let cwd = self.checkout.clone();
         let data = self.data_home.clone();
         let halt = self.main_halt.clone();
@@ -1429,7 +1500,7 @@ impl Tab {
                         goal: &goal,
                         plan: Some(plan),
                         base: runs.latest_done_branch.as_deref(),
-                        branch: None,
+                        branch: branch.as_deref(),
                     },
                     env,
                 )
@@ -1440,6 +1511,7 @@ impl Tab {
             };
             let _ = tx.send(msg);
         }));
+        true
     }
 
     fn resume_run(&mut self, run_id: String) {

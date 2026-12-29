@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `delegate_in` cross-project lead MCP tool (cross-project design slice 3):
+  `delegate_in(project, title, instructions, acceptance, lane?, branch?,
+  seconds?)` opens or reuses an idle tab in another registered project,
+  runs one reviewed worker task there with `review_other_model = true`, and
+  returns the finished `TaskOutcome`. Counts against the message's delegation
+  limit (refunded if the task could not start), refuses the asking tab's own
+  repository, busy tabs, or unknown projects, and leaves the target run running
+  on timeout.
 - `status` and `second_opinion` lead MCP tools (step 46, slice 2): `status()`
   reports the session mode, lead chain, remaining delegations, tasks (without
   `summary`/`diffstat`), and every lane's roles, status, quota, and budget;

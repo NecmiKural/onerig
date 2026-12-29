@@ -38,22 +38,47 @@ pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>), Strin
     Ok((text, choices))
 }
 
+/// Reads the non-empty `project` field shared by `ask_project` and `delegate_in`.
+fn required_project_arg(args: &Value, tool: &str) -> Result<String, String> {
+    let project =
+        string_arg(args, "project").map_err(|_| format!("{tool}: name a registered project"))?;
+    let project = project.trim().to_string();
+    if project.is_empty() {
+        return Err(format!("{tool}: name a registered project"));
+    }
+    Ok(project)
+}
+
 /// The `ask_project` arguments: a registered project's name and the message
 /// for that project's session. The name is checked against the registry by the
 /// screen, which owns the registry.
 pub(super) fn project_args(args: &Value) -> Result<(String, String), String> {
-    let project = string_arg(args, "project")
-        .map_err(|_| "ask_project: name a registered project".to_string())?;
-    let project = project.trim().to_string();
-    if project.is_empty() {
-        return Err("ask_project: name a registered project".to_string());
-    }
+    let project = required_project_arg(args, "ask_project")?;
     let message = string_arg(args, "message")
         .map_err(|_| "ask_project: give the other project a message".to_string())?;
     if message.trim().is_empty() {
         return Err("ask_project: give the other project a message".to_string());
     }
     Ok((project, message))
+}
+
+/// Validated `delegate_in` arguments.
+pub(super) struct ProjectDelegationArgs {
+    pub project: String,
+    pub task: Delegation,
+    pub seconds: Option<u64>,
+}
+
+/// Parses `delegate_in { project, title, instructions, acceptance, lane?, branch?, seconds? }`.
+pub(super) fn project_delegation_args(args: &Value) -> Result<ProjectDelegationArgs, String> {
+    let project = required_project_arg(args, "delegate_in")?;
+    let task = delegation(args)?;
+    let seconds = args.get("seconds").and_then(Value::as_u64);
+    Ok(ProjectDelegationArgs {
+        project,
+        task,
+        seconds,
+    })
 }
 
 /// The perspective requested for a `second_opinion` call.

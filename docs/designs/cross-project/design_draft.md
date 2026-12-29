@@ -109,9 +109,16 @@ reply's first line. Nothing is silent: both sessions record what happened.
    `projects.toml` path when the lead starts), and the refusal for an unknown
    name repeats the registry ("registered: PMS, PMS-Backend") so a lead that
    guessed wrongly learns the names without another call.
-3. **Work, not just talk**: a `delegate_in { project, … }` that opens (or
-   reuses) that project's tab and delegates a task there, so the lead can hand
-   work to another repository with that repository's own review and commits.
+3. **Work, not just talk** — **built 2026-12-27**: `delegate_in { project,
+   title, instructions, acceptance, lane?, branch?, seconds? }` reuses
+   `resolve_project_tab` to open or reuse an idle tab in the target project
+   (refusing the asking tab's own repository, busy tabs, or unknown projects),
+   starts one reviewed run there with `review_other_model = true` via
+   `Tab::start_project_delegation`, tracks its records with `lead::RunCapture`,
+   and returns the finished `TaskOutcome`. It shares the message's delegation
+   limit (refunded on start refusal), blocks a second concurrent cross-project
+   delegation, records the target run's tokens, and leaves the target run going
+   on timeout.
 
 The owner asked for slice 1 in as many words ("at least open a new session
 there, talk to that agent, direct it and get feedback back"); slices 2 and 3 are

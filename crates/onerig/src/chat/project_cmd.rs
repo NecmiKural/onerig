@@ -1146,4 +1146,194 @@ mod tests {
         assert!(!other.contains("(this tab)"), "{other}");
         assert!(!other.contains("(launch folder)"), "{other}");
     }
+
+    fn delegate_in_and_settle(
+        screen: &mut super::super::Screen,
+        project: &str,
+        title: &str,
+    ) -> serde_json::Value {
+        let tools = lead_tools();
+        let project_name = project.to_string();
+        let title_str = title.to_string();
+        let asking = {
+            let tools = std::sync::Arc::clone(&tools);
+            std::thread::spawn(move || {
+                tools
+                    .call(
+                        "delegate_in",
+                        &serde_json::json!({
+                            "project": project_name,
+                            "title": title_str,
+                            "instructions": "Write x.txt",
+                            "acceptance": ["x.txt exists"],
+                            "seconds": 30
+                        }),
+                    )
+                    .unwrap()
+            })
+        };
+        let req = loop {
+            if let Some(req) = tools.take_project_delegation() {
+                break req;
+            }
+            std::thread::yield_now();
+        };
+        screen.serve_project_delegation_with(0, std::sync::Arc::clone(&tools), req);
+        for _ in 0..4000 {
+            for tab in &mut screen.tabs {
+                tab.drain_bg();
+            }
+            if asking.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asking.join().unwrap()
+    }
+
+    #[test]
+    fn delegate_in_commits_in_new_tab_reuses_idle_and_refuses_invalid_targets() {
+        let first_step = serde_json::json!({
+            "lane": "w1",
+            "writes": [["x.txt", "hello\n"]],
+            "outcome": { "type": "done", "text": "wrote x", "structured": null }
+        });
+        let second_step = serde_json::json!({
+            "lane": "w1",
+            "writes": [["y.txt", "second\n"]],
+            "outcome": { "type": "done", "text": "wrote y", "structured": null }
+        });
+        let approve_step = serde_json::json!({
+            "lane": "review",
+            "outcome": { "type": "done", "text": "", "structured": { "verdict": "approve", "summary": "Good." } }
+        });
+        let case = fixture(vec![
+            first_step,
+            approve_step.clone(),
+            second_step,
+            approve_step,
+        ]);
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(&mut screen, &mut terminal, "/project add self");
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+
+        let same = delegate_in_and_settle(&mut screen, "self", "Self task");
+        assert_eq!(same["delegated"], false, "{same}");
+        assert!(
+            same["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("use delegate instead"),
+            "{same}"
+        );
+
+        let unknown = delegate_in_and_settle(&mut screen, "nope", "Unknown");
+        assert_eq!(unknown["delegated"], false, "{unknown}");
+        assert!(
+            unknown["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("registered:"),
+            "{unknown}"
+        );
+
+        let first = delegate_in_and_settle(&mut screen, "other", "First task");
+        assert_eq!(first["delegated"], true, "{first}");
+        assert_eq!(first["state"], "committed", "{first}");
+        assert_eq!(screen.tabs.len(), 2);
+        assert_eq!(screen.active, 0);
+        assert!(
+            screen.tabs[0]
+                .chat
+                .lines
+                .join("\n")
+                .contains("delegate_in other \"First task\" in tab 2: running")
+        );
+        let run_flags: Vec<bool> = screen.tabs[1]
+            .transcript
+            .iter()
+            .filter_map(|record| match record.entry {
+                onerig_core::session::TranscriptEntry::Run { from_owner, .. } => Some(from_owner),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            run_flags,
+            vec![false],
+            "delegate_in run must be recorded with from_owner: false"
+        );
+
+        let second = delegate_in_and_settle(&mut screen, "other", "Second task");
+        assert_eq!(second["delegated"], true, "{second}");
+        assert_eq!(second["state"], "committed", "{second}");
+        assert_eq!(screen.tabs.len(), 2, "reuses idle tab in other project");
+        let log = std::process::Command::new("git")
+            .current_dir(&other)
+            .args(["log", "--all", "--format=%s"])
+            .output()
+            .unwrap();
+        let subjects = String::from_utf8_lossy(&log.stdout);
+        assert!(subjects.contains("First task"), "{subjects}");
+        assert!(subjects.contains("Second task"), "{subjects}");
+
+        // With two idle tabs in the other project, prefer the active one.
+        let _ = screen.new_tab_in(
+            super::super::Folder::new(&other, false, Some("other")),
+            None,
+        );
+        screen.active = 1;
+        let to = screen.resolve_project_tab(0, "other", true).unwrap();
+        assert_eq!(to, 1, "active idle tab beats newest idle tab");
+
+        screen.active = 0;
+        let from_active = screen.resolve_project_tab(0, "other", true).unwrap();
+        assert_eq!(from_active, 2, "newest idle tab when active tab is caller");
+
+        screen.tabs[1].chat.main_busy = Some("run".into());
+        screen.tabs[2].chat.main_busy = Some("run".into());
+        let busy = delegate_in_and_settle(&mut screen, "other", "Busy task");
+        assert_eq!(busy["delegated"], false, "{busy}");
+        assert!(
+            busy["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is busy"),
+            "{busy}"
+        );
+    }
+
+    #[test]
+    fn delegate_in_enforces_review_other_model() {
+        let step = serde_json::json!({
+            "lane": "w1",
+            "writes": [["z.txt", "data\n"]],
+            "outcome": { "type": "done", "text": "wrote z", "structured": null }
+        });
+        let approve = serde_json::json!({
+            "lane": "w1",
+            "outcome": { "type": "done", "text": "", "structured": { "verdict": "approve", "summary": "self" } }
+        });
+        let mut case = fixture(vec![step, approve]);
+        case.base.config.run.review_other_model = false;
+        case.base.config.roles.reviewer = vec!["w1".to_string()];
+        let other = git_repo(case._tmp.path(), "other");
+        let mut screen = screen_with(&case, &["s1"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        type_line(
+            &mut screen,
+            &mut terminal,
+            &format!("/project add other {}", other.display()),
+        );
+
+        let out = delegate_in_and_settle(&mut screen, "other", "No self review");
+        assert_eq!(out["delegated"], true, "{out}");
+        assert_eq!(out["state"], "paused", "{out}");
+        assert_eq!(out["paused"]["reason"], "no_lane", "{out}");
+    }
 }

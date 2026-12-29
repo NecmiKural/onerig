@@ -164,7 +164,7 @@ fn a_stopped_outcome_reports_no_tokens() {
 
 #[test]
 fn capture_adds_each_kind_of_token() {
-    let mut capture = Capture::default();
+    let mut capture = RunCapture::default();
 
     capture.add(&Usage {
         input: 3,

@@ -14,10 +14,10 @@ const SHELL_READ_ONLY: &str = "shell: read-only git only (git log, git diff, git
 
 /// The `tools:` line of the message's prompt with `[lead] yolo` on: the lead
 /// picks up its tools on its own judgement.
-const TOOLS_YOLO: &str = "tools: yolo is on — delegate, list_projects and ask_project are yours to call on your own judgement, without asking the owner first\n";
+const TOOLS_YOLO: &str = "tools: yolo is on — delegate, list_projects, ask_project and delegate_in are yours to call on your own judgement, without asking the owner first\n";
 
 /// The `tools:` line with `[lead] yolo` off: the call is proposed first.
-const TOOLS_ASK_FIRST: &str = "tools: yolo is off — before you delegate or ask another project, say which tool you would use and why, and wait for the owner's answer\n";
+const TOOLS_ASK_FIRST: &str = "tools: yolo is off — before you delegate, ask or delegate in another project, say which tool you would use and why, and wait for the owner's answer\n";
 
 /// The most characters of an `ask_project` message its tool line shows.
 const ASK_PROJECT_LINE_CHARS: usize = 60;
@@ -50,6 +50,20 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
             let question = args["question"].as_str().unwrap_or_default();
             format!("lead → ask_owner \"{question}\" — waiting")
         }
+        "status" => "lead → status".to_string(),
+        "second_opinion" => {
+            let question = args["question"].as_str().unwrap_or_default();
+            format!(
+                "lead → second_opinion \"{}\" — asking",
+                clip(question, ASK_PROJECT_LINE_CHARS)
+            )
+        }
+        other => describe_project_call(other, args),
+    }
+}
+
+fn describe_project_call(tool: &str, args: &Value) -> String {
+    match tool {
         "ask_project" => {
             let project = args["project"].as_str().unwrap_or_default();
             let message = args["message"].as_str().unwrap_or_default();
@@ -58,12 +72,12 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
                 clip(message, ASK_PROJECT_LINE_CHARS)
             )
         }
-        "status" => "lead → status".to_string(),
-        "second_opinion" => {
-            let question = args["question"].as_str().unwrap_or_default();
+        "delegate_in" => {
+            let project = args["project"].as_str().unwrap_or_default();
+            let title = args["title"].as_str().unwrap_or_default();
             format!(
-                "lead → second_opinion \"{}\" — asking",
-                clip(question, ASK_PROJECT_LINE_CHARS)
+                "lead → delegate_in {project} \"{}\" · running",
+                clip(title, ASK_PROJECT_LINE_CHARS)
             )
         }
         other => format!("lead → {other}"),

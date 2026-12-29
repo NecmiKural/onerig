@@ -322,7 +322,7 @@ fn run_one(
         }],
     };
     let git = Git::new();
-    let mut capture = Capture::default();
+    let mut capture = RunCapture::default();
     let task_id = spec.id.clone();
     let clock = now_ms;
     let result: Result<run::Finished, String> = {
@@ -361,53 +361,7 @@ fn run_one(
         }))
         .unwrap_or_else(|panic| Err(panic_text(panic)))
     };
-    match result {
-        Ok(finished) => {
-            let state = &finished.state;
-            let diffstat = state
-                .task_base
-                .as_deref()
-                .and_then(|base| git.task_diff(&state.worktree, base).ok())
-                .map(|diff| cut(&diff.stat, 4096))
-                .unwrap_or_default();
-            TaskOutcome {
-                state: match finished.exit {
-                    run::Exit::Done if capture.commit.is_some() => TaskState::Committed,
-                    run::Exit::Done => TaskState::Failed,
-                    run::Exit::Failed => TaskState::Failed,
-                    run::Exit::Paused => TaskState::Paused,
-                },
-                run_task: "lead-1".to_string(),
-                run: finished.run_id,
-                branch: state.branch.clone(),
-                commit: capture.commit,
-                summary: cut(&state.last_output_tail, 4096),
-                diffstat,
-                check: capture.check,
-                review: capture.review,
-                paused: state.paused.as_ref().map(|paused| PausedInfo {
-                    reason: pause_reason(&paused.reason),
-                    message: paused.message.clone(),
-                }),
-                message: None,
-                tokens: capture.tokens,
-            }
-        }
-        Err(error) => TaskOutcome {
-            state: TaskState::Failed,
-            run_task: "lead-1".to_string(),
-            run: String::new(),
-            branch: String::new(),
-            commit: None,
-            summary: String::new(),
-            diffstat: String::new(),
-            check: capture.check,
-            review: capture.review,
-            paused: None,
-            message: Some(error),
-            tokens: capture.tokens,
-        },
-    }
+    capture.into_outcome(&git, result.as_ref().map_err(String::as_str))
 }
 
 /// The reason as the configuration and the log spell it (`attempts_exhausted`).
@@ -450,17 +404,17 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// What the executor keeps from a run's log.
+/// What a delegated run's caller keeps from its log records to build a [`TaskOutcome`].
 #[derive(Default)]
-struct Capture {
+pub struct RunCapture {
     commit: Option<String>,
     check: Option<CheckInfo>,
     review: Option<ReviewInfo>,
     tokens: u64,
 }
 
-impl Capture {
-    fn observe(&mut self, record: &LogRecord) {
+impl RunCapture {
+    pub fn observe(&mut self, record: &LogRecord) {
         match &record.entry {
             LogEntry::State(StateEvent::Commit { hash, .. }) => self.commit = Some(hash.clone()),
             LogEntry::State(StateEvent::Check {
@@ -492,6 +446,57 @@ impl Capture {
             }
             LogEntry::State(StateEvent::JobUsage { usage, .. }) => self.add(usage),
             _ => {}
+        }
+    }
+
+    pub fn into_outcome(self, git: &Git, result: Result<&run::Finished, &str>) -> TaskOutcome {
+        match result {
+            Ok(finished) => self.finished_outcome(git, finished),
+            Err(error) => TaskOutcome {
+                state: TaskState::Failed,
+                run_task: "lead-1".to_string(),
+                run: String::new(),
+                branch: String::new(),
+                commit: None,
+                summary: String::new(),
+                diffstat: String::new(),
+                check: self.check,
+                review: self.review,
+                paused: None,
+                message: Some(error.to_string()),
+                tokens: self.tokens,
+            },
+        }
+    }
+
+    fn finished_outcome(self, git: &Git, finished: &run::Finished) -> TaskOutcome {
+        let state = &finished.state;
+        let diffstat = state
+            .task_base
+            .as_deref()
+            .and_then(|base| git.task_diff(&state.worktree, base).ok())
+            .map(|diff| cut(&diff.stat, 4096))
+            .unwrap_or_default();
+        TaskOutcome {
+            state: match finished.exit {
+                run::Exit::Done if self.commit.is_some() => TaskState::Committed,
+                run::Exit::Done | run::Exit::Failed => TaskState::Failed,
+                run::Exit::Paused => TaskState::Paused,
+            },
+            run_task: "lead-1".to_string(),
+            run: finished.run_id.clone(),
+            branch: state.branch.clone(),
+            commit: self.commit,
+            summary: cut(&state.last_output_tail, 4096),
+            diffstat,
+            check: self.check,
+            review: self.review,
+            paused: state.paused.as_ref().map(|paused| PausedInfo {
+                reason: pause_reason(&paused.reason),
+                message: paused.message.clone(),
+            }),
+            message: None,
+            tokens: self.tokens,
         }
     }
 

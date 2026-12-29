@@ -268,11 +268,12 @@ fn sandbox_args(job: &Job, sandbox: &str) -> Vec<String> {
 }
 
 /// Every tool onerig serves to a lead job.
-const LEAD_TOOLS: [&str; 7] = [
+const LEAD_TOOLS: [&str; 8] = [
     "delegate",
     "wait",
     "ask_owner",
     "ask_project",
+    "delegate_in",
     "list_projects",
     "status",
     "second_opinion",
@@ -1594,7 +1595,7 @@ mod tests {
             "mcp_servers.onerig.args=[\"mcp\",\"--session\",\"s1\",\"--wait-max\",\"45\"]",
             "mcp_servers.onerig.tool_timeout_sec=960",
             "mcp_servers.onerig.default_tools_approval_mode=\"approve\"",
-            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\",\"list_projects\",\"status\",\"second_opinion\"]",
+            "mcp_servers.onerig.enabled_tools=[\"delegate\",\"wait\",\"ask_owner\",\"ask_project\",\"delegate_in\",\"list_projects\",\"status\",\"second_opinion\"]",
         ]
     }
 
