@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `yetone/alma` evaluated as an inspiration (2026-12-29;
+  `docs/designs/inspirations/alma.md`, read at `c13b11b`, nothing built or
+  run): neither its multi-language monorepo nor its `herdr`-wrapping desktop
+  app fits onerig, but the note captures passive Codex quota reading from local
+  session logs (row 71), stuck-worker repeated-tool-call and runaway-argument
+  guards (row 72), keepalive/wait-aware idle timeouts, "Needs you" grouping and
+  keyed questions, non-overloaded sync events, ancestor `AGENTS.md` lookup, and
+  a closed-vocabulary local footprint ledger.
 - Long pastes collapse in the chat screen input (step 44): pasting 6 or more
   lines or more than 400 characters inserts a `[Pasted text #N +M lines]` (or
   `chars`) token in the input while keeping the full text to expand on Enter
@@ -1919,6 +1927,8 @@ to finish a task, and the owner's first live lane | done |
 | 68 | A model's own weekly limit takes out only the lanes on that model (found 2026-12-23, `docs/designs/inspirations/openharness.md` section 3): a rejected `seven_day_opus` or `seven_day_sonnet` marks every Claude lane of the account today, because `pool_key` is the account alone | built 2026-12-23; see Unreleased. open: the first real one, which shows how Claude Code words the event |
 | 69 | `onerig doctor` says when a harness is newer than the version onerig was checked with (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3): a note, never a refusal | built 2026-12-27; see Unreleased |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |
+| 71 | Passive Codex quota reading from `$CODEX_HOME/sessions/YYYY/MM/DD/*.jsonl` (`payload.rate_limits`, idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided. pin against one real Codex session capture first |
+| 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
