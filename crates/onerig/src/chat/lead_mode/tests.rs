@@ -556,3 +556,22 @@ fn a_lead_turn_runs_in_the_project_not_a_finished_runs_worktree() {
     );
     tab.close();
 }
+
+#[test]
+fn should_tap_tool_line_skips_only_ask_owner_waiting() {
+    for line in [
+        "lead → delegate  \"Add retry\" · queued",
+        "lead → wait      t1, t2",
+        "lead → status",
+        "lead → second_opinion \"Safe?\" — asking",
+        "lead → ask_project PMS \"Status?\" — waiting",
+        "lead → delegate_in PMS \"Fix bug\" · running",
+        "lead → list_projects",
+        "lead → ask_owner refused: no question",
+    ] {
+        assert!(should_tap_tool_line(line), "expected mirror for: {line}");
+    }
+    assert!(!should_tap_tool_line(
+        "lead → ask_owner \"Which branch?\" — waiting"
+    ));
+}

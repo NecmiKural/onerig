@@ -1852,6 +1852,15 @@ impl Screen {
         self.serve_project_ask_with(from, tools, ask);
     }
 
+    /// Shows a system line on `index` and mirrors it quietly to the tab's
+    /// remote channels (Telegram and web).
+    fn say_and_tap_quiet(&mut self, index: usize, text: &str) {
+        self.say_to(index, text);
+        if let Some(tab) = self.tabs.get(index) {
+            tab.tap_as(text, true);
+        }
+    }
+
     /// `serve_project_ask` with the asking lead's tools in hand, so a test can
     /// hand it a `LeadTools` of its own.
     pub(super) fn serve_project_ask_with(
@@ -1864,7 +1873,7 @@ impl Screen {
             Ok(to) => to,
             Err(reason) => {
                 tools.answer_project(ask.id, Err(reason.clone()));
-                self.say_to(
+                self.say_and_tap_quiet(
                     from,
                     &format!("lead → ask_project {} refused: {reason}", ask.project),
                 );
@@ -1877,7 +1886,7 @@ impl Screen {
             project: ask.project.clone(),
         });
         self.tabs[to].start_planner_turn(ask.message.clone(), false, None);
-        self.say_to(
+        self.say_and_tap_quiet(
             from,
             &format!(
                 "lead → ask_project {} in tab {}: waiting for its answer",
@@ -1917,7 +1926,7 @@ impl Screen {
             Ok(to) => to,
             Err(reason) => {
                 tools.answer_project_delegation(req.id, Err(reason.clone()));
-                self.say_to(
+                self.say_and_tap_quiet(
                     from,
                     &format!("lead → delegate_in {project} refused: {reason}"),
                 );
@@ -1928,13 +1937,13 @@ impl Screen {
         let title = req.title.clone();
         if let Err(reason) = self.tabs[to].start_project_delegation(tools.clone(), req) {
             tools.answer_project_delegation(id, Err(reason.clone()));
-            self.say_to(
+            self.say_and_tap_quiet(
                 from,
                 &format!("lead → delegate_in {project} refused: {reason}"),
             );
             return;
         }
-        self.say_to(
+        self.say_and_tap_quiet(
             from,
             &format!(
                 "lead → delegate_in {project} \"{title}\" in tab {}: running",

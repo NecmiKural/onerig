@@ -100,7 +100,7 @@ impl Tab {
     }
 
     /// Starts the tab's link and executor once.
-    fn ensure_lead(&mut self) -> bool {
+    pub(super) fn ensure_lead(&mut self) -> bool {
         if self.lead.is_some() {
             return true;
         }
@@ -240,6 +240,7 @@ impl Tab {
         let line = format!("lead → ask_owner answered: \"{text}\"");
         self.append_record(TranscriptEntry::System { text: line.clone() });
         self.chat.push_system(&line);
+        self.tap_as(&line, true);
     }
 
     pub(super) fn decline_question(&mut self) {
@@ -253,6 +254,7 @@ impl Tab {
             text: line.to_string(),
         });
         self.chat.push_system(line);
+        self.tap_as(line, true);
     }
 
     /// One event from the tab's lead host (step 46).
@@ -267,18 +269,7 @@ impl Tab {
                 });
             }
             HostEvent::TaskDone { task, outcome } => self.on_lead_task_done(&task, *outcome),
-            HostEvent::ToolLine(line) => {
-                onerig_core::debuglog::record(
-                    &self.data_home,
-                    "lead",
-                    "tool",
-                    serde_json::json!({
-                        "session": self.session_id(),
-                        "line": onerig_core::debuglog::clip(&line, 240),
-                    }),
-                );
-                self.chat.push_system(&line);
-            }
+            HostEvent::ToolLine(line) => self.on_lead_tool_line(line),
             HostEvent::Question { text, choices } => {
                 onerig_core::debuglog::record(
                     &self.data_home,
@@ -310,6 +301,22 @@ impl Tab {
                 self.chat
                     .push_system("the lead waits for an answer: type it, or Esc to decline");
             }
+        }
+    }
+
+    fn on_lead_tool_line(&mut self, line: String) {
+        onerig_core::debuglog::record(
+            &self.data_home,
+            "lead",
+            "tool",
+            serde_json::json!({
+                "session": self.session_id(),
+                "line": onerig_core::debuglog::clip(&line, 240),
+            }),
+        );
+        self.chat.push_system(&line);
+        if should_tap_tool_line(&line) {
+            self.tap_as(&line, true);
         }
     }
 
@@ -473,6 +480,14 @@ pub(crate) fn task_line(task: &str, outcome: &TaskOutcome) -> String {
             format!("lead → task {id} {}", outcome.state.name())
         }
     }
+}
+
+/// Whether a lead tool line should also be mirrored quietly to Telegram and
+/// the web page. `ask_owner` is skipped while waiting because
+/// `HostEvent::Question` immediately sends the full prompt (and buttons)
+/// right after it; an `ask_owner refused:` line is still mirrored.
+fn should_tap_tool_line(line: &str) -> bool {
+    !line.starts_with("lead → ask_owner \"")
 }
 
 #[cfg(test)]

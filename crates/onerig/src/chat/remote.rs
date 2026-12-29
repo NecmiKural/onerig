@@ -7045,6 +7045,212 @@ mod tests {
     }
 
     #[test]
+    fn lead_tool_lines_mirror_quietly_to_topic_and_web_except_ask_owner_waiting() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        let web = screen.install_test_web(
+            crate::remote::WebConfig {
+                listen: "127.0.0.1:8767".to_string(),
+                host_names: Vec::new(),
+                lanes: Vec::new(),
+                allow_any_address: false,
+            },
+            &case.base.data_home,
+        );
+        screen.remote_target = 1;
+        screen.refresh_remote_taps();
+
+        let tab = &mut screen.tabs[1];
+        for line in [
+            "lead → delegate  \"Fix\" · queued",
+            "lead → second_opinion \"Safe?\" — asking",
+            "lead → ask_owner refused: no question",
+            "lead → ask_owner \"Which?\" — waiting",
+        ] {
+            tab.on_host_event(onerig_core::lead::HostEvent::ToolLine(line.into()));
+        }
+
+        let expected = [
+            "lead → delegate  \"Fix\" · queued",
+            "lead → second_opinion \"Safe?\" — asking",
+            "lead → ask_owner refused: no question",
+        ];
+        let queued = outbound_all(&out);
+        assert_eq!(
+            text_threads(&queued),
+            expected
+                .iter()
+                .map(|line| (Some(66), (*line).to_string()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            texts_and_quiet(&queued),
+            expected
+                .iter()
+                .map(|line| ((*line).to_string(), true))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(web.lock().unwrap().outbound_texts(), expected);
+        assert!(
+            tab.chat
+                .lines
+                .iter()
+                .any(|line| line.contains("lead → ask_owner \"Which?\" — waiting")),
+            "terminal still shows the ask_owner waiting line"
+        );
+    }
+
+    #[test]
+    fn answering_and_declining_a_lead_question_mirror_quietly_to_remote() {
+        let case = fixture(vec![]);
+        let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 66, "s2");
+        screen.refresh_remote_taps();
+        assert!(screen.tabs[1].ensure_lead());
+
+        screen.tabs[1].chat.open_question("Which?".into(), vec![]);
+        screen.tabs[1].answer_question("main");
+        screen.tabs[1].chat.open_question("Again?".into(), vec![]);
+        screen.tabs[1].decline_question();
+
+        let queued = outbound_all(&out);
+        assert_eq!(
+            text_threads(&queued),
+            [
+                (Some(66), "lead → ask_owner answered: \"main\"".into()),
+                (Some(66), "lead → ask_owner declined".into()),
+            ]
+        );
+        assert_eq!(
+            texts_and_quiet(&queued),
+            [
+                ("lead → ask_owner answered: \"main\"".into(), true),
+                ("lead → ask_owner declined".into(), true),
+            ]
+        );
+        screen.tabs[1].close();
+    }
+
+    #[test]
+    fn cross_project_lead_tool_lines_mirror_quietly_to_remote() {
+        let case = fixture(vec![
+            serde_json::json!({
+                "lane": "plan",
+                "outcome": {
+                    "type": "done",
+                    "text": "ok",
+                    "structured": { "reply": "ok", "goal": "", "tasks": [] }
+                }
+            }),
+            serde_json::json!({
+                "lane": "work",
+                "outcome": { "type": "done", "text": "done", "structured": null }
+            }),
+            serde_json::json!({
+                "lane": "rev",
+                "outcome": {
+                    "type": "done",
+                    "text": "ok",
+                    "structured": { "verdict": "approve", "summary": "ok", "issues": [] }
+                }
+            }),
+        ]);
+        let other = git_repo(case._tmp.path(), "other");
+        register_project(&case, "other", &other);
+        let (mut screen, out) = topic_screen(&case, &["s1"]);
+        map_topic_on(&mut screen, &case.base.main_repo, 55, "s1");
+        screen.refresh_remote_taps();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let tools = std::sync::Arc::new(onerig_core::lead::LeadTools::new(
+            screen.tabs[0].session.path(),
+            onerig_core::lead::LeadLimits {
+                delegations: 2,
+                token_cap: None,
+                ask_seconds: 30,
+                yolo: true,
+            },
+            0,
+            tx,
+        ));
+        let make_ask = |id: u64, project: &str| onerig_core::lead::ProjectAsk {
+            id,
+            project: project.into(),
+            message: "check".into(),
+            taken: true,
+            answer: None,
+        };
+        let make_del = |id: u64, project: &str| onerig_core::lead::ProjectDelegation {
+            id,
+            project: project.into(),
+            title: "fix".into(),
+            instructions: "do it".into(),
+            acceptance: vec!["ok".into()],
+            lane: None,
+            branch: None,
+            taken: true,
+            outcome: None,
+        };
+
+        // 1. ask_project refusal (unknown project)
+        screen.serve_project_ask_with(0, std::sync::Arc::clone(&tools), make_ask(1, "missing"));
+        // 2. ask_project accepted (opens tab 2 in `other`)
+        screen.serve_project_ask_with(0, std::sync::Arc::clone(&tools), make_ask(2, "other"));
+        if let Some(handle) = screen.tabs[1].main_thread.take() {
+            let _ = handle.join();
+        }
+        screen.tabs[1].drain_bg();
+        // 3. delegate_in refusal (unknown project)
+        screen.serve_project_delegation_with(
+            0,
+            std::sync::Arc::clone(&tools),
+            make_del(3, "missing"),
+        );
+        // 4. delegate_in refusal (target tab has no runner ready)
+        let saved_runner = screen.tabs[1].runner.take();
+        screen.serve_project_delegation_with(
+            0,
+            std::sync::Arc::clone(&tools),
+            make_del(4, "other"),
+        );
+        screen.tabs[1].runner = saved_runner;
+        // 5. delegate_in accepted
+        screen.serve_project_delegation_with(
+            0,
+            std::sync::Arc::clone(&tools),
+            make_del(5, "other"),
+        );
+        if let Some(handle) = screen.tabs[1].main_thread.take() {
+            let _ = handle.join();
+        }
+        screen.tabs[1].drain_bg();
+
+        let queued = outbound_all(&out);
+        let texts = texts_and_quiet(&queued);
+        let expected_prefixes = [
+            "lead → ask_project missing refused:",
+            "lead → ask_project other in tab 2: waiting for its answer",
+            "lead → delegate_in missing refused:",
+            "lead → delegate_in other refused: project other has no runner ready",
+            "lead → delegate_in other \"fix\" in tab 2: running",
+        ];
+        assert_eq!(texts.len(), expected_prefixes.len(), "{texts:?}");
+        for ((text, quiet), prefix) in texts.iter().zip(expected_prefixes) {
+            assert!(
+                text.starts_with(prefix),
+                "got {text:?}, expected {prefix:?}"
+            );
+            assert!(*quiet, "expected quiet for {text:?}");
+        }
+        assert!(
+            text_threads(&queued)
+                .iter()
+                .all(|(thread, _)| *thread == Some(55))
+        );
+    }
+
+    #[test]
     fn a_lead_turn_with_no_message_still_says_it_ended() {
         let case = fixture(vec![]);
         let (mut screen, out) = topic_screen(&case, &["s1", "s2"]);
