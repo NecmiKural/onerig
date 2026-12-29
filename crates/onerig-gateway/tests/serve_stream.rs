@@ -185,12 +185,16 @@ fn a_harness_that_leaves_stops_the_upstream() {
     let (sender, reply, ended) = controlled_stream();
     let (_fake, gateway) = started(Api::Messages, reply, Limits::default());
     let stream = request(&gateway, Api::Messages);
-    let (stop, producing) = produce_ticks(sender.clone());
+    let start = ordinary_event(Api::Messages);
+    sender.send(Command::Data(start.clone())).unwrap();
 
     let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
 
     assert_eq!(status, 200);
-    assert_eq!(read_event(&mut reader), b"data: tick\n\n");
+    // The ticks start only once this event is read: ticks sent before then
+    // can reach a slow gateway together and arrive as one chunk.
+    assert_eq!(read_event(&mut reader), start);
+    let (stop, producing) = produce_ticks(sender.clone());
     socket.shutdown(Shutdown::Both).unwrap();
     drop(reader);
 
