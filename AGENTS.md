@@ -48,3 +48,9 @@ Where a change lives:
   `docs/designs/inspirations/`: what other projects do.
 
 Update `docs/STATUS.md` in the same commit as the work it describes.
+
+A test that asserts another program's command line proves the belief, not the
+program: start the real program once (`--help`, a debug subcommand or its
+screen, no model call) and name its version beside the test. Check what the
+model was actually sent, with a scripted endpoint, not only whether the run
+ended well. Fakes return nothing for a key they were not given.
