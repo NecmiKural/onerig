@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +45,8 @@ pub enum Ended {
     JobTimeout(Output),
     /// The stop flag was set.
     Stopped(Output),
+    /// The caller's abort flag was set, for instance by a loop guard.
+    Aborted(Output),
     SpawnFailed(String),
 }
 
@@ -56,6 +58,19 @@ pub fn run(
     on_spawn: &mut dyn FnMut(i32),
     on_line: &mut dyn FnMut(&str),
 ) -> Ended {
+    let abort = AtomicBool::new(false);
+    run_with_abort(spawn, cwd, limits, stop, &abort, on_spawn, on_line)
+}
+
+pub fn run_with_abort(
+    spawn: &Spawn,
+    cwd: &Path,
+    limits: Limits,
+    stop: &Halt,
+    abort: &AtomicBool,
+    on_spawn: &mut dyn FnMut(i32),
+    on_line: &mut dyn FnMut(&str),
+) -> Ended {
     if let Err(message) = prepare(spawn, cwd) {
         return Ended::SpawnFailed(message);
     }
@@ -64,7 +79,7 @@ pub fn run(
         Err(message) => return Ended::SpawnFailed(message),
     };
     on_spawn(job.pgid);
-    let reason = job.wait_for_end(limits, stop, on_line);
+    let reason = job.wait_for_end(limits, stop, abort, on_line);
     finish(job, reason, on_line)
 }
 
@@ -81,6 +96,7 @@ fn finish(mut job: Job, reason: Reason, on_line: &mut dyn FnMut(&str)) -> Ended 
         Reason::Idle => Ended::IdleTimeout(output),
         Reason::Total => Ended::JobTimeout(output),
         Reason::Stopped => Ended::Stopped(output),
+        Reason::Aborted => Ended::Aborted(output),
     }
 }
 
@@ -325,6 +341,7 @@ enum Reason {
     Idle,
     Total,
     Stopped,
+    Aborted,
 }
 
 enum Piece {
@@ -392,11 +409,12 @@ impl Job {
         &mut self,
         limits: Limits,
         stop: &Halt,
+        abort: &AtomicBool,
         on_line: &mut dyn FnMut(&str),
     ) -> Reason {
         loop {
             self.step(on_line);
-            if let Some(reason) = self.reason(limits, stop) {
+            if let Some(reason) = self.reason(limits, stop, abort) {
                 return reason;
             }
         }
@@ -436,12 +454,14 @@ impl Job {
         }
     }
 
-    fn reason(&self, limits: Limits, stop: &Halt) -> Option<Reason> {
+    fn reason(&self, limits: Limits, stop: &Halt, abort: &AtomicBool) -> Option<Reason> {
         let done = |at: Instant| self.open_pipes == 0 || at.elapsed() >= GRACE;
         if self.exited_at.is_some_and(done) {
             Some(Reason::Exited)
         } else if stop.is_set() {
             Some(Reason::Stopped)
+        } else if abort.load(Ordering::Relaxed) {
+            Some(Reason::Aborted)
         } else if self.last_line.elapsed() >= limits.idle {
             Some(Reason::Idle)
         } else if self.started.elapsed() >= limits.total {
@@ -1152,6 +1172,42 @@ mod tests {
             seen.ended
         );
         assert!(seen.took < GRACE, "took {:?}", seen.took);
+    }
+
+    #[test]
+    fn an_abort_flag_set_by_on_line_stops_the_process_group_without_setting_halt() {
+        let stop = Halt::new();
+        let abort = AtomicBool::new(false);
+        let spawn = sh("sleep 30 & echo $!; echo one; echo two; echo three; sleep 30");
+        let mut groups = Vec::new();
+        let started = Instant::now();
+        let ended = run_with_abort(
+            &spawn,
+            Path::new("."),
+            ROOMY,
+            &stop,
+            &abort,
+            &mut |pgid| groups.push(pgid),
+            &mut |line| {
+                if line == "two" {
+                    abort.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        let took = started.elapsed();
+
+        let Ended::Aborted(output) = ended else {
+            panic!("expected an abort, got {ended:?}");
+        };
+        assert!(output.stdout.contains(&"two".to_string()), "{output:?}");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert!(!stop.is_set());
+        let descendant = output.stdout.first().expect("the sleeper's pid");
+        assert!(
+            is_gone(descendant),
+            "descendant {descendant} is still alive"
+        );
+        assert!(is_gone(&groups[0].to_string()), "child is still alive");
     }
 
     #[test]

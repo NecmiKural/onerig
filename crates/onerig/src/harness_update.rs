@@ -345,7 +345,7 @@ pub fn check(spawn: &Spawn, cwd: &Path, stop: &Halt) -> Result<Vec<String>, Stri
         Ended::Exited(output) if output.exit_code == Some(0) => Ok(output.stdout),
         Ended::Exited(_) => Err(format!("{} failed", action_name(&name, spawn))),
         Ended::IdleTimeout(_) | Ended::JobTimeout(_) => Err("timed out".into()),
-        Ended::Stopped(_) => Err("stopped".into()),
+        Ended::Stopped(_) | Ended::Aborted(_) => Err("stopped".into()),
         Ended::SpawnFailed(_) => Err(format!("{name} not found")),
     }
 }

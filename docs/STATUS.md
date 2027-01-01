@@ -5,6 +5,13 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Stuck-worker loop guard (row 72): stops wedged worker jobs early after 20
+  consecutive identical tool calls (using normalized JSON tool inputs when
+  present, ignoring volatile timing keys, and skipping leads, planners,
+  reviewers and alternating edit-test loops) or 16 KiB of periodic repeating
+  output or tool arguments (period 1-256 bytes), killing the process group
+  cleanly without setting the owner's `Halt` so normal retry/fallback and raw
+  logging take over.
 - Release 0.2.75 recovery (2027-01-02 NZDT): the failed macOS CI
   [run 53192875681](https://github.com/NecmiKural/onerig/actions/runs/53192875681)
   had one failed test, `lead::link::tests::a_dead_socket_file_is_replaced`:
@@ -1984,7 +1991,7 @@ to finish a task, and the owner's first live lane | done |
 | 69 | `onerig doctor` says when a harness is newer than the version onerig was checked with (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3): a note, never a refusal | built 2026-12-27; see Unreleased |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |
 | 71 | Passive Codex quota reading from `$CODEX_HOME/sessions/YYYY/MM/DD/*.jsonl` (`payload.rate_limits`, idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided. pin against one real Codex session capture first |
-| 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided |
+| 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | built (2027-01-01): worker-only guard aborts after 20 identical consecutive tool calls (canonicalized JSON input hash, volatile timing keys ignored, alternating edit-test loops allowed) or 16 KiB of periodic repeating output/tool input (period 1-256 bytes), killing the process group without setting `Halt` and preserving the raw log for normal retry/fallback |
 | 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 | 74 | Export onerig sessions and run summaries to `.funes.jsonl` so `funes` can index cross-harness history without adding Lance/embeddings to onerig (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 | 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |

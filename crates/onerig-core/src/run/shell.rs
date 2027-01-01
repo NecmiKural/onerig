@@ -55,7 +55,7 @@ impl Machine<'_> {
                 let how = format!("timed out after {}", format_duration(limits.total));
                 Shell::Ended(shell_end(command, &how, None, &output))
             }
-            Ended::Stopped(_) => Shell::Stopped,
+            Ended::Stopped(_) | Ended::Aborted(_) => Shell::Stopped,
             Ended::SpawnFailed(message) => Shell::CannotStart(message),
         }
     }

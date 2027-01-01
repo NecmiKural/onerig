@@ -18,6 +18,7 @@ pub mod handover;
 pub mod harness;
 pub mod kibitz;
 pub mod lead;
+pub mod loop_guard;
 pub mod mcp;
 pub mod memory;
 mod nofollow;

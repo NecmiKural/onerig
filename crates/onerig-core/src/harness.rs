@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::adapter::{Adapter, Output, Spawn};
 use crate::halt::Halt;
+use crate::loop_guard::LoopGuard;
 use crate::process::{self, Ended, Limits};
 use crate::runner::{
     FailureKind, HarnessEvent, Job, Outcome, Probe, ProbeError, QuotaReport, Role, Runner,
@@ -75,7 +77,7 @@ impl HarnessRunner {
                 spawn.program.display(),
                 PROBE_LIMIT.as_secs()
             )),
-            Ended::Stopped(_) => Err("stopped".to_string()),
+            Ended::Stopped(_) | Ended::Aborted(_) => Err("stopped".to_string()),
         }
     }
 }
@@ -126,21 +128,25 @@ impl Runner for HarnessRunner {
         };
         // A run already holds this; a planner's or lead's turn in the chat does not.
         let _awake = crate::awake::hold();
-        let ended = process::run(
+        let abort = AtomicBool::new(false);
+        let mut guard = (job.role == Role::Worker).then(LoopGuard::new);
+        let ended = process::run_with_abort(
             &spawn,
             &job.cwd,
             limits,
             &self.stop,
+            &abort,
             on_spawn,
             &mut |line| {
-                adapter.parse(line).into_iter().for_each(&mut *on_event);
+                handle_line(adapter.as_ref(), line, guard.as_mut(), &abort, on_event);
             },
         );
         adapter.finish(job).into_iter().for_each(&mut *on_event);
         if let Some(usage) = adapter.job_usage(job) {
             on_event(HarnessEvent::Usage(usage));
         }
-        let (outcome, output) = judge(adapter.as_ref(), job, ended, limits);
+        let aborted_reason = guard.as_ref().and_then(LoopGuard::tripped);
+        let (outcome, output) = judge(adapter.as_ref(), job, ended, limits, aborted_reason);
         let failed = matches!(&outcome, Outcome::Failed { .. });
         if let Some(output) = &output
             && (failed || self.keep_raw)
@@ -190,12 +196,29 @@ fn guard_path(dir: &Path) -> String {
     )
 }
 
+fn handle_line(
+    adapter: &dyn Adapter,
+    line: &str,
+    guard: Option<&mut LoopGuard>,
+    abort: &AtomicBool,
+    on_event: &mut dyn FnMut(HarnessEvent),
+) {
+    let events = adapter.parse(line);
+    if let Some(guard) = guard
+        && guard.observe_line(&events, line).is_some()
+    {
+        abort.store(true, Ordering::Relaxed);
+    }
+    events.into_iter().for_each(on_event);
+}
+
 /// The outcome of an ended job, with its output when there is one.
 fn judge(
     adapter: &dyn Adapter,
     job: &Job,
     ended: Ended,
     limits: Limits,
+    aborted_reason: Option<&str>,
 ) -> (Outcome, Option<Output>) {
     match ended {
         Ended::Exited(output) => (adapter.outcome(job, &output), Some(output)),
@@ -211,6 +234,13 @@ fn judge(
         ),
         Ended::Stopped(output) => (
             Outcome::failed(FailureKind::Unknown, "stopped".to_string()),
+            Some(output),
+        ),
+        Ended::Aborted(output) => (
+            Outcome::failed(
+                FailureKind::Unknown,
+                aborted_reason.unwrap_or("stopped").to_string(),
+            ),
             Some(output),
         ),
         Ended::SpawnFailed(message) => (Outcome::failed(FailureKind::Unknown, message), None),
@@ -777,6 +807,146 @@ mod tests {
             Outcome::failed(FailureKind::Timeout, "no output for 0 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    struct ToolLines {
+        script: &'static str,
+    }
+
+    impl Adapter for ToolLines {
+        fn probe_spawns(&self) -> Vec<Spawn> {
+            Vec::new()
+        }
+
+        fn probe_result(&self, _: &[Output]) -> Result<Probe, ProbeError> {
+            Ok(Probe {
+                version: String::new(),
+            })
+        }
+
+        fn quota_spawn(&self) -> Option<Spawn> {
+            None
+        }
+
+        fn quota_result(&self, _: &Output) -> Option<QuotaReport> {
+            None
+        }
+
+        fn spawn(&self, _job: &Job) -> Spawn {
+            sh(self.script)
+        }
+
+        fn parse(&self, line: &str) -> Vec<HarnessEvent> {
+            match line
+                .strip_prefix("tool:")
+                .and_then(|rest| rest.split_once(':'))
+            {
+                Some((name, detail)) => vec![HarnessEvent::Tool {
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                }],
+                None => vec![HarnessEvent::Text {
+                    text: line.to_string(),
+                }],
+            }
+        }
+
+        fn outcome(&self, _job: &Job, output: &Output) -> Outcome {
+            match output.exit_code {
+                Some(0) => Outcome::Done {
+                    text: output.stdout.join("\n"),
+                    structured: None,
+                },
+                _ => Outcome::failed(FailureKind::Unknown, "exit".to_string()),
+            }
+        }
+    }
+
+    fn tool_runner(script: &'static str) -> HarnessRunner {
+        let adapters: BTreeMap<String, Box<dyn Adapter>> = BTreeMap::from([(
+            "lane".to_string(),
+            Box::new(ToolLines { script }) as Box<dyn Adapter>,
+        )]);
+        HarnessRunner::new(
+            adapters,
+            ROOMY,
+            Halt::new(),
+            std::env::temp_dir(),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_worker_repeating_one_tool_call_twenty_times_is_aborted_by_the_loop_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "i=0; while [ \"$i\" -lt 20 ]; do echo 'tool:bash:cargo test'; \
+                      i=$((i + 1)); done; sleep 30";
+        let mut runner = tool_runner(script);
+        let started = std::time::Instant::now();
+
+        let outcome = runner.run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {});
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let Outcome::Failed {
+            kind: FailureKind::Unknown,
+            message,
+            ..
+        } = outcome
+        else {
+            panic!("expected a loop-guard failure, got {outcome:?}");
+        };
+        assert!(message.contains("stuck worker loop"), "{message}");
+        assert!(message.contains("bash: cargo test"), "{message}");
+        assert!(dir.path().join("raw-1.log").exists());
+        assert!(!runner.stop.is_set());
+    }
+
+    #[test]
+    fn a_lead_repeating_one_tool_call_is_not_aborted_by_the_loop_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "i=0; while [ \"$i\" -lt 25 ]; do echo 'tool:wait:t1'; \
+                      i=$((i + 1)); done";
+        let lead = Job {
+            role: Role::Lead,
+            ..job(dir.path())
+        };
+
+        let outcome = tool_runner(script).run("lane", &lead, &mut |_| {}, &mut |_| {});
+
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_worker_alternating_edit_and_bash_calls_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "i=0; while [ \"$i\" -lt 25 ]; do echo 'tool:edit:a.rs'; \
+                      echo 'tool:bash:cargo test'; i=$((i + 1)); done";
+
+        let outcome = tool_runner(script).run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {});
+
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_worker_emitting_a_full_window_of_periodic_text_is_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let script =
+            r#"awk 'BEGIN { for (i = 0; i < 16384; i++) printf "a"; printf "\n" }'; sleep 30"#;
+        let started = std::time::Instant::now();
+
+        let outcome = tool_runner(script).run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {});
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let Outcome::Failed {
+            kind: FailureKind::Unknown,
+            message,
+            ..
+        } = outcome
+        else {
+            panic!("expected a runaway failure, got {outcome:?}");
+        };
+        assert!(message.contains("runaway repeating output"), "{message}");
     }
 
     fn can_move_to_a_thread<T: Send>() {}
