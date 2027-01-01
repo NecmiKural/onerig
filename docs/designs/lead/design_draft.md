@@ -1232,7 +1232,7 @@ each is test-first and passes the gates on its own.
 
 | Slice | Contents |
 |-------|----------|
-| 2 | `second_opinion` and `status` (**built 2026-12-27**, with optional `stance` `for`/`against`/`neutral`); tool lines, questions and answers on the phone and the web page (**built 2026-12-29**, sent quietly and skipping the waiting `ask_owner` line before `HostEvent::Question`); choices as buttons; possibly `diff(task_id)` (13.2). |
+| 2 | `second_opinion` and `status` (**built 2026-12-27**, with optional `stance` `for`/`against`/`neutral`); tool lines, questions and answers on the phone and the web page (**built 2026-12-29**, sent quietly and skipping the waiting `ask_owner` line before `HostEvent::Question`); choices as buttons; `diff(task_id, path?)` (13.2) (**built 2027-01-01**). |
 | 3 | The 36/37 hand-over on a lead lane switch (files read, decisions, earlier tasks). **Built 2026-12-31**: `lead::handover` (12 KiB budget), per-lane prompts with conversation/hand-over/memory, saved tool steps in `lead.json`, `ContextOverflow` same-lane cold retry. |
 | 4 | `codex` and `opencode` leads, the flags of 5.2/5.3, and the 45 s `wait` cap. |
 | 5 | Several tasks at once (more than one worktree), `/mode`, and a lead row in the picker and the panel. |

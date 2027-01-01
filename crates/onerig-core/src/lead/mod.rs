@@ -11,6 +11,7 @@ pub mod host;
 pub mod turn;
 
 mod args;
+mod diff;
 mod handover;
 mod link;
 mod opinion;
@@ -27,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::args::{
-    delegation, opinion_args, project_args, project_delegation_args, question_args, strings_arg,
+    delegation, diff_args, opinion_args, project_args, project_delegation_args, question_args,
+    strings_arg,
 };
 
 /// The lead's system prompt: stable across messages so the harness can cache
@@ -45,6 +47,8 @@ Every change is made by a worker through onerig's tools:
 - wait(task_ids, seconds) tells you how a task ended, with its summary,
   diffstat, branch, the project's check and the review's verdict and
   issues.
+- diff(task_id, path?) returns a committed task's diffstat and patch
+  (bounded to 32 KiB; pass path for one file). Read-only.
 - status() returns the mode, lead chain, remaining delegations, all tasks
   (without full summary or diffstat), and every lane's status, quota, and
   budget.
@@ -103,8 +107,8 @@ pub const NATIVE_NOTE: &str = "\
 This session runs in your own interactive screen: the owner reads it and types
 here. That changes four things above.
 - Ask the owner directly in your answer. The tools ask_owner, ask_project,
-  delegate_in, list_projects, status and second_opinion are not here, and no
-  tool result carries owner_steer.
+  delegate_in, list_projects, status, diff and second_opinion are not here, and
+  no tool result carries owner_steer.
 - onerig adds nothing to the owner's messages, so there is no tools: or shell:
   line. A command that is not allowed in advance is put to the owner by your
   harness; merge or push only when the owner asks.
@@ -711,6 +715,7 @@ impl LeadTools {
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
             "status" => self.status(),
+            "diff" => self.diff(args),
             "second_opinion" => self.second_opinion(args),
             other => Err(format!("there is no tool named {other}")),
         }
@@ -858,6 +863,25 @@ impl LeadTools {
     fn status(&self) -> Result<Value, String> {
         let inner = self.lock();
         Ok(status::build_status(&inner, host::now_ms()))
+    }
+
+    /// `diff`: a committed task's diffstat and patch, read-only.
+    fn diff(&self, args: &Value) -> Result<Value, String> {
+        let req = diff_args(args)?;
+        let (repo, task) = {
+            let inner = self.lock();
+            let runtime = inner
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "diff: no live host runtime is attached".to_string())?;
+            let task = inner
+                .tasks
+                .get(&req.task_id)
+                .cloned()
+                .ok_or_else(|| format!("diff: there is no task {}", req.task_id))?;
+            (runtime.repo.clone(), task)
+        };
+        diff::read_diff(&repo, &task, req.path.as_deref())
     }
 
     /// `second_opinion`: asks a read-only reviewer lane on another vendor than

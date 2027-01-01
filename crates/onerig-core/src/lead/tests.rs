@@ -579,6 +579,7 @@ fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
         "delegate_in(project, title, instructions, acceptance, lane?, branch?, seconds?)",
         "list_projects()",
         "status()",
+        "diff(task_id, path?)",
         "second_opinion(question, task_id?, lane?, stance?)",
     ] {
         assert!(LEAD_ROLE.contains(tool), "{tool} is not in LEAD_ROLE");
@@ -654,6 +655,19 @@ fn a_tool_call_line_names_the_tool_and_its_argument() {
         "lead → ask_owner \"\" — waiting"
     );
     assert_eq!(describe_call("status", &json!({})), "lead → status");
+    assert_eq!(
+        describe_call("diff", &json!({ "task_id": "t1" })),
+        "lead → diff      t1"
+    );
+    assert_eq!(
+        describe_call("diff", &json!({ "task_id": "t1", "path": " src/a.rs " })),
+        "lead → diff      t1 (src/a.rs)"
+    );
+    assert_eq!(
+        describe_call("diff", &json!({ "task_id": "t1", "path": "   " })),
+        "lead → diff      t1"
+    );
+    assert_eq!(describe_call("diff", &json!({})), "lead → diff      ");
     assert_eq!(
         describe_call("second_opinion", &json!({ "question": "Safe?\nMore" })),
         "lead → second_opinion \"Safe?\" — asking"
@@ -1852,4 +1866,105 @@ fn run_capture_observes_events_and_builds_task_outcomes() {
     let p_out = RunCapture::default().into_outcome(&git, Ok(&paused));
     assert_eq!(p_out.state, TaskState::Paused);
     assert_eq!(p_out.paused.unwrap().reason, "attempts_exhausted");
+}
+
+/// A temporary repository whose one commit adds `a.txt` and `b.txt`.
+fn diff_repo() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = crate::worktree::Git::isolated();
+    git.must(repo, &["init", "-q", "-b", "main"]);
+    git.must(repo, &["config", "user.name", "Test"]);
+    git.must(repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "beta\n").unwrap();
+    git.must(repo, &["add", "-A"]);
+    git.must(repo, &["commit", "-q", "-m", "Add files"]);
+    let hash = git.run(repo, &["rev-parse", "HEAD"]).unwrap();
+    (dir, hash.trim().to_string())
+}
+
+fn committed_outcome(commit: &str) -> TaskOutcome {
+    TaskOutcome {
+        state: TaskState::Committed,
+        run_task: "lead-1".into(),
+        run: "r1".into(),
+        branch: "main".into(),
+        commit: Some(commit.into()),
+        summary: "Done.".into(),
+        diffstat: "2 files changed".into(),
+        check: None,
+        review: None,
+        paused: None,
+        message: None,
+        tokens: 0,
+    }
+}
+
+#[test]
+fn diff_requires_a_runtime_a_known_task_and_a_commit() {
+    let (_dir, tools, _rx) = tools(limits());
+    let no_runtime = tools.call("diff", &json!({ "task_id": "t1" })).unwrap_err();
+    assert!(no_runtime.contains("no live host runtime"), "{no_runtime}");
+
+    let (repo, _) = diff_repo();
+    attach_runtime(repo.path(), &tools, opinion_config(), Vec::new(), 0);
+    let unknown = tools.call("diff", &json!({ "task_id": "t1" })).unwrap_err();
+    assert!(unknown.contains("there is no task t1"), "{unknown}");
+
+    tools.begin_message(None);
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let queued = tools.call("diff", &json!({ "task_id": id })).unwrap_err();
+    assert!(
+        queued.contains("has no commit yet") && queued.contains("queued"),
+        "{queued}"
+    );
+
+    tools.finish(&id, fake_outcome(TaskState::Paused, 0));
+    let paused = tools.call("diff", &json!({ "task_id": id })).unwrap_err();
+    assert!(
+        paused.contains("has no commit yet") && paused.contains("paused"),
+        "{paused}"
+    );
+}
+
+#[test]
+fn diff_reads_a_committed_task_without_changing_its_state() {
+    let (_dir, tools, rx) = tools(limits());
+    let (repo, hash) = diff_repo();
+    attach_runtime(repo.path(), &tools, opinion_config(), Vec::new(), 0);
+    tools.begin_message(None);
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = rx.recv().unwrap();
+    tools.finish(&id, committed_outcome(&hash));
+    let before = tools.tasks();
+
+    let full = tools.call("diff", &json!({ "task_id": id })).unwrap();
+    assert!(
+        full["diffstat"].as_str().unwrap().contains("a.txt"),
+        "{full}"
+    );
+    assert!(
+        full["diffstat"].as_str().unwrap().contains("b.txt"),
+        "{full}"
+    );
+    assert!(full["diff"].as_str().unwrap().contains("+alpha"), "{full}");
+    assert!(full["diff"].as_str().unwrap().contains("+beta"), "{full}");
+    assert_eq!(full["commit"], hash, "{full}");
+    assert!(full.get("path").is_none(), "{full}");
+    assert!(full.get("hint").is_none(), "{full}");
+
+    let one = tools
+        .call("diff", &json!({ "task_id": id, "path": "a.txt" }))
+        .unwrap();
+    assert_eq!(one["path"], "a.txt", "{one}");
+    assert!(one["diff"].as_str().unwrap().contains("+alpha"), "{one}");
+    assert!(!one["diff"].as_str().unwrap().contains("+beta"), "{one}");
+    assert_eq!(tools.tasks(), before, "diff leaves task state alone");
 }

@@ -51,6 +51,7 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
             format!("lead → ask_owner \"{question}\" — waiting")
         }
         "status" => "lead → status".to_string(),
+        "diff" => describe_diff(args),
         "second_opinion" => {
             let question = args["question"].as_str().unwrap_or_default();
             format!(
@@ -59,6 +60,19 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
             )
         }
         other => describe_project_call(other, args),
+    }
+}
+
+fn describe_diff(args: &Value) -> String {
+    let task = args["task_id"].as_str().unwrap_or_default();
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    match path {
+        Some(file) => format!("lead → diff      {task} ({file})"),
+        None => format!("lead → diff      {task}"),
     }
 }
 

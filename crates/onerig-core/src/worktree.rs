@@ -606,6 +606,25 @@ impl Git {
         })
     }
 
+    /// One commit's diffstat and patch, optionally filtered to one path.
+    pub fn show_commit_diff(
+        &self,
+        worktree: &Path,
+        hash: &str,
+        path: Option<&str>,
+    ) -> Result<TaskDiff, GitError> {
+        let mut stat_args = vec!["show", "--stat", "--format=", hash];
+        let mut diff_args = vec!["show", "--format=", hash];
+        if let Some(file) = path {
+            stat_args.extend(["--", file]);
+            diff_args.extend(["--", file]);
+        }
+        Ok(TaskDiff {
+            stat: self.run(worktree, &stat_args)?,
+            diff: self.run(worktree, &diff_args)?,
+        })
+    }
+
     /// This git, staging into `index` instead of the checkout's own index.
     fn with_index(&self, index: &Path) -> Git {
         let mut git = self.clone();
@@ -1621,5 +1640,57 @@ mod tests {
             None,
             "a deleted folder is no checkout"
         );
+    }
+
+    /// A repo whose latest commit adds `a.txt` and `b.txt`.
+    fn repo_with_two_files() -> (Repo, String) {
+        let repo = repo();
+        std::fs::write(repo.main.join("a.txt"), "a\n").unwrap();
+        std::fs::write(repo.main.join("b.txt"), "b\n").unwrap();
+        repo.git(&repo.main, &["add", "-A"]);
+        repo.git(&repo.main, &["commit", "-q", "-m", "two files"]);
+        let hash = repo.git.head(&repo.main).unwrap();
+        (repo, hash)
+    }
+
+    #[test]
+    fn show_commit_diff_reads_the_whole_commit() {
+        let (repo, hash) = repo_with_two_files();
+
+        let shown = repo.git.show_commit_diff(&repo.main, &hash, None).unwrap();
+
+        assert!(shown.stat.contains("a.txt"), "{}", shown.stat);
+        assert!(shown.stat.contains("b.txt"), "{}", shown.stat);
+        assert!(shown.diff.contains("+a"), "{}", shown.diff);
+        assert!(shown.diff.contains("+b"), "{}", shown.diff);
+        assert!(!shown.stat.contains("two files"), "{}", shown.stat);
+    }
+
+    #[test]
+    fn show_commit_diff_filters_to_one_touched_file() {
+        let (repo, hash) = repo_with_two_files();
+
+        let shown = repo
+            .git
+            .show_commit_diff(&repo.main, &hash, Some("a.txt"))
+            .unwrap();
+
+        assert!(shown.stat.contains("a.txt"), "{}", shown.stat);
+        assert!(!shown.stat.contains("b.txt"), "{}", shown.stat);
+        assert!(shown.diff.contains("+a"), "{}", shown.diff);
+        assert!(!shown.diff.contains("+b"), "{}", shown.diff);
+    }
+
+    #[test]
+    fn show_commit_diff_of_an_untouched_file_is_empty() {
+        let (repo, hash) = repo_with_two_files();
+
+        let shown = repo
+            .git
+            .show_commit_diff(&repo.main, &hash, Some("untouched.txt"))
+            .unwrap();
+
+        assert!(shown.stat.is_empty(), "{}", shown.stat);
+        assert!(shown.diff.is_empty(), "{}", shown.diff);
     }
 }

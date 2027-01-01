@@ -341,7 +341,7 @@ mod tests {
         };
 
         assert_eq!(names(true), ["delegate", "wait"]);
-        assert_eq!(names(false).len(), 8);
+        assert_eq!(names(false).len(), 9);
         assert_eq!(
             call_timeout("second_opinion", &json!({"question": "hi"})),
             Duration::from_secs(320)
@@ -355,6 +355,10 @@ mod tests {
             Duration::from_secs(21)
         );
         assert_eq!(call_timeout("status", &json!({})), Duration::from_secs(50));
+        assert_eq!(
+            call_timeout("diff", &json!({"task_id": "t1"})),
+            Duration::from_secs(50)
+        );
     }
 
     #[test]

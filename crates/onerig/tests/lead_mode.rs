@@ -239,6 +239,7 @@ fn delegate_then_wait_commits_a_reviewed_task() {
             "delegate_in",
             "list_projects",
             "status",
+            "diff",
             "second_opinion"
         ]
     );
@@ -580,5 +581,63 @@ fn status_and_second_opinion_run_over_mcp() {
     );
     assert_eq!(opinion["lane"], "review", "{opinion}");
     assert_eq!(opinion["answer"], "Use a smaller helper.", "{opinion}");
+    drop(host);
+}
+
+#[test]
+fn diff_reads_committed_task_over_mcp() {
+    let revise = json!({ "lane": "review", "outcome": { "type": "done", "text": "",
+        "structured": { "verdict": "revise", "summary": "No.",
+                        "issues": [{ "file": "other.txt", "note": "wrong" }] } } });
+    let second_work = json!({ "lane": "w1", "writes": [["other.txt", "other\n"]],
+        "outcome": { "type": "done", "text": "Added other.", "structured": null } });
+    let case = case(vec![work(), approve(), second_work, revise], 2, 1);
+    let host = host(&case);
+    let mut harness = Harness::start(&case.repo, "s1");
+
+    harness.tool(
+        "delegate",
+        json!({ "title": "Add retry", "instructions": "Add a retry line.",
+                "acceptance": ["retry.txt exists"] }),
+    );
+    let waited = harness.tool("wait", json!({ "task_ids": ["t1"], "seconds": 30 }));
+    assert_eq!(waited["tasks"][0]["state"], "committed", "{waited}");
+
+    let full = harness.tool("diff", json!({ "task_id": "t1" }));
+    assert_eq!(full["task_id"], "t1", "{full}");
+    assert_eq!(full["state"], "committed", "{full}");
+    assert!(
+        full["commit"].as_str().is_some_and(|c| !c.is_empty()),
+        "{full}"
+    );
+    assert!(
+        full["diffstat"].as_str().unwrap().contains("retry.txt"),
+        "{full}"
+    );
+    assert!(full["diff"].as_str().unwrap().contains("+retry"), "{full}");
+    assert_eq!(full["truncated"], false, "{full}");
+    assert!(full.get("path").is_none(), "{full}");
+    assert!(full.get("hint").is_none(), "{full}");
+
+    let one = harness.tool("diff", json!({ "task_id": "t1", "path": "retry.txt" }));
+    assert_eq!(one["path"], "retry.txt", "{one}");
+    assert!(one["diff"].as_str().unwrap().contains("+retry"), "{one}");
+    assert!(one.get("hint").is_none(), "{one}");
+
+    let untouched = harness.tool_error("diff", json!({ "task_id": "t1", "path": "README" }));
+    assert!(untouched.contains("did not touch README"), "{untouched}");
+
+    harness.tool(
+        "delegate",
+        json!({ "title": "Add other", "instructions": "Add another file.",
+                "acceptance": ["other.txt exists"] }),
+    );
+    let waited = harness.tool("wait", json!({ "task_ids": ["t2"], "seconds": 30 }));
+    assert_eq!(waited["tasks"][0]["state"], "paused", "{waited}");
+    let paused = harness.tool_error("diff", json!({ "task_id": "t2" }));
+    assert!(
+        paused.contains("has no commit yet") && paused.contains("paused"),
+        "{paused}"
+    );
     drop(host);
 }

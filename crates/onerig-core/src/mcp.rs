@@ -49,6 +49,8 @@ const STATUS_DESCRIPTION: &str = "Return the session mode, lead chain, remaining
 all delegated tasks (without full summary or diffstat), and every configured lane with its \
 roles, status, quota, and budget.";
 
+const DIFF_DESCRIPTION: &str = "Read a committed delegated task's diffstat and patch (bounded to 32 KiB). Pass path to inspect a single repository-relative file. Read-only.";
+
 const SECOND_OPINION_DESCRIPTION: &str = "Ask a read-only reviewer lane on another vendor than \
 the lead for a second opinion. Optionally attach a delegated task's diff and review context, \
 name a specific lane, or request a stance (for, against, or neutral). Never edits files or \
@@ -246,6 +248,25 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
             schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "diff",
+            description: DIFF_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Delegated task id from delegate() or status()."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional repository-relative file path to filter the diff."
+                    }
+                },
+                "required": ["task_id"],
                 "additionalProperties": false
             }),
         },
@@ -598,6 +619,7 @@ mod tests {
                 "delegate_in",
                 "list_projects",
                 "status",
+                "diff",
                 "second_opinion"
             ]
         );
@@ -733,7 +755,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(8)
+            Some(9)
         );
     }
 

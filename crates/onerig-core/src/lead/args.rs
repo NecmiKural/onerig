@@ -1,6 +1,8 @@
 //! Argument readers for the lead tools. Each names the field it read, so a
 //! refusal is a sentence the lead can act on.
 
+use std::path::{Component, Path};
+
 use serde_json::Value;
 
 use crate::plan::named_branch;
@@ -113,6 +115,65 @@ pub(super) fn opinion_args(args: &Value) -> Result<OpinionRequest, String> {
         lane,
         stance,
     })
+}
+
+/// The `diff` arguments: which task and an optional repository-relative file.
+#[derive(Debug)]
+pub(super) struct DiffRequest {
+    pub task_id: String,
+    pub path: Option<String>,
+}
+
+const DIFF_PATH_ERROR: &str = "diff: path must be a relative file path";
+
+/// Parses `diff { task_id, path? }`.
+pub(super) fn diff_args(args: &Value) -> Result<DiffRequest, String> {
+    let task_id = string_arg(args, "task_id")
+        .ok()
+        .map(|task_id| task_id.trim().to_string())
+        .filter(|task_id| !task_id.is_empty())
+        .ok_or_else(|| "diff: give a task_id".to_string())?;
+    Ok(DiffRequest {
+        task_id,
+        path: diff_path_arg(args)?,
+    })
+}
+
+fn diff_path_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => safe_rel_path(raw)
+            .map(Some)
+            .ok_or_else(|| DIFF_PATH_ERROR.to_string()),
+        Some(_) => Err(DIFF_PATH_ERROR.to_string()),
+    }
+}
+
+fn valid_rel_components(path: &Path) -> bool {
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return false,
+        }
+    }
+    has_normal
+}
+
+fn bad_path_characters(path: &str) -> bool {
+    path.starts_with(['-', ':']) || path.contains('\\') || path.contains('\0')
+}
+
+fn safe_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || bad_path_characters(trimmed)
+        || !valid_rel_components(Path::new(trimmed))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn optional_non_empty(args: &Value, key: &str, err: &str) -> Result<Option<String>, String> {
@@ -254,5 +315,61 @@ mod tests {
         delegation(args)
             .err()
             .is_some_and(|error| error.contains("1 to 100 characters"))
+    }
+
+    #[test]
+    fn diff_args_trims_task_id_and_accepts_a_relative_path() {
+        let parsed = diff_args(&json!({
+            "task_id": "  t1  ",
+            "path": "  src/lib.rs  "
+        }))
+        .unwrap();
+
+        assert_eq!(parsed.task_id, "t1");
+        assert_eq!(parsed.path.as_deref(), Some("src/lib.rs"));
+
+        let dotted = diff_args(&json!({ "task_id": "t1", "path": "./src/lib.rs" })).unwrap();
+        assert_eq!(dotted.path.as_deref(), Some("./src/lib.rs"));
+    }
+
+    #[test]
+    fn diff_args_treats_a_missing_or_null_path_as_unset() {
+        let missing = diff_args(&json!({ "task_id": "t1" })).unwrap();
+        let null = diff_args(&json!({ "task_id": "t1", "path": null })).unwrap();
+
+        assert_eq!(missing.path, None);
+        assert_eq!(null.path, None);
+    }
+
+    #[test]
+    fn diff_args_refuses_a_missing_blank_or_non_string_task_id() {
+        for args in [
+            json!({}),
+            json!({ "task_id": "   " }),
+            json!({ "task_id": 7 }),
+        ] {
+            let error = diff_args(&args).unwrap_err();
+            assert_eq!(error, "diff: give a task_id", "{args}");
+        }
+    }
+
+    #[test]
+    fn diff_args_refuses_unsafe_or_invalid_paths() {
+        for path in [
+            json!(""),
+            json!("   "),
+            json!(7),
+            json!("--stat"),
+            json!(":(top)a.rs"),
+            json!("a\\b.rs"),
+            json!("a\0b"),
+            json!("/etc/passwd"),
+            json!("../a.rs"),
+            json!("a/../b.rs"),
+            json!("."),
+        ] {
+            let error = diff_args(&json!({ "task_id": "t1", "path": path })).unwrap_err();
+            assert_eq!(error, "diff: path must be a relative file path", "{path}");
+        }
     }
 }

@@ -139,6 +139,7 @@ fn tool_args(role: Role) -> Vec<&'static str> {
                 "mcp__onerig__delegate_in",
                 "mcp__onerig__list_projects",
                 "mcp__onerig__status",
+                "mcp__onerig__diff",
                 "mcp__onerig__second_opinion",
             ];
             args.extend(LEAD_GIT);
@@ -1058,6 +1059,7 @@ mod tests {
             "mcp__onerig__delegate_in",
             "mcp__onerig__list_projects",
             "mcp__onerig__status",
+            "mcp__onerig__diff",
             "mcp__onerig__second_opinion",
         ]
         .join(" ");
