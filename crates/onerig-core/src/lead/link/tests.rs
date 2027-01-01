@@ -194,15 +194,42 @@ fn a_live_link_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_dead_socket_file_is_replaced() {
+    // A real exited process leaves the socket and endpoint behind. Binding
+    // in this parallel runner and dropping its listener instead is liable
+    // to race with other tests spawning children that briefly inherit it.
+    const CHILD_DIR: &str = "ONERIG_TEST_STALE_SOCKET_DIR";
+    const CHILD_DATA: &str = "ONERIG_TEST_STALE_SOCKET_DATA";
+    if let (Some(dir), Some(data)) = (std::env::var_os(CHILD_DIR), std::env::var_os(CHILD_DATA)) {
+        let stale = bind(Path::new(&data), Path::new(&dir), "session");
+        // Drop, not close: both files must survive the child's exit.
+        drop(stale);
+        return;
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let stale = bind(data.path(), dir.path(), "session");
-    let socket = stale.endpoint().path.clone();
-    // Dropping a listener leaves the socket file and the endpoint file.
-    drop(stale);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "lead::link::tests::a_dead_socket_file_is_replaced",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .env(CHILD_DATA, data.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let stale = Endpoint::read(dir.path()).unwrap();
+    let socket = stale.path.clone();
+    assert!(socket.exists());
+    assert!(
+        !stale.listening(),
+        "the exited process must not be listening"
+    );
 
     let replaced = bind(data.path(), dir.path(), "session");
 
+    assert_eq!(replaced.endpoint().path, socket);
+    assert_ne!(replaced.endpoint().token, stale.token);
     replaced.close();
     assert!(!socket.exists());
     assert!(!Endpoint::file(dir.path()).exists());

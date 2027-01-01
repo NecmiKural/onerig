@@ -5,6 +5,26 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Release 0.2.75 recovery (2027-01-02 NZDT): the failed macOS CI
+  [run 53192875681](https://github.com/NecmiKural/onerig/actions/runs/53192875681)
+  had one failed test, `lead::link::tests::a_dead_socket_file_is_replaced`:
+  `Listener::bind` returned `InUse` after the test dropped its listener.
+  The parallel record-lock test used a raw fork, inheriting all open socket
+  descriptors until a close loop finished (a race already noted in step
+  46). The record-lock holder now re-execs the exact test in a separate
+  process and signals only after acquiring the lock; the stale-socket test
+  now creates its fixture in a real exited process and proves the socket
+  is stale, rebinds at the same path, generates a fresh token and removes
+  both files on close. Live-link refusal remains unchanged. No production
+  code, test exclusions, CI gate or version change. The registry index
+  confirmed core and CLI 0.2.75 already present, gateway at 0.2.74 before
+  this fix. Local Rust 1.101.0: fmt, workspace clippy, release-note tests
+  and the focused record-lock test passed;
+  the core suite compiled, 1454 passed and 15 failed in the cloud sandbox
+  (socket and process-group permissions), including stale bind failing with
+  EPERM rather than InUse. Real macOS/Unix socket validation must come from
+  the unchanged three-platform CI; release workflow will recover the
+  partial publication after a green push.
 - `diff(task_id, path?)` lead MCP tool (step 46, slice 2): read-only
   inspection of a committed delegated task's diffstat and patch (bounded to
   32 KiB, optional safe relative `path` filter, `hint` on full-diff

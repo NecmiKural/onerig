@@ -1694,71 +1694,66 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_lock_held_by_another_process_is_reported_held() {
-        use std::ffi::CString;
         use std::io::Read;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // Re-exec just this test to hold the lock in a separate process.
+        // A raw fork in the parallel test runner copies unrelated listening
+        // sockets until the child closes them; even a close loop races with
+        // stale-socket tests. Exec closes the close-on-exec descriptors before
+        // the child acquires its lock and signals readiness.
+        const CHILD_LOCK: &str = "ONERIG_TEST_RECORD_LOCK_CHILD";
+        if let Some(path) = std::env::var_os(CHILD_LOCK) {
+            let path = PathBuf::from(path);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            lock_exclusively(&file).unwrap();
+            std::fs::write(path.with_extension("ready"), b"ready").unwrap();
+            // Keep the file open until the parent closes stdin or kills us.
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
 
         let repo = tempfile::tempdir().unwrap();
         let dir = RunDir::create(repo.path(), "r1").unwrap();
         let path = dir.path().join("lock");
-        // Made before the fork, so the child only opens and locks it.
         File::create(&path).unwrap();
-        let lock_path = CString::new(path.to_str().unwrap()).unwrap();
-        let (ready, mut notify) = UnixStream::pair().unwrap();
-        notify
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        let ready = path.with_extension("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::a_lock_held_by_another_process_is_reported_held",
+            ])
+            .env(CHILD_LOCK, &path)
+            .stdin(Stdio::piped())
+            .spawn()
             .unwrap();
-        let ready_fd = ready.as_raw_fd();
-        // SAFETY: sysconf only reads a limit; it runs before the fork.
-        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as i32;
-
-        // SAFETY: the child below only opens, locks, writes, closes and exits
-        // through libc; it allocates nothing and touches no Rust state.
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            // SAFETY: `lock_path` and `ready_fd` were made before the fork.
-            unsafe {
-                let fd = libc::open(lock_path.as_ptr(), libc::O_RDWR);
-                if fd >= 0 {
-                    // SAFETY: all-zero is a valid `flock` for a write lock on
-                    // the whole file.
-                    let mut lock: libc::flock = std::mem::zeroed();
-                    lock.l_type = libc::F_WRLCK as _;
-                    lock.l_whence = libc::SEEK_SET as _;
-                    if libc::fcntl(fd, libc::F_SETLK, &lock) == 0 {
-                        let byte = [1u8];
-                        libc::write(ready_fd, byte.as_ptr().cast(), 1);
-                        // The fork copied every descriptor of the test process,
-                        // other tests' sockets and locks too; holding them while
-                        // paused would make those tests see a live holder.
-                        for other in 3..max_fd {
-                            if other != fd {
-                                libc::close(other);
-                            }
-                        }
-                        libc::pause();
-                    }
-                }
-                libc::_exit(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reported = loop {
+            if ready.exists() {
+                break true;
             }
-        }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let attempt = reported.then(|| Lock::acquire_file(path.clone()));
 
-        let mut byte = [0u8; 1];
-        Read::read_exact(&mut notify, &mut byte).expect("the holder never reported its lock");
-        let attempt = Lock::acquire_file(path.clone());
+        // Collect the result before asserting so the child is always reaped.
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(reported, "the holder never reported its lock");
+        let attempt = attempt.unwrap();
         assert!(
             matches!(attempt, Err(LockError::Held { .. })),
             "{:?}",
             attempt.map(|_| ())
         );
-
-        // SAFETY: `child` is this test's own child and has not been reaped.
-        unsafe {
-            libc::kill(child, libc::SIGKILL);
-            libc::waitpid(child, std::ptr::null_mut(), 0);
-        }
         assert!(
             Lock::acquire_file(path).is_ok(),
             "the lock outlived the holder"
