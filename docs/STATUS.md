@@ -5,6 +5,14 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- `huggingface/funes` evaluated as an inspiration (2026-12-31;
+  `docs/designs/inspirations/funes.md`, read at `5cdc424`, nothing built or
+  run): its Lance/Arrow/embedding stack stays out of onerig while already
+  working externally via MCP, and the note records pull-on-demand literal
+  history search (row 73), an `onerig` -> `.funes.jsonl` exporter (row 74),
+  strict MCP unknown-field refusal and clamp reporting (row 75), `oneline`
+  index hits before drill-down, fail-closed secret scanning with re-scan after
+  redaction, and release build profile notes.
 - Lead tool lines and question resolutions mirror quietly to Telegram and the
   web page (step 46, slice 2): `HostEvent::ToolLine` (skipping the waiting
   `lead → ask_owner "…"` line that `HostEvent::Question` immediately follows
@@ -1946,6 +1954,9 @@ to finish a task, and the owner's first live lane | done |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |
 | 71 | Passive Codex quota reading from `$CODEX_HOME/sessions/YYYY/MM/DD/*.jsonl` (`payload.rate_limits`, idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided. pin against one real Codex session capture first |
 | 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided |
+| 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
+| 74 | Export onerig sessions and run summaries to `.funes.jsonl` so `funes` can index cross-harness history without adding Lance/embeddings to onerig (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
+| 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
