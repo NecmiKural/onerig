@@ -54,6 +54,7 @@ fn a_saved_lead_session_contributes_its_tokens() {
         account: None,
         session: Some(String::from("ses_1")),
         tokens: 9,
+        steps: Vec::new(),
     }
     .write(dir.path())
     .unwrap();

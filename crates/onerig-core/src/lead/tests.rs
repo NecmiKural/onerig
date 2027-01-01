@@ -1429,6 +1429,7 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
         account: None,
         session: Some("sess-1".to_string()),
         tokens: 0,
+        steps: Vec::new(),
     };
     saved.write(dir.path()).unwrap();
     assert_eq!(

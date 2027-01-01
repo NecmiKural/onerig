@@ -856,7 +856,7 @@ enum Group {
 
 /// The summary lines above the last steps: files edited, files read, commands
 /// run and blocked commands, in that order; empty groups are left out.
-fn group_lines(steps: &[Step], worktree: &Path) -> Vec<String> {
+pub(crate) fn group_lines(steps: &[Step], worktree: &Path) -> Vec<String> {
     [
         file_line("Files edited", first_seen(steps, Group::Edited, worktree)),
         file_line("Files read", first_seen(steps, Group::Read, worktree)),

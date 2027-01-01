@@ -94,11 +94,33 @@ pub fn turn_prompt(
     tokens_used: u64,
     conversation: Option<&str>,
 ) -> String {
+    turn_prompt_with_context(owner, tasks, limits, tokens_used, conversation, None, None)
+}
+
+/// The lead turn's prompt with the optional cold-start context: the older
+/// conversation, a lane-switch hand-over and the project memory.
+pub fn turn_prompt_with_context(
+    owner: &str,
+    tasks: &[String],
+    limits: LeadLimits,
+    tokens_used: u64,
+    conversation: Option<&str>,
+    handover: Option<&str>,
+    memory: Option<&str>,
+) -> String {
     let mut out = String::new();
-    if let Some(conversation) = conversation.filter(|text| !text.trim().is_empty()) {
-        out.push_str("# Conversation so far\n");
-        out.push_str(conversation);
-        out.push_str("\n\n");
+    for (heading, text) in [
+        (Some("# Conversation so far\n"), conversation),
+        (None, handover),
+        (None, memory),
+    ] {
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            if let Some(heading) = heading {
+                out.push_str(heading);
+            }
+            out.push_str(text);
+            out.push_str("\n\n");
+        }
     }
     out.push_str("# Owner message\n");
     out.push_str(owner.trim_end());

@@ -147,12 +147,13 @@ impl Tab {
         let runs = session_runs(&self.main_repo, &self.transcript);
         tools.begin_message(runs.latest_done_branch.clone());
         let saved = onerig_core::lead::turn::LeadSession::read(self.session.path());
-        // Only a session with no lead history needs the older conversation.
-        let conversation = saved
-            .as_ref()
-            .filter(|saved| saved.session.is_some())
-            .is_none()
-            .then(|| self.conversation_tail());
+        let conversation = self.prior_conversation(&text);
+        let memory = self
+            .config
+            .memory
+            .read
+            .then(|| onerig_core::memory::for_prompt(&self.main_repo))
+            .flatten();
         let mut lead_config = self.config.clone();
         lead_config.run.idle_timeout = onerig_core::lead::turn::idle_limit(&self.config);
         lead_config.run.job_timeout = onerig_core::lead::turn::turn_limit(&self.config);
@@ -187,6 +188,7 @@ impl Tab {
                     owner_message: &owner_message,
                     tools: &tools,
                     conversation: conversation.as_deref(),
+                    memory: memory.as_deref(),
                 };
                 let result = onerig_core::lead::turn::run_turn(&mut turn, &mut |_| {});
                 (runner, result)
@@ -201,27 +203,22 @@ impl Tab {
 
     /// The newest messages of a session that predates lead mode, so the first
     /// lead turn starts with what was said.
+    #[cfg(test)]
     fn conversation_tail(&self) -> String {
+        format_conversation(&messages(&self.transcript))
+    }
+
+    /// The conversation before the current owner message, when there is one.
+    fn prior_conversation(&self, current: &str) -> Option<String> {
         let messages = messages(&self.transcript);
-        let mut lines: Vec<String> = messages
-            .iter()
-            .rev()
-            .take(12)
-            .map(|message| {
-                let who = if message.from_owner {
-                    "owner"
-                } else {
-                    "planner"
-                };
-                format!("{who}: {}", message.text)
-            })
-            .collect();
-        lines.reverse();
-        let mut text = lines.join("\n");
-        if text.chars().count() > 8000 {
-            text = text.chars().skip(text.chars().count() - 8000).collect();
-        }
-        text
+        let prior = match messages.last() {
+            Some(last) if last.from_owner && last.text == current => {
+                &messages[..messages.len() - 1]
+            }
+            _ => &messages[..],
+        };
+        let text = format_conversation(prior);
+        (!text.is_empty()).then_some(text)
     }
 
     pub(super) fn answer_question(&mut self, text: &str) {
@@ -377,6 +374,7 @@ impl Tab {
                     account,
                     session: answer.session,
                     tokens,
+                    steps: answer.steps,
                 };
                 if let Err(error) = saved.write(self.session.path()) {
                     self.chat
@@ -448,6 +446,29 @@ impl Tab {
             self.queue = lead.tools().steer_pending();
         }
     }
+}
+
+/// Formats the newest twelve messages as the conversation tail.
+fn format_conversation(msgs: &[onerig_core::turn::ChatMessage]) -> String {
+    let mut lines: Vec<String> = msgs
+        .iter()
+        .rev()
+        .take(12)
+        .map(|message| {
+            let who = if message.from_owner {
+                "owner"
+            } else {
+                "planner"
+            };
+            format!("{who}: {}", message.text)
+        })
+        .collect();
+    lines.reverse();
+    let mut text = lines.join("\n");
+    if text.chars().count() > 8000 {
+        text = text.chars().skip(text.chars().count() - 8000).collect();
+    }
+    text
 }
 
 /// The line a finished delegated task shows, and the one the transcript keeps.

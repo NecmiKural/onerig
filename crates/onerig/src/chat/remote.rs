@@ -7263,6 +7263,7 @@ mod tests {
             text: "   \n".into(),
             session: None,
             usage: onerig_core::runner::Usage::default(),
+            steps: Vec::new(),
         };
 
         tab.on_lead_turn_done(runner, Ok(answer));

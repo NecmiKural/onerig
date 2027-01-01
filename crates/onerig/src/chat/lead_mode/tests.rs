@@ -31,6 +31,7 @@ fn save_lead_session(tab: &Tab) {
         account: None,
         session: Some("ses_old".into()),
         tokens: 1,
+        steps: Vec::new(),
     }
     .write(tab.session.path())
     .unwrap();
@@ -255,6 +256,7 @@ fn a_done_lead_turn_saves_the_session_and_records_the_answer() {
             text: "the answer".into(),
             session: Some("ses_1".into()),
             usage,
+            steps: Vec::new(),
         }),
     );
 
@@ -292,6 +294,7 @@ fn an_all_zero_lead_turn_adds_no_session_usage() {
             text: "no tokens".into(),
             session: None,
             usage: Usage::default(),
+            steps: Vec::new(),
         }),
     );
 
@@ -369,6 +372,130 @@ fn the_conversation_tail_keeps_the_last_eight_thousand_characters() {
     let tail = longer.conversation_tail();
     assert_eq!(tail.chars().count(), 8000);
     assert_eq!(tail, "x".repeat(8000));
+}
+
+#[test]
+fn prior_conversation_strips_the_current_owner_message() {
+    let (_tmp, mut tab) = make_tab(vec![]);
+    assert_eq!(tab.prior_conversation("first"), None);
+
+    tab.append_record(TranscriptEntry::Owner {
+        text: "first".into(),
+        btw: false,
+        remote: false,
+    });
+    tab.append_record(TranscriptEntry::Planner {
+        text: "answer".into(),
+        plan: None,
+        btw: false,
+    });
+    tab.append_record(TranscriptEntry::Owner {
+        text: "second".into(),
+        btw: false,
+        remote: false,
+    });
+
+    let prior = tab.prior_conversation("second").unwrap();
+    assert!(prior.contains("owner: first"), "{prior}");
+    assert!(prior.contains("planner: answer"), "{prior}");
+    assert!(!prior.contains("second"), "{prior}");
+
+    let different = tab.prior_conversation("other").unwrap();
+    assert!(different.contains("owner: second"), "{different}");
+
+    tab.append_record(TranscriptEntry::Planner {
+        text: "repeat".into(),
+        plan: None,
+        btw: false,
+    });
+    let from_planner = tab.prior_conversation("repeat").unwrap();
+    assert!(from_planner.contains("planner: repeat"), "{from_planner}");
+}
+
+#[test]
+fn a_lane_switch_lead_turn_sends_conversation_handover_and_memory() {
+    let (_tmp, mut tab) = make_tab(vec![json!({
+        "lane": "plan",
+        "session": "ses_new",
+        "outcome": { "type": "done", "text": "lane switched", "structured": null }
+    })]);
+    let memory_path = onerig_core::memory::path(&tab.main_repo);
+    std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+    std::fs::write(&memory_path, "# Project memory\n\nMEMORY-MARKER\n").unwrap();
+    tab.config.memory.read = true;
+    tab.append_record(TranscriptEntry::Owner {
+        text: "earlier".into(),
+        btw: false,
+        remote: false,
+    });
+    tab.append_record(TranscriptEntry::Planner {
+        text: "earlier answer".into(),
+        plan: None,
+        btw: false,
+    });
+    onerig_core::lead::turn::LeadSession {
+        v: 1,
+        lane: "other".into(),
+        account: None,
+        session: Some("ses_old".into()),
+        tokens: 1,
+        steps: vec![onerig_core::prompt::Step {
+            name: "read".into(),
+            detail: "saved.rs".into(),
+        }],
+    }
+    .write(tab.session.path())
+    .unwrap();
+
+    tab.start_lead_turn("current".into());
+    tab.main_thread.take().unwrap().join().unwrap();
+    tab.drain_bg();
+
+    let script = tab.main_repo.parent().unwrap().join("script.json");
+    let jobs = std::fs::read_to_string(onerig_core::fake::jobs_file(&script)).unwrap();
+    let job: serde_json::Value = serde_json::from_str(jobs.lines().last().unwrap()).unwrap();
+    let prompt = job["prompt"].as_str().unwrap();
+    assert!(prompt.contains("# Conversation so far"), "{prompt}");
+    assert!(prompt.contains("owner: earlier"), "{prompt}");
+    assert!(prompt.contains("planner: earlier answer"), "{prompt}");
+    assert!(!prompt.contains("owner: current"), "{prompt}");
+    assert!(
+        prompt.contains("# Hand-over from previous lead"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("(lane changed)"), "{prompt}");
+    assert!(prompt.contains("Files read: saved.rs"), "{prompt}");
+    assert!(prompt.contains("# Project memory"), "{prompt}");
+    assert!(prompt.contains("MEMORY-MARKER"), "{prompt}");
+    assert_eq!(job["resume"], serde_json::Value::Null);
+    tab.close();
+}
+
+#[test]
+fn a_done_lead_turn_saves_steps_and_clearing_keeps_them() {
+    let (_tmp, mut tab) = make_tab(vec![]);
+    let steps = vec![onerig_core::prompt::Step {
+        name: "read".into(),
+        detail: "src/lib.rs".into(),
+    }];
+
+    tab.on_lead_turn_done(
+        lanes(&tab),
+        Ok(LeadAnswer {
+            lane: "plan".into(),
+            text: "done".into(),
+            session: Some("ses_1".into()),
+            usage: Usage::default(),
+            steps: steps.clone(),
+        }),
+    );
+
+    let saved = onerig_core::lead::turn::LeadSession::read(tab.session.path()).unwrap();
+    assert_eq!(saved.steps, steps);
+    tab.clear_lead_session();
+    let cleared = onerig_core::lead::turn::LeadSession::read(tab.session.path()).unwrap();
+    assert_eq!(cleared.session, None);
+    assert_eq!(cleared.steps, steps);
 }
 
 #[test]
