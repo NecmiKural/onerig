@@ -594,10 +594,11 @@ impl super::LeadLimits {
     }
 }
 
-/// The lead job's idle limit: long enough for an `ask_owner` answer.
+/// The lead job's idle limit. Active MCP waits pause the idle clock directly,
+/// so this stays `[run] idle_timeout` instead of inflating it to
+/// `ask_seconds + 60`.
 pub fn idle_limit(config: &Config) -> std::time::Duration {
-    let ask = std::time::Duration::from_secs(config.lead.ask_seconds + 60);
-    config.run.idle_timeout.max(ask)
+    config.run.idle_timeout
 }
 
 /// The lead job's wall-clock limit: one lead turn delegates tasks and waits
@@ -1486,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn the_idle_limit_waits_longer_than_the_owner_may_take_to_answer() {
+    fn the_idle_limit_uses_run_idle_timeout_without_inflating_for_ask_seconds() {
         let config = crate::config::parse(
             "[run]\nidle_timeout = \"60s\"\n[lead]\nask_seconds = 300\n\n\
              [roles]\nplanner = [\"p\"]\nreviewer = [\"p\"]\nworker = [\"p\"]\n\n\
@@ -1495,7 +1496,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(idle_limit(&config), Duration::from_secs(360));
+        assert_eq!(idle_limit(&config), Duration::from_secs(60));
     }
 
     #[test]

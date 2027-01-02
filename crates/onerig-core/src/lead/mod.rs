@@ -501,6 +501,7 @@ pub struct LeadTools {
     inner: Mutex<Inner>,
     ready: Condvar,
     file: PathBuf,
+    idle_pause: crate::process::IdlePause,
 }
 
 impl LeadTools {
@@ -533,9 +534,14 @@ impl LeadTools {
             }),
             ready: Condvar::new(),
             file: session_dir.join("tasks.json"),
+            idle_pause: crate::process::IdlePause::new(),
         };
         tools.load();
         tools
+    }
+
+    pub fn idle_pause(&self) -> crate::process::IdlePause {
+        self.idle_pause.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -800,6 +806,7 @@ impl LeadTools {
                 .collect();
             return Err(format!("wait: there is no task {}", missing.join(", ")));
         }
+        let _pause = self.idle_pause.enter();
         let seconds = inner.limits.wait_seconds(req.seconds);
         let clamp = clamp_seconds(req.seconds, seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -956,6 +963,7 @@ impl LeadTools {
             active_lead_lane.as_deref(),
             &runtime.session_dir,
         );
+        let _pause = self.idle_pause.enter();
         opinion::run_opinion(&runtime, self, lead_lane.as_deref(), req, task)
     }
 
@@ -1109,6 +1117,7 @@ impl LeadTools {
         deadline: Instant,
         mut done: impl FnMut(&Inner) -> bool,
     ) -> MutexGuard<'a, Inner> {
+        let _pause = self.idle_pause.enter();
         loop {
             if done(&inner) {
                 break;

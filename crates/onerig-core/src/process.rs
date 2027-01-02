@@ -13,7 +13,8 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +30,43 @@ const TICK: Duration = Duration::from_millis(20);
 /// How long output is still collected after the process group is killed.
 const DRAIN: Duration = Duration::from_millis(500);
 const STDERR_TAIL: usize = 16 * 1024;
+
+/// Reference-counted pause flag for wait-aware idle timeouts. While at least
+/// one guard is held, the process driver pauses and resets the idle timer so
+/// an active wait (such as a lead MCP call) never triggers `IdleTimeout`.
+#[derive(Debug, Clone, Default)]
+pub struct IdlePause {
+    active: Arc<AtomicUsize>,
+}
+
+/// Decrements an [`IdlePause`] when dropped.
+#[derive(Debug)]
+pub struct PauseGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl IdlePause {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enter(&self) -> PauseGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        PauseGuard {
+            active: Arc::clone(&self.active),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.active.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -71,6 +109,30 @@ pub fn run_with_abort(
     on_spawn: &mut dyn FnMut(i32),
     on_line: &mut dyn FnMut(&str),
 ) -> Ended {
+    let control = RunControl {
+        stop,
+        abort,
+        idle_pause: None,
+    };
+    run_controlled(spawn, cwd, limits, control, on_spawn, on_line)
+}
+
+/// Cooperative stop, abort, and idle-pause signals for a running subprocess.
+#[derive(Clone, Copy)]
+pub struct RunControl<'a> {
+    pub stop: &'a Halt,
+    pub abort: &'a AtomicBool,
+    pub idle_pause: Option<&'a IdlePause>,
+}
+
+pub fn run_controlled(
+    spawn: &Spawn,
+    cwd: &Path,
+    limits: Limits,
+    control: RunControl<'_>,
+    on_spawn: &mut dyn FnMut(i32),
+    on_line: &mut dyn FnMut(&str),
+) -> Ended {
     if let Err(message) = prepare(spawn, cwd) {
         return Ended::SpawnFailed(message);
     }
@@ -79,7 +141,7 @@ pub fn run_with_abort(
         Err(message) => return Ended::SpawnFailed(message),
     };
     on_spawn(job.pgid);
-    let reason = job.wait_for_end(limits, stop, abort, on_line);
+    let reason = job.wait_for_end(limits, control, on_line);
     finish(job, reason, on_line)
 }
 
@@ -350,6 +412,40 @@ enum Piece {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IdleClock {
+    elapsed: Duration,
+    last_at: Instant,
+}
+
+impl IdleClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            last_at: now,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.elapsed = Duration::ZERO;
+        self.last_at = now;
+    }
+
+    fn tick(&mut self, now: Instant, paused: bool) {
+        let delta = now.saturating_duration_since(self.last_at);
+        self.last_at = now;
+        if paused {
+            self.elapsed = Duration::ZERO;
+        } else {
+            self.elapsed = self.elapsed.saturating_add(delta);
+        }
+    }
+
+    fn expired(&self, limit: Duration, paused: bool) -> bool {
+        !paused && self.elapsed >= limit
+    }
+}
+
 struct Job {
     child: Child,
     pgid: i32,
@@ -359,7 +455,7 @@ struct Job {
     stderr: Vec<u8>,
     status: Option<ExitStatus>,
     started: Instant,
-    last_line: Instant,
+    idle: IdleClock,
     exited_at: Option<Instant>,
 }
 
@@ -400,7 +496,7 @@ impl Job {
             stderr: Vec::new(),
             status: None,
             started: now,
-            last_line: now,
+            idle: IdleClock::new(now),
             exited_at: None,
         })
     }
@@ -408,13 +504,14 @@ impl Job {
     fn wait_for_end(
         &mut self,
         limits: Limits,
-        stop: &Halt,
-        abort: &AtomicBool,
+        control: RunControl<'_>,
         on_line: &mut dyn FnMut(&str),
     ) -> Reason {
         loop {
             self.step(on_line);
-            if let Some(reason) = self.reason(limits, stop, abort) {
+            let paused = control.idle_pause.is_some_and(IdlePause::is_paused);
+            self.idle.tick(Instant::now(), paused);
+            if let Some(reason) = self.reason(limits, control, paused) {
                 return reason;
             }
         }
@@ -434,7 +531,7 @@ impl Job {
             Piece::Line(line) => {
                 on_line(&line);
                 self.stdout.push(line);
-                self.last_line = Instant::now();
+                self.idle.reset(Instant::now());
             }
             Piece::Stderr(bytes) => {
                 self.stderr.extend(bytes);
@@ -454,15 +551,15 @@ impl Job {
         }
     }
 
-    fn reason(&self, limits: Limits, stop: &Halt, abort: &AtomicBool) -> Option<Reason> {
+    fn reason(&self, limits: Limits, control: RunControl<'_>, paused: bool) -> Option<Reason> {
         let done = |at: Instant| self.open_pipes == 0 || at.elapsed() >= GRACE;
         if self.exited_at.is_some_and(done) {
             Some(Reason::Exited)
-        } else if stop.is_set() {
+        } else if control.stop.is_set() {
             Some(Reason::Stopped)
-        } else if abort.load(Ordering::Relaxed) {
+        } else if control.abort.load(Ordering::Relaxed) {
             Some(Reason::Aborted)
-        } else if self.last_line.elapsed() >= limits.idle {
+        } else if self.idle.expired(limits.idle, paused) {
             Some(Reason::Idle)
         } else if self.started.elapsed() >= limits.total {
             Some(Reason::Total)
@@ -597,14 +694,14 @@ mod tests {
         }
     }
 
-    fn drive(spawn: &Spawn, cwd: &Path, limits: Limits, stop: &Halt) -> Seen {
+    fn drive_ending(spawn: &Spawn, cwd: &Path, limits: Limits, control: RunControl<'_>) -> Seen {
         let (mut pgids, mut lines) = (Vec::new(), Vec::new());
         let started = Instant::now();
-        let ended = run(
+        let ended = run_controlled(
             spawn,
             cwd,
             limits,
-            stop,
+            control,
             &mut |pgid| pgids.push(pgid),
             &mut |line| lines.push(line.to_owned()),
         );
@@ -614,6 +711,35 @@ mod tests {
             lines,
             took: started.elapsed(),
         }
+    }
+
+    fn drive(spawn: &Spawn, cwd: &Path, limits: Limits, stop: &Halt) -> Seen {
+        let abort = AtomicBool::new(false);
+        drive_ending(
+            spawn,
+            cwd,
+            limits,
+            RunControl {
+                stop,
+                abort: &abort,
+                idle_pause: None,
+            },
+        )
+    }
+
+    fn drive_paused(spawn: &Spawn, limits: Limits, pause: &IdlePause) -> Seen {
+        let stop = Halt::new();
+        let abort = AtomicBool::new(false);
+        drive_ending(
+            spawn,
+            Path::new("."),
+            limits,
+            RunControl {
+                stop: &stop,
+                abort: &abort,
+                idle_pause: Some(pause),
+            },
+        )
     }
 
     fn drive_here(spawn: &Spawn, limits: Limits) -> Seen {
@@ -1104,6 +1230,82 @@ mod tests {
     }
 
     #[test]
+    fn a_held_pause_guard_keeps_a_silent_child_alive_past_the_idle_limit() {
+        let limits = Limits {
+            idle: Duration::from_millis(250),
+            total: Duration::from_secs(5),
+        };
+        let spawn = sh("sleep 0.6; echo done");
+        let pause = IdlePause::new();
+        let guard = pause.enter();
+
+        let seen = thread::scope(|scope| {
+            let running = scope.spawn(|| drive_paused(&spawn, limits, &pause));
+            thread::sleep(Duration::from_millis(500));
+            drop(guard);
+            running.join().unwrap()
+        });
+
+        let output = exited(seen.ended);
+        assert_eq!(output.stdout, ["done"]);
+    }
+
+    #[test]
+    fn a_silent_child_hits_idle_after_its_pause_guard_drops() {
+        let hold = Duration::from_millis(400);
+        let limits = Limits {
+            idle: Duration::from_millis(250),
+            total: Duration::from_secs(5),
+        };
+        let spawn = sh("sleep 5");
+        let pause = IdlePause::new();
+        let guard = pause.enter();
+
+        let seen = thread::scope(|scope| {
+            let running = scope.spawn(|| drive_paused(&spawn, limits, &pause));
+            thread::sleep(hold);
+            drop(guard);
+            running.join().unwrap()
+        });
+
+        assert!(
+            matches!(seen.ended, Ended::IdleTimeout(_)),
+            "{:?}",
+            seen.ended
+        );
+        assert!(seen.took >= hold, "took {:?}", seen.took);
+        assert!(
+            seen.took < Duration::from_millis(2500),
+            "took {:?}",
+            seen.took
+        );
+    }
+
+    #[test]
+    fn a_held_pause_guard_still_hits_the_total_job_timeout() {
+        let limits = Limits {
+            idle: Duration::from_millis(200),
+            total: Duration::from_millis(400),
+        };
+        let spawn = sh("sleep 5");
+        let pause = IdlePause::new();
+        let guard = pause.enter();
+
+        let seen = thread::scope(|scope| {
+            let running = scope.spawn(|| drive_paused(&spawn, limits, &pause));
+            running.join().unwrap()
+        });
+        drop(guard);
+
+        assert!(
+            matches!(seen.ended, Ended::JobTimeout(_)),
+            "{:?}",
+            seen.ended
+        );
+        assert!(seen.took >= limits.total, "took {:?}", seen.took);
+    }
+
+    #[test]
     fn a_child_that_keeps_talking_past_the_total_limit_ends_as_a_job_timeout() {
         let limits = Limits {
             idle: Duration::from_millis(500),
@@ -1248,6 +1450,68 @@ mod tests {
         let seen = drive_here(&spawn, ROOMY);
 
         assert_eq!(exited(seen.ended).exit_code, Some(7));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn idle_pause_counts_nested_guards_and_shares_state_across_clones() {
+        let pause = IdlePause::new();
+        assert!(!pause.is_paused());
+        let clone = pause.clone();
+        let outer = pause.enter();
+        let inner = clone.enter();
+        assert!(pause.is_paused());
+        assert!(clone.is_paused());
+
+        drop(outer);
+        assert!(pause.is_paused(), "the inner guard still holds the pause");
+        drop(inner);
+        assert!(!pause.is_paused());
+        assert!(!clone.is_paused());
+    }
+
+    #[test]
+    fn idle_pause_releases_its_guard_when_a_panic_unwinds() {
+        let pause = IdlePause::new();
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = pause.enter();
+            assert!(pause.is_paused());
+            panic!("unwind through guard");
+        }));
+
+        assert!(caught.is_err());
+        assert!(!pause.is_paused());
+    }
+
+    #[test]
+    fn idle_clock_tracks_expiry_reset_and_pause() {
+        let start = Instant::now();
+        let limit = Duration::from_millis(100);
+        let mut clock = IdleClock::new(start);
+
+        clock.tick(start + Duration::from_millis(99), false);
+        assert!(!clock.expired(limit, false));
+        clock.tick(start + limit, false);
+        assert!(clock.expired(limit, false));
+
+        let reset_at = start + limit;
+        clock.reset(reset_at);
+        clock.tick(reset_at + Duration::from_millis(90), false);
+        assert!(!clock.expired(limit, false));
+
+        clock.tick(reset_at + Duration::from_millis(190), true);
+        let resumed = reset_at + Duration::from_millis(290);
+        clock.tick(resumed, true);
+        clock.tick(resumed + Duration::from_millis(99), false);
+        assert!(!clock.expired(limit, false));
+        clock.tick(resumed + limit, false);
+        assert!(clock.expired(limit, false));
+        assert!(!clock.expired(Duration::ZERO, true));
     }
 }
 

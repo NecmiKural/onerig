@@ -28,6 +28,8 @@ pub struct HarnessRunner {
     keep_raw: bool,
     /// `[run] worker_push`: the guard lets a worker job's `git push` through.
     worker_push: bool,
+    /// Shared pause flag that suspends a job's idle timer during active waits.
+    idle_pause: Option<process::IdlePause>,
 }
 
 impl HarnessRunner {
@@ -47,12 +49,19 @@ impl HarnessRunner {
             guard,
             keep_raw,
             worker_push: false,
+            idle_pause: None,
         }
     }
 
     /// Hands the guard a job's `worker_push` setting; `[run] worker_push`.
     pub fn with_worker_push(mut self, push_allowed: bool) -> HarnessRunner {
         self.worker_push = push_allowed;
+        self
+    }
+
+    /// Suspends the idle timer of every job while `pause` has a guard held.
+    pub fn with_idle_pause(mut self, pause: process::IdlePause) -> HarnessRunner {
+        self.idle_pause = Some(pause);
         self
     }
 
@@ -130,17 +139,15 @@ impl Runner for HarnessRunner {
         let _awake = crate::awake::hold();
         let abort = AtomicBool::new(false);
         let mut guard = (job.role == Role::Worker).then(LoopGuard::new);
-        let ended = process::run_with_abort(
-            &spawn,
-            &job.cwd,
-            limits,
-            &self.stop,
-            &abort,
-            on_spawn,
-            &mut |line| {
+        let control = process::RunControl {
+            stop: &self.stop,
+            abort: &abort,
+            idle_pause: self.idle_pause.as_ref(),
+        };
+        let ended =
+            process::run_controlled(&spawn, &job.cwd, limits, control, on_spawn, &mut |line| {
                 handle_line(adapter.as_ref(), line, guard.as_mut(), &abort, on_event);
-            },
-        );
+            });
         adapter.finish(job).into_iter().for_each(&mut *on_event);
         if let Some(usage) = adapter.job_usage(job) {
             on_event(HarnessEvent::Usage(usage));
@@ -760,11 +767,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_lane_idle_timeout_overrides_the_runners_idle_limit() {
+    fn command_runner(
+        script: &str,
+        idle: Duration,
+        pause: Option<process::IdlePause>,
+    ) -> HarnessRunner {
         use crate::config::{HarnessKind, Lane, Mode};
 
-        let dir = tempfile::tempdir().unwrap();
         let lane = Lane {
             harness: HarnessKind::Command,
             bin: "/bin/sh".into(),
@@ -778,11 +787,11 @@ mod tests {
             quota_group: None,
             accept_vendor_terms_risk: false,
             script: None,
-            command: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
             probe: None,
             quota_signs: Vec::new(),
             auth_signs: Vec::new(),
-            idle_timeout: Some(Duration::from_millis(200)),
+            idle_timeout: Some(idle),
             price: None,
             budget: None,
         };
@@ -790,7 +799,7 @@ mod tests {
             "lane".to_string(),
             Box::new(crate::adapter::command::Command::new(&lane)) as Box<dyn Adapter>,
         )]);
-        let mut runner = HarnessRunner::new(
+        let runner = HarnessRunner::new(
             adapters,
             ROOMY,
             Halt::new(),
@@ -798,6 +807,16 @@ mod tests {
             None,
             false,
         );
+        match pause {
+            Some(pause) => runner.with_idle_pause(pause),
+            None => runner,
+        }
+    }
+
+    #[test]
+    fn a_lane_idle_timeout_overrides_the_runners_idle_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = command_runner("sleep 5", Duration::from_millis(200), None);
         let started = std::time::Instant::now();
 
         let outcome = runner.run("lane", &job(dir.path()), &mut |_| {}, &mut |_| {});
@@ -807,6 +826,56 @@ mod tests {
             Outcome::failed(FailureKind::Timeout, "no output for 0 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_idle_pause_suspends_even_a_short_lane_idle_timeout_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pause = process::IdlePause::new();
+        let guard = pause.enter();
+        let mut runner = command_runner(
+            "sleep 0.5; echo ok",
+            Duration::from_millis(200),
+            Some(pause),
+        );
+        let task = job(dir.path());
+
+        let outcome = std::thread::scope(|scope| {
+            let running = scope.spawn(|| runner.run("lane", &task, &mut |_| {}, &mut |_| {}));
+            std::thread::sleep(Duration::from_millis(450));
+            drop(guard);
+            running.join().unwrap()
+        });
+
+        assert_eq!(
+            outcome,
+            Outcome::Done {
+                text: "ok".into(),
+                structured: None,
+            }
+        );
+
+        let pause = process::IdlePause::new();
+        let guard = pause.enter();
+        let mut runner = command_runner("sleep 5", Duration::from_millis(200), Some(pause));
+
+        let outcome = std::thread::scope(|scope| {
+            let running = scope.spawn(|| runner.run("lane", &task, &mut |_| {}, &mut |_| {}));
+            std::thread::sleep(Duration::from_millis(300));
+            drop(guard);
+            running.join().unwrap()
+        });
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed {
+                    kind: FailureKind::Timeout,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
     }
 
     struct ToolLines {

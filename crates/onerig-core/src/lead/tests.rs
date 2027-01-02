@@ -30,6 +30,29 @@ fn delegate(tools: &LeadTools, title: &str) -> Result<Value, String> {
     )
 }
 
+fn wait_for_pause(tools: &LeadTools, paused: bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if tools.idle_pause().is_paused() == paused {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle pause never became {paused}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawn_call(
+    tools: &Arc<LeadTools>,
+    tool: &'static str,
+    args: Value,
+) -> thread::JoinHandle<Value> {
+    let tools = Arc::clone(tools);
+    thread::spawn(move || tools.call(tool, &args).unwrap())
+}
+
 #[test]
 fn delegate_queues_and_counts_against_the_message_budget() {
     let (_dir, tools, rx) = tools(limits());
@@ -1064,10 +1087,44 @@ fn an_answer_is_reported_only_when_the_question_was_not_declined() {
     );
 }
 
+struct Gate {
+    open: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Gate> {
+        Arc::new(Gate {
+            open: Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let (guard, timeout) = self
+                .ready
+                .wait_timeout(open, Duration::from_secs(5))
+                .unwrap();
+            open = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.ready.notify_all();
+    }
+}
+
 struct OpinionRunner {
     outcomes: std::sync::Arc<Mutex<std::collections::VecDeque<crate::runner::Outcome>>>,
     seen: std::sync::Arc<Mutex<Vec<(String, crate::runner::Job)>>>,
     tokens: u64,
+    gate: Option<Arc<Gate>>,
 }
 
 impl crate::runner::Runner for OpinionRunner {
@@ -1091,6 +1148,9 @@ impl crate::runner::Runner for OpinionRunner {
         _on_spawn: &mut dyn FnMut(i32),
         on_event: &mut dyn FnMut(crate::runner::HarnessEvent),
     ) -> crate::runner::Outcome {
+        if let Some(gate) = &self.gate {
+            gate.wait();
+        }
         self.seen
             .lock()
             .unwrap()
@@ -1139,6 +1199,17 @@ fn attach_runtime(
     outcomes: Vec<crate::runner::Outcome>,
     tokens: u64,
 ) -> std::sync::Arc<Mutex<Vec<(String, crate::runner::Job)>>> {
+    attach_runtime_with_gate(dir, tools, config, outcomes, tokens, None)
+}
+
+fn attach_runtime_with_gate(
+    dir: &Path,
+    tools: &LeadTools,
+    config: crate::config::Config,
+    outcomes: Vec<crate::runner::Outcome>,
+    tokens: u64,
+    gate: Option<Arc<Gate>>,
+) -> std::sync::Arc<Mutex<Vec<(String, crate::runner::Job)>>> {
     let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
     let queue = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(outcomes)));
     let seen_ref = Arc::clone(&seen);
@@ -1147,6 +1218,7 @@ fn attach_runtime(
             outcomes: Arc::clone(&queue),
             seen: Arc::clone(&seen_ref),
             tokens,
+            gate: gate.clone(),
         }))
     })));
     tools.set_runtime(LeadRuntime {
@@ -2446,4 +2518,165 @@ fn read_history_reads_bounded_ranges_and_reports_clamps() {
         ]),
         "{clamped}"
     );
+}
+
+#[test]
+fn ask_owner_and_wait_pause_the_idle_clock_while_blocked() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+
+    let caller = spawn_call(
+        &tools,
+        "ask_owner",
+        json!({ "question": "Go?", "seconds": 30 }),
+    );
+    wait_for_pause(&tools, true);
+    assert!(tools.open_question().is_some());
+    assert!(tools.answer("yes"));
+    let answer = caller.join().unwrap();
+    assert_eq!(answer["answered"], true);
+    wait_for_pause(&tools, false);
+
+    let caller = spawn_call(
+        &tools,
+        "ask_owner",
+        json!({ "question": "Again?", "seconds": 30 }),
+    );
+    wait_for_pause(&tools, true);
+    assert!(tools.decline());
+    let declined = caller.join().unwrap();
+    assert_eq!(declined["declined"], true);
+    wait_for_pause(&tools, false);
+
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let caller = spawn_call(
+        &tools,
+        "wait",
+        json!({ "task_ids": [id.clone()], "seconds": 30 }),
+    );
+    wait_for_pause(&tools, true);
+    tools.finish(&id, fake_outcome(TaskState::Committed, 0));
+    let finished = caller.join().unwrap();
+    assert_eq!(finished["timed_out"], false);
+    wait_for_pause(&tools, false);
+
+    let slow = delegate(&tools, "Two").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let caller = spawn_call(&tools, "wait", json!({ "task_ids": [slow], "seconds": 1 }));
+    wait_for_pause(&tools, true);
+    let timed_out = caller.join().unwrap();
+    assert_eq!(timed_out["timed_out"], true);
+    wait_for_pause(&tools, false);
+}
+
+#[test]
+fn project_tools_pause_the_idle_clock_while_waiting_for_the_screen() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+
+    let caller = spawn_call(
+        &tools,
+        "ask_project",
+        json!({ "project": "PMS", "message": "Status?", "seconds": 30 }),
+    );
+    wait_for_pause(&tools, true);
+    let ask = tools
+        .take_project_ask()
+        .expect("the project ask is open while paused");
+    assert!(tools.answer_project(ask.id, Ok("All green.".into())));
+    let answer = caller.join().unwrap();
+    assert_eq!(answer["answered"], true);
+    wait_for_pause(&tools, false);
+
+    let caller = spawn_call(&tools, "delegate_in", delegation_args_json("PMS", 30));
+    wait_for_pause(&tools, true);
+    let req = tools
+        .take_project_delegation()
+        .expect("the project delegation is open while paused");
+    assert!(tools.answer_project_delegation(req.id, Ok(fake_outcome(TaskState::Committed, 0))));
+    let done = caller.join().unwrap();
+    assert_eq!(done["delegated"], true);
+    wait_for_pause(&tools, false);
+}
+
+#[test]
+fn second_opinion_pauses_the_idle_clock_while_the_reviewer_runs() {
+    let (dir, tools, _rx) = tools(limits());
+    let gate = Gate::new();
+    attach_runtime_with_gate(
+        dir.path(),
+        &tools,
+        opinion_config(),
+        vec![crate::runner::Outcome::Done {
+            text: "Looks fine.".into(),
+            structured: None,
+        }],
+        0,
+        Some(Arc::clone(&gate)),
+    );
+    tools.set_active_lead_lane(Some("lead_c".into()));
+
+    let caller = spawn_call(&tools, "second_opinion", json!({ "question": "Ship it?" }));
+    wait_for_pause(&tools, true);
+    gate.open();
+    let out = caller.join().unwrap();
+    assert_eq!(out["answer"], "Looks fine.");
+    wait_for_pause(&tools, false);
+}
+
+#[test]
+fn refused_lead_tools_calls_do_not_pause_the_idle_clock() {
+    let (dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+
+    assert!(
+        tools
+            .call("ask_owner", &json!({ "question": "  " }))
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
+
+    assert!(
+        tools
+            .call("wait", &json!({ "task_ids": ["missing"] }))
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
+
+    assert!(
+        tools
+            .call("ask_project", &json!({ "project": "PMS" }))
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
+
+    assert!(
+        tools
+            .call("delegate_in", &json!({ "project": "PMS" }))
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
+
+    assert!(
+        tools
+            .call("second_opinion", &json!({ "question": "ok?" }))
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
+
+    attach_runtime(dir.path(), &tools, opinion_config(), Vec::new(), 0);
+    assert!(
+        tools
+            .call(
+                "second_opinion",
+                &json!({ "question": "ok?", "task_id": "t99" })
+            )
+            .is_err()
+    );
+    assert!(!tools.idle_pause().is_paused());
 }

@@ -995,8 +995,8 @@ fn mode_setting(text: Option<&str>) -> Result<WorkMode, ConfigError> {
     }
 }
 
-/// The lead's limits. The idle limit of a lead job is derived from
-/// `ask_seconds` in `lead::turn`, so this only checks the values.
+/// The lead's limits. Active MCP waits pause the idle clock, so the idle
+/// timeout is not derived from `ask_seconds`; this only checks the values.
 fn lead_settings(raw: &RawLead) -> Result<LeadSettings, ConfigError> {
     let delegations = raw.delegations.unwrap_or(6);
     if !(1..=100).contains(&delegations) {
