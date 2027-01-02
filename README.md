@@ -657,6 +657,8 @@ onerig resume --all        resume every paused or interrupted run of this folder
 onerig lead [<lane>]       open the lead in the own screen of Claude Code, Codex, OpenCode
                            or Antigravity (needs a terminal)
 onerig runs [--all]        list paused or interrupted runs (or every run): id, status, task, age, goal
+onerig search <query>      search sessions and runs literally (never regex); --read <session|run>
+                           --id <id> reads a bounded record range; --json prints JSON
 onerig clean [--yes]       remove the worktrees finished runs left behind; shows first what goes and
                            what stays, and why; every branch stays
 onerig doctor              check every lane and whether its CLI is out of date; makes no model call

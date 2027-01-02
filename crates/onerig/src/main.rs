@@ -14,6 +14,7 @@ mod mcp_cmd;
 mod plain;
 mod raw;
 mod remote;
+mod search;
 mod tui;
 mod update;
 
@@ -87,6 +88,8 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Search past sessions and runs literally, or read a bounded record range.
+    Search(search::SearchArgs),
     /// Remove the worktrees that finished runs left behind. Shows first what
     /// goes and what stays, and why; every branch stays.
     Clean {
@@ -369,26 +372,37 @@ fn answer_early(cli: &Cli) -> anyhow::Result<Option<ExitCode>> {
     {
         bail!("{flag} can only be used without a subcommand");
     }
-    if matches!(cli.command, Some(Command::Undo)) {
-        let data = data_dir()?;
-        let cwd = std::env::current_dir().context("cannot read the current directory")?;
-        return Ok(Some(run_undo(&cwd, &data)));
+    match &cli.command {
+        Some(command) => early_command(command),
+        None => Ok(None),
     }
-    if let Some(Command::Clean { yes }) = cli.command {
-        return run_clean(yes).map(Some);
+}
+
+fn early_command(command: &Command) -> anyhow::Result<Option<ExitCode>> {
+    match command {
+        Command::Undo => run_undo_early().map(Some),
+        Command::Clean { yes } => run_clean(*yes).map(Some),
+        Command::Gateway { args } => Ok(Some(gateway_cmd::command(args))),
+        Command::Mcp {
+            session,
+            wait_max,
+            native,
+        } => Ok(Some(mcp_cmd::command(session, *wait_max, *native))),
+        Command::Search(args) => run_search_early(args).map(Some),
+        _ => Ok(None),
     }
-    if let Some(Command::Gateway { args }) = &cli.command {
-        return Ok(Some(gateway_cmd::command(args)));
-    }
-    if let Some(Command::Mcp {
-        session,
-        wait_max,
-        native,
-    }) = &cli.command
-    {
-        return Ok(Some(mcp_cmd::command(session, *wait_max, *native)));
-    }
-    Ok(None)
+}
+
+fn run_undo_early() -> anyhow::Result<ExitCode> {
+    let data = data_dir()?;
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    Ok(run_undo(&cwd, &data))
+}
+
+fn run_search_early(args: &search::SearchArgs) -> anyhow::Result<ExitCode> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let repo = project_root(&cwd);
+    search::command(&repo, args)
 }
 
 fn dispatch_command(
@@ -430,9 +444,10 @@ fn dispatch_command(
         | Command::Raw { .. }
         | Command::Lead { .. }
         | Command::Gateway { .. }
-        | Command::Mcp { .. } => {
+        | Command::Mcp { .. }
+        | Command::Search(_) => {
             unreachable!(
-                "login, undo, clean, raw, lead, gateway and mcp are answered before a run starts"
+                "login, undo, clean, raw, lead, gateway, mcp and search are answered before a run starts"
             )
         }
         Command::Runs { .. } => unreachable!("runs is answered before a run starts"),
@@ -965,9 +980,10 @@ fn dispatch<'a>(
         | Command::Lead { .. }
         | Command::Gateway { .. }
         | Command::Mcp { .. }
+        | Command::Search(_)
         | Command::Runs { .. } => {
             unreachable!(
-                "doctor, login, undo, clean, raw, lead, gateway, mcp and runs are answered before a run starts"
+                "doctor, login, undo, clean, raw, lead, gateway, mcp, search and runs are answered before a run starts"
             )
         }
     }
@@ -1812,6 +1828,65 @@ model = "deepseek-flash"
         ));
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Open the lead in"), "{help}");
+    }
+
+    #[test]
+    fn search_parses_a_query_and_read_flags() {
+        let cli = Cli::try_parse_from([
+            "onerig",
+            "search",
+            "needle",
+            "--scope",
+            "runs",
+            "--id",
+            "r1",
+            "--case-sensitive",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Command::Search(args)) = cli.command else {
+            panic!("expected a search command");
+        };
+        assert_eq!(args.query.as_deref(), Some("needle"));
+        assert_eq!(args.scope, "runs");
+        assert_eq!(args.id.as_deref(), Some("r1"));
+        assert!(args.case_sensitive);
+        assert_eq!(args.limit, 5);
+        assert!(args.json);
+        assert_eq!(args.read, None);
+        assert_eq!(args.start, 1);
+        assert_eq!(args.end, None);
+        assert_eq!(args.max_bytes, None);
+
+        let cli = Cli::try_parse_from([
+            "onerig",
+            "search",
+            "--read",
+            "run",
+            "--id",
+            "r1",
+            "--start",
+            "2",
+            "--end",
+            "9",
+            "--max-bytes",
+            "512",
+        ])
+        .unwrap();
+        let Some(Command::Search(args)) = cli.command else {
+            panic!("expected a search command");
+        };
+        assert_eq!(args.query, None);
+        assert_eq!(args.read.as_deref(), Some("run"));
+        assert_eq!(args.id.as_deref(), Some("r1"));
+        assert_eq!(args.start, 2);
+        assert_eq!(args.end, Some(9));
+        assert_eq!(args.max_bytes, Some(512));
+        assert!(!args.json);
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Search past sessions"), "{help}");
     }
 
     #[test]

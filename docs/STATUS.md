@@ -33,6 +33,14 @@ commit as the work it describes, so any agent can pick up from here.
   `0367ce7` and `8e7efc3` are ancestors of d12afd0. The existing automatic
   release workflow targets 0.2.77 after the new push's test succeeds.
 
+- Pull-on-demand literal history search and bounded range reads across
+  `.onerig/sessions/` and `.onerig/runs/` (row 73, fully built; slices 1-3):
+  `onerig-core::history` (literal substring search, never regex or embeddings,
+  no new dependencies, `nofollow` file safety, Unicode-safe case-insensitive
+  matching, bounded range reads), `search_history` and `read_history` lead MCP
+  tools (strict schemas and unknown-field refusal, explicit clamp reporting,
+  Claude and Codex lead allowlists), and the `onerig search` CLI subcommand
+  (text or `--json`, explicit clamp footers).
 - Strict unknown-field refusal and explicit clamp reporting on lead MCP tool
   calls (row 75, fully built): lead tool schemas with `additionalProperties:
   false` reject unknown fields before the backend runs, lead parsers refuse
@@ -2027,7 +2035,7 @@ to finish a task, and the owner's first live lane | done |
 | 70 | Resume the same Claude Code session on the next account at a limit instead of a cold hand-over (idea of 2026-12-23, from `docs/designs/inspirations/openharness.md` section 3) | idea; not decided. measure the tokens against a hand-over first |
 | 71 | Passive Codex quota reading from `$CODEX_HOME/sessions/YYYY/MM/DD/*.jsonl` (`payload.rate_limits`, idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | idea; not decided. pin against one real Codex session capture first |
 | 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | built (2027-01-01): worker-only guard aborts after 20 identical consecutive tool calls (canonicalized JSON input hash, volatile timing keys ignored, alternating edit-test loops allowed) or 16 KiB of periodic repeating output/tool input (period 1-256 bytes), killing the process group without setting `Halt` and preserving the raw log for normal retry/fallback |
-| 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
+| 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | built (2027-01-02): literal history search and bounded range reads across .onerig/sessions/ and .onerig/runs/ via history.rs, lead MCP tools (search_history, read_history), and onerig search CLI (no embeddings, nofollow safety, strict schemas, explicit clamp reporting) |
 | 74 | Export onerig sessions and run summaries to `.funes.jsonl` so `funes` can index cross-harness history without adding Lance/embeddings to onerig (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 | 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | built (2027-01-02): strict unknown-field refusal, non-integer `seconds` rejection, and explicit `clamped` reporting for `seconds`, `diffstat`, `diff`, and `task_diff` |
 
