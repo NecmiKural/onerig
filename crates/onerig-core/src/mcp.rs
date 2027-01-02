@@ -103,6 +103,20 @@ impl Clamp {
             unit: "bytes",
         }
     }
+
+    pub fn count(
+        field: &'static str,
+        requested: usize,
+        applied: usize,
+        unit: &'static str,
+    ) -> Clamp {
+        Clamp {
+            field,
+            requested: requested as u64,
+            applied: applied as u64,
+            unit,
+        }
+    }
 }
 
 /// Adds a clamp to a tool result, appending to `clamped` or creating it.
@@ -1139,5 +1153,19 @@ mod tests {
             attach_clamp(&mut out, Some(Clamp::seconds(5, 1)));
             assert_eq!(out, before);
         }
+    }
+
+    #[test]
+    fn clamp_count_carries_its_field_requested_applied_and_unit() {
+        let clamp = Clamp::count("limit", 500, 100, "hits");
+        assert_eq!(
+            clamp,
+            Clamp {
+                field: "limit",
+                requested: 500,
+                applied: 100,
+                unit: "hits",
+            }
+        );
     }
 }
