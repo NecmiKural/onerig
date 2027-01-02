@@ -3,6 +3,8 @@
 //! and ending a stream that stops early.
 
 use std::io::{Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use crate::config::Api;
 use crate::sse;
@@ -38,23 +40,131 @@ pub(super) enum Held {
     Ended,
 }
 
-/// Reads until `held` has a complete event that is not a ping.
-pub(super) fn hold_first(reader: &mut impl Read) -> Held {
-    let mut held = Vec::new();
+/// Tracks when a stream has been silent long enough to end it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StreamWatch {
+    idle: Duration,
+    dead_socket: Duration,
+    last_progress: Instant,
+    last_wire: Instant,
+    saw_keepalive: bool,
+}
+
+impl StreamWatch {
+    pub(super) fn new(idle: Duration, dead_socket: Duration, now: Instant) -> Self {
+        Self {
+            idle,
+            dead_socket: dead_socket.min(idle),
+            last_progress: now,
+            last_wire: now,
+            saw_keepalive: false,
+        }
+    }
+
+    pub(super) fn on_chunk(&mut self, feed: sse::Feed, now: Instant) {
+        self.last_wire = now;
+        if feed.keepalive {
+            self.saw_keepalive = true;
+        }
+        if feed.progress {
+            self.last_progress = now;
+        }
+    }
+
+    pub(super) fn next_deadline(&self) -> Instant {
+        let idle_at = self.last_progress + self.idle;
+        if self.saw_keepalive {
+            idle_at.min(self.last_wire + self.dead_socket)
+        } else {
+            idle_at
+        }
+    }
+
+    pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.next_deadline();
+        (deadline > now).then(|| deadline.saturating_duration_since(now))
+    }
+}
+
+/// One read from an upstream stream.
+pub(super) enum Chunk {
+    Bytes(Vec<u8>),
+    Eof,
+    TimedOut,
+    Error,
+}
+
+/// A stream read with a per-chunk timeout.
+pub(super) trait ChunkReader {
+    fn read_chunk(&mut self, timeout: Duration) -> Chunk;
+}
+
+/// A reader whose blocking reads run on a named thread, so the relay can
+/// enforce its own deadlines without changing the socket's read timeout.
+pub(super) struct ThreadedReader {
+    chunks: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl ThreadedReader {
+    pub(super) fn spawn(mut reader: impl Read + Send + 'static) -> Self {
+        let (sender, chunks) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+        let _ = std::thread::Builder::new()
+            .name("onerig-gateway-stream".to_string())
+            .spawn(move || read_loop(&mut reader, sender));
+        Self { chunks }
+    }
+}
+
+fn read_loop(reader: &mut impl Read, sender: mpsc::SyncSender<std::io::Result<Vec<u8>>>) {
     let mut buffer = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Held::Ended,
+            Ok(0) => break,
             Ok(read) => {
-                held.extend_from_slice(&buffer[..read]);
-                if first_event(&held).is_some() {
+                if sender.send(Ok(buffer[..read].to_vec())).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                break;
+            }
+        }
+    }
+}
+
+impl ChunkReader for ThreadedReader {
+    fn read_chunk(&mut self, timeout: Duration) -> Chunk {
+        match self.chunks.recv_timeout(timeout) {
+            Ok(Ok(bytes)) => Chunk::Bytes(bytes),
+            Ok(Err(_)) => Chunk::Error,
+            Err(RecvTimeoutError::Timeout) => Chunk::TimedOut,
+            Err(RecvTimeoutError::Disconnected) => Chunk::Eof,
+        }
+    }
+}
+
+/// Reads until `held` has a complete event that is not a ping.
+pub(super) fn hold_first(reader: &mut impl ChunkReader, api: Api, watch: &mut StreamWatch) -> Held {
+    let mut held = Vec::new();
+    let mut tracker = sse::Tracker::new(api);
+    loop {
+        let Some(left) = watch.remaining(Instant::now()) else {
+            return Held::Ended;
+        };
+        match reader.read_chunk(left) {
+            Chunk::Bytes(bytes) if !bytes.is_empty() => {
+                let feed = tracker.feed(&bytes);
+                watch.on_chunk(feed, Instant::now());
+                held.extend_from_slice(&bytes);
+                if feed.progress {
                     return Held::Event(held);
                 }
                 if held.len() >= HOLD_LIMIT {
                     return Held::Full(held);
                 }
             }
-            Err(_) => return Held::Ended,
+            _ => return Held::Ended,
         }
     }
 }
@@ -95,7 +205,8 @@ pub(super) struct Head<'a> {
 /// early end) is still applied.
 pub(super) fn relay(
     request: tiny_http::Request,
-    reader: &mut impl Read,
+    reader: &mut impl ChunkReader,
+    watch: &mut StreamWatch,
     head: Head<'_>,
     held: &[u8],
     finished: impl FnOnce(&StreamEnd, Option<&str>),
@@ -110,7 +221,7 @@ pub(super) fn relay(
     let mut tracker = sse::Tracker::new(api);
     tracker.feed(held);
     let end = match write_start(&mut writer, status, headers, held) {
-        Ok(()) => copy_rest(&mut writer, reader, api, upstream, &mut tracker),
+        Ok(()) => copy_rest(&mut writer, reader, api, upstream, &mut tracker, watch),
         Err(_) => StreamEnd::HarnessGone,
     };
     finished(&end, tracker.error());
@@ -136,20 +247,25 @@ fn write_start(
 
 pub(super) fn copy_rest(
     writer: &mut impl Write,
-    reader: &mut impl Read,
+    reader: &mut impl ChunkReader,
     api: Api,
     upstream: &str,
     tracker: &mut sse::Tracker,
+    watch: &mut StreamWatch,
 ) -> StreamEnd {
-    let mut buffer = [0u8; 16 * 1024];
     loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(read) if read > 0 => read,
-            _ => return finish_stream(writer, api, upstream, tracker),
+        let Some(left) = watch.remaining(Instant::now()) else {
+            return finish_stream(writer, api, upstream, tracker);
         };
-        tracker.feed(&buffer[..read]);
-        if write_chunk(writer, &buffer[..read]).is_err() {
-            return StreamEnd::HarnessGone;
+        match reader.read_chunk(left) {
+            Chunk::Bytes(bytes) if !bytes.is_empty() => {
+                let feed = tracker.feed(&bytes);
+                watch.on_chunk(feed, Instant::now());
+                if write_chunk(writer, &bytes).is_err() {
+                    return StreamEnd::HarnessGone;
+                }
+            }
+            _ => return finish_stream(writer, api, upstream, tracker),
         }
     }
 }

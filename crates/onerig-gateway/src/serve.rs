@@ -38,6 +38,9 @@ pub struct Limits {
     pub connect: Duration,
     pub headers: Duration,
     pub idle: Duration,
+    /// Longest total wire silence after keepalives have been observed on a
+    /// stream (capped at `idle`).
+    pub dead_socket: Duration,
     /// The whole time before the first event reaches the harness, over every
     /// member tried (design section 4.3).
     pub first_event: Duration,
@@ -57,6 +60,7 @@ impl Default for Limits {
             connect: Duration::from_secs(10),
             headers: Duration::from_secs(90),
             idle: Duration::from_secs(300),
+            dead_socket: Duration::from_secs(60),
             first_event: Duration::from_secs(180),
             status_every: Duration::from_secs(10),
             log_rotate_at: crate::log::ROTATE_AT,

@@ -314,31 +314,56 @@ fn the_log_word_says_how_each_answer_ended() {
     );
 }
 
-/// A `Read` that gives the scripted results in order, then `Ok(0)`.
+/// A `ChunkReader` that gives the scripted results in order, then `Eof`.
 struct Scripted {
-    steps: std::vec::IntoIter<Result<Vec<u8>, std::io::ErrorKind>>,
+    steps: std::vec::IntoIter<Chunk>,
 }
 
 impl Scripted {
     fn new(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+        let chunks = steps
+            .into_iter()
+            .map(|step| match step {
+                Ok(bytes) => Chunk::Bytes(bytes),
+                Err(_) => Chunk::Error,
+            })
+            .collect();
+        Self::from_chunks(chunks)
+    }
+
+    fn from_chunks(chunks: Vec<Chunk>) -> Self {
         Self {
-            steps: steps.into_iter(),
+            steps: chunks.into_iter(),
         }
     }
 }
 
-impl Read for Scripted {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        match self.steps.next() {
-            Some(Ok(bytes)) => {
-                assert!(bytes.len() <= buffer.len(), "a scripted piece is too large");
-                buffer[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
-            }
-            Some(Err(kind)) => Err(std::io::Error::new(kind, "scripted read error")),
-            None => Ok(0),
+impl ChunkReader for Scripted {
+    fn read_chunk(&mut self, _timeout: Duration) -> Chunk {
+        self.steps.next().unwrap_or(Chunk::Eof)
+    }
+}
+
+/// A `ChunkReader` over a `Cursor` that reads 16 KiB pieces.
+struct CursorReader(Cursor<Vec<u8>>);
+
+impl ChunkReader for CursorReader {
+    fn read_chunk(&mut self, _timeout: Duration) -> Chunk {
+        let mut buffer = [0u8; 16 * 1024];
+        match self.0.read(&mut buffer) {
+            Ok(0) => Chunk::Eof,
+            Ok(read) => Chunk::Bytes(buffer[..read].to_vec()),
+            Err(_) => Chunk::Error,
         }
     }
+}
+
+fn test_watch() -> StreamWatch {
+    StreamWatch::new(
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        Instant::now(),
+    )
 }
 
 /// Copies `steps` through `copy_rest`, giving the end and the bytes written.
@@ -346,7 +371,15 @@ fn copied(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> (StreamEnd, Vec<u8
     let mut reader = Scripted::new(steps);
     let mut writer = Vec::new();
     let mut tracker = sse::Tracker::new(Api::Messages);
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    let mut watch = test_watch();
+    let end = copy_rest(
+        &mut writer,
+        &mut reader,
+        Api::Messages,
+        "a",
+        &mut tracker,
+        &mut watch,
+    );
     (end, writer)
 }
 
@@ -425,25 +458,37 @@ fn copy_rest_after_an_ordinary_event_and_a_body_end_ends_early() {
 #[test]
 fn hold_first_reaches_the_limit_without_an_event() {
     let bytes = vec![b'x'; HOLD_LIMIT];
-    let mut reader = Cursor::new(bytes.clone());
+    let mut reader = CursorReader(Cursor::new(bytes.clone()));
+    let mut watch = test_watch();
 
-    assert_eq!(hold_first(&mut reader), Held::Full(bytes));
+    assert_eq!(
+        hold_first(&mut reader, Api::Messages, &mut watch),
+        Held::Full(bytes)
+    );
 }
 
 #[test]
 fn hold_first_that_ends_below_the_limit_is_ended() {
     let bytes = vec![b'x'; HOLD_LIMIT - 1];
-    let mut reader = Cursor::new(bytes);
+    let mut reader = CursorReader(Cursor::new(bytes));
+    let mut watch = test_watch();
 
-    assert_eq!(hold_first(&mut reader), Held::Ended);
+    assert_eq!(
+        hold_first(&mut reader, Api::Messages, &mut watch),
+        Held::Ended
+    );
 }
 
 #[test]
 fn hold_first_skips_a_ping_and_keeps_every_byte() {
     let bytes = b": ping\n\nevent: message_start\ndata: {}\n\n".to_vec();
-    let mut reader = Cursor::new(bytes.clone());
+    let mut reader = CursorReader(Cursor::new(bytes.clone()));
+    let mut watch = test_watch();
 
-    assert_eq!(hold_first(&mut reader), Held::Event(bytes));
+    assert_eq!(
+        hold_first(&mut reader, Api::Messages, &mut watch),
+        Held::Event(bytes)
+    );
 }
 
 #[test]
@@ -451,8 +496,16 @@ fn copy_rest_that_ends_early_is_ended_early_even_when_the_harness_is_gone() {
     let mut reader = Scripted::new(vec![]);
     let mut writer = Broken;
     let mut tracker = sse::Tracker::new(Api::Messages);
+    let mut watch = test_watch();
 
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    let end = copy_rest(
+        &mut writer,
+        &mut reader,
+        Api::Messages,
+        "a",
+        &mut tracker,
+        &mut watch,
+    );
 
     assert_eq!(end, StreamEnd::EndedEarly);
 }
@@ -465,11 +518,142 @@ fn copy_rest_keeps_an_error_it_read_when_the_harness_is_gone() {
     let mut reader = Scripted::new(vec![Ok(error)]);
     let mut writer = Broken;
     let mut tracker = sse::Tracker::new(Api::Messages);
+    let mut watch = test_watch();
 
-    let end = copy_rest(&mut writer, &mut reader, Api::Messages, "a", &mut tracker);
+    let end = copy_rest(
+        &mut writer,
+        &mut reader,
+        Api::Messages,
+        "a",
+        &mut tracker,
+        &mut watch,
+    );
 
     assert_eq!(end, StreamEnd::HarnessGone);
     assert_eq!(tracker.error(), Some("overloaded_error"));
+}
+
+#[test]
+fn keepalives_do_not_reset_idle_deadline() {
+    let start = Instant::now();
+    let idle = Duration::from_secs(300);
+    let mut watch = StreamWatch::new(idle, idle, start);
+    watch.on_chunk(
+        sse::Feed {
+            progress: true,
+            keepalive: false,
+        },
+        start,
+    );
+    watch.on_chunk(
+        sse::Feed {
+            progress: false,
+            keepalive: true,
+        },
+        start + Duration::from_secs(50),
+    );
+
+    assert_eq!(watch.next_deadline(), start + idle);
+}
+
+#[test]
+fn dead_socket_activates_only_after_keepalive_and_is_capped_at_idle() {
+    let start = Instant::now();
+    let mut watch = StreamWatch::new(Duration::from_secs(300), Duration::from_secs(60), start);
+    assert_eq!(watch.next_deadline(), start + Duration::from_secs(300));
+    watch.on_chunk(
+        sse::Feed {
+            progress: false,
+            keepalive: true,
+        },
+        start + Duration::from_secs(40),
+    );
+    assert_eq!(watch.next_deadline(), start + Duration::from_secs(100));
+
+    let idle = Duration::from_secs(30);
+    let mut capped = StreamWatch::new(idle, Duration::from_secs(60), start);
+    capped.on_chunk(
+        sse::Feed {
+            progress: false,
+            keepalive: true,
+        },
+        start + Duration::from_secs(10),
+    );
+    assert_eq!(capped.next_deadline(), start + idle);
+}
+
+#[test]
+fn progress_resets_idle_even_after_keepalive() {
+    let start = Instant::now();
+    let idle = Duration::from_secs(300);
+    let mut watch = StreamWatch::new(idle, idle, start);
+    watch.on_chunk(
+        sse::Feed {
+            progress: false,
+            keepalive: true,
+        },
+        start + Duration::from_secs(50),
+    );
+    assert_eq!(watch.next_deadline(), start + idle);
+
+    let later = start + Duration::from_secs(100);
+    watch.on_chunk(
+        sse::Feed {
+            progress: true,
+            keepalive: false,
+        },
+        later,
+    );
+    assert_eq!(watch.next_deadline(), later + idle);
+}
+
+#[test]
+fn remaining_returns_none_at_exact_deadline() {
+    let start = Instant::now();
+    let watch = StreamWatch::new(Duration::from_secs(10), Duration::from_secs(5), start);
+
+    assert_eq!(
+        watch.remaining(start + Duration::from_secs(9)),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(watch.remaining(start + Duration::from_secs(10)), None);
+    assert_eq!(watch.remaining(start + Duration::from_secs(11)), None);
+}
+
+#[test]
+fn hold_first_and_copy_rest_stop_on_chunk_timeout() {
+    let mut reader = Scripted::from_chunks(vec![Chunk::TimedOut]);
+    let mut watch = test_watch();
+    assert_eq!(
+        hold_first(&mut reader, Api::Messages, &mut watch),
+        Held::Ended
+    );
+
+    let mut reader = Scripted::from_chunks(vec![Chunk::TimedOut]);
+    let mut writer = Vec::new();
+    let mut tracker = sse::Tracker::new(Api::Messages);
+    let mut watch = test_watch();
+    let end = copy_rest(
+        &mut writer,
+        &mut reader,
+        Api::Messages,
+        "a",
+        &mut tracker,
+        &mut watch,
+    );
+
+    assert_eq!(end, StreamEnd::EndedEarly);
+    assert_eq!(writer, chunk(&sse::ending(Api::Messages, "a")));
+}
+
+#[test]
+fn threaded_reader_returns_eof_without_sending_empty_chunks() {
+    let mut reader = ThreadedReader::spawn(Cursor::new(Vec::<u8>::new()));
+
+    assert!(matches!(
+        reader.read_chunk(Duration::from_secs(1)),
+        Chunk::Eof
+    ));
 }
 
 #[test]

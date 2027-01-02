@@ -496,7 +496,7 @@ fn unread_answer(unread: Unread) -> Attempt {
 fn streamed(
     shared: &Shared,
     candidate: &Candidate<'_>,
-    mut response: ureq::http::Response<ureq::Body>,
+    response: ureq::http::Response<ureq::Body>,
     status: u16,
     headers: Vec<(String, String)>,
     request: &mut Option<tiny_http::Request>,
@@ -504,9 +504,13 @@ fn streamed(
 ) -> Attempt {
     let api = candidate.upstream.api;
     let upstream = candidate.upstream.name.clone();
-    let body = response.body_mut();
-    let mut reader = body.as_reader();
-    let held = match stream::hold_first(&mut reader) {
+    let mut reader = stream::ThreadedReader::spawn(response.into_body().into_reader());
+    let mut watch = stream::StreamWatch::new(
+        shared.limits.idle,
+        shared.limits.dead_socket,
+        Instant::now(),
+    );
+    let held = match stream::hold_first(&mut reader, api, &mut watch) {
         Held::Ended => {
             return Attempt::Failed {
                 verdict: Verdict::Cool {
@@ -536,13 +540,19 @@ fn streamed(
         Held::Full(held) => held,
     };
     starting();
+    let head = stream::Head {
+        status,
+        headers: &headers,
+        api,
+        upstream: &upstream,
+    };
     relay_stream(
         shared,
         candidate,
         request,
         &mut reader,
-        status,
-        &headers,
+        &mut watch,
+        head,
         &held,
     )
 }
@@ -563,21 +573,15 @@ fn relay_stream(
     shared: &Shared,
     candidate: &Candidate<'_>,
     request: &mut Option<tiny_http::Request>,
-    reader: &mut impl std::io::Read,
-    status: u16,
-    headers: &[(String, String)],
+    reader: &mut impl stream::ChunkReader,
+    watch: &mut stream::StreamWatch,
+    head: stream::Head<'_>,
     held: &[u8],
 ) -> Attempt {
-    let api = candidate.upstream.api;
-    let upstream = candidate.upstream.name.as_str();
+    let status = head.status;
+    let headers = head.headers;
     let request = request.take().expect("a relay takes the request once");
-    let head = stream::Head {
-        status,
-        headers,
-        api,
-        upstream,
-    };
-    let end = stream::relay(request, reader, head, held, |end, later_error| {
+    let end = stream::relay(request, reader, watch, head, held, |end, later_error| {
         let mut finish = Vec::new();
         if matches!(end, StreamEnd::EndedEarly) {
             finish.push(Verdict::Cool {

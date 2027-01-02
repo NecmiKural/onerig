@@ -5,7 +5,9 @@ mod common;
 
 use std::io::Write;
 use std::net::Shutdown;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use onerig_gateway::config::{Api, KeyHeader};
@@ -177,6 +179,154 @@ fn an_idle_upstream_gets_the_messages_ending_within_two_seconds() {
         started.elapsed()
     );
     assert_eq!(rest, sse::ending(Api::Messages, "a"));
+    drop(socket);
+}
+
+/// A thread that sends `: keepalive` comments every 40 ms until stopped.
+fn keepalive_sender(sender: Sender<Command>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        while !stopping.load(Ordering::SeqCst) {
+            if sender
+                .send(Command::Data(b": keepalive\n\n".to_vec()))
+                .is_err()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    (stop, thread)
+}
+
+#[test]
+fn keepalives_alone_mid_stream_still_hit_idle_timeout() {
+    let (sender, reply, _pulled) = controlled_stream();
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        dead_socket: Duration::from_millis(120),
+        ..Limits::default()
+    };
+    let (_fake, gateway) = started(Api::Messages, reply, limits);
+    let stream = request(&gateway, Api::Messages);
+    let start = ordinary_event(Api::Messages);
+    sender.send(Command::Data(start.clone())).unwrap();
+    let (stop, keepalives) = keepalive_sender(sender.clone());
+
+    let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
+
+    assert_eq!(status, 200);
+    let begun = Instant::now();
+    let body = read_body(&mut reader);
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "the ending took {:?}",
+        begun.elapsed()
+    );
+    assert!(
+        body.starts_with(&start),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(body.ends_with(&sse::ending(Api::Messages, "a")));
+    drop(socket);
+    stop.store(true, Ordering::SeqCst);
+    let _ = keepalives.join();
+    let _ = sender.send(Command::End);
+    drop(sender);
+}
+
+#[test]
+fn wire_silence_after_a_keepalive_trips_the_shorter_dead_socket_limit() {
+    let (sender, reply, _pulled) = controlled_stream();
+    let limits = Limits {
+        idle: Duration::from_secs(3),
+        dead_socket: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let (_fake, gateway) = started(Api::Messages, reply, limits);
+    let stream = request(&gateway, Api::Messages);
+    let start = ordinary_event(Api::Messages);
+    let keepalive = b": keepalive\n\n".to_vec();
+    sender.send(Command::Data(start.clone())).unwrap();
+    sender.send(Command::Data(keepalive.clone())).unwrap();
+
+    let begun = Instant::now();
+    let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
+    assert_eq!(status, 200);
+    let body = read_body(&mut reader);
+    assert!(
+        begun.elapsed() < Duration::from_millis(1500),
+        "the ending took {:?}",
+        begun.elapsed()
+    );
+    assert_eq!(
+        body,
+        [start, keepalive, sse::ending(Api::Messages, "a")].concat()
+    );
+    drop(socket);
+    let _ = sender.send(Command::End);
+    drop(sender);
+}
+
+#[test]
+fn a_stream_without_keepalives_waits_past_dead_socket_within_idle() {
+    let (sender, reply, _pulled) = controlled_stream();
+    let limits = Limits {
+        idle: Duration::from_secs(2),
+        dead_socket: Duration::from_millis(150),
+        ..Limits::default()
+    };
+    let (_fake, gateway) = started(Api::Messages, reply, limits);
+    let stream = request(&gateway, Api::Messages);
+    let start = ordinary_event(Api::Messages);
+    let stop = final_event(Api::Messages);
+    sender.send(Command::Data(start.clone())).unwrap();
+
+    let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
+    assert_eq!(status, 200);
+    assert_eq!(read_event(&mut reader), start);
+    std::thread::sleep(Duration::from_millis(350));
+    sender.send(Command::Data(stop.clone())).unwrap();
+    sender.send(Command::End).unwrap();
+
+    assert_eq!(read_body(&mut reader), stop);
+    drop(socket);
+    drop(sender);
+}
+
+#[test]
+fn real_events_interspersed_with_pings_complete_cleanly() {
+    let (sender, reply, _pulled) = controlled_stream();
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        dead_socket: Duration::from_millis(150),
+        ..Limits::default()
+    };
+    let (_fake, gateway) = started(Api::Messages, reply, limits);
+    let stream = request(&gateway, Api::Messages);
+    let start = ordinary_event(Api::Messages);
+    let ping = b"event: ping\ndata: {\"type\":\"ping\"}\n\n".to_vec();
+    let delta = b"event: message_delta\ndata: {}\n\n".to_vec();
+    let stop = final_event(Api::Messages);
+    sender.send(Command::Data(start.clone())).unwrap();
+    let later = vec![ping.clone(), delta.clone(), ping.clone(), stop.clone()];
+    let producing = std::thread::spawn(move || {
+        for event in later {
+            std::thread::sleep(Duration::from_millis(100));
+            if sender.send(Command::Data(event)).is_err() {
+                break;
+            }
+        }
+        let _ = sender.send(Command::End);
+    });
+
+    let (socket, mut reader, status, _) = connect(gateway.listen(), &stream);
+    assert_eq!(status, 200);
+    let body = read_body(&mut reader);
+    producing.join().unwrap();
+    assert_eq!(body, [start, ping.clone(), delta, ping, stop].concat());
     drop(socket);
 }
 

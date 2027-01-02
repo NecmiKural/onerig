@@ -188,6 +188,15 @@ pub fn ending(api: Api, upstream: &str) -> Vec<u8> {
     bytes
 }
 
+/// What one chunk fed into [`Tracker`] contained.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Feed {
+    /// At least one complete non-ping event arrived.
+    pub progress: bool,
+    /// At least one keepalive (`event: ping` or a comment line) arrived.
+    pub keepalive: bool,
+}
+
 /// Follows a stream chunk by chunk and remembers whether the API's last
 /// event went by and the kind of the first error event it saw.
 pub struct Tracker {
@@ -207,15 +216,21 @@ impl Tracker {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
+    pub fn feed(&mut self, bytes: &[u8]) -> Feed {
         if self.saw_final {
-            return;
+            return Feed::default();
         }
         self.pending.extend_from_slice(bytes);
+        let mut feed = Feed::default();
         let mut consumed = 0;
         while let Some(end) = event_end(&self.pending[consumed..]) {
             let event = parse(&self.pending[consumed..consumed + end]);
             consumed += end;
+            if is_ping(&event) {
+                feed.keepalive = true;
+            } else {
+                feed.progress = true;
+            }
             if self.error.is_none() {
                 self.error = error_kind(self.api, &event);
             }
@@ -226,9 +241,13 @@ impl Tracker {
             }
         }
         self.pending.drain(..consumed);
+        if !self.saw_final && drain_leading_comments(&mut self.pending) {
+            feed.keepalive = true;
+        }
         if self.pending.len() > PENDING_CAP {
             self.pending.clear();
         }
+        feed
     }
 
     pub fn saw_final(&self) -> bool {
@@ -239,6 +258,29 @@ impl Tracker {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
+}
+
+/// Drops complete leading comment and blank lines from `pending`, returning
+/// whether a comment line was seen. It stops at the first real field so a
+/// colon inside a split payload is never mistaken for a comment.
+fn drain_leading_comments(pending: &mut Vec<u8>) -> bool {
+    let mut saw_comment = false;
+    let mut offset = 0;
+    while let Some(position) = pending[offset..].iter().position(|byte| *byte == b'\n') {
+        let line_start = offset;
+        let line_end = line_start + position;
+        let line = pending[line_start..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&pending[line_start..line_end]);
+        if line.starts_with(b":") {
+            saw_comment = true;
+        } else if !line.is_empty() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    pending.drain(..offset);
+    saw_comment
 }
 
 #[cfg(test)]
@@ -473,5 +515,82 @@ mod tests {
         );
 
         assert_eq!(tracker.error(), Some("overloaded_error"));
+    }
+
+    #[test]
+    fn a_ping_event_is_a_keepalive_and_not_progress() {
+        let ping = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        let expected = Feed {
+            progress: false,
+            keepalive: true,
+        };
+        let mut whole = Tracker::new(Api::Messages);
+        assert_eq!(whole.feed(ping), expected);
+
+        let mut split = Tracker::new(Api::Messages);
+        assert_eq!(
+            split.feed(b"event: ping\ndata: {\"type\":\"pi"),
+            Feed::default()
+        );
+        assert_eq!(split.feed(b"ng\"}\n\n"), expected);
+    }
+
+    #[test]
+    fn comment_keepalives_do_not_accumulate_in_pending() {
+        let expected = Feed {
+            progress: false,
+            keepalive: true,
+        };
+        let mut tracker = Tracker::new(Api::Chat);
+
+        assert_eq!(tracker.feed(b": keep-alive\n\n"), expected);
+        assert!(tracker.pending.is_empty());
+        for _ in 0..3 {
+            assert_eq!(tracker.feed(b": keep-alive\n"), expected);
+            assert!(tracker.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_split_comment_is_a_keepalive_only_when_its_line_ends() {
+        let mut tracker = Tracker::new(Api::Messages);
+
+        assert_eq!(tracker.feed(b": partial"), Feed::default());
+        assert_eq!(
+            tracker.feed(b" comment\n"),
+            Feed {
+                progress: false,
+                keepalive: true,
+            }
+        );
+        assert!(tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn a_colon_in_split_data_is_not_a_keepalive() {
+        let mut tracker = Tracker::new(Api::Messages);
+
+        assert_eq!(tracker.feed(b"data: {\"a\""), Feed::default());
+        assert_eq!(
+            tracker.feed(b": 1}\n\n"),
+            Feed {
+                progress: true,
+                keepalive: false,
+            }
+        );
+    }
+
+    #[test]
+    fn an_event_and_a_trailing_comment_report_both() {
+        let mut tracker = Tracker::new(Api::Messages);
+
+        assert_eq!(
+            tracker.feed(b"event: message_start\ndata: {}\n\n: ping\n"),
+            Feed {
+                progress: true,
+                keepalive: true,
+            }
+        );
+        assert!(tracker.pending.is_empty());
     }
 }

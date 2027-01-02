@@ -5,7 +5,8 @@
 mod common;
 
 use std::net::Shutdown;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use onerig_gateway::config::{Api, KeyHeader, Keys, Proxy, Upstream};
@@ -144,6 +145,63 @@ fn a_first_event_error_moves_the_request_to_the_next_member() {
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
             .to_vec(),
     ]));
+}
+
+#[test]
+fn a_member_sending_only_keepalives_before_its_first_event_fails_over() {
+    let (sender, keepalive_reply, _ended) = controlled_stream();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sending = {
+        let stop = Arc::clone(&stop);
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if sender
+                    .send(Command::Data(b": keepalive\n\n".to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        })
+    };
+    let a = Fake::start(move |_| keepalive_reply.clone());
+    let b = Fake::start(|_| Reply::plain(200, b"second".to_vec()));
+    let limits = Limits {
+        idle: Duration::from_millis(250),
+        dead_socket: Duration::from_millis(120),
+        ..Limits::default()
+    };
+    let gateway = Gateway::start_with(
+        gateway_config(
+            "127.0.0.1:0",
+            vec![
+                upstream_named("a", Api::Messages, &a, KeyHeader::XApiKey),
+                upstream_named("b", Api::Messages, &b, KeyHeader::XApiKey),
+            ],
+            vec![group("g", Api::Messages, &[("a", "m-a"), ("b", "m-b")])],
+        ),
+        keys_for(&[("a", "key-a"), ("b", "key-b")]),
+        limits,
+    );
+
+    let (status, _, body) = send(&gateway, Api::Messages);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"second");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 1);
+
+    let (status, _, body) = send(&gateway, Api::Messages);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"second");
+    assert_eq!(a.records().len(), 1);
+    assert_eq!(b.records().len(), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = sending.join();
+    let _ = sender.send(Command::End);
+    drop(sender);
 }
 
 /// OpenAI's type for a server failure, which the gateway's own Chat ending
