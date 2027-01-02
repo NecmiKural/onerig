@@ -110,6 +110,12 @@ impl Lanes {
         })
     }
 
+    /// Pauses harness idle timeouts while `pause` is held (used by lead turns).
+    pub fn with_idle_pause(mut self, pause: onerig_core::process::IdlePause) -> Lanes {
+        self.harness = self.harness.with_idle_pause(pause);
+        self
+    }
+
     /// Why the worker `PATH` guard is missing, when it could not be installed.
     pub fn guard_warning(&self) -> Option<&str> {
         self.guard_warning.as_deref()
@@ -962,6 +968,50 @@ model = "sonnet"
                 .unwrap()
                 .adapters
                 .contains_key("claude")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_idle_pause_keeps_a_silent_command_lane_alive_while_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let text = "[roles]\nplanner = ['cmd']\nreviewer = ['cmd']\nworker = ['cmd']\n\n\
+                    [lanes.cmd]\nharness = 'command'\n\
+                    command = ['/bin/sh', '-c', 'sleep 0.5; echo ok']\n";
+        let mut config = config::parse(text, true).unwrap();
+        config.lanes.get_mut("cmd").unwrap().idle_timeout =
+            Some(std::time::Duration::from_millis(200));
+        let pause = onerig_core::process::IdlePause::new();
+        let guard = pause.enter();
+        let mut lanes = Lanes::build(&config, &Halt::new(), dir.path(), data.path())
+            .unwrap()
+            .with_idle_pause(pause);
+        let job = Job {
+            role: onerig_core::runner::Role::Planner,
+            prompt: String::new(),
+            cwd: dir.path().to_path_buf(),
+            run_dir: dir.path().to_path_buf(),
+            raw_log: dir.path().join("raw.log"),
+            schema: None,
+            resume: None,
+            persist: false,
+            yolo: false,
+        };
+
+        let outcome = std::thread::scope(|scope| {
+            let running = scope.spawn(|| lanes.run("cmd", &job, &mut |_| {}, &mut |_| {}));
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            drop(guard);
+            running.join().unwrap()
+        });
+
+        assert_eq!(
+            outcome,
+            Outcome::Done {
+                text: "ok".into(),
+                structured: None,
+            }
         );
     }
 }

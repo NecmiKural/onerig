@@ -702,3 +702,77 @@ fn should_tap_tool_line_skips_only_ask_owner_waiting() {
         "lead → ask_owner \"Which branch?\" — waiting"
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn lead_mode_idle_pause_keeps_a_silent_job_alive_during_ask_owner() {
+    use onerig_core::runner::Runner;
+
+    let (_tmp, mut tab) = make_tab(vec![]);
+    let text = "[roles]\nplanner = ['cmd']\nreviewer = ['cmd']\nworker = ['cmd']\n\n\
+                [lanes.cmd]\nharness = 'command'\n\
+                command = ['/bin/sh', '-c', 'sleep 0.6; echo done']\n";
+    let mut config = onerig_core::config::parse(text, true).unwrap();
+    config.run.idle_timeout = std::time::Duration::from_millis(250);
+    let session_id = tab.session_id();
+    let mut lead = LeadMode::start(LeadStart {
+        config: &config,
+        session_dir: tab.session.path(),
+        session_id: &session_id,
+        halt: &tab.main_halt,
+        repo: &tab.checkout,
+        data_home: &tab.data_home,
+        projects_path: &onerig_core::projects::path(&tab.config_path),
+    })
+    .unwrap();
+    let tools = lead.tools();
+    let mut lanes = Lanes::build(&config, &tab.main_halt, &tab.main_repo, &tab.data_home)
+        .unwrap()
+        .with_idle_pause(tools.idle_pause());
+    let job = onerig_core::runner::Job {
+        role: onerig_core::runner::Role::Lead,
+        prompt: String::new(),
+        cwd: tab.checkout.clone(),
+        run_dir: tab.session.path().to_path_buf(),
+        raw_log: tab.session.path().join("raw.log"),
+        schema: None,
+        resume: None,
+        persist: false,
+        yolo: false,
+    };
+
+    let (answer, outcome) = std::thread::scope(|scope| {
+        let ask_tools = Arc::clone(&tools);
+        let asking = scope.spawn(move || {
+            ask_tools
+                .call(
+                    "ask_owner",
+                    &json!({ "question": "Proceed?", "seconds": 30 }),
+                )
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !tools.idle_pause().is_paused() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ask_owner never paused idle timer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let running = scope.spawn(|| lanes.run("cmd", &job, &mut |_| {}, &mut |_| {}));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(tools.answer("yes"));
+        (asking.join().unwrap(), running.join().unwrap())
+    });
+
+    assert_eq!(answer["answered"], true);
+    assert_eq!(
+        outcome,
+        onerig_core::runner::Outcome::Done {
+            text: "done".into(),
+            structured: None,
+        }
+    );
+    lead.stop();
+    tab.close();
+}

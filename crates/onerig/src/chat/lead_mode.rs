@@ -168,6 +168,7 @@ impl Tab {
         // the lead's own shell belongs where the owner works.
         let cwd = self.checkout.clone();
         let Ok(mut runner) = Lanes::build(&lead_config, &halt, &self.main_repo, &self.data_home)
+            .map(|lanes| lanes.with_idle_pause(tools.idle_pause()))
         else {
             self.chat.push_system("cannot build the lead's lanes");
             return;

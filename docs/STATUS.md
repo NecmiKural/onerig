@@ -5,6 +5,21 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Keepalive-aware and wait-aware idle timeouts (row 76, 2027-01-02):
+  `onerig-gateway` now separates stream progress from SSE keepalives
+  (`event: ping`, `: keepalive` comment lines, and blank-only events) via
+  `sse::Feed` and `StreamWatch` on a bounded `ThreadedReader`: keepalives
+  never reset the hung-stream `idle` timer during `hold_first` or
+  `copy_rest`, and once a keepalive has been seen on a stream total wire
+  silence trips a shorter `Limits::dead_socket` (default 60 s, capped at
+  `idle`). In `onerig-core`, `process::IdlePause` / `IdleClock` and
+  `HarnessRunner::with_idle_pause` suspend and reset the idle timer (while
+  leaving `total` job timeout unconditional) across blocking `LeadTools`
+  calls (`wait`, `ask_owner`, `ask_project`, `delegate_in`, `second_opinion`),
+  removing the `ask_seconds + 60` inflation from `lead::turn::idle_limit` and
+  wiring `tools.idle_pause()` into `Lanes::with_idle_pause` in
+  `chat/lead_mode.rs`.
+
 - Cross-platform TCP listener fixture isolation (2027-01-02 NZDT):
   [run 53223419094](https://github.com/NecmiKural/onerig/actions/runs/53223419094)
   failed on Ubuntu in `lead::link::tests::a_tcp_link_is_listening_only_while_its_listener_answers`
@@ -2038,6 +2053,7 @@ to finish a task, and the owner's first live lane | done |
 | 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | built (2027-01-02): literal history search and bounded range reads across .onerig/sessions/ and .onerig/runs/ via history.rs, lead MCP tools (search_history, read_history), and onerig search CLI (no embeddings, nofollow safety, strict schemas, explicit clamp reporting) |
 | 74 | Export onerig sessions and run summaries to `.funes.jsonl` so `funes` can index cross-harness history without adding Lance/embeddings to onerig (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 | 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | built (2027-01-02): strict unknown-field refusal, non-integer `seconds` rejection, and explicit `clamped` reporting for `seconds`, `diffstat`, `diff`, and `task_diff` |
+| 76 | Keepalive-aware and wait-aware idle timeouts (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | built (2027-01-02): `onerig-gateway` keeps SSE keepalives from resetting `idle` and adds `dead_socket` (default 60 s, capped at `idle`) after keepalives appear; `onerig-core` adds `IdlePause`/`IdleClock` and pauses idle timers (keeping `total` unconditional) during blocking lead MCP calls (`wait`, `ask_owner`, `ask_project`, `delegate_in`, `second_opinion`), wired via `Lanes::with_idle_pause` |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
