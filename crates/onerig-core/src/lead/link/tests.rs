@@ -563,6 +563,23 @@ fn a_read_line_loses_one_line_ending() {
 
 #[test]
 fn a_tcp_link_is_listening_only_while_its_listener_answers() {
+    // Keep the listener out of the parallel runner: even a close-on-exec
+    // socket can briefly survive in another test's child between fork and
+    // exec. This fresh process runs only this test and spawns no children.
+    const CHILD: &str = "ONERIG_TEST_TCP_LISTENING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lead::link::tests::a_tcp_link_is_listening_only_while_its_listener_answers",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated TCP listener test: {status}");
+        return;
+    }
+
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
@@ -570,12 +587,21 @@ fn a_tcp_link_is_listening_only_while_its_listener_answers() {
     let endpoint = Endpoint::read(dir.path()).unwrap();
 
     assert!(endpoint.listening());
-    drop(listener);
-    assert!(!endpoint.listening());
+    // Drain the completed probe, then keep an established connection open:
+    // a bound client port is not a listening port, and retaining both ends
+    // also keeps the server port in use after the listener closes.
+    drop(listener.accept().unwrap());
+    let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _peer = listener.accept().unwrap();
+    let closed_dir = tempfile::tempdir().unwrap();
+    write_tcp_endpoint(closed_dir.path(), client.local_addr().unwrap().port());
+    assert!(!Endpoint::read(closed_dir.path()).unwrap().listening());
 
-    let dir = tempfile::tempdir().unwrap();
-    write_tcp_endpoint(dir.path(), 43117);
-    assert!(!Endpoint::read(dir.path()).unwrap().listening());
+    drop(listener);
+    assert!(
+        !endpoint.listening(),
+        "an established connection is not a listener"
+    );
 }
 
 #[test]

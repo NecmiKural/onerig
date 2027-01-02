@@ -1152,12 +1152,12 @@ mod tests {
     fn a_gateway_that_takes_no_connection_is_named_with_its_lanes_once() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open = listener.local_addr().unwrap().port();
-        // A port that was free a moment ago; nothing listens on it now.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Keep a connected client's local port occupied but not listening.
+        // Dropping a temporary listener would leave a race with other tests
+        // inheriting the socket or reusing its now-free port.
+        let client = std::net::TcpStream::connect(("127.0.0.1", open)).unwrap();
+        let _peer = listener.accept().unwrap();
+        let closed = client.local_addr().unwrap().port();
         let lane = |url: String| crate::config::Lane {
             base_url: Some(url),
             ..gateway_lane(Some("m"))

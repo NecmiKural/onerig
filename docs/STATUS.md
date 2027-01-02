@@ -5,6 +5,34 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Cross-platform TCP listener fixture isolation (2027-01-02 NZDT):
+  [run 53223419094](https://github.com/NecmiKural/onerig/actions/runs/53223419094)
+  failed on Ubuntu in `lead::link::tests::a_tcp_link_is_listening_only_while_its_listener_answers`
+  at the post-drop `!endpoint.listening()` assertion (1508/1509 core tests
+  passed). The earlier macOS failure in run 53192875681 was a different
+  test, `a_dead_socket_file_is_replaced`, which passed on Ubuntu and macOS
+  in the new run. Both failures are consistent with listener lifetime
+  races, not an OS-specific protocol failure. The previous raw-fork test
+  was removed, but subprocess creation can still transiently carry
+  close-on-exec descriptors before exec; a TCP listener inherited by a
+  child remains reachable after the parent's close (reproduced with a
+  controlled loopback fork/exit experiment, not a trace of the CI race).
+  The TCP test now re-execs itself alone, drains the actual connect probe,
+  and holds an established connection across listener shutdown so the
+  port is not simply abandoned. It still checks live and dead endpoints.
+  It and the gateway diagnostic test use the local port of an established
+  client connection as a reserved non-listening endpoint rather than a
+  guessed/free port. No production code, new dependencies, sleeps,
+  test ignores, workflow or version changes. Local Rust 1.101.0: both
+  focused tests passed 100 times each (8 concurrent processes); fmt,
+  workspace Clippy and four release-note tests passed. Core parallel suite
+  passed both TCP tests, 1494 passed / 15 failed from the known cloud
+  Unix-socket and process-group limitations; full supported-platform CI
+  remains authoritative. Registry index independently verified all three
+  crates already published at 0.2.75 and 0.2.76 (both unyanked); releases
+  `0367ce7` and `8e7efc3` are ancestors of d12afd0. The existing automatic
+  release workflow targets 0.2.77 after the new push's test succeeds.
+
 - Strict unknown-field refusal and explicit clamp reporting on lead MCP tool
   calls (row 75, fully built): lead tool schemas with `additionalProperties:
   false` reject unknown fields before the backend runs, lead parsers refuse
