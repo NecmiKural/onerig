@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::args::{
-    delegation, diff_args, opinion_args, project_args, project_delegation_args, question_args,
-    strings_arg,
+    delegation, diff_args, no_args, opinion_args, project_args, project_delegation_args,
+    question_args, wait_args,
 };
 
 /// The lead's system prompt: stable across messages so the harness can cache
@@ -714,7 +714,7 @@ impl LeadTools {
             "delegate" => self.delegate(args),
             "wait" => self.wait(args),
             "ask_owner" => self.ask_owner(args),
-            "status" => self.status(),
+            "status" => self.status(args),
             "diff" => self.diff(args),
             "second_opinion" => self.second_opinion(args),
             other => Err(format!("there is no tool named {other}")),
@@ -725,7 +725,7 @@ impl LeadTools {
         match tool {
             "ask_project" => Some(self.ask_project(args)),
             "delegate_in" => Some(self.delegate_in(args)),
-            "list_projects" => Some(self.list_projects()),
+            "list_projects" => Some(self.list_projects(args)),
             _ => None,
         }
     }
@@ -768,10 +768,8 @@ impl LeadTools {
     }
 
     fn wait(&self, args: &Value) -> Result<Value, String> {
-        let ids = strings_arg(args, "task_ids")?;
-        if ids.is_empty() {
-            return Err("wait: name at least one task id".to_string());
-        }
+        let req = wait_args(args)?;
+        let ids = req.task_ids;
         let mut inner = self.lock();
         if ids.iter().any(|id| !inner.tasks.contains_key(id)) {
             let missing: Vec<&str> = ids
@@ -781,9 +779,7 @@ impl LeadTools {
                 .collect();
             return Err(format!("wait: there is no task {}", missing.join(", ")));
         }
-        let seconds = inner
-            .limits
-            .wait_seconds(args.get("seconds").and_then(Value::as_u64));
+        let seconds = inner.limits.wait_seconds(req.seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut steered = false;
         loop {
@@ -812,7 +808,7 @@ impl LeadTools {
     }
 
     fn ask_owner(&self, args: &Value) -> Result<Value, String> {
-        let (text, choices) = question_args(args)?;
+        let (text, choices, asked_seconds) = question_args(args)?;
         let mut inner = self.lock();
         if inner.stopping {
             return Ok(declined_answer());
@@ -820,9 +816,7 @@ impl LeadTools {
         if another_question_waiting(&inner) {
             return Err("ask_owner: a question is already waiting for the owner".to_string());
         }
-        let seconds = inner
-            .limits
-            .ask(args.get("seconds").and_then(Value::as_u64));
+        let seconds = inner.limits.ask(asked_seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         inner.question = Some(Question {
             text,
@@ -860,7 +854,8 @@ impl LeadTools {
     }
 
     /// `status`: session mode, lead chain, delegation budget, tasks, and lanes.
-    fn status(&self) -> Result<Value, String> {
+    fn status(&self, args: &Value) -> Result<Value, String> {
+        no_args("status", args)?;
         let inner = self.lock();
         Ok(status::build_status(&inner, host::now_ms()))
     }
@@ -916,7 +911,8 @@ impl LeadTools {
 
     /// `list_projects`: the registry `projects.toml` holds, so a lead can name
     /// a project for `ask_project` without guessing.
-    fn list_projects(&self) -> Result<Value, String> {
+    fn list_projects(&self, args: &Value) -> Result<Value, String> {
+        no_args("list_projects", args)?;
         let path =
             self.lock().projects_path.clone().ok_or_else(|| {
                 "list_projects: this session has no projects registry".to_string()
@@ -934,7 +930,7 @@ impl LeadTools {
     /// that session's reply. The screen does the asking; this blocks the same
     /// way `ask_owner` does, until the screen answers or the deadline passes.
     fn ask_project(&self, args: &Value) -> Result<Value, String> {
-        let (project, message) = project_args(args)?;
+        let (project, message, asked_seconds) = project_args(args)?;
         let mut inner = self.lock();
         if inner.stopping {
             return Ok(project_answer(None, Some("stopping".to_string())));
@@ -945,9 +941,7 @@ impl LeadTools {
                     .to_string(),
             );
         }
-        let seconds = inner
-            .limits
-            .ask(args.get("seconds").and_then(Value::as_u64));
+        let seconds = inner.limits.ask(asked_seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         inner.next_ask += 1;
         let id = inner.next_ask;

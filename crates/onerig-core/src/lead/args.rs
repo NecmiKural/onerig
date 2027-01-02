@@ -7,6 +7,26 @@ use serde_json::Value;
 
 use crate::plan::named_branch;
 
+const DELEGATE_FIELDS: &[&str] = &["acceptance", "branch", "instructions", "lane", "title"];
+const WAIT_FIELDS: &[&str] = &["seconds", "task_ids"];
+const ASK_OWNER_FIELDS: &[&str] = &["choices", "question", "seconds"];
+const ASK_PROJECT_FIELDS: &[&str] = &["message", "project", "seconds"];
+const DELEGATE_IN_FIELDS: &[&str] = &[
+    "acceptance",
+    "branch",
+    "instructions",
+    "lane",
+    "project",
+    "seconds",
+    "title",
+];
+#[cfg(test)]
+const LIST_PROJECTS_FIELDS: &[&str] = &[];
+#[cfg(test)]
+const STATUS_FIELDS: &[&str] = &[];
+const DIFF_FIELDS: &[&str] = &["path", "task_id"];
+const SECOND_OPINION_FIELDS: &[&str] = &["lane", "question", "stance", "task_id"];
+
 /// The `delegate` arguments, checked before any task state is touched.
 pub(super) struct Delegation {
     pub title: String,
@@ -18,6 +38,11 @@ pub(super) struct Delegation {
 }
 
 pub(super) fn delegation(args: &Value) -> Result<Delegation, String> {
+    crate::mcp::reject_unknown_fields("delegate", args, DELEGATE_FIELDS)?;
+    delegation_fields(args)
+}
+
+fn delegation_fields(args: &Value) -> Result<Delegation, String> {
     Ok(Delegation {
         title: title_arg(args)?,
         instructions: instructions_arg(args)?,
@@ -27,8 +52,39 @@ pub(super) fn delegation(args: &Value) -> Result<Delegation, String> {
     })
 }
 
+pub(super) struct WaitRequest {
+    pub task_ids: Vec<String>,
+    pub seconds: Option<u64>,
+}
+
+/// Parses `wait { task_ids, seconds? }`.
+pub(super) fn wait_args(args: &Value) -> Result<WaitRequest, String> {
+    crate::mcp::reject_unknown_fields("wait", args, WAIT_FIELDS)?;
+    let task_ids = strings_arg(args, "task_ids")?;
+    if task_ids.is_empty() {
+        return Err("wait: name at least one task id".to_string());
+    }
+    let seconds = optional_seconds(args, "wait")?;
+    Ok(WaitRequest { task_ids, seconds })
+}
+
+pub(super) fn no_args(tool: &str, args: &Value) -> Result<(), String> {
+    crate::mcp::reject_unknown_fields(tool, args, &[])
+}
+
+fn optional_seconds(args: &Value, tool: &str) -> Result<Option<u64>, String> {
+    match args.get("seconds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{tool}: seconds must be a non-negative integer")),
+    }
+}
+
 /// The `ask_owner` question and its choices, already parsed.
-pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>), String> {
+pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>, Option<u64>), String> {
+    crate::mcp::reject_unknown_fields("ask_owner", args, ASK_OWNER_FIELDS)?;
     let text = string_arg(args, "question")?;
     if text.trim().is_empty() {
         return Err("ask_owner: give a question".to_string());
@@ -37,7 +93,8 @@ pub(super) fn question_args(args: &Value) -> Result<(String, Vec<String>), Strin
     if choices.len() > 4 {
         return Err("ask_owner: give at most four choices".to_string());
     }
-    Ok((text, choices))
+    let seconds = optional_seconds(args, "ask_owner")?;
+    Ok((text, choices, seconds))
 }
 
 /// Reads the non-empty `project` field shared by `ask_project` and `delegate_in`.
@@ -54,14 +111,16 @@ fn required_project_arg(args: &Value, tool: &str) -> Result<String, String> {
 /// The `ask_project` arguments: a registered project's name and the message
 /// for that project's session. The name is checked against the registry by the
 /// screen, which owns the registry.
-pub(super) fn project_args(args: &Value) -> Result<(String, String), String> {
+pub(super) fn project_args(args: &Value) -> Result<(String, String, Option<u64>), String> {
+    crate::mcp::reject_unknown_fields("ask_project", args, ASK_PROJECT_FIELDS)?;
     let project = required_project_arg(args, "ask_project")?;
     let message = string_arg(args, "message")
         .map_err(|_| "ask_project: give the other project a message".to_string())?;
     if message.trim().is_empty() {
         return Err("ask_project: give the other project a message".to_string());
     }
-    Ok((project, message))
+    let seconds = optional_seconds(args, "ask_project")?;
+    Ok((project, message, seconds))
 }
 
 /// Validated `delegate_in` arguments.
@@ -73,9 +132,10 @@ pub(super) struct ProjectDelegationArgs {
 
 /// Parses `delegate_in { project, title, instructions, acceptance, lane?, branch?, seconds? }`.
 pub(super) fn project_delegation_args(args: &Value) -> Result<ProjectDelegationArgs, String> {
+    crate::mcp::reject_unknown_fields("delegate_in", args, DELEGATE_IN_FIELDS)?;
     let project = required_project_arg(args, "delegate_in")?;
-    let task = delegation(args)?;
-    let seconds = args.get("seconds").and_then(Value::as_u64);
+    let task = delegation_fields(args)?;
+    let seconds = optional_seconds(args, "delegate_in")?;
     Ok(ProjectDelegationArgs {
         project,
         task,
@@ -101,6 +161,7 @@ pub(super) struct OpinionRequest {
 
 /// Parses `second_opinion { question, task_id?, lane?, stance? }`.
 pub(super) fn opinion_args(args: &Value) -> Result<OpinionRequest, String> {
+    crate::mcp::reject_unknown_fields("second_opinion", args, SECOND_OPINION_FIELDS)?;
     let question =
         string_arg(args, "question").map_err(|_| "second_opinion: give a question".to_string())?;
     if question.trim().is_empty() {
@@ -128,6 +189,7 @@ const DIFF_PATH_ERROR: &str = "diff: path must be a relative file path";
 
 /// Parses `diff { task_id, path? }`.
 pub(super) fn diff_args(args: &Value) -> Result<DiffRequest, String> {
+    crate::mcp::reject_unknown_fields("diff", args, DIFF_FIELDS)?;
     let task_id = string_arg(args, "task_id")
         .ok()
         .map(|task_id| task_id.trim().to_string())
@@ -274,7 +336,7 @@ mod tests {
     fn a_question_may_have_exactly_four_choices() {
         let args = json!({ "question": "Pick one", "choices": ["a", "b", "c", "d"] });
 
-        let (_, choices) = question_args(&args).unwrap();
+        let (_, choices, _) = question_args(&args).unwrap();
 
         assert_eq!(choices, ["a", "b", "c", "d"]);
         let too_many = json!({ "question": "Pick one", "choices": ["a", "b", "c", "d", "e"] });
@@ -370,6 +432,213 @@ mod tests {
         ] {
             let error = diff_args(&json!({ "task_id": "t1", "path": path })).unwrap_err();
             assert_eq!(error, "diff: path must be a relative file path", "{path}");
+        }
+    }
+
+    #[test]
+    fn schema_properties_match_allowed_field_constants() {
+        let expected: [(&str, &[&str]); 9] = [
+            ("delegate", DELEGATE_FIELDS),
+            ("wait", WAIT_FIELDS),
+            ("ask_owner", ASK_OWNER_FIELDS),
+            ("ask_project", ASK_PROJECT_FIELDS),
+            ("delegate_in", DELEGATE_IN_FIELDS),
+            ("list_projects", LIST_PROJECTS_FIELDS),
+            ("status", STATUS_FIELDS),
+            ("diff", DIFF_FIELDS),
+            ("second_opinion", SECOND_OPINION_FIELDS),
+        ];
+        let tools = crate::mcp::tools(120, 300);
+        assert_eq!(tools.len(), expected.len());
+        for (name, fields) in expected {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let mut actual: Vec<&str> = tool
+                .schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            let mut sorted: Vec<&str> = fields.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(actual, sorted, "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_with_sorted_lists() {
+        let error = delegation(&json!({
+            "title": "t",
+            "instructions": "x",
+            "acceptance": ["y"],
+            "zeta": 1,
+            "alpha": 2,
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            "delegate: unknown field(s): alpha, zeta (allowed: acceptance, branch, \
+             instructions, lane, title)"
+        );
+
+        let error = wait_args(&json!({ "task_ids": ["t1"], "zeta": 1, "alpha": 2 }))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "wait: unknown field(s): alpha, zeta (allowed: seconds, task_ids)"
+        );
+
+        let error = question_args(&json!({ "question": "Q", "zeta": 1, "alpha": 2 })).unwrap_err();
+        assert_eq!(
+            error,
+            "ask_owner: unknown field(s): alpha, zeta (allowed: choices, question, seconds)"
+        );
+
+        let error = project_args(&json!({
+            "project": "p",
+            "message": "m",
+            "zeta": 1,
+            "alpha": 2,
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "ask_project: unknown field(s): alpha, zeta (allowed: message, project, seconds)"
+        );
+
+        let error = project_delegation_args(&json!({
+            "project": "p",
+            "title": "t",
+            "instructions": "x",
+            "acceptance": ["y"],
+            "zeta": 1,
+            "alpha": 2,
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            "delegate_in: unknown field(s): alpha, zeta (allowed: acceptance, branch, \
+             instructions, lane, project, seconds, title)"
+        );
+
+        let error = no_args("status", &json!({ "zeta": 1, "alpha": 2 })).unwrap_err();
+        assert_eq!(
+            error,
+            "status: unknown field(s): alpha, zeta (takes no arguments)"
+        );
+
+        let error = diff_args(&json!({ "task_id": "t1", "zeta": 1, "alpha": 2 })).unwrap_err();
+        assert_eq!(
+            error,
+            "diff: unknown field(s): alpha, zeta (allowed: path, task_id)"
+        );
+
+        let error = opinion_args(&json!({ "question": "q", "zeta": 1, "alpha": 2 }))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "second_opinion: unknown field(s): alpha, zeta (allowed: lane, question, stance, \
+             task_id)"
+        );
+    }
+
+    #[test]
+    fn every_parser_refuses_non_object_arguments() {
+        for bad in [json!([]), json!("text"), Value::Null] {
+            assert_eq!(
+                delegation(&bad).err().unwrap(),
+                "delegate: arguments must be a JSON object"
+            );
+            assert_eq!(
+                wait_args(&bad).err().unwrap(),
+                "wait: arguments must be a JSON object"
+            );
+            assert_eq!(
+                question_args(&bad).unwrap_err(),
+                "ask_owner: arguments must be a JSON object"
+            );
+            assert_eq!(
+                project_args(&bad).unwrap_err(),
+                "ask_project: arguments must be a JSON object"
+            );
+            assert_eq!(
+                project_delegation_args(&bad).err().unwrap(),
+                "delegate_in: arguments must be a JSON object"
+            );
+            assert_eq!(
+                no_args("status", &bad).unwrap_err(),
+                "status: arguments must be a JSON object"
+            );
+            assert_eq!(
+                no_args("list_projects", &bad).unwrap_err(),
+                "list_projects: arguments must be a JSON object"
+            );
+            assert_eq!(
+                diff_args(&bad).unwrap_err(),
+                "diff: arguments must be a JSON object"
+            );
+            assert_eq!(
+                opinion_args(&bad).err().unwrap(),
+                "second_opinion: arguments must be a JSON object"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_seconds_accepts_only_missing_null_or_non_negative_integers() {
+        type ParseSeconds = fn(&Value) -> Result<Option<u64>, String>;
+        let cases: [(&str, ParseSeconds, Value); 4] = [
+            (
+                "wait",
+                |args| wait_args(args).map(|req| req.seconds),
+                json!({ "task_ids": ["t1"] }),
+            ),
+            (
+                "ask_owner",
+                |args| question_args(args).map(|(_, _, seconds)| seconds),
+                json!({ "question": "Q" }),
+            ),
+            (
+                "ask_project",
+                |args| project_args(args).map(|(_, _, seconds)| seconds),
+                json!({ "project": "p", "message": "m" }),
+            ),
+            (
+                "delegate_in",
+                |args| project_delegation_args(args).map(|req| req.seconds),
+                json!({
+                    "project": "p",
+                    "title": "t",
+                    "instructions": "x",
+                    "acceptance": ["y"],
+                }),
+            ),
+        ];
+        for (tool, parse, mut base) in cases {
+            assert_eq!(parse(&base).unwrap(), None, "{tool}");
+            base["seconds"] = Value::Null;
+            assert_eq!(parse(&base).unwrap(), None, "{tool}");
+            base["seconds"] = json!(0);
+            assert_eq!(parse(&base).unwrap(), Some(0), "{tool}");
+            base["seconds"] = json!(15);
+            assert_eq!(parse(&base).unwrap(), Some(15), "{tool}");
+            for bad in [json!(-1), json!(1.5), json!("30"), json!(true)] {
+                base["seconds"] = bad.clone();
+                assert_eq!(
+                    parse(&base).unwrap_err(),
+                    format!("{tool}: seconds must be a non-negative integer"),
+                    "{tool} {bad}"
+                );
+            }
         }
     }
 }

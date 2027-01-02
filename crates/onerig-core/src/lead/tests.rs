@@ -1968,3 +1968,76 @@ fn diff_reads_a_committed_task_without_changing_its_state() {
     assert!(!one["diff"].as_str().unwrap().contains("+beta"), "{one}");
     assert_eq!(tools.tasks(), before, "diff leaves task state alone");
 }
+
+#[test]
+fn lead_tools_refuse_unknown_fields_on_every_tool() {
+    let (_dir, tools, _rx) = tools(limits());
+    let cases = [
+        (
+            "delegate",
+            json!({
+                "title": "T",
+                "instructions": "x",
+                "acceptance": ["y"],
+                "extra": 1,
+            }),
+        ),
+        ("wait", json!({ "task_ids": ["t1"], "extra": 1 })),
+        ("ask_owner", json!({ "question": "Q", "extra": 1 })),
+        (
+            "ask_project",
+            json!({ "project": "PMS", "message": "m", "extra": 1 }),
+        ),
+        (
+            "delegate_in",
+            json!({
+                "project": "PMS",
+                "title": "T",
+                "instructions": "x",
+                "acceptance": ["y"],
+                "extra": 1,
+            }),
+        ),
+        ("list_projects", json!({ "extra": 1 })),
+        ("status", json!({ "extra": 1 })),
+        ("diff", json!({ "task_id": "t1", "extra": 1 })),
+        ("second_opinion", json!({ "question": "q", "extra": 1 })),
+    ];
+    for (tool, args) in cases {
+        let error = tools.call(tool, &args).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{tool}: unknown field(s): extra")),
+            "{tool}: {error}"
+        );
+    }
+}
+
+#[test]
+fn lead_tools_refuse_non_integer_seconds() {
+    let (_dir, tools, _rx) = tools(limits());
+    let bases = [
+        ("wait", json!({ "task_ids": ["t1"] })),
+        ("ask_owner", json!({ "question": "Q" })),
+        ("ask_project", json!({ "project": "PMS", "message": "m" })),
+        (
+            "delegate_in",
+            json!({
+                "project": "PMS",
+                "title": "T",
+                "instructions": "x",
+                "acceptance": ["y"],
+            }),
+        ),
+    ];
+    for (tool, mut base) in bases {
+        for bad in [json!("30"), json!(-1), json!(1.5), json!(true)] {
+            base["seconds"] = bad.clone();
+            let error = tools.call(tool, &base).unwrap_err();
+            assert_eq!(
+                error,
+                format!("{tool}: seconds must be a non-negative integer"),
+                "{tool} {bad}"
+            );
+        }
+    }
+}

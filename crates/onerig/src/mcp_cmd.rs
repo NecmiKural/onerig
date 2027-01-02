@@ -97,9 +97,18 @@ fn capped_args(name: &str, args: &Value, wait_max: u64) -> Value {
     if name != "wait" || !args.is_object() {
         return args.clone();
     }
-    let asked = args.get("seconds").and_then(Value::as_u64).unwrap_or(30);
     let mut capped = args.clone();
-    capped["seconds"] = Value::from(asked.min(wait_max));
+    match args.get("seconds") {
+        None | Some(Value::Null) => {
+            capped["seconds"] = Value::from(30_u64.min(wait_max));
+        }
+        Some(value) => {
+            let Some(asked) = value.as_u64() else {
+                return args.clone();
+            };
+            capped["seconds"] = Value::from(asked.clamp(1, wait_max));
+        }
+    }
     capped
 }
 
@@ -388,6 +397,30 @@ mod tests {
         );
         let ask = json!({"question": "Which one?", "seconds": 300});
         assert_eq!(capped_args("ask_owner", &ask, 45), ask);
+    }
+
+    #[test]
+    fn capped_args_passes_invalid_seconds_through_untouched() {
+        for bad in [json!("30"), json!(-1), json!(1.5), json!(true)] {
+            let args = json!({"task_ids": ["t1"], "seconds": bad});
+            assert_eq!(capped_args("wait", &args, 45), args, "{bad}");
+        }
+    }
+
+    #[test]
+    fn capped_args_clamps_zero_to_one_and_defaults_missing_or_null() {
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 0}), 45),
+            json!({"task_ids": ["t1"], "seconds": 1})
+        );
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"], "seconds": null}), 45),
+            json!({"task_ids": ["t1"], "seconds": 30})
+        );
+        assert_eq!(
+            capped_args("wait", &json!({"task_ids": ["t1"], "seconds": null}), 10),
+            json!({"task_ids": ["t1"], "seconds": 10})
+        );
     }
 
     #[test]

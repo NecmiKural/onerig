@@ -131,7 +131,7 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": wait_max,
-                        "default": 30
+                        "default": 30_u64.min(wait_max)
                     }
                 },
                 "required": ["task_ids"],
@@ -397,9 +397,9 @@ fn dispatch_call(
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, INVALID_PARAMS, "invalid params: missing tool name");
     };
-    if !tools.iter().any(|tool| tool.name == name) {
+    let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
         return error_response(id, INVALID_PARAMS, &format!("unknown tool: {name}"));
-    }
+    };
     let arguments = match params.get("arguments") {
         None => json!({}),
         Some(arguments) if arguments.is_object() => arguments.clone(),
@@ -411,11 +411,59 @@ fn dispatch_call(
             );
         }
     };
+    if let Err(message) = check_schema_fields(tool, &arguments) {
+        return ok_response(id, call_result(&message, true));
+    }
 
     match backend.call(name, &arguments) {
         Ok(value) => ok_response(id, call_result(&value.to_string(), false)),
         Err(message) => ok_response(id, call_result(&message, true)),
     }
+}
+
+pub(crate) fn reject_unknown_fields(
+    tool: &str,
+    args: &Value,
+    allowed: &[&str],
+) -> Result<(), String> {
+    let Some(object) = args.as_object() else {
+        return Err(format!("{tool}: arguments must be a JSON object"));
+    };
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    if allowed.is_empty() {
+        return Err(format!(
+            "{tool}: unknown field(s): {} (takes no arguments)",
+            unknown.join(", ")
+        ));
+    }
+    let mut sorted_allowed: Vec<&str> = allowed.to_vec();
+    sorted_allowed.sort_unstable();
+    Err(format!(
+        "{tool}: unknown field(s): {} (allowed: {})",
+        unknown.join(", "),
+        sorted_allowed.join(", ")
+    ))
+}
+
+fn check_schema_fields(tool: &Tool, arguments: &Value) -> Result<(), String> {
+    if tool.schema.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return Ok(());
+    }
+    let allowed: Vec<&str> = tool
+        .schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    reject_unknown_fields(tool.name, arguments, &allowed)
 }
 
 fn call_result(text: &str, is_error: bool) -> Value {
@@ -850,6 +898,133 @@ mod tests {
                 json!(false),
                 "{} must refuse unknown arguments",
                 tool.name
+            );
+        }
+    }
+
+    struct PanicBackend;
+
+    impl ToolBackend for PanicBackend {
+        fn call(&self, name: &str, _args: &Value) -> Result<Value, String> {
+            panic!("backend should not be called for {name}");
+        }
+    }
+
+    struct EchoBackend;
+
+    impl ToolBackend for EchoBackend {
+        fn call(&self, _name: &str, args: &Value) -> Result<Value, String> {
+            Ok(args.clone())
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_before_the_backend_runs() {
+        let cases = [
+            (
+                "delegate",
+                json!({
+                    "title": "T",
+                    "instructions": "x",
+                    "acceptance": ["y"],
+                    "zeta": 1,
+                    "alpha": 2,
+                }),
+                "delegate: unknown field(s): alpha, zeta (allowed: acceptance, branch, \
+                 instructions, lane, title)",
+            ),
+            (
+                "diff",
+                json!({ "task_id": "t1", "zeta": 1, "alpha": 2 }),
+                "diff: unknown field(s): alpha, zeta (allowed: path, task_id)",
+            ),
+        ];
+        for (name, arguments, expected) in cases {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments },
+            });
+            let response = dispatch(&request, &PanicBackend, &catalog()).unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(result["content"][0]["text"], json!(expected));
+        }
+    }
+
+    #[test]
+    fn zero_argument_tools_refuse_any_field() {
+        for name in ["status", "list_projects"] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": { "bogus": 1 } },
+            });
+            let response = dispatch(&request, &PanicBackend, &catalog()).unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                result["content"][0]["text"],
+                json!(format!(
+                    "{name}: unknown field(s): bogus (takes no arguments)"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_without_strict_schema_still_accepts_extra_fields() {
+        let tools = [Tool {
+            name: "custom",
+            description: "custom",
+            schema: json!({
+                "type": "object",
+                "properties": { "known": { "type": "string" } }
+            }),
+        }];
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "custom", "arguments": { "known": "a", "extra": 1 } },
+        });
+        let response = dispatch(&request, &EchoBackend, &tools).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["isError"], json!(false));
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["extra"], json!(1));
+    }
+
+    #[test]
+    fn reject_unknown_fields_refuses_non_objects() {
+        for value in [json!([]), json!("text"), json!(null)] {
+            assert_eq!(
+                reject_unknown_fields("status", &value, &[]).unwrap_err(),
+                "status: arguments must be a JSON object",
+                "{value}"
+            );
+        }
+        assert_eq!(
+            reject_unknown_fields("delegate", &json!({}), &["title"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn wait_default_never_exceeds_its_maximum() {
+        let catalog = tools(10, 300);
+        let seconds = &catalog[1].schema["properties"]["seconds"];
+        assert_eq!(seconds["maximum"], json!(10));
+        assert_eq!(seconds["default"], json!(10));
+
+        for wait_max in [30_u64, 120, 600] {
+            let catalog = tools(wait_max, 300);
+            assert_eq!(
+                catalog[1].schema["properties"]["seconds"]["default"],
+                json!(30)
             );
         }
     }

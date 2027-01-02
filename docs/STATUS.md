@@ -5,6 +5,12 @@ commit as the work it describes, so any agent can pick up from here.
 
 ## Unreleased
 
+- Strict unknown-field refusal and `seconds` validation on lead MCP tool calls
+  (row 75, part 1): lead tool schemas with `additionalProperties: false`
+  reject unknown fields before the backend runs, lead parsers refuse unknown
+  fields and non-integer `seconds`, `wait`'s schema default is bounded by
+  `wait_max`, and `mcp_cmd` passes invalid `seconds` through so the screen can
+  refuse it; clamp reporting is still pending.
 - Stuck-worker loop guard (row 72): stops wedged worker jobs early after 20
   consecutive identical tool calls (using normalized JSON tool inputs when
   present, ignoring volatile timing keys, and skipping leads, planners,
@@ -1994,7 +2000,7 @@ to finish a task, and the owner's first live lane | done |
 | 72 | Stuck-worker loop guard stopping repeated identical tool calls before `job_timeout` (idea of 2026-12-29 from `docs/designs/inspirations/alma.md` section 4) | built (2027-01-01): worker-only guard aborts after 20 identical consecutive tool calls (canonicalized JSON input hash, volatile timing keys ignored, alternating edit-test loops allowed) or 16 KiB of periodic repeating output/tool input (period 1-256 bytes), killing the process group without setting `Halt` and preserving the raw log for normal retry/fallback |
 | 73 | Pull-on-demand literal history search and bounded range read across `.onerig/sessions/` and `.onerig/runs/` for the lead, with no embeddings (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
 | 74 | Export onerig sessions and run summaries to `.funes.jsonl` so `funes` can index cross-harness history without adding Lance/embeddings to onerig (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
-| 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | idea; not decided |
+| 75 | Strict unknown-field refusal and explicit clamp reporting on lead MCP tool calls (idea of 2026-12-31 from `docs/designs/inspirations/funes.md` section 4) | part 1 built (strict unknown-field refusal and non-integer `seconds` rejection); clamp reporting still pending |
 
 Explicit non-goals kept out of scope: Electron GUI, embedded browser, mobile companion app, or cloud relay — `onerig` stays a single lightweight Rust binary.
 
