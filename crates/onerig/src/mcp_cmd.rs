@@ -362,7 +362,7 @@ mod tests {
         };
 
         assert_eq!(names(true), ["delegate", "wait"]);
-        assert_eq!(names(false).len(), 9);
+        assert_eq!(names(false).len(), 11);
         assert_eq!(
             call_timeout("second_opinion", &json!({"question": "hi"})),
             Duration::from_secs(320)

@@ -13,6 +13,7 @@ pub mod turn;
 mod args;
 mod diff;
 mod handover;
+mod history;
 mod link;
 mod opinion;
 mod prompt;
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 
 use self::args::{
     delegation, diff_args, no_args, opinion_args, project_args, project_delegation_args,
-    question_args, wait_args,
+    question_args, read_history_args, search_history_args, wait_args,
 };
 use crate::mcp::{Clamp, attach_clamp};
 
@@ -50,6 +51,11 @@ Every change is made by a worker through onerig's tools:
   issues.
 - diff(task_id, path?) returns a committed task's diffstat and patch
   (bounded to 32 KiB; pass path for one file). Read-only.
+- search_history(query, scope?, id?, case_sensitive?, limit?) searches past
+  sessions and runs for a literal substring (never regex) and returns
+  compact oneline hits. Read-only.
+- read_history(kind, id, start?, end?, max_bytes?) reads a bounded 1-based
+  record range from one session transcript or run log. Read-only.
 - status() returns the mode, lead chain, remaining delegations, all tasks
   (without full summary or diffstat), and every lane's status, quota, and
   budget.
@@ -108,8 +114,8 @@ pub const NATIVE_NOTE: &str = "\
 This session runs in your own interactive screen: the owner reads it and types
 here. That changes four things above.
 - Ask the owner directly in your answer. The tools ask_owner, ask_project,
-  delegate_in, list_projects, status, diff and second_opinion are not here, and
-  no tool result carries owner_steer.
+  delegate_in, list_projects, status, diff, second_opinion, search_history and
+  read_history are not here, and no tool result carries owner_steer.
 - onerig adds nothing to the owner's messages, so there is no tools: or shell:
   line. A command that is not allowed in advance is put to the owner by your
   harness; merge or push only when the owner asks.
@@ -475,6 +481,18 @@ impl Inner {
             .token_cap
             .is_some_and(|cap| self.session_tokens + self.message_tokens >= cap)
     }
+
+    fn project_ask_slot(&mut self) -> Option<(u64, &mut Option<Result<String, String>>)> {
+        let ask = self.project_ask.as_mut()?;
+        Some((ask.id, &mut ask.answer))
+    }
+
+    fn project_delegation_slot(
+        &mut self,
+    ) -> Option<(u64, &mut Option<Result<TaskOutcome, String>>)> {
+        let ProjectDelegation { id, outcome, .. } = self.project_delegation.as_mut()?;
+        Some((*id, outcome))
+    }
 }
 
 /// The screen-side tool facade: the message budget, the task table, the open
@@ -708,7 +726,7 @@ impl LeadTools {
     }
 
     fn dispatch(&self, tool: &str, args: &Value) -> Result<Value, String> {
-        if let Some(result) = self.dispatch_project(tool, args) {
+        if let Some(result) = self.dispatch_aux(tool, args) {
             return result;
         }
         match tool {
@@ -722,11 +740,13 @@ impl LeadTools {
         }
     }
 
-    fn dispatch_project(&self, tool: &str, args: &Value) -> Option<Result<Value, String>> {
+    fn dispatch_aux(&self, tool: &str, args: &Value) -> Option<Result<Value, String>> {
         match tool {
             "ask_project" => Some(self.ask_project(args)),
             "delegate_in" => Some(self.delegate_in(args)),
             "list_projects" => Some(self.list_projects(args)),
+            "search_history" => Some(self.search_history(args)),
+            "read_history" => Some(self.read_history(args)),
             _ => None,
         }
     }
@@ -883,6 +903,30 @@ impl LeadTools {
             (runtime.repo.clone(), task)
         };
         diff::read_diff(&repo, &task, req.path.as_deref())
+    }
+
+    /// The repository of the attached live host runtime.
+    fn runtime_repo(&self, tool: &str) -> Result<PathBuf, String> {
+        let inner = self.lock();
+        inner
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.repo.clone())
+            .ok_or_else(|| format!("{tool}: no live host runtime is attached"))
+    }
+
+    /// `search_history`: literal substring search across sessions and runs.
+    fn search_history(&self, args: &Value) -> Result<Value, String> {
+        let req = search_history_args(args)?;
+        let repo = self.runtime_repo("search_history")?;
+        history::search_history(&repo, &req)
+    }
+
+    /// `read_history`: bounded 1-based record range from one session or run.
+    fn read_history(&self, args: &Value) -> Result<Value, String> {
+        let req = read_history_args(args)?;
+        let repo = self.runtime_repo("read_history")?;
+        history::read_history(&repo, &req)
     }
 
     /// `second_opinion`: asks a read-only reviewer lane on another vendor than
@@ -1091,12 +1135,8 @@ impl LeadTools {
     /// The screen's answer to the ask — the other session's reply, or the
     /// reason it could not be asked. `false` when the id is not the open ask.
     pub fn answer_project(&self, id: u64, outcome: Result<String, String>) -> bool {
-        self.answer_slot(id, outcome, |inner| {
-            inner
-                .project_ask
-                .as_mut()
-                .map(|ask| (ask.id, &mut ask.answer))
-        })
+        let slot = Inner::project_ask_slot;
+        self.answer_slot(id, outcome, slot)
     }
 
     /// The cross-project delegation waiting for the screen, once.
@@ -1109,12 +1149,7 @@ impl LeadTools {
     /// Records the finished [`TaskOutcome`] (or start refusal) for a
     /// cross-project delegation. `false` when `id` is not the open delegation.
     pub fn answer_project_delegation(&self, id: u64, outcome: Result<TaskOutcome, String>) -> bool {
-        self.answer_slot(id, outcome, |inner| {
-            inner
-                .project_delegation
-                .as_mut()
-                .map(|req| (req.id, &mut req.outcome))
-        })
+        self.answer_slot(id, outcome, |inner| inner.project_delegation_slot())
     }
 
     fn answer_slot<R>(

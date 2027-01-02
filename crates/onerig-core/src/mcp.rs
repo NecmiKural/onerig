@@ -51,6 +51,10 @@ roles, status, quota, and budget.";
 
 const DIFF_DESCRIPTION: &str = "Read a committed delegated task's diffstat and patch (bounded to 32 KiB). Pass path to inspect a single repository-relative file. Read-only.";
 
+const SEARCH_HISTORY_DESCRIPTION: &str = "Literal substring search (never regex) across past sessions and runs in .onerig/sessions/ and .onerig/runs/. Returns compact oneline hits with kind, id, seq, label, and snippet. Read-only.";
+
+const READ_HISTORY_DESCRIPTION: &str = "Read a bounded 1-based record range from one session transcript or run log (max 100 records, 32 KiB text). Read-only.";
+
 const SECOND_OPINION_DESCRIPTION: &str = "Ask a read-only reviewer lane on another vendor than \
 the lead for a second opinion. Optionally attach a delegated task's diff and review context, \
 name a specific lane, or request a stance (for, against, or neutral). Never edits files or \
@@ -360,6 +364,81 @@ pub fn tools(wait_max: u64, ask_max: u64) -> Vec<Tool> {
                     }
                 },
                 "required": ["question"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "search_history",
+            description: SEARCH_HISTORY_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Literal substring to search for (not regex)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "sessions", "runs"],
+                        "default": "all",
+                        "description": "Which history stores to search."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Optional session or run id to search within."
+                    },
+                    "case_sensitive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Match case literally when true."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 20,
+                        "description": "Maximum hits to return (clamped to 1..=100)."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "read_history",
+            description: READ_HISTORY_DESCRIPTION,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["session", "run"],
+                        "description": "Whether id names a session or a run."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Session or run id from search_history()."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "First 1-based record sequence number to read."
+                    },
+                    "end": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Last 1-based record sequence number to read (at most 100 records per call)."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 32768,
+                        "default": 32768,
+                        "description": "Maximum total text bytes to return (clamped to 256..=32768)."
+                    }
+                },
+                "required": ["kind", "id"],
                 "additionalProperties": false
             }),
         },
@@ -732,7 +811,9 @@ mod tests {
                 "list_projects",
                 "status",
                 "diff",
-                "second_opinion"
+                "second_opinion",
+                "search_history",
+                "read_history"
             ]
         );
         for tool in listed {
@@ -867,7 +948,7 @@ mod tests {
         assert_eq!(responses[1]["id"], json!("two"));
         assert_eq!(
             responses[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(9)
+            Some(11)
         );
     }
 

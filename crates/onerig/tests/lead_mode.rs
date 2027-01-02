@@ -240,7 +240,9 @@ fn delegate_then_wait_commits_a_reviewed_task() {
             "list_projects",
             "status",
             "diff",
-            "second_opinion"
+            "second_opinion",
+            "search_history",
+            "read_history"
         ]
     );
 
@@ -676,6 +678,117 @@ fn lead_tools_refuse_bad_input_and_report_clamped_seconds_over_mcp() {
         clamped["clamped"],
         json!([{ "field": "seconds", "requested": 300, "applied": 45, "unit": "seconds" }]),
         "{clamped}"
+    );
+    drop(host);
+}
+
+#[test]
+fn history_tools_search_and_read_over_mcp() {
+    let case = case(vec![work(), approve()], 2, 5);
+    let host = host(&case);
+
+    let session = onerig_core::session::sessions_root(&case.repo).join("hist1");
+    std::fs::create_dir_all(&session).unwrap();
+    let transcript = [
+        json!({ "ts": 1, "kind": "owner", "text": "the needle is here" }),
+        json!({ "ts": 2, "kind": "planner", "text": "found it" }),
+        json!({ "ts": 3, "kind": "system", "text": "another record" }),
+    ];
+    let body: String = transcript.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(session.join("transcript.jsonl"), body).unwrap();
+    std::fs::write(session.join("title.txt"), "Needle session\n").unwrap();
+
+    let run = onerig_core::store::runs_root(&case.repo).join("run1");
+    std::fs::create_dir_all(&run).unwrap();
+    let log = [
+        json!({ "ts": 4, "kind": "state", "data": {
+            "type": "run", "run_id": "run1", "goal": "Run title", "branch": "main"
+        } }),
+        json!({ "ts": 5, "kind": "state", "data": {
+            "type": "failed", "message": "needle in run"
+        } }),
+    ];
+    let body: String = log.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(run.join("log.jsonl"), body).unwrap();
+
+    let mut harness = Harness::start(&case.repo, "s1");
+
+    let search = harness.tool("search_history", json!({ "query": "needle" }));
+    assert_eq!(search["total_matches"], 2, "{search}");
+    assert_eq!(
+        search["hint"], "use read_history(kind, id, start, end) to inspect records around a hit",
+        "{search}"
+    );
+    assert!(search.get("clamped").is_none(), "{search}");
+    let hits = search["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{search}");
+    let session_hit = hits.iter().find(|hit| hit["kind"] == "session").unwrap();
+    assert_eq!(session_hit["id"], "hist1", "{search}");
+    assert_eq!(session_hit["seq"], 1, "{search}");
+    assert_eq!(
+        session_hit["oneline"], "session hist1#1 [owner] the needle is here",
+        "{search}"
+    );
+    let run_hit = hits.iter().find(|hit| hit["kind"] == "run").unwrap();
+    assert_eq!(run_hit["id"], "run1", "{search}");
+
+    let read = harness.tool(
+        "read_history",
+        json!({ "kind": "session", "id": "hist1", "start": 1, "end": 2 }),
+    );
+    assert_eq!(read["title"], "Needle session", "{read}");
+    assert_eq!(read["start"], 1, "{read}");
+    assert_eq!(read["end"], 2, "{read}");
+    assert_eq!(read["total_records"], 3, "{read}");
+    assert_eq!(read["records"].as_array().unwrap().len(), 2, "{read}");
+    assert_eq!(read["records"][0]["text"], "the needle is here", "{read}");
+    assert_eq!(read["records"][0]["label"], "owner", "{read}");
+    assert_eq!(read["has_more"], true, "{read}");
+    assert!(read.get("clamped").is_none(), "{read}");
+
+    let run_read = harness.tool("read_history", json!({ "kind": "run", "id": "run1" }));
+    assert_eq!(run_read["title"], "Run title", "{run_read}");
+    assert_eq!(
+        run_read["records"][1]["text"], "failed: needle in run",
+        "{run_read}"
+    );
+
+    let search_error =
+        harness.tool_error("search_history", json!({ "query": "needle", "bogus": 1 }));
+    assert!(search_error.contains("unknown field"), "{search_error}");
+    assert!(search_error.contains("bogus"), "{search_error}");
+    let read_error = harness.tool_error(
+        "read_history",
+        json!({ "kind": "session", "id": "hist1", "bogus": 1 }),
+    );
+    assert!(read_error.contains("unknown field"), "{read_error}");
+    assert!(read_error.contains("bogus"), "{read_error}");
+
+    let clamped_search = harness.tool("search_history", json!({ "query": "needle", "limit": 500 }));
+    assert_eq!(
+        clamped_search["clamped"],
+        json!([{ "field": "limit", "requested": 500, "applied": 100, "unit": "hits" }]),
+        "{clamped_search}"
+    );
+
+    let clamped_read = harness.tool(
+        "read_history",
+        json!({
+            "kind": "session",
+            "id": "hist1",
+            "start": 0,
+            "end": 500,
+            "max_bytes": 10,
+        }),
+    );
+    assert_eq!(
+        clamped_read["clamped"],
+        json!([
+            { "field": "start", "requested": 0, "applied": 1, "unit": "records" },
+            { "field": "end", "requested": 500, "applied": 100, "unit": "records" },
+            { "field": "max_bytes", "requested": 10, "applied": 256, "unit": "bytes" },
+        ]),
+        "{clamped_read}"
     );
     drop(host);
 }

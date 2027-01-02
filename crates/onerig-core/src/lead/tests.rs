@@ -503,66 +503,46 @@ fn the_prompt_names_the_message_and_the_task_table() {
     assert!(prompt.contains("delegations allowed: 2"));
 }
 
-#[test]
-fn the_prompt_says_which_shell_this_turn_allows() {
-    let yolo = turn_prompt("Go", &[], limits(), 0, None);
-    assert!(
-        yolo.contains(
-            "delegations allowed: 2\nshell: any command (yolo is on); merge or push only when \
-             the owner asks\n"
-        ),
-        "{yolo}"
-    );
-
-    let read_only = turn_prompt(
-        "Go",
-        &[],
-        LeadLimits {
-            yolo: false,
-            ..limits()
-        },
-        0,
-        None,
-    );
-    assert!(
-        read_only.contains(
-            "shell: read-only git only (git log, git diff, git status, git show, git grep); you \
-             cannot merge or push; the owner can allow it with /yolo on\n"
-        ),
-        "{read_only}"
-    );
-    assert!(!read_only.contains("any command"), "{read_only}");
+fn prompt_with_yolo(yolo: bool) -> String {
+    turn_prompt("Go", &[], LeadLimits { yolo, ..limits() }, 0, None)
 }
 
 #[test]
-fn the_prompt_says_whether_the_lead_reaches_for_its_tools_on_its_own() {
-    let yolo = turn_prompt("Go", &[], limits(), 0, None);
-    assert!(
-        yolo.contains(
+fn the_prompt_states_shell_rules_and_tool_autonomy_for_both_yolo_modes() {
+    let yolo = prompt_with_yolo(true);
+    let ask_first = prompt_with_yolo(false);
+    let cases = [
+        (
+            &yolo,
+            "delegations allowed: 2\nshell: any command (yolo is on); merge or push only when \
+             the owner asks\n",
+            None,
+        ),
+        (
+            &yolo,
             "tools: yolo is on — delegate, list_projects, ask_project and delegate_in are yours \
-             to call on your own judgement, without asking the owner first\n"
+             to call on your own judgement, without asking the owner first\n",
+            None,
         ),
-        "{yolo}"
-    );
-
-    let ask_first = turn_prompt(
-        "Go",
-        &[],
-        LeadLimits {
-            yolo: false,
-            ..limits()
-        },
-        0,
-        None,
-    );
-    assert!(
-        ask_first.contains(
+        (
+            &ask_first,
+            "shell: read-only git only (git log, git diff, git status, git show, git grep); you \
+             cannot merge or push; the owner can allow it with /yolo on\n",
+            Some("any command"),
+        ),
+        (
+            &ask_first,
             "tools: yolo is off — before you delegate, ask or delegate in another project, say \
-             which tool you would use and why, and wait for the owner's answer\n"
+             which tool you would use and why, and wait for the owner's answer\n",
+            Some("yours to call"),
         ),
-        "{ask_first}"
-    );
-    assert!(!ask_first.contains("yours to call"), "{ask_first}");
+    ];
+    for (prompt, expected, absent) in cases {
+        assert!(prompt.contains(expected), "{prompt}");
+        if let Some(absent) = absent {
+            assert!(!prompt.contains(absent), "{prompt}");
+        }
+    }
 }
 
 #[test]
@@ -580,6 +560,8 @@ fn the_role_tells_the_lead_its_tools_are_its_own_to_reach_for() {
         "list_projects()",
         "status()",
         "diff(task_id, path?)",
+        "search_history(query, scope?, id?, case_sensitive?, limit?)",
+        "read_history(kind, id, start?, end?, max_bytes?)",
         "second_opinion(question, task_id?, lane?, stance?)",
     ] {
         assert!(LEAD_ROLE.contains(tool), "{tool} is not in LEAD_ROLE");
@@ -668,6 +650,67 @@ fn a_tool_call_line_names_the_tool_and_its_argument() {
         "lead → diff      t1"
     );
     assert_eq!(describe_call("diff", &json!({})), "lead → diff      ");
+    assert_eq!(
+        describe_call("search_history", &json!({ "query": "needle" })),
+        "lead → search_history \"needle\""
+    );
+    assert_eq!(
+        describe_call(
+            "search_history",
+            &json!({ "query": "needle", "scope": "all" })
+        ),
+        "lead → search_history \"needle\""
+    );
+    assert_eq!(
+        describe_call(
+            "search_history",
+            &json!({ "query": "needle", "scope": "runs" })
+        ),
+        "lead → search_history \"needle\" (runs)"
+    );
+    assert_eq!(
+        describe_call(
+            "search_history",
+            &json!({ "query": "needle", "id": " s1 " })
+        ),
+        "lead → search_history \"needle\" (id: s1)"
+    );
+    assert_eq!(
+        describe_call(
+            "search_history",
+            &json!({ "query": "needle", "id": "s1", "scope": "runs" })
+        ),
+        "lead → search_history \"needle\" (id: s1, runs)"
+    );
+    assert_eq!(
+        describe_call("search_history", &json!({})),
+        "lead → search_history \"\""
+    );
+    assert_eq!(
+        describe_call("read_history", &json!({ "kind": "session", "id": "s1" })),
+        "lead → read_history session s1"
+    );
+    assert_eq!(
+        describe_call(
+            "read_history",
+            &json!({ "kind": "session", "id": "s1", "start": 5 })
+        ),
+        "lead → read_history session s1 #5"
+    );
+    assert_eq!(
+        describe_call(
+            "read_history",
+            &json!({ "kind": "run", "id": "r1", "end": 9 })
+        ),
+        "lead → read_history run r1 #1-9"
+    );
+    assert_eq!(
+        describe_call(
+            "read_history",
+            &json!({ "kind": "session", "id": "s1", "start": 2, "end": 4 })
+        ),
+        "lead → read_history session s1 #2-4"
+    );
     assert_eq!(
         describe_call("second_opinion", &json!({ "question": "Safe?\nMore" })),
         "lead → second_opinion \"Safe?\" — asking"
@@ -822,8 +865,24 @@ fn answering_or_declining_without_a_question_does_nothing() {
     assert!(!tools.decline());
 }
 
-#[test]
-fn a_finished_task_that_did_not_commit_does_not_become_the_next_base() {
+fn base_outcome(state: TaskState, branch: &str, commit: Option<&str>) -> TaskOutcome {
+    TaskOutcome {
+        state,
+        run_task: String::new(),
+        run: String::new(),
+        branch: branch.to_string(),
+        commit: commit.map(str::to_string),
+        summary: String::new(),
+        diffstat: String::new(),
+        check: None,
+        review: None,
+        paused: None,
+        message: None,
+        tokens: 0,
+    }
+}
+
+fn next_base_after(outcome: TaskOutcome) -> Option<String> {
     let (_dir, tools, rx) = tools(limits());
     tools.begin_message(Some(String::from("main")));
     let id = delegate(&tools, "One").unwrap()["task_id"]
@@ -831,91 +890,33 @@ fn a_finished_task_that_did_not_commit_does_not_become_the_next_base() {
         .unwrap()
         .to_string();
     assert_eq!(rx.recv().unwrap().base.as_deref(), Some("main"));
-    tools.finish(
-        &id,
-        TaskOutcome {
-            state: TaskState::Failed,
-            run_task: String::new(),
-            run: String::new(),
-            branch: String::from("onerig/failed"),
-            commit: None,
-            summary: String::new(),
-            diffstat: String::new(),
-            check: None,
-            review: None,
-            paused: None,
-            message: None,
-            tokens: 0,
-        },
-    );
+    tools.finish(&id, outcome);
 
     delegate(&tools, "Two").unwrap();
 
-    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("main"));
+    rx.recv().unwrap().base
 }
 
 #[test]
-fn a_committed_task_bases_the_next_one_on_its_commit_not_its_branch() {
-    let (_dir, tools, rx) = tools(limits());
-    tools.begin_message(Some(String::from("main")));
-    let id = delegate(&tools, "One").unwrap()["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = rx.recv().unwrap();
-    tools.finish(
-        &id,
-        TaskOutcome {
-            state: TaskState::Committed,
-            run_task: String::from("lead-1"),
-            run: String::from("r1"),
-            branch: String::from("onerig/r1"),
-            commit: Some(String::from("cba62b11")),
-            summary: String::new(),
-            diffstat: String::new(),
-            check: None,
-            review: None,
-            paused: None,
-            message: None,
-            tokens: 0,
-        },
-    );
-
-    delegate(&tools, "Two").unwrap();
-
-    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("cba62b11"));
-}
-
-#[test]
-fn a_committed_task_with_no_recorded_commit_keeps_its_branch_as_base() {
-    let (_dir, tools, rx) = tools(limits());
-    tools.begin_message(Some(String::from("main")));
-    let id = delegate(&tools, "One").unwrap()["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = rx.recv().unwrap();
-    tools.finish(
-        &id,
-        TaskOutcome {
-            state: TaskState::Committed,
-            run_task: String::from("lead-1"),
-            run: String::from("r1"),
-            branch: String::from("onerig/r1"),
-            commit: None,
-            summary: String::new(),
-            diffstat: String::new(),
-            check: None,
-            review: None,
-            paused: None,
-            message: None,
-            tokens: 0,
-        },
-    );
-
-    delegate(&tools, "Two").unwrap();
-
-    assert_eq!(rx.recv().unwrap().base.as_deref(), Some("onerig/r1"));
+fn a_finished_task_sets_the_next_base_from_its_commit_or_branch() {
+    let cases = [
+        (
+            base_outcome(TaskState::Failed, "onerig/failed", None),
+            "main",
+        ),
+        (
+            base_outcome(TaskState::Committed, "onerig/r1", Some("cba62b11")),
+            "cba62b11",
+        ),
+        (
+            base_outcome(TaskState::Committed, "onerig/r1", None),
+            "onerig/r1",
+        ),
+    ];
+    for (outcome, expected) in cases {
+        let base = next_base_after(outcome);
+        assert_eq!(base.as_deref(), Some(expected));
+    }
 }
 
 #[test]
@@ -2064,6 +2065,11 @@ fn lead_tools_refuse_unknown_fields_on_every_tool() {
         ("status", json!({ "extra": 1 })),
         ("diff", json!({ "task_id": "t1", "extra": 1 })),
         ("second_opinion", json!({ "question": "q", "extra": 1 })),
+        ("search_history", json!({ "query": "q", "extra": 1 })),
+        (
+            "read_history",
+            json!({ "kind": "session", "id": "s1", "extra": 1 }),
+        ),
     ];
     for (tool, args) in cases {
         let error = tools.call(tool, &args).unwrap_err();
@@ -2161,24 +2167,21 @@ fn ask_owner_once(tools: &Arc<LeadTools>, seconds: u64) -> Value {
     caller.join().unwrap()
 }
 
+fn assert_seconds_clamped(requested: u64, applied: u64, out: &Value) {
+    assert_eq!(
+        out["clamped"],
+        json!([{ "field": "seconds", "requested": requested, "applied": applied, "unit": "seconds" }]),
+        "{out}"
+    );
+}
+
 #[test]
 fn ask_owner_reports_the_seconds_it_clamped() {
     let (_dir, tools, _rx) = tools(limits());
     tools.begin_message(None);
 
-    let low = ask_owner_once(&tools, 5);
-    assert_eq!(
-        low["clamped"],
-        json!([{ "field": "seconds", "requested": 5, "applied": 10, "unit": "seconds" }]),
-        "{low}"
-    );
-
-    let high = ask_owner_once(&tools, 900);
-    assert_eq!(
-        high["clamped"],
-        json!([{ "field": "seconds", "requested": 900, "applied": 60, "unit": "seconds" }]),
-        "{high}"
-    );
+    assert_seconds_clamped(5, 10, &ask_owner_once(&tools, 5));
+    assert_seconds_clamped(900, 60, &ask_owner_once(&tools, 900));
 
     let normal = ask_owner_once(&tools, 30);
     assert!(normal.get("clamped").is_none(), "{normal}");
@@ -2211,12 +2214,7 @@ fn ask_project_reports_the_seconds_it_clamped() {
     let (_dir, tools, _rx) = tools(limits());
     tools.begin_message(None);
 
-    let high = ask_project_once(&tools, 900);
-    assert_eq!(
-        high["clamped"],
-        json!([{ "field": "seconds", "requested": 900, "applied": 60, "unit": "seconds" }]),
-        "{high}"
-    );
+    assert_seconds_clamped(900, 60, &ask_project_once(&tools, 900));
 
     let normal = ask_project_once(&tools, 30);
     assert!(normal.get("clamped").is_none(), "{normal}");
@@ -2258,4 +2256,194 @@ fn delegate_in_reports_the_seconds_it_clamped() {
 
     let normal = delegate_in_once(&tools, 30);
     assert!(normal.get("clamped").is_none(), "{normal}");
+}
+
+fn write_history_fixture(repo: &Path) {
+    let session = crate::session::sessions_root(repo).join("hist1");
+    std::fs::create_dir_all(&session).unwrap();
+    let lines = [
+        json!({ "ts": 1, "kind": "owner", "text": "the needle is in the session" }),
+        json!({ "ts": 2, "kind": "owner", "text": "found the needle again" }),
+        json!({ "ts": 3, "kind": "system", "text": "another record" }),
+    ];
+    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(session.join("transcript.jsonl"), body).unwrap();
+    std::fs::write(session.join("title.txt"), "Needle session\n").unwrap();
+
+    let untitled = crate::session::sessions_root(repo).join("hist2");
+    std::fs::create_dir_all(&untitled).unwrap();
+    let line = json!({ "ts": 4, "kind": "system", "text": "untitled record" });
+    std::fs::write(untitled.join("transcript.jsonl"), format!("{line}\n")).unwrap();
+
+    let run = crate::store::runs_root(repo).join("run1");
+    std::fs::create_dir_all(&run).unwrap();
+    let log_lines = [
+        json!({ "ts": 5, "kind": "state", "data": {
+            "type": "run", "run_id": "run1", "goal": "Needle run", "branch": "main"
+        } }),
+        json!({ "ts": 6, "kind": "state", "data": {
+            "type": "failed", "message": "needle in run"
+        } }),
+    ];
+    let body: String = log_lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(run.join("log.jsonl"), body).unwrap();
+}
+
+#[test]
+fn history_tools_require_a_live_runtime() {
+    let (_dir, tools, _rx) = tools(limits());
+    for (tool, args) in [
+        ("search_history", json!({ "query": "needle" })),
+        ("read_history", json!({ "kind": "session", "id": "s1" })),
+    ] {
+        let error = tools.call(tool, &args).unwrap_err();
+        assert_eq!(error, format!("{tool}: no live host runtime is attached"));
+    }
+}
+
+#[test]
+fn search_history_finds_hits_across_sessions_and_runs() {
+    let (dir, tools, _rx) = tools(limits());
+    write_history_fixture(dir.path());
+    attach_runtime(dir.path(), &tools, opinion_config(), Vec::new(), 0);
+
+    let out = tools
+        .call("search_history", &json!({ "query": "needle" }))
+        .unwrap();
+    assert_eq!(out["query"], "needle", "{out}");
+    assert_eq!(out["scope"], "all", "{out}");
+    assert_eq!(out["case_sensitive"], false, "{out}");
+    assert_eq!(out["total_matches"], 4, "{out}");
+    assert_eq!(out["truncated"], false, "{out}");
+    assert_eq!(out["hits"].as_array().unwrap().len(), 4, "{out}");
+    assert_eq!(
+        out["hint"], "use read_history(kind, id, start, end) to inspect records around a hit",
+        "{out}"
+    );
+    assert!(out.get("clamped").is_none(), "{out}");
+    let session_hit = out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["kind"] == "session" && hit["id"] == "hist1" && hit["seq"] == 1)
+        .unwrap();
+    assert_eq!(
+        session_hit["oneline"], "session hist1#1 [owner] the needle is in the session",
+        "{session_hit}"
+    );
+    assert_eq!(session_hit["label"], "owner", "{session_hit}");
+    assert_eq!(session_hit["title"], "Needle session", "{session_hit}");
+    assert!(
+        session_hit["snippet"].as_str().unwrap().contains("needle"),
+        "{session_hit}"
+    );
+
+    let exact = tools
+        .call(
+            "search_history",
+            &json!({ "query": "Needle", "scope": "runs", "case_sensitive": true }),
+        )
+        .unwrap();
+    assert_eq!(exact["total_matches"], 1, "{exact}");
+    assert_eq!(exact["hits"][0]["kind"], "run", "{exact}");
+    assert_eq!(exact["hits"][0]["id"], "run1", "{exact}");
+
+    let clamped = tools
+        .call(
+            "search_history",
+            &json!({ "query": "needle", "limit": 500 }),
+        )
+        .unwrap();
+    assert_eq!(
+        clamped["clamped"],
+        json!([{ "field": "limit", "requested": 500, "applied": 100, "unit": "hits" }]),
+        "{clamped}"
+    );
+
+    let none = tools
+        .call("search_history", &json!({ "query": "missing-term" }))
+        .unwrap();
+    assert_eq!(none["total_matches"], 0, "{none}");
+    assert!(none.get("hint").is_none(), "{none}");
+}
+
+#[test]
+fn read_history_reads_bounded_ranges_and_reports_clamps() {
+    let (dir, tools, _rx) = tools(limits());
+    write_history_fixture(dir.path());
+    attach_runtime(dir.path(), &tools, opinion_config(), Vec::new(), 0);
+
+    let read = tools
+        .call(
+            "read_history",
+            &json!({ "kind": "session", "id": "hist1", "start": 1, "end": 2 }),
+        )
+        .unwrap();
+    assert_eq!(read["kind"], "session", "{read}");
+    assert_eq!(read["id"], "hist1", "{read}");
+    assert_eq!(read["title"], "Needle session", "{read}");
+    assert_eq!(read["start"], 1, "{read}");
+    assert_eq!(read["end"], 2, "{read}");
+    assert_eq!(read["total_records"], 3, "{read}");
+    assert_eq!(read["records"].as_array().unwrap().len(), 2, "{read}");
+    assert_eq!(read["records"][0]["seq"], 1, "{read}");
+    assert_eq!(read["records"][0]["label"], "owner", "{read}");
+    assert_eq!(
+        read["records"][0]["text"], "the needle is in the session",
+        "{read}"
+    );
+    assert_eq!(read["has_more"], true, "{read}");
+    assert_eq!(read["truncated"], false, "{read}");
+    assert!(read.get("clamped").is_none(), "{read}");
+
+    let run = tools
+        .call("read_history", &json!({ "kind": "run", "id": "run1" }))
+        .unwrap();
+    assert_eq!(run["title"], "Needle run", "{run}");
+    assert_eq!(run["total_records"], 2, "{run}");
+    assert_eq!(run["records"][0]["label"], "state/run", "{run}");
+    assert_eq!(run["records"][1]["text"], "failed: needle in run", "{run}");
+
+    let untitled = tools
+        .call("read_history", &json!({ "kind": "session", "id": "hist2" }))
+        .unwrap();
+    assert!(untitled.get("title").is_none(), "{untitled}");
+    assert_eq!(
+        untitled["records"][0]["text"], "untitled record",
+        "{untitled}"
+    );
+
+    let beyond = tools
+        .call(
+            "read_history",
+            &json!({ "kind": "session", "id": "hist2", "start": 50 }),
+        )
+        .unwrap();
+    assert_eq!(beyond["records"], json!([]), "{beyond}");
+    assert!(beyond["end"].is_null(), "{beyond}");
+    assert_eq!(beyond["has_more"], false, "{beyond}");
+
+    let clamped = tools
+        .call(
+            "read_history",
+            &json!({
+                "kind": "session",
+                "id": "hist1",
+                "start": 0,
+                "end": 500,
+                "max_bytes": 10,
+            }),
+        )
+        .unwrap();
+    assert_eq!(clamped["start"], 1, "{clamped}");
+    assert_eq!(clamped["end"], 3, "{clamped}");
+    assert_eq!(
+        clamped["clamped"],
+        json!([
+            { "field": "start", "requested": 0, "applied": 1, "unit": "records" },
+            { "field": "end", "requested": 500, "applied": 100, "unit": "records" },
+            { "field": "max_bytes", "requested": 10, "applied": 256, "unit": "bytes" },
+        ]),
+        "{clamped}"
+    );
 }

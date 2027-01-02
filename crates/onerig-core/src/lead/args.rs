@@ -26,6 +26,8 @@ const LIST_PROJECTS_FIELDS: &[&str] = &[];
 const STATUS_FIELDS: &[&str] = &[];
 const DIFF_FIELDS: &[&str] = &["path", "task_id"];
 const SECOND_OPINION_FIELDS: &[&str] = &["lane", "question", "stance", "task_id"];
+const SEARCH_HISTORY_FIELDS: &[&str] = &["case_sensitive", "id", "limit", "query", "scope"];
+const READ_HISTORY_FIELDS: &[&str] = &["end", "id", "kind", "max_bytes", "start"];
 
 /// The `delegate` arguments, checked before any task state is touched.
 pub(super) struct Delegation {
@@ -238,6 +240,97 @@ fn safe_rel_path(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Parses `search_history { query, scope?, id?, case_sensitive?, limit? }`.
+pub(super) fn search_history_args(args: &Value) -> Result<crate::history::SearchRequest, String> {
+    crate::mcp::reject_unknown_fields("search_history", args, SEARCH_HISTORY_FIELDS)?;
+    Ok(crate::history::SearchRequest {
+        query: search_query_arg(args)?,
+        scope: parse_scope(args)?,
+        id: optional_safe_id(args, "id", "search_history: id must be a session or run id")?,
+        case_sensitive: optional_bool(args, "case_sensitive", "search_history")?,
+        limit: optional_usize(args, "limit", "search_history")?,
+    })
+}
+
+/// Parses `read_history { kind, id, start?, end?, max_bytes? }`.
+pub(super) fn read_history_args(args: &Value) -> Result<crate::history::ReadRequest, String> {
+    crate::mcp::reject_unknown_fields("read_history", args, READ_HISTORY_FIELDS)?;
+    Ok(crate::history::ReadRequest {
+        kind: parse_kind(args)?,
+        id: required_safe_id(args, "id", "read_history: id must be a session or run id")?,
+        start: optional_usize(args, "start", "read_history")?,
+        end: optional_usize(args, "end", "read_history")?,
+        max_bytes: optional_usize(args, "max_bytes", "read_history")?,
+    })
+}
+
+fn search_query_arg(args: &Value) -> Result<String, String> {
+    let query = string_arg(args, "query")
+        .map_err(|_| "search_history: give a non-empty query".to_string())?;
+    if query.trim().is_empty() {
+        return Err("search_history: give a non-empty query".to_string());
+    }
+    Ok(query)
+}
+
+fn parse_scope(args: &Value) -> Result<crate::history::SearchScope, String> {
+    match args.get("scope") {
+        None | Some(Value::Null) => Ok(crate::history::SearchScope::All),
+        Some(Value::String(raw)) => crate::history::SearchScope::parse(raw.trim())
+            .ok_or_else(|| "search_history: scope must be all, sessions, or runs".to_string()),
+        Some(_) => Err("search_history: scope must be all, sessions, or runs".to_string()),
+    }
+}
+
+fn parse_kind(args: &Value) -> Result<crate::history::HistoryKind, String> {
+    match args.get("kind") {
+        Some(Value::String(raw)) => crate::history::HistoryKind::parse(raw.trim())
+            .ok_or_else(|| "read_history: kind must be session or run".to_string()),
+        _ => Err("read_history: kind must be session or run".to_string()),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str, tool: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{tool}: {key} must be a boolean")),
+    }
+}
+
+fn optional_usize(args: &Value, key: &str, tool: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| usize::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{tool}: {key} must be a non-negative integer")),
+    }
+}
+
+fn required_safe_id(args: &Value, key: &str, err: &str) -> Result<String, String> {
+    match args.get(key) {
+        Some(Value::String(raw)) => {
+            let id = raw.trim().to_string();
+            if crate::history::is_safe_id(&id) {
+                Ok(id)
+            } else {
+                Err(err.to_string())
+            }
+        }
+        _ => Err(err.to_string()),
+    }
+}
+
+fn optional_safe_id(args: &Value, key: &str, err: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(_)) => required_safe_id(args, key, err).map(Some),
+        Some(_) => Err(err.to_string()),
+    }
+}
+
 fn optional_non_empty(args: &Value, key: &str, err: &str) -> Result<Option<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -437,7 +530,7 @@ mod tests {
 
     #[test]
     fn schema_properties_match_allowed_field_constants() {
-        let expected: [(&str, &[&str]); 9] = [
+        let expected: [(&str, &[&str]); 11] = [
             ("delegate", DELEGATE_FIELDS),
             ("wait", WAIT_FIELDS),
             ("ask_owner", ASK_OWNER_FIELDS),
@@ -447,6 +540,8 @@ mod tests {
             ("status", STATUS_FIELDS),
             ("diff", DIFF_FIELDS),
             ("second_opinion", SECOND_OPINION_FIELDS),
+            ("search_history", SEARCH_HISTORY_FIELDS),
+            ("read_history", READ_HISTORY_FIELDS),
         ];
         let tools = crate::mcp::tools(120, 300);
         assert_eq!(tools.len(), expected.len());
@@ -549,6 +644,31 @@ mod tests {
             "second_opinion: unknown field(s): alpha, zeta (allowed: lane, question, stance, \
              task_id)"
         );
+
+        let error = search_history_args(&json!({
+            "query": "q",
+            "zeta": 1,
+            "alpha": 2,
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "search_history: unknown field(s): alpha, zeta (allowed: case_sensitive, id, limit, \
+             query, scope)"
+        );
+
+        let error = read_history_args(&json!({
+            "kind": "session",
+            "id": "s1",
+            "zeta": 1,
+            "alpha": 2,
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "read_history: unknown field(s): alpha, zeta (allowed: end, id, kind, max_bytes, \
+             start)"
+        );
     }
 
     #[test]
@@ -589,6 +709,189 @@ mod tests {
             assert_eq!(
                 opinion_args(&bad).err().unwrap(),
                 "second_opinion: arguments must be a JSON object"
+            );
+            assert_eq!(
+                search_history_args(&bad).unwrap_err(),
+                "search_history: arguments must be a JSON object"
+            );
+            assert_eq!(
+                read_history_args(&bad).unwrap_err(),
+                "read_history: arguments must be a JSON object"
+            );
+        }
+    }
+
+    #[test]
+    fn search_history_args_parses_defaults_and_explicit_values() {
+        let default = search_history_args(&json!({ "query": "  needle  " })).unwrap();
+        assert_eq!(default.query, "  needle  ");
+        assert_eq!(default.scope, crate::history::SearchScope::All);
+        assert_eq!(default.id, None);
+        assert!(!default.case_sensitive);
+        assert_eq!(default.limit, None);
+
+        let nulls = search_history_args(&json!({
+            "query": "needle",
+            "scope": null,
+            "id": null,
+            "case_sensitive": null,
+            "limit": null,
+        }))
+        .unwrap();
+        assert_eq!(nulls.scope, crate::history::SearchScope::All);
+        assert_eq!(nulls.id, None);
+        assert!(!nulls.case_sensitive);
+        assert_eq!(nulls.limit, None);
+
+        let explicit = search_history_args(&json!({
+            "query": "needle",
+            "scope": " sessions ",
+            "id": " s1 ",
+            "case_sensitive": true,
+            "limit": 50,
+        }))
+        .unwrap();
+        assert_eq!(explicit.scope, crate::history::SearchScope::Sessions);
+        assert_eq!(explicit.id.as_deref(), Some("s1"));
+        assert!(explicit.case_sensitive);
+        assert_eq!(explicit.limit, Some(50));
+
+        let runs = search_history_args(&json!({ "query": "x", "scope": "runs" })).unwrap();
+        assert_eq!(runs.scope, crate::history::SearchScope::Runs);
+    }
+
+    #[test]
+    fn search_history_args_refuses_bad_queries_scopes_ids_and_types() {
+        for args in [json!({}), json!({ "query": "   " }), json!({ "query": 7 })] {
+            assert_eq!(
+                search_history_args(&args).unwrap_err(),
+                "search_history: give a non-empty query",
+                "{args}"
+            );
+        }
+        for scope in [json!("other"), json!(7), json!(true)] {
+            assert_eq!(
+                search_history_args(&json!({ "query": "x", "scope": scope })).unwrap_err(),
+                "search_history: scope must be all, sessions, or runs",
+                "{scope}"
+            );
+        }
+        for id in [
+            json!(""),
+            json!("   "),
+            json!("../s1"),
+            json!("a/b"),
+            json!("a\\b"),
+            json!("a\0b"),
+            json!("."),
+            json!(".."),
+            json!(7),
+        ] {
+            assert_eq!(
+                search_history_args(&json!({ "query": "x", "id": id })).unwrap_err(),
+                "search_history: id must be a session or run id",
+                "{id}"
+            );
+        }
+        for value in [json!("true"), json!(1), json!([])] {
+            assert_eq!(
+                search_history_args(&json!({ "query": "x", "case_sensitive": value })).unwrap_err(),
+                "search_history: case_sensitive must be a boolean",
+                "{value}"
+            );
+        }
+        for value in [json!(-1), json!(1.5), json!("20"), json!(true)] {
+            assert_eq!(
+                search_history_args(&json!({ "query": "x", "limit": value })).unwrap_err(),
+                "search_history: limit must be a non-negative integer",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_history_args_parses_defaults_and_explicit_values() {
+        let default = read_history_args(&json!({ "kind": " session ", "id": " s1 " })).unwrap();
+        assert_eq!(default.kind, crate::history::HistoryKind::Session);
+        assert_eq!(default.id, "s1");
+        assert_eq!(default.start, None);
+        assert_eq!(default.end, None);
+        assert_eq!(default.max_bytes, None);
+
+        let nulls = read_history_args(&json!({
+            "kind": "run",
+            "id": "r1",
+            "start": null,
+            "end": null,
+            "max_bytes": null,
+        }))
+        .unwrap();
+        assert_eq!(nulls.kind, crate::history::HistoryKind::Run);
+        assert_eq!(nulls.start, None);
+        assert_eq!(nulls.end, None);
+        assert_eq!(nulls.max_bytes, None);
+
+        let explicit = read_history_args(&json!({
+            "kind": "run",
+            "id": " r1 ",
+            "start": 5,
+            "end": 10,
+            "max_bytes": 1024,
+        }))
+        .unwrap();
+        assert_eq!(explicit.kind, crate::history::HistoryKind::Run);
+        assert_eq!(explicit.id, "r1");
+        assert_eq!(explicit.start, Some(5));
+        assert_eq!(explicit.end, Some(10));
+        assert_eq!(explicit.max_bytes, Some(1024));
+    }
+
+    #[test]
+    fn read_history_args_refuses_bad_kinds_ids_and_types() {
+        for kind in [json!("other"), json!(7), json!(null), json!("")] {
+            assert_eq!(
+                read_history_args(&json!({ "kind": kind, "id": "s1" })).unwrap_err(),
+                "read_history: kind must be session or run",
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            read_history_args(&json!({ "id": "s1" })).unwrap_err(),
+            "read_history: kind must be session or run"
+        );
+        for id in [
+            json!(""),
+            json!("   "),
+            json!("../s1"),
+            json!("a/b"),
+            json!("a\\b"),
+            json!(7),
+        ] {
+            assert_eq!(
+                read_history_args(&json!({ "kind": "session", "id": id })).unwrap_err(),
+                "read_history: id must be a session or run id",
+                "{id}"
+            );
+        }
+        for (key, value) in [
+            ("start", json!(-1)),
+            ("start", json!(1.5)),
+            ("start", json!("5")),
+            ("start", json!(true)),
+            ("end", json!(-2)),
+            ("end", json!(2.5)),
+            ("end", json!("10")),
+            ("max_bytes", json!(-1)),
+            ("max_bytes", json!(0.5)),
+            ("max_bytes", json!("1024")),
+            ("max_bytes", json!(false)),
+        ] {
+            let mut args = json!({ "kind": "session", "id": "s1" });
+            args[key] = value.clone();
+            assert_eq!(
+                read_history_args(&args).unwrap_err(),
+                format!("read_history: {key} must be a non-negative integer"),
+                "{key} {value}"
             );
         }
     }

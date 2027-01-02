@@ -141,6 +141,8 @@ fn tool_args(role: Role) -> Vec<&'static str> {
                 "mcp__onerig__status",
                 "mcp__onerig__diff",
                 "mcp__onerig__second_opinion",
+                "mcp__onerig__search_history",
+                "mcp__onerig__read_history",
             ];
             args.extend(LEAD_GIT);
             args
@@ -1061,6 +1063,8 @@ mod tests {
             "mcp__onerig__status",
             "mcp__onerig__diff",
             "mcp__onerig__second_opinion",
+            "mcp__onerig__search_history",
+            "mcp__onerig__read_history",
         ]
         .join(" ");
         assert!(args.contains(&tools), "{args}");

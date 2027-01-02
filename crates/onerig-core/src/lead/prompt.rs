@@ -50,8 +50,6 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
             let question = args["question"].as_str().unwrap_or_default();
             format!("lead → ask_owner \"{question}\" — waiting")
         }
-        "status" => "lead → status".to_string(),
-        "diff" => describe_diff(args),
         "second_opinion" => {
             let question = args["question"].as_str().unwrap_or_default();
             format!(
@@ -59,25 +57,68 @@ pub fn describe_call(tool: &str, args: &Value) -> String {
                 clip(question, ASK_PROJECT_LINE_CHARS)
             )
         }
-        other => describe_project_call(other, args),
+        other => describe_other_call(other, args),
     }
+}
+
+fn arg_text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 fn describe_diff(args: &Value) -> String {
     let task = args["task_id"].as_str().unwrap_or_default();
-    let path = args
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    match path {
+    match arg_text(args, "path") {
         Some(file) => format!("lead → diff      {task} ({file})"),
         None => format!("lead → diff      {task}"),
     }
 }
 
-fn describe_project_call(tool: &str, args: &Value) -> String {
+fn describe_search_history(args: &Value) -> String {
+    let query = clip(
+        args["query"].as_str().unwrap_or_default(),
+        ASK_PROJECT_LINE_CHARS,
+    );
+    let id = arg_text(args, "id");
+    let scope = arg_text(args, "scope").filter(|scope| *scope != "all");
+    let detail = match (id, scope) {
+        (Some(id), Some(scope)) => Some(format!("id: {id}, {scope}")),
+        (Some(id), None) => Some(format!("id: {id}")),
+        (None, Some(scope)) => Some(scope.to_string()),
+        (None, None) => None,
+    };
+    match detail {
+        Some(detail) => format!("lead → search_history \"{query}\" ({detail})"),
+        None => format!("lead → search_history \"{query}\""),
+    }
+}
+
+fn describe_read_history(args: &Value) -> String {
+    let kind = args["kind"].as_str().unwrap_or_default();
+    let id = args["id"].as_str().unwrap_or_default();
+    let start = args["start"].as_u64();
+    let end = args["end"].as_u64();
+    let range = match (start, end) {
+        (None, None) => String::new(),
+        (start, end) => {
+            let first = start.map_or_else(|| "1".to_string(), |value| value.to_string());
+            let last = end.map(|value| format!("-{value}")).unwrap_or_default();
+            format!("#{first}{last}")
+        }
+    };
+    format!("lead → read_history {kind} {id} {range}")
+        .trim_end()
+        .to_string()
+}
+
+fn describe_other_call(tool: &str, args: &Value) -> String {
     match tool {
+        "status" => "lead → status".to_string(),
+        "diff" => describe_diff(args),
+        "search_history" => describe_search_history(args),
+        "read_history" => describe_read_history(args),
         "ask_project" => {
             let project = args["project"].as_str().unwrap_or_default();
             let message = args["message"].as_str().unwrap_or_default();
