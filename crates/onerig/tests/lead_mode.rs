@@ -641,3 +641,41 @@ fn diff_reads_committed_task_over_mcp() {
     );
     drop(host);
 }
+
+#[test]
+fn lead_tools_refuse_bad_input_and_report_clamped_seconds_over_mcp() {
+    let case = case(vec![work(), approve()], 2, 5);
+    let host = host(&case);
+    let mut harness = Harness::start_with(&case.repo, "s1", &["--wait-max", "45"]);
+
+    let status_error = harness.tool_error("status", json!({ "bogus": 1 }));
+    assert!(status_error.contains("unknown field"), "{status_error}");
+    assert!(status_error.contains("bogus"), "{status_error}");
+
+    let diff_error = harness.tool_error("diff", json!({ "task_id": "t1", "bogus": 1 }));
+    assert!(diff_error.contains("unknown field"), "{diff_error}");
+    assert!(diff_error.contains("bogus"), "{diff_error}");
+
+    let seconds_error = harness.tool_error("wait", json!({ "task_ids": ["t1"], "seconds": "30" }));
+    assert!(
+        seconds_error.contains("non-negative integer"),
+        "{seconds_error}"
+    );
+
+    harness.tool(
+        "delegate",
+        json!({ "title": "Add retry", "instructions": "Add a retry line.",
+                "acceptance": ["retry.txt exists"] }),
+    );
+    let waited = harness.tool("wait", json!({ "task_ids": ["t1"], "seconds": 30 }));
+    assert_eq!(waited["tasks"][0]["state"], "committed", "{waited}");
+    assert!(waited.get("clamped").is_none(), "{waited}");
+
+    let clamped = harness.tool("wait", json!({ "task_ids": ["t1"], "seconds": 300 }));
+    assert_eq!(
+        clamped["clamped"],
+        json!([{ "field": "seconds", "requested": 300, "applied": 45, "unit": "seconds" }]),
+        "{clamped}"
+    );
+    drop(host);
+}

@@ -1454,8 +1454,9 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
     // task_context with empty branch, non-empty branch, review, diffstat, and real git commit
     let mut empty = TaskRecord::new("t1".into(), "Empty".into());
     empty.state = TaskState::Queued;
-    let empty_ctx = opinion::task_context(dir.path(), &empty);
+    let (empty_ctx, empty_clamp) = opinion::task_context(dir.path(), &empty);
     assert!(empty_ctx.contains("no branch"), "{empty_ctx}");
+    assert!(empty_clamp.is_none());
 
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -1486,7 +1487,7 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
     });
     full.diffstat = "1 file changed".into();
     full.commit = Some(hash.clone());
-    let full_ctx = opinion::task_context(&repo, &full);
+    let (full_ctx, full_clamp) = opinion::task_context(&repo, &full);
     assert!(full_ctx.contains("feat/x"), "{full_ctx}");
     assert!(full_ctx.contains("Last review: approve"), "{full_ctx}");
     assert!(full_ctx.contains("Diffstat:\n1 file changed"), "{full_ctx}");
@@ -1495,6 +1496,7 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
         "{full_ctx}"
     );
     assert!(full_ctx.contains("+hello"), "{full_ctx}");
+    assert!(full_clamp.is_none());
 
     // run_opinion: make_runner returns None
     let no_runner_rt = LeadRuntime {
@@ -1554,6 +1556,66 @@ fn status_and_opinion_cover_pipeline_saved_lead_task_context_and_runner_errors()
             .call("second_opinion", &json!({ "question": "q" }))
             .unwrap_err()
             .contains("stopping")
+    );
+}
+
+#[test]
+fn second_opinion_reports_the_task_diff_it_clamped() {
+    let (dir, tools, _rx) = tools(limits());
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = crate::worktree::Git::isolated();
+    git.must(&repo, &["init", "-q", "-b", "main"]);
+    git.must(&repo, &["config", "user.name", "Test"]);
+    git.must(&repo, &["config", "user.email", "test@example.invalid"]);
+    let large: String = (0..4000).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(repo.join("large.txt"), large).unwrap();
+    git.must(&repo, &["add", "-A"]);
+    git.must(&repo, &["commit", "-q", "-m", "Add large"]);
+    let hash = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
+    let hash = hash.trim().to_string();
+    let full = git.show_commit(&repo, &hash).unwrap();
+    assert!(full.diff.len() > 32 * 1024, "fixture is over the cap");
+
+    let mut record = TaskRecord::new("t1".into(), "Add large".into());
+    record.state = TaskState::Committed;
+    record.branch = "main".into();
+    record.commit = Some(hash);
+    tools.lock().tasks.insert("t1".into(), record.clone());
+
+    let (ctx, clamp) = opinion::task_context(&repo, &record);
+    assert!(ctx.contains("Commit"), "{ctx}");
+    assert_eq!(
+        clamp,
+        Some(Clamp::bytes("task_diff", full.diff.len(), 32 * 1024))
+    );
+
+    attach_runtime(
+        &repo,
+        &tools,
+        opinion_config(),
+        vec![crate::runner::Outcome::Done {
+            text: "Compact it.".into(),
+            structured: None,
+        }],
+        0,
+    );
+    tools.set_active_lead_lane(Some("lead_c".into()));
+    let out = tools
+        .call(
+            "second_opinion",
+            &json!({ "question": "Is the diff too large?", "task_id": "t1" }),
+        )
+        .unwrap();
+    assert_eq!(
+        out["clamped"],
+        json!([{
+            "field": "task_diff",
+            "requested": full.diff.len(),
+            "applied": 32 * 1024,
+            "unit": "bytes"
+        }]),
+        "{out}"
     );
 }
 
@@ -2040,4 +2102,160 @@ fn lead_tools_refuse_non_integer_seconds() {
             );
         }
     }
+}
+
+#[test]
+fn wait_reports_the_seconds_it_clamped() {
+    let (_dir, tools, rx) = tools(limits());
+    tools.begin_message(None);
+    let id = delegate(&tools, "One").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = rx.recv().unwrap();
+    tools.finish(&id, fake_outcome(TaskState::Committed, 0));
+
+    let zero = tools
+        .call("wait", &json!({ "task_ids": [id], "seconds": 0 }))
+        .unwrap();
+    assert_eq!(
+        zero["clamped"],
+        json!([{ "field": "seconds", "requested": 0, "applied": 1, "unit": "seconds" }]),
+        "{zero}"
+    );
+
+    let high = tools
+        .call("wait", &json!({ "task_ids": [id], "seconds": 999 }))
+        .unwrap();
+    assert_eq!(
+        high["clamped"],
+        json!([{ "field": "seconds", "requested": 999, "applied": 120, "unit": "seconds" }]),
+        "{high}"
+    );
+
+    let normal = tools
+        .call("wait", &json!({ "task_ids": [id], "seconds": 30 }))
+        .unwrap();
+    assert!(normal.get("clamped").is_none(), "{normal}");
+}
+
+fn ask_owner_once(tools: &Arc<LeadTools>, seconds: u64) -> Value {
+    let caller = {
+        let tools = Arc::clone(tools);
+        thread::spawn(move || {
+            tools
+                .call(
+                    "ask_owner",
+                    &json!({ "question": "Go on?", "seconds": seconds }),
+                )
+                .unwrap()
+        })
+    };
+    loop {
+        if tools.open_question().is_some() {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(tools.answer("yes"));
+    caller.join().unwrap()
+}
+
+#[test]
+fn ask_owner_reports_the_seconds_it_clamped() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+
+    let low = ask_owner_once(&tools, 5);
+    assert_eq!(
+        low["clamped"],
+        json!([{ "field": "seconds", "requested": 5, "applied": 10, "unit": "seconds" }]),
+        "{low}"
+    );
+
+    let high = ask_owner_once(&tools, 900);
+    assert_eq!(
+        high["clamped"],
+        json!([{ "field": "seconds", "requested": 900, "applied": 60, "unit": "seconds" }]),
+        "{high}"
+    );
+
+    let normal = ask_owner_once(&tools, 30);
+    assert!(normal.get("clamped").is_none(), "{normal}");
+}
+
+fn ask_project_once(tools: &Arc<LeadTools>, seconds: u64) -> Value {
+    let caller = {
+        let tools = Arc::clone(tools);
+        thread::spawn(move || {
+            tools
+                .call(
+                    "ask_project",
+                    &json!({ "project": "PMS", "message": "hi", "seconds": seconds }),
+                )
+                .unwrap()
+        })
+    };
+    let ask = loop {
+        if let Some(ask) = tools.take_project_ask() {
+            break ask;
+        }
+        thread::yield_now();
+    };
+    assert!(tools.answer_project(ask.id, Ok("done".into())));
+    caller.join().unwrap()
+}
+
+#[test]
+fn ask_project_reports_the_seconds_it_clamped() {
+    let (_dir, tools, _rx) = tools(limits());
+    tools.begin_message(None);
+
+    let high = ask_project_once(&tools, 900);
+    assert_eq!(
+        high["clamped"],
+        json!([{ "field": "seconds", "requested": 900, "applied": 60, "unit": "seconds" }]),
+        "{high}"
+    );
+
+    let normal = ask_project_once(&tools, 30);
+    assert!(normal.get("clamped").is_none(), "{normal}");
+}
+
+fn delegate_in_once(tools: &Arc<LeadTools>, seconds: u64) -> Value {
+    let caller = {
+        let tools = Arc::clone(tools);
+        thread::spawn(move || {
+            tools
+                .call("delegate_in", &delegation_args_json("PMS", seconds))
+                .unwrap()
+        })
+    };
+    let req = loop {
+        if let Some(req) = tools.take_project_delegation() {
+            break req;
+        }
+        thread::yield_now();
+    };
+    assert!(tools.answer_project_delegation(req.id, Ok(fake_outcome(TaskState::Committed, 0))));
+    caller.join().unwrap()
+}
+
+#[test]
+fn delegate_in_reports_the_seconds_it_clamped() {
+    let (_dir, tools, _rx) = tools(LeadLimits {
+        delegations: usize::MAX,
+        ..limits()
+    });
+    tools.begin_message(None);
+
+    let high = delegate_in_once(&tools, 900);
+    assert_eq!(
+        high["clamped"],
+        json!([{ "field": "seconds", "requested": 900, "applied": 60, "unit": "seconds" }]),
+        "{high}"
+    );
+
+    let normal = delegate_in_once(&tools, 30);
+    assert!(normal.get("clamped").is_none(), "{normal}");
 }

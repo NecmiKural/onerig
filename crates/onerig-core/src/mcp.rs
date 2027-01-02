@@ -76,6 +76,56 @@ pub struct Tool {
     pub schema: serde_json::Value,
 }
 
+/// One input or output value that was clamped before or during a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Clamp {
+    pub field: &'static str,
+    pub requested: u64,
+    pub applied: u64,
+    pub unit: &'static str,
+}
+
+impl Clamp {
+    pub fn seconds(requested: u64, applied: u64) -> Clamp {
+        Clamp {
+            field: "seconds",
+            requested,
+            applied,
+            unit: "seconds",
+        }
+    }
+
+    pub fn bytes(field: &'static str, requested: usize, applied: usize) -> Clamp {
+        Clamp {
+            field,
+            requested: requested as u64,
+            applied: applied as u64,
+            unit: "bytes",
+        }
+    }
+}
+
+/// Adds a clamp to a tool result, appending to `clamped` or creating it.
+pub fn attach_clamp(out: &mut Value, clamp: Option<Clamp>) {
+    let Some(clamp) = clamp else {
+        return;
+    };
+    let Some(object) = out.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(entries)) = object.get_mut("clamped") {
+        let already = entries
+            .iter()
+            .any(|entry| entry.get("field").and_then(Value::as_str) == Some(clamp.field));
+        if already {
+            return;
+        }
+        entries.push(json!(clamp));
+        return;
+    }
+    object.insert("clamped".to_string(), json!([clamp]));
+}
+
 /// The tools of design section 8, as this slice implements them.
 ///
 /// `wait_max` is the harness's per-call budget and `ask_max` the owner's
@@ -1026,6 +1076,68 @@ mod tests {
                 catalog[1].schema["properties"]["seconds"]["default"],
                 json!(30)
             );
+        }
+    }
+
+    #[test]
+    fn attach_clamp_does_nothing_without_a_clamp() {
+        let mut out = json!({ "ok": true });
+        attach_clamp(&mut out, None);
+        assert_eq!(out, json!({ "ok": true }));
+        assert!(out.get("clamped").is_none());
+    }
+
+    #[test]
+    fn attach_clamp_adds_a_clamped_array() {
+        let mut out = json!({ "ok": true });
+        attach_clamp(&mut out, Some(Clamp::seconds(300, 45)));
+        assert_eq!(
+            out["clamped"],
+            json!([{
+                "field": "seconds",
+                "requested": 300,
+                "applied": 45,
+                "unit": "seconds"
+            }])
+        );
+    }
+
+    #[test]
+    fn attach_clamp_appends_distinct_fields_in_order() {
+        let mut out = json!({});
+        attach_clamp(&mut out, Some(Clamp::bytes("diffstat", 5000, 4096)));
+        attach_clamp(&mut out, Some(Clamp::bytes("diff", 40000, 32768)));
+        assert_eq!(
+            out["clamped"],
+            json!([
+                { "field": "diffstat", "requested": 5000, "applied": 4096, "unit": "bytes" },
+                { "field": "diff", "requested": 40000, "applied": 32768, "unit": "bytes" }
+            ])
+        );
+    }
+
+    #[test]
+    fn attach_clamp_skips_a_duplicate_field_and_keeps_the_first() {
+        let mut out = json!({});
+        attach_clamp(&mut out, Some(Clamp::seconds(300, 45)));
+        attach_clamp(&mut out, Some(Clamp::seconds(900, 45)));
+        assert_eq!(
+            out["clamped"],
+            json!([{
+                "field": "seconds",
+                "requested": 300,
+                "applied": 45,
+                "unit": "seconds"
+            }])
+        );
+    }
+
+    #[test]
+    fn attach_clamp_ignores_non_object_values() {
+        for mut out in [json!([]), json!("text"), json!(null), json!(7)] {
+            let before = out.clone();
+            attach_clamp(&mut out, Some(Clamp::seconds(5, 1)));
+            assert_eq!(out, before);
         }
     }
 }

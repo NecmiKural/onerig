@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::mcp::{Clamp, attach_clamp};
 use crate::worktree::Git;
 
 use super::TaskRecord;
@@ -61,6 +62,7 @@ pub(super) fn format_diff(
     diff: &str,
     limit: usize,
 ) -> Value {
+    let stat_trimmed = stat.trim();
     let total_bytes = diff.len();
     let truncated = total_bytes > limit;
     let mut out = json!({
@@ -69,7 +71,7 @@ pub(super) fn format_diff(
         "state": task.state.name(),
         "branch": task.branch,
         "commit": commit,
-        "diffstat": cut(stat.trim(), STAT_LIMIT),
+        "diffstat": cut(stat_trimmed, STAT_LIMIT),
         "diff": cut(diff, limit),
         "truncated": truncated,
         "total_bytes": total_bytes,
@@ -79,6 +81,15 @@ pub(super) fn format_diff(
     }
     if truncated && path.is_none() {
         out["hint"] = json!("diff was truncated; pass path to inspect one file");
+    }
+    if stat_trimmed.len() > STAT_LIMIT {
+        attach_clamp(
+            &mut out,
+            Some(Clamp::bytes("diffstat", stat_trimmed.len(), STAT_LIMIT)),
+        );
+    }
+    if truncated {
+        attach_clamp(&mut out, Some(Clamp::bytes("diff", total_bytes, limit)));
     }
     out
 }
@@ -130,6 +141,7 @@ mod tests {
         assert_eq!(exact["state"], "committed", "{exact}");
         assert_eq!(exact["branch"], "main", "{exact}");
         assert_eq!(exact["commit"], "abc123", "{exact}");
+        assert!(exact.get("clamped").is_none(), "{exact}");
 
         let over = format_diff(&task, "abc123", None, "", "123456", 5);
         assert_eq!(over["diff"], "12345…", "{over}");
@@ -139,11 +151,49 @@ mod tests {
             over["hint"], "diff was truncated; pass path to inspect one file",
             "{over}"
         );
+        assert_eq!(
+            over["clamped"],
+            json!([{ "field": "diff", "requested": 6, "applied": 5, "unit": "bytes" }]),
+            "{over}"
+        );
 
         let with_path = format_diff(&task, "abc123", Some("a.txt"), "", "123456", 5);
         assert_eq!(with_path["truncated"], true, "{with_path}");
         assert_eq!(with_path["path"], "a.txt", "{with_path}");
         assert!(with_path.get("hint").is_none(), "{with_path}");
+    }
+
+    #[test]
+    fn format_diff_reports_an_oversized_diffstat_and_both_clamps_in_order() {
+        let task = committed_task("abc123");
+        let stat = "s".repeat(STAT_LIMIT + 10);
+
+        let one = format_diff(&task, "abc123", None, &stat, "12345", 5);
+        assert_eq!(
+            one["clamped"],
+            json!([{
+                "field": "diffstat",
+                "requested": STAT_LIMIT + 10,
+                "applied": STAT_LIMIT,
+                "unit": "bytes"
+            }]),
+            "{one}"
+        );
+
+        let both = format_diff(&task, "abc123", None, &stat, "123456", 5);
+        assert_eq!(
+            both["clamped"],
+            json!([
+                {
+                    "field": "diffstat",
+                    "requested": STAT_LIMIT + 10,
+                    "applied": STAT_LIMIT,
+                    "unit": "bytes"
+                },
+                { "field": "diff", "requested": 6, "applied": 5, "unit": "bytes" }
+            ]),
+            "{both}"
+        );
     }
 
     #[test]

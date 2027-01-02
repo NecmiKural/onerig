@@ -31,6 +31,7 @@ use self::args::{
     delegation, diff_args, no_args, opinion_args, project_args, project_delegation_args,
     question_args, wait_args,
 };
+use crate::mcp::{Clamp, attach_clamp};
 
 /// The lead's system prompt: stable across messages so the harness can cache
 /// it. Kept in step with design section 4.2.
@@ -780,6 +781,7 @@ impl LeadTools {
             return Err(format!("wait: there is no task {}", missing.join(", ")));
         }
         let seconds = inner.limits.wait_seconds(req.seconds);
+        let clamp = clamp_seconds(req.seconds, seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut steered = false;
         loop {
@@ -804,6 +806,7 @@ impl LeadTools {
         }
         let mut out = inner.tasks_json(&ids);
         out["timed_out"] = json!(!inner.terminal(&ids) && !inner.stopping && !steered);
+        attach_clamp(&mut out, clamp);
         Ok(out)
     }
 
@@ -817,6 +820,7 @@ impl LeadTools {
             return Err("ask_owner: a question is already waiting for the owner".to_string());
         }
         let seconds = inner.limits.ask(asked_seconds);
+        let clamp = clamp_seconds(asked_seconds, seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         inner.question = Some(Question {
             text,
@@ -828,7 +832,9 @@ impl LeadTools {
         inner = self.wait_for_answer(inner, deadline);
         let question = inner.question.take().unwrap_or_else(Question::declined);
         self.save(&inner);
-        Ok(question_answer(question, inner.stopping))
+        let mut out = question_answer(question, inner.stopping);
+        attach_clamp(&mut out, clamp);
+        Ok(out)
     }
 
     /// Where `projects.toml` lives, read by `list_projects` (once, by the host).
@@ -942,6 +948,7 @@ impl LeadTools {
             );
         }
         let seconds = inner.limits.ask(asked_seconds);
+        let clamp = clamp_seconds(asked_seconds, seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         inner.next_ask += 1;
         let id = inner.next_ask;
@@ -966,11 +973,13 @@ impl LeadTools {
                 .inspect(|_| {})
                 .or_else(|| (!inner.stopping).then(|| Err(format!("no answer in {seconds} s"))))
         });
-        Ok(match answer {
+        let mut out = match answer {
             Some(Ok(reply)) => project_answer(Some(reply), None),
             Some(Err(reason)) => project_answer(None, Some(reason)),
             None => project_answer(None, Some("stopping".to_string())),
-        })
+        };
+        attach_clamp(&mut out, clamp);
+        Ok(out)
     }
 
     /// `delegate_in`: runs one reviewed worker task in another registered
@@ -988,6 +997,7 @@ impl LeadTools {
             );
         }
         let seconds = inner.limits.ask(req.seconds);
+        let clamp = clamp_seconds(req.seconds, seconds);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         inner.used_delegations += 1;
         inner.next_ask += 1;
@@ -1014,7 +1024,9 @@ impl LeadTools {
             .project_delegation
             .take()
             .and_then(|pending| pending.outcome);
-        Ok(self.finish_project_delegation(&mut inner, &project, seconds, outcome))
+        let mut out = self.finish_project_delegation(&mut inner, &project, seconds, outcome);
+        attach_clamp(&mut out, clamp);
+        Ok(out)
     }
 
     fn finish_project_delegation(
@@ -1268,6 +1280,12 @@ fn question_answer(question: Question, stopping: bool) -> Value {
         (Some(answer), false) => json!({ "answered": true, "answer": answer }),
         _ => declined_answer(),
     }
+}
+
+fn clamp_seconds(asked: Option<u64>, applied: u64) -> Option<Clamp> {
+    asked
+        .filter(|&requested| requested != applied)
+        .map(|requested| Clamp::seconds(requested, applied))
 }
 
 #[cfg(test)]

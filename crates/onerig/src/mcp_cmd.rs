@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use onerig_core::lead::{Client, MAX_WAIT_SECONDS, Reply};
-use onerig_core::mcp::{self, Tool, ToolBackend};
+use onerig_core::mcp::{self, Clamp, Tool, ToolBackend};
 use onerig_core::session::sessions_root;
 use onerig_core::worktree::Git;
 use serde_json::Value;
@@ -65,9 +65,12 @@ struct Link {
 
 impl ToolBackend for Link {
     fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let args = capped_args(name, args, self.wait_max);
+        let (args, clamp) = capped_args(name, args, self.wait_max);
         match self.client.call(name, &args, call_timeout(name, &args)) {
-            Ok(Reply::Ok(value)) => Ok(value),
+            Ok(Reply::Ok(mut value)) => {
+                mcp::attach_clamp(&mut value, clamp);
+                Ok(value)
+            }
             Ok(Reply::Error(error)) => Err(error),
             Err(error) => Err(format!("the chat screen is gone: {error}")),
         }
@@ -92,24 +95,27 @@ fn call_timeout(name: &str, args: &Value) -> Duration {
 
 /// The arguments the screen sees: a `wait` asks for no more than the
 /// harness's own maximum, with 30 s when it asked for no time; every other
-/// tool gets its arguments unchanged.
-fn capped_args(name: &str, args: &Value, wait_max: u64) -> Value {
+/// tool gets its arguments unchanged. Also reports an explicit clamp.
+fn capped_args(name: &str, args: &Value, wait_max: u64) -> (Value, Option<Clamp>) {
     if name != "wait" || !args.is_object() {
-        return args.clone();
+        return (args.clone(), None);
     }
     let mut capped = args.clone();
-    match args.get("seconds") {
+    let clamp = match args.get("seconds") {
         None | Some(Value::Null) => {
             capped["seconds"] = Value::from(30_u64.min(wait_max));
+            None
         }
         Some(value) => {
             let Some(asked) = value.as_u64() else {
-                return args.clone();
+                return (args.clone(), None);
             };
-            capped["seconds"] = Value::from(asked.clamp(1, wait_max));
+            let applied = asked.clamp(1, wait_max);
+            capped["seconds"] = Value::from(applied);
+            (asked != applied).then(|| Clamp::seconds(asked, applied))
         }
-    }
-    capped
+    };
+    (capped, clamp)
 }
 
 /// The wait a tool asked for, bounded by the link's own limit.
@@ -212,6 +218,16 @@ mod tests {
 
     /// Binds a link, connects a client, and answers one call with `reply`.
     fn call_once(dir: &Path, reply: Result<Value, String>, args: Value) -> Result<Value, String> {
+        call_tool(dir, "status", MAX_WAIT_SECONDS, reply, args)
+    }
+
+    fn call_tool(
+        dir: &Path,
+        name: &str,
+        wait_max: u64,
+        reply: Result<Value, String>,
+        args: Value,
+    ) -> Result<Value, String> {
         let listener = bound(dir);
         let token = listener.endpoint().token.clone();
         let client = Client::connect(dir).unwrap();
@@ -225,11 +241,7 @@ mod tests {
             }
             listener.close();
         });
-        let result = Link {
-            client,
-            wait_max: MAX_WAIT_SECONDS,
-        }
-        .call("status", &args);
+        let result = Link { client, wait_max }.call(name, &args);
         handle.join().unwrap();
         result
     }
@@ -381,29 +393,36 @@ mod tests {
     fn capped_args_bounds_only_the_wait_seconds() {
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 300}), 45),
-            json!({"task_ids": ["t1"], "seconds": 45})
+            (
+                json!({"task_ids": ["t1"], "seconds": 45}),
+                Some(Clamp::seconds(300, 45))
+            )
         );
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 10}), 45),
-            json!({"task_ids": ["t1"], "seconds": 10})
+            (json!({"task_ids": ["t1"], "seconds": 10}), None)
         );
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"]}), 45),
-            json!({"task_ids": ["t1"], "seconds": 30})
+            (json!({"task_ids": ["t1"], "seconds": 30}), None)
         );
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"]}), 10),
-            json!({"task_ids": ["t1"], "seconds": 10})
+            (json!({"task_ids": ["t1"], "seconds": 10}), None)
         );
         let ask = json!({"question": "Which one?", "seconds": 300});
-        assert_eq!(capped_args("ask_owner", &ask, 45), ask);
+        assert_eq!(capped_args("ask_owner", &ask, 45), (ask.clone(), None));
     }
 
     #[test]
     fn capped_args_passes_invalid_seconds_through_untouched() {
         for bad in [json!("30"), json!(-1), json!(1.5), json!(true)] {
             let args = json!({"task_ids": ["t1"], "seconds": bad});
-            assert_eq!(capped_args("wait", &args, 45), args, "{bad}");
+            assert_eq!(
+                capped_args("wait", &args, 45),
+                (args.clone(), None),
+                "{bad}"
+            );
         }
     }
 
@@ -411,15 +430,18 @@ mod tests {
     fn capped_args_clamps_zero_to_one_and_defaults_missing_or_null() {
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"], "seconds": 0}), 45),
-            json!({"task_ids": ["t1"], "seconds": 1})
+            (
+                json!({"task_ids": ["t1"], "seconds": 1}),
+                Some(Clamp::seconds(0, 1))
+            )
         );
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"], "seconds": null}), 45),
-            json!({"task_ids": ["t1"], "seconds": 30})
+            (json!({"task_ids": ["t1"], "seconds": 30}), None)
         );
         assert_eq!(
             capped_args("wait", &json!({"task_ids": ["t1"], "seconds": null}), 10),
-            json!({"task_ids": ["t1"], "seconds": 10})
+            (json!({"task_ids": ["t1"], "seconds": 10}), None)
         );
     }
 
@@ -434,6 +456,40 @@ mod tests {
             call_once(dir.path(), Err("refused".into()), json!({})),
             Err("refused".into())
         );
+    }
+
+    #[test]
+    fn a_link_call_reports_the_wait_seconds_it_clamped() {
+        let dir = short_tempdir();
+        let reply = json!({"tasks": []});
+        let clamped = call_tool(
+            dir.path(),
+            "wait",
+            45,
+            Ok(reply.clone()),
+            json!({"task_ids": ["t1"], "seconds": 300}),
+        )
+        .unwrap();
+        assert_eq!(
+            clamped["clamped"],
+            json!([{
+                "field": "seconds",
+                "requested": 300,
+                "applied": 45,
+                "unit": "seconds"
+            }]),
+            "{clamped}"
+        );
+
+        let normal = call_tool(
+            dir.path(),
+            "wait",
+            45,
+            Ok(reply),
+            json!({"task_ids": ["t1"], "seconds": 30}),
+        )
+        .unwrap();
+        assert!(normal.get("clamped").is_none(), "{normal}");
     }
 
     #[test]

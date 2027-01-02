@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::catalog;
 use crate::config::{Config, HarnessKind, Lane};
+use crate::mcp::{Clamp, attach_clamp};
 use crate::runner::{HarnessEvent, Job, Outcome, Role, Usage};
 use crate::worktree::Git;
 
@@ -123,7 +124,7 @@ fn check_lane_usable(name: &str, lane: &Lane) -> Result<(), String> {
 }
 
 /// Formats task metadata and commit diff (truncated at 32 KiB) for the reviewer prompt.
-pub(super) fn task_context(repo: &Path, task: &TaskRecord) -> String {
+pub(super) fn task_context(repo: &Path, task: &TaskRecord) -> (String, Option<Clamp>) {
     let mut out = format!(
         "Task: {} ({}) — {}\nState: {}\n",
         task.id,
@@ -144,15 +145,23 @@ pub(super) fn task_context(repo: &Path, task: &TaskRecord) -> String {
     if !task.diffstat.is_empty() {
         out.push_str(&format!("Diffstat:\n{}\n", task.diffstat));
     }
+    let mut clamp = None;
     if let Some(commit) = task.commit.as_deref().filter(|hash| !hash.is_empty())
         && let Ok(diff) = Git::new().show_commit(repo, commit)
     {
+        if diff.diff.len() > DIFF_CONTEXT_LIMIT {
+            clamp = Some(Clamp::bytes(
+                "task_diff",
+                diff.diff.len(),
+                DIFF_CONTEXT_LIMIT,
+            ));
+        }
         out.push_str(&format!(
             "Commit {commit} diff:\n{}\n",
             cut(&diff.diff, DIFF_CONTEXT_LIMIT)
         ));
     }
-    out
+    (out, clamp)
 }
 
 /// Builds the read-only reviewer prompt with optional stance and task context.
@@ -179,6 +188,19 @@ pub(super) fn build_prompt(question: &str, stance: Stance, task_ctx: Option<&str
     out
 }
 
+fn optional_task_context(
+    repo: &Path,
+    task: Option<&TaskRecord>,
+) -> (Option<String>, Option<Clamp>) {
+    match task {
+        Some(record) => {
+            let (text, clamp) = task_context(repo, record);
+            (Some(text), clamp)
+        }
+        None => (None, None),
+    }
+}
+
 /// Runs a read-only reviewer job without holding `LeadTools`'s lock.
 pub(super) fn run_opinion(
     runtime: &LeadRuntime,
@@ -189,9 +211,7 @@ pub(super) fn run_opinion(
 ) -> Result<Value, String> {
     check_not_stopping(runtime, stop_tools)?;
     let lanes = select_lanes(&runtime.config, lead_lane, req.lane.as_deref())?;
-    let ctx = task
-        .as_ref()
-        .map(|record| task_context(&runtime.repo, record));
+    let (ctx, clamp) = optional_task_context(&runtime.repo, task.as_ref());
     let prompt = build_prompt(&req.question, req.stance, ctx.as_deref());
     let mut runner = make_opinion_runner(runtime)?;
     let mut last = "no reviewer lane answered".to_string();
@@ -199,7 +219,9 @@ pub(super) fn run_opinion(
         check_not_stopping(runtime, stop_tools)?;
         match run_one_opinion(runtime, stop_tools, &mut *runner, &lane, &prompt) {
             Outcome::Done { text, .. } => {
-                return Ok(json!({ "lane": lane, "answer": text }));
+                let mut out = json!({ "lane": lane, "answer": text });
+                attach_clamp(&mut out, clamp);
+                return Ok(out);
             }
             Outcome::Failed { message, .. } => last = message,
         }
